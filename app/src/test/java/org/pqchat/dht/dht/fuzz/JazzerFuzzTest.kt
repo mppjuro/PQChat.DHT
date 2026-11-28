@@ -67,7 +67,7 @@ class JazzerFuzzTest {
 
     /**
      * High-iteration automated fuzz harness exercising mutated payloads across all 5 parser/codec targets:
-     * Bencode, KRPC messages, BinaryFrameCodec (0x01..0x0C + Cover-ACK), Png8Compressor, and KeystoreCrypto.
+     * Bencode, KRPC messages, BinaryFrameCodec (0x01..0x0E + Cover-ACK), Png8Compressor, and KeystoreCrypto.
      */
     @Test
     fun testExtensiveFuzzHarness() {
@@ -98,7 +98,7 @@ class JazzerFuzzTest {
             ByteArray(100) { 'd'.code.toByte() }
         )
 
-        // 2. BinaryFrameCodec inner plaintext seeds (0x01..0x0C + Deflate Zip-Bomb + malformed 0x0C)
+        // 2. BinaryFrameCodec inner plaintext seeds (0x01..0x0E + Deflate Zip-Bomb + malformed 0x0C)
         val zipBombBytes = ByteArray(16384) { 'A'.code.toByte() }
         val deflater = Deflater(Deflater.BEST_COMPRESSION).apply {
             setInput(zipBombBytes)
@@ -134,7 +134,7 @@ class JazzerFuzzTest {
             ByteArray(64) { BinaryFrameCodec.TYPE_GROUP_POLL },
             ByteArray(64) { BinaryFrameCodec.TYPE_SAFETY_CANARY },
             ByteArray(128) { BinaryFrameCodec.TYPE_VOICE_NOTE }
-        ) + (0x01..0x0C).map { t ->
+        ) + (0x01..0x0E).map { t ->
             ByteArray(BinaryFrameCodec.CIPHERTEXT_SIZE).also {
                 it[0] = t.toByte()
                 it[1] = 0

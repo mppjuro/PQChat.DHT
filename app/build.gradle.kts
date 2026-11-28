@@ -189,6 +189,16 @@ afterEvaluate {
         }
         shouldRunAfter("testDebugUnitTest")
     }
+
+    tasks.register("resolveUnitTestDependencies") {
+        description = "Pre-resolves the exact testDebugUnitTest runtime classpath including AGP artifact transforms."
+        group = "verification"
+        dependsOn("compileDebugUnitTestKotlin")
+        doLast {
+            val resolved = testDebugTask.get().classpath.files
+            logger.lifecycle("Pre-resolved ${resolved.size} unit-test runtime classpath entries.")
+        }
+    }
 }
 
 dependencies {

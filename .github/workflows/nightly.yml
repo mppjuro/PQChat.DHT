@@ -911,6 +911,14 @@ jobs:
           restore-keys: |
             jazzer-corpus-${{ runner.os }}-
 
+      - name: Pre-resolve Gradle Test Dependencies (with retry)
+        uses: nick-fields/retry@v4
+        with:
+          timeout_minutes: 6
+          max_attempts: 3
+          retry_wait_seconds: 15
+          command: ./gradlew :app:resolveUnitTestDependencies :app:compileDebugUnitTestKotlin --console=plain
+
       - name: Run Continuous Jazzer Fuzz Targets
         env:
           JAZZER_FUZZ: "1"
@@ -925,7 +933,7 @@ jobs:
         run: |
           echo "## Continuous Fuzzing Summary (Jazzer)" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
-          echo "- **Targets Verified:** \`BencodeFuzzTarget\`, \`KrpcMessageFuzzTarget\`, \`BinaryFrameCodecFuzzTarget\` (0x01..0x0C + Cover-ACK), \`Png8CompressorFuzzTarget\`, \`KeystoreCryptoFuzzTarget\`" >> $GITHUB_STEP_SUMMARY
+          echo "- **Targets Verified:** \`BencodeFuzzTarget\`, \`KrpcMessageFuzzTarget\`, \`BinaryFrameCodecFuzzTarget\` (0x01..0x0E + Cover-ACK), \`Png8CompressorFuzzTarget\`, \`KeystoreCryptoFuzzTarget\`" >> $GITHUB_STEP_SUMMARY
           echo "- **Corpus Directory:** \`app/.cifuzz-corpus\` (cached via \`actions/cache@v6\`)" >> $GITHUB_STEP_SUMMARY
 
       - name: Upload Jazzer Fuzzing Report
@@ -1249,7 +1257,7 @@ jobs:
           - **Real DHT Loopback & Retention Suite:** Passed (500 iterations per environment, live Mainline DHT)
           - **DHT Real Traffic Testbed & Threat Analysis:** Passed (150 Kademlia nodes)
           - **Byzantine & Adversarial DHT Attack Simulation:** Passed (Sybil / Eclipse /24 subnet bucketing, Active Bit-Flipper & Tampering rejection, BEP 44 Sequence Rollback & Tombstone suppression, Global Timing Correlation Analysis)
-          - **Continuous Fuzzing (Jazzer):** Passed (Bencode, KRPC, BinaryFrameCodec 0x01-0x0C + Cover-ACK, Png8Compressor, KeystoreCrypto)
+          - **Continuous Fuzzing (Jazzer):** Passed (Bencode, KRPC, BinaryFrameCodec 0x01-0x0E + Cover-ACK, Png8Compressor, KeystoreCrypto)
           - **Network Chaos & Partition Resilience:** Passed (10%-40% UDP loss, mid-transfer partition, PQC rekey outage, CGNAT socket rebind, Tor fail-closed restart)
           - **Dual-Stack libp2p vs Mainline DHT Suite:** Passed (libp2p Kademlia `/ipfs/kad/1.0.0`, Circuit Relay v2, AutoNAT, Tor SOCKS5 fail-closed, Auto-Fallback, Race, and Comparative Telemetry Benchmark)
           - **Multi-Emulator Real DHT E2E Tests:** Passed by default (2-node direct chat, 3-node group chat, and 4-node group chat on live Mainline DHT; simulated 20-node testbed available via manual \`use_fake_dht\` opt-in)
