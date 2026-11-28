@@ -42,6 +42,10 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.ExperimentalComposeUiApi
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.core.content.FileProvider
+import kotlinx.coroutines.launch
+import org.pqchat.dht.media.StegoIdentityBackup
 import org.pqchat.dht.ui.viewmodel.ChatViewModel
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -91,6 +95,10 @@ fun SettingsScreen(
     var shamirShare1Input by remember { mutableStateOf("") }
     var shamirShare2Input by remember { mutableStateOf("") }
     var shamirRecoverStatus by remember { mutableStateOf<String?>(null) }
+
+    val coroutineScope = rememberCoroutineScope()
+    var showStegoBackupExportDialog by remember { mutableStateOf(false) }
+    var showStegoBackupImportDialog by remember { mutableStateOf(false) }
 
     val isStrictPoissonShapingEnabled by viewModel.isStrictPoissonShapingEnabled.collectAsState()
     val isReadReceiptsEnabled by viewModel.isReadReceiptsEnabled.collectAsState()
@@ -1075,6 +1083,56 @@ fun SettingsScreen(
                                     .testTag("settings_shamir_recover_button")
                             ) {
                                 Text("Recover (2 Shares)", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+
+                    HorizontalDivider(
+                        color = appColors.border,
+                        modifier = Modifier.padding(vertical = 12.dp)
+                    )
+
+                    // Export / Import Steganographic Backup (PNG-8)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("settings_stego_backup_section")
+                    ) {
+                        Text(
+                            text = "Export / Import Steganographic Backup (PNG)",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = appColors.textPrimary,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "Offline post-quantum encrypted PNG-8 image backup (Deflate + PBKDF2-HMAC-SHA512 + AES-256-GCM) embedded inside procedural artwork without any network or DHT traffic.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = appColors.textSecondary,
+                            modifier = Modifier.padding(top = 2.dp, bottom = 8.dp)
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = { showStegoBackupExportDialog = true },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("settings_stego_backup_export_button")
+                            ) {
+                                Text("Export PNG", fontSize = 12.sp)
+                            }
+                            Button(
+                                onClick = { showStegoBackupImportDialog = true },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = appColors.primary,
+                                    contentColor = Color.Black
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("settings_stego_backup_import_button")
+                            ) {
+                                Text("Import PNG", fontSize = 12.sp, fontWeight = FontWeight.Bold)
                             }
                         }
                     }
@@ -2224,6 +2282,403 @@ fun SettingsScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showShamirRecoverDialog = false }) {
+                    Text("Close")
+                }
+            }
+        )
+    }
+
+    if (showStegoBackupExportDialog) {
+        var backupPassphrase by remember { mutableStateOf("") }
+        var backupPassphraseConfirm by remember { mutableStateOf("") }
+        var includeMasterSeed by remember { mutableStateOf(true) }
+        var includeLocalCfg by remember { mutableStateOf(true) }
+        val nonSelfContacts = remember(contacts) {
+            contacts.filter { it.id != ChatRepository.SELF_CONTACT_ID }
+        }
+        var selectedContactIds by remember(nonSelfContacts) {
+            mutableStateOf(nonSelfContacts.map { it.id }.toSet())
+        }
+        var selectedStyle by remember { mutableStateOf(StegoIdentityBackup.CoverArtStyle.FRACTAL_LANDSCAPE) }
+        var isExporting by remember { mutableStateOf(false) }
+        var exportStatus by remember { mutableStateOf<String?>(null) }
+        var generatedPngBytes by remember { mutableStateOf<ByteArray?>(null) }
+
+        val saveBackupLauncher = rememberLauncherForActivityResult(
+            contract = ActivityResultContracts.CreateDocument("image/png")
+        ) { uri ->
+            val bytes = generatedPngBytes
+            if (uri != null && bytes != null) {
+                runCatching {
+                    context.contentResolver.openOutputStream(uri)?.use { out ->
+                        out.write(bytes)
+                        out.flush()
+                    }
+                }.onSuccess {
+                    exportStatus = "Saved offline steganographic backup (${bytes.size / 1024} KB)"
+                }.onFailure { err ->
+                    exportStatus = "Failed to save file: ${err.message}"
+                }
+            }
+        }
+
+        @OptIn(ExperimentalComposeUiApi::class)
+        AlertDialog(
+            onDismissRequest = {
+                backupPassphrase = ""
+                backupPassphraseConfirm = ""
+                generatedPngBytes = null
+                showStegoBackupExportDialog = false
+            },
+            modifier = Modifier.semantics { testTagsAsResourceId = true },
+            title = { Text("Export Steganographic Backup (PNG-8)", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 440.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "Generates innocent-looking procedural PNG-8 artwork with an authenticated Deflate + PBKDF2-HMAC-SHA512 + AES-256-GCM container.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = appColors.textSecondary
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { includeMasterSeed = !includeMasterSeed }
+                    ) {
+                        Checkbox(checked = includeMasterSeed, onCheckedChange = { includeMasterSeed = it })
+                        Text("Master Identity Seed (32 B)", style = MaterialTheme.typography.bodySmall)
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { includeLocalCfg = !includeLocalCfg }
+                    ) {
+                        Checkbox(checked = includeLocalCfg, onCheckedChange = { includeLocalCfg = it })
+                        Text("Local App Configuration", style = MaterialTheme.typography.bodySmall)
+                    }
+                    if (nonSelfContacts.isNotEmpty()) {
+                        Text(
+                            text = "Contacts to include (${selectedContactIds.size}/${nonSelfContacts.size}):",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = appColors.textPrimary
+                        )
+                        nonSelfContacts.forEach { contact ->
+                            val isChecked = selectedContactIds.contains(contact.id)
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        selectedContactIds = if (isChecked) {
+                                            selectedContactIds - contact.id
+                                        } else {
+                                            selectedContactIds + contact.id
+                                        }
+                                    }
+                            ) {
+                                Checkbox(
+                                    checked = isChecked,
+                                    onCheckedChange = { checked ->
+                                        selectedContactIds = if (checked) {
+                                            selectedContactIds + contact.id
+                                        } else {
+                                            selectedContactIds - contact.id
+                                        }
+                                    }
+                                )
+                                Text(contact.rawName, style = MaterialTheme.typography.bodySmall)
+                            }
+                        }
+                    }
+                    Text(
+                        text = "Cover Art Style:",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = appColors.textPrimary
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        StegoIdentityBackup.CoverArtStyle.entries.forEach { style ->
+                            val isSelected = selectedStyle == style
+                            OutlinedButton(
+                                onClick = { selectedStyle = style },
+                                colors = if (isSelected) {
+                                    ButtonDefaults.outlinedButtonColors(
+                                        containerColor = appColors.primary.copy(alpha = 0.16f)
+                                    )
+                                } else {
+                                    ButtonDefaults.outlinedButtonColors()
+                                },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text(style.displayName, fontSize = 11.sp)
+                            }
+                        }
+                    }
+                    OutlinedTextField(
+                        value = backupPassphrase,
+                        onValueChange = { backupPassphrase = it },
+                        label = { Text("Backup Passphrase (min ${StegoIdentityBackup.MIN_PASSPHRASE_LENGTH} chars)") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("stego_backup_export_passphrase_input")
+                    )
+                    OutlinedTextField(
+                        value = backupPassphraseConfirm,
+                        onValueChange = { backupPassphraseConfirm = it },
+                        label = { Text("Confirm Passphrase") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("stego_backup_export_confirm_passphrase_input")
+                    )
+                    exportStatus?.let { msg ->
+                        Text(
+                            text = msg,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (msg.startsWith("Generated") || msg.startsWith("Saved")) ElectricGreen else Color(0xFFE53935),
+                            modifier = Modifier.testTag("stego_backup_export_status")
+                        )
+                    }
+                    if (generatedPngBytes != null) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = { saveBackupLauncher.launch("pqchat_backup.png") },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text("Save PNG", fontSize = 12.sp)
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    val bytes = generatedPngBytes ?: return@OutlinedButton
+                                    runCatching {
+                                        val dir = java.io.File(context.cacheDir, "backups").apply { mkdirs() }
+                                        val file = java.io.File(dir, "pqchat_backup.png")
+                                        file.writeBytes(bytes)
+                                        val uri = FileProvider.getUriForFile(
+                                            context,
+                                            "${context.packageName}.fileprovider",
+                                            file
+                                        )
+                                        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                            type = "image/png"
+                                            putExtra(Intent.EXTRA_STREAM, uri)
+                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                        }
+                                        context.startActivity(Intent.createChooser(shareIntent, "Export PNG-8 Backup"))
+                                    }.onFailure { err ->
+                                        exportStatus = "Share failed: ${err.message}"
+                                    }
+                                },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text("Share PNG", fontSize = 12.sp)
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = !isExporting,
+                    onClick = {
+                        if (backupPassphrase.length < StegoIdentityBackup.MIN_PASSPHRASE_LENGTH) {
+                            exportStatus = "Passphrase must be at least ${StegoIdentityBackup.MIN_PASSPHRASE_LENGTH} characters"
+                            return@Button
+                        }
+                        if (backupPassphrase != backupPassphraseConfirm) {
+                            exportStatus = "Passphrases do not match"
+                            return@Button
+                        }
+                        isExporting = true
+                        exportStatus = null
+                        val passCopy = backupPassphrase
+                        coroutineScope.launch {
+                            val res = viewModel.exportStegoBackupPng(
+                                passphrase = passCopy,
+                                selectedContactIds = selectedContactIds,
+                                includeMasterIdentity = includeMasterSeed,
+                                includeLocalConfig = includeLocalCfg,
+                                coverStyle = selectedStyle
+                            )
+                            isExporting = false
+                            res.onSuccess { png ->
+                                generatedPngBytes = png
+                                val inspection = viewModel.inspectStegoBackupPng(png)
+                                exportStatus = "Generated PNG-8 (${png.size / 1024} KB, ${inspection.kdfIterations} PBKDF2 iterations)"
+                            }.onFailure { err ->
+                                exportStatus = "Export failed: ${err.message}"
+                            }
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = appColors.primary, contentColor = Color.Black),
+                    modifier = Modifier.testTag("stego_backup_export_generate_button")
+                ) {
+                    Text(if (isExporting) "Encrypting..." else "Generate PNG", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        backupPassphrase = ""
+                        backupPassphraseConfirm = ""
+                        generatedPngBytes = null
+                        showStegoBackupExportDialog = false
+                    }
+                ) {
+                    Text("Close")
+                }
+            }
+        )
+    }
+
+    if (showStegoBackupImportDialog) {
+        var selectedPngBytes by remember { mutableStateOf<ByteArray?>(null) }
+        var inspectionResult by remember { mutableStateOf<StegoIdentityBackup.BackupInspectionResult?>(null) }
+        var importPassphrase by remember { mutableStateOf("") }
+        var isImporting by remember { mutableStateOf(false) }
+        var importStatus by remember { mutableStateOf<String?>(null) }
+
+        val pickBackupPngLauncher = rememberLauncherForActivityResult(
+            contract = ActivityResultContracts.GetContent()
+        ) { uri ->
+            if (uri != null) {
+                runCatching {
+                    val maxBytes = 16 * 1024 * 1024
+                    val bytes = context.contentResolver.openInputStream(uri)?.use { stream ->
+                        val buffer = ByteArray(16384)
+                        val out = java.io.ByteArrayOutputStream()
+                        var total = 0
+                        while (true) {
+                            val read = stream.read(buffer)
+                            if (read <= 0) break
+                            total += read
+                            require(total <= maxBytes) { "Selected PNG exceeds 16 MB limit" }
+                            out.write(buffer, 0, read)
+                        }
+                        out.toByteArray()
+                    } ?: throw IllegalArgumentException("Could not open selected file")
+                    selectedPngBytes = bytes
+                    val insp = viewModel.inspectStegoBackupPng(bytes)
+                    inspectionResult = insp
+                    importStatus = if (insp.isValidContainer) {
+                        "Integrity check OK (v${insp.formatVersion}, ${insp.kdfIterations} KDF iterations, ${insp.encryptedPayloadBytes} B encrypted)"
+                    } else {
+                        insp.errorMessage ?: "Invalid PQBK backup PNG-8"
+                    }
+                }.onFailure { err ->
+                    selectedPngBytes = null
+                    inspectionResult = null
+                    importStatus = "Read failed: ${err.message}"
+                }
+            }
+        }
+
+        @OptIn(ExperimentalComposeUiApi::class)
+        AlertDialog(
+            onDismissRequest = {
+                importPassphrase = ""
+                selectedPngBytes = null
+                showStegoBackupImportDialog = false
+            },
+            modifier = Modifier.semantics { testTagsAsResourceId = true },
+            title = { Text("Import Steganographic Backup (PNG-8)", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "Select a PQChat PNG-8 backup image and enter the passphrase used during export to verify integrity and restore locally.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = appColors.textSecondary
+                    )
+                    OutlinedButton(
+                        onClick = { pickBackupPngLauncher.launch("image/png") },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("stego_backup_import_pick_button")
+                    ) {
+                        Text(
+                            if (selectedPngBytes == null) "Select PNG Backup Image" else "Change PNG Image (${selectedPngBytes!!.size / 1024} KB)",
+                            fontSize = 12.sp
+                        )
+                    }
+                    OutlinedTextField(
+                        value = importPassphrase,
+                        onValueChange = { importPassphrase = it },
+                        label = { Text("Backup Passphrase") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("stego_backup_import_passphrase_input")
+                    )
+                    importStatus?.let { msg ->
+                        Text(
+                            text = msg,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (msg.startsWith("Restored") || msg.startsWith("Integrity check OK")) ElectricGreen else Color(0xFFE53935),
+                            modifier = Modifier.testTag("stego_backup_import_status")
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = !isImporting && selectedPngBytes != null && inspectionResult?.isValidContainer == true,
+                    onClick = {
+                        val bytes = selectedPngBytes ?: return@Button
+                        if (importPassphrase.length < StegoIdentityBackup.MIN_PASSPHRASE_LENGTH) {
+                            importStatus = "Passphrase must be at least ${StegoIdentityBackup.MIN_PASSPHRASE_LENGTH} characters"
+                            return@Button
+                        }
+                        isImporting = true
+                        val passCopy = importPassphrase
+                        coroutineScope.launch {
+                            val res = viewModel.importStegoBackupPng(bytes, passCopy)
+                            isImporting = false
+                            res.onSuccess { summary ->
+                                importStatus = "Restored offline (${summary.restoredContactsCount} contacts" +
+                                    (if (summary.restoredIdentityFingerprint != null) ", identity ${summary.restoredIdentityFingerprint}" else "") +
+                                    (if (summary.restoredConfig) ", local config" else "") + ")"
+                            }.onFailure { err ->
+                                importStatus = "Import failed: ${err.message}"
+                            }
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = appColors.primary, contentColor = Color.Black),
+                    modifier = Modifier.testTag("stego_backup_import_confirm_button")
+                ) {
+                    Text(if (isImporting) "Decrypting..." else "Restore", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        importPassphrase = ""
+                        selectedPngBytes = null
+                        showStegoBackupImportDialog = false
+                    }
+                ) {
                     Text("Close")
                 }
             }

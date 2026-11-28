@@ -269,6 +269,161 @@ class ChatViewModel @JvmOverloads constructor(
         }
     }
 
+    // Offline Steganographic PNG-8 Backup (Contacts, Master Identity Seed & Local Config)
+    data class StegoBackupImportSummary(
+        val restoredIdentityFingerprint: String?,
+        val restoredContactsCount: Int,
+        val restoredConfig: Boolean
+    )
+
+    suspend fun exportStegoBackupPng(
+        passphrase: String,
+        selectedContactIds: Set<String>,
+        includeMasterIdentity: Boolean,
+        includeLocalConfig: Boolean,
+        coverStyle: org.pqchat.dht.media.StegoIdentityBackup.CoverArtStyle
+    ): Result<ByteArray> = withContext(Dispatchers.IO) {
+        var seed: ByteArray? = null
+        val contactRecords = mutableListOf<org.pqchat.dht.media.StegoIdentityBackup.ContactBackupRecord>()
+        try {
+            if (includeMasterIdentity) {
+                seed = settingsManager.getOrCreateMasterIdentitySeed()
+            }
+            if (selectedContactIds.isNotEmpty()) {
+                val allContacts = repository.getAllContactsFlow().first()
+                for (c in allContacts) {
+                    if (selectedContactIds.contains(c.id)) {
+                        contactRecords.add(
+                            org.pqchat.dht.media.StegoIdentityBackup.ContactBackupRecord(
+                                id = c.id,
+                                name = c.rawName,
+                                chainKeyOut = c.rawChainKeyOut.copyOf(),
+                                chainKeyIn = c.rawChainKeyIn.copyOf(),
+                                counterOut = c.counterOut,
+                                counterIn = c.counterIn,
+                                rekeyEpoch = c.rekeyEpoch,
+                                receivedBitmapBase = c.receivedBitmapBase,
+                                receivedBitmap = c.receivedBitmap.copyOf(),
+                                lastActive = c.lastActive,
+                                isInitiator = c.isInitiator,
+                                sas = c.rawSas,
+                                fingerprint = c.rawFingerprint,
+                                isVerified = c.isVerified
+                            )
+                        )
+                    }
+                }
+            }
+            val configSnapshot = if (includeLocalConfig) {
+                org.pqchat.dht.media.StegoIdentityBackup.LocalConfigSnapshot(
+                    themeModeName = settingsManager.themeMode.value.name,
+                    transportModeName = settingsManager.transportMode.value.name,
+                    isTorEnabled = settingsManager.isTorEnabled.value,
+                    isStrictPoissonShapingEnabled = settingsManager.isStrictPoissonShapingEnabled.value,
+                    isReadReceiptsEnabled = settingsManager.isReadReceiptsEnabled.value,
+                    intervalForegroundChatMs = settingsManager.intervalForegroundChat.value,
+                    intervalAppActiveMs = settingsManager.intervalAppActive.value,
+                    intervalBackgroundIdleMs = settingsManager.intervalBackgroundIdle.value,
+                    intervalDozeSleepMs = settingsManager.intervalDozeSleep.value
+                )
+            } else {
+                null
+            }
+            val payload = org.pqchat.dht.media.StegoIdentityBackup.BackupPayload(
+                masterIdentitySeed = seed,
+                contacts = contactRecords,
+                localConfig = configSnapshot
+            )
+            val pngBytes = org.pqchat.dht.media.StegoIdentityBackup.exportBackupToPng8(
+                payload = payload,
+                passphrase = passphrase,
+                coverStyle = coverStyle
+            )
+            _statusNotification.value = "Offline PNG-8 steganographic backup generated (${pngBytes.size / 1024} KB)"
+            Result.success(pngBytes)
+        } catch (t: Throwable) {
+            Result.failure(t)
+        } finally {
+            seed?.fill(0)
+            contactRecords.forEach { it.zero() }
+        }
+    }
+
+    fun inspectStegoBackupPng(pngBytes: ByteArray): org.pqchat.dht.media.StegoIdentityBackup.BackupInspectionResult {
+        return org.pqchat.dht.media.StegoIdentityBackup.validateStegoBackupPng(pngBytes)
+    }
+
+    suspend fun importStegoBackupPng(
+        pngBytes: ByteArray,
+        passphrase: String
+    ): Result<StegoBackupImportSummary> = withContext(Dispatchers.IO) {
+        var decoded: org.pqchat.dht.media.StegoIdentityBackup.BackupPayload? = null
+        try {
+            decoded = org.pqchat.dht.media.StegoIdentityBackup.importBackupFromPng8(pngBytes, passphrase)
+            val restoredFp = decoded.masterIdentitySeed?.let { seedBytes ->
+                settingsManager.restoreMasterIdentitySeed(seedBytes)
+            }
+            var importedContacts = 0
+            for (rec in decoded.contacts) {
+                val bitmap = if (rec.receivedBitmap.size == 128) {
+                    rec.receivedBitmap.copyOf()
+                } else {
+                    ByteArray(128).also { dst ->
+                        System.arraycopy(rec.receivedBitmap, 0, dst, 0, minOf(rec.receivedBitmap.size, 128))
+                    }
+                }
+                val entity = ContactEntity(
+                    id = rec.id,
+                    name = rec.name,
+                    chainKeyOut = rec.chainKeyOut.copyOf(),
+                    chainKeyIn = rec.chainKeyIn.copyOf(),
+                    counterOut = rec.counterOut,
+                    counterIn = rec.counterIn,
+                    rekeyEpoch = rec.rekeyEpoch,
+                    receivedBitmapBase = rec.receivedBitmapBase,
+                    receivedBitmap = bitmap,
+                    lastActive = rec.lastActive,
+                    isInitiator = rec.isInitiator,
+                    sas = rec.sas,
+                    fingerprint = rec.fingerprint,
+                    isVerified = rec.isVerified
+                )
+                repository.addContact(entity)
+                entity.zeroSensitiveMemory()
+                importedContacts++
+            }
+            var restoredCfg = false
+            decoded.localConfig?.let { cfg ->
+                runCatching {
+                    org.pqchat.dht.data.settings.ThemeMode.valueOf(cfg.themeModeName)
+                }.getOrNull()?.let { settingsManager.setThemeMode(it) }
+                runCatching {
+                    org.pqchat.dht.network.transport.TransportMode.valueOf(cfg.transportModeName)
+                }.getOrNull()?.let { settingsManager.setTransportMode(it) }
+                settingsManager.setTorEnabled(cfg.isTorEnabled)
+                settingsManager.setStrictPoissonShapingEnabled(cfg.isStrictPoissonShapingEnabled)
+                settingsManager.setReadReceiptsEnabled(cfg.isReadReceiptsEnabled)
+                settingsManager.setIntervalForegroundChat(cfg.intervalForegroundChatMs)
+                settingsManager.setIntervalAppActive(cfg.intervalAppActiveMs)
+                settingsManager.setIntervalBackgroundIdle(cfg.intervalBackgroundIdleMs)
+                settingsManager.setIntervalDozeSleep(cfg.intervalDozeSleepMs)
+                restoredCfg = true
+            }
+            _statusNotification.value = "Restored PNG-8 backup ($importedContacts contacts)"
+            Result.success(
+                StegoBackupImportSummary(
+                    restoredIdentityFingerprint = restoredFp,
+                    restoredContactsCount = importedContacts,
+                    restoredConfig = restoredCfg
+                )
+            )
+        } catch (t: Throwable) {
+            Result.failure(t)
+        } finally {
+            decoded?.zero()
+        }
+    }
+
     fun setStrictPoissonShapingEnabled(enabled: Boolean) {
         settingsManager.setStrictPoissonShapingEnabled(enabled)
     }

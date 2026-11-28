@@ -24,7 +24,8 @@ object Png8Compressor {
     )
 
     val STEG_MAGIC = byteArrayOf(0x50.toByte(), 0x51.toByte(), 0x53.toByte(), 0x54.toByte()) // "PQST"
-    const val STEG_HEADER_OVERHEAD = 10 // 4B magic ("PQST") + 2B length UInt16 + 4B CRC32
+    val STEG_BACKUP_MAGIC = byteArrayOf(0x50.toByte(), 0x51.toByte(), 0x42.toByte(), 0x4B.toByte()) // "PQBK"
+    const val STEG_HEADER_OVERHEAD = 10 // 4B magic ("PQST" / "PQBK") + 2B length UInt16 + 4B CRC32
     const val MAX_STEGO_PNG_DIMENSION = 4096
     const val MAX_STEGO_SCANLINES_BYTES = 16 * 1024 * 1024L
 
@@ -36,21 +37,22 @@ object Png8Compressor {
 
     /**
      * Packs an arbitrary binary payload into a self-authenticating steganographic envelope:
-     * [0..3]: Magic "PQST" (4 bytes)
+     * [0..3]: Magic (4 bytes, defaults to "PQST")
      * [4..5]: Payload length (2 bytes UInt16 Big-Endian)
      * [6..5+len]: Payload (len bytes)
      * [6+len..9+len]: CRC32 checksum over (Magic + Length + Payload) (4 bytes Big-Endian)
      */
-    fun packStegoEnvelope(payload: ByteArray): ByteArray {
+    fun packStegoEnvelope(payload: ByteArray, magic: ByteArray = STEG_MAGIC): ByteArray {
+        require(magic.size == 4) { "Steganography magic must be 4 bytes" }
         require(payload.isNotEmpty()) { "Steganography payload cannot be empty" }
         require(payload.size <= 65535) { "Steganography payload exceeds maximum UInt16 size (65535 bytes)" }
 
         val len = payload.size
         val out = ByteArray(STEG_HEADER_OVERHEAD + len)
-        out[0] = STEG_MAGIC[0]
-        out[1] = STEG_MAGIC[1]
-        out[2] = STEG_MAGIC[2]
-        out[3] = STEG_MAGIC[3]
+        out[0] = magic[0]
+        out[1] = magic[1]
+        out[2] = magic[2]
+        out[3] = magic[3]
         out[4] = ((len ushr 8) and 0xFF).toByte()
         out[5] = (len and 0xFF).toByte()
         System.arraycopy(payload, 0, out, 6, len)
@@ -68,12 +70,13 @@ object Png8Compressor {
     /**
      * Unpacks and verifies a steganographic envelope. Returns the payload or null if invalid/corrupt.
      */
-    fun unpackStegoEnvelope(envelope: ByteArray): ByteArray? {
+    fun unpackStegoEnvelope(envelope: ByteArray, expectedMagic: ByteArray = STEG_MAGIC): ByteArray? {
+        require(expectedMagic.size == 4) { "Steganography magic must be 4 bytes" }
         if (envelope.size < STEG_HEADER_OVERHEAD) return null
-        if (envelope[0] != STEG_MAGIC[0] ||
-            envelope[1] != STEG_MAGIC[1] ||
-            envelope[2] != STEG_MAGIC[2] ||
-            envelope[3] != STEG_MAGIC[3]
+        if (envelope[0] != expectedMagic[0] ||
+            envelope[1] != expectedMagic[1] ||
+            envelope[2] != expectedMagic[2] ||
+            envelope[3] != expectedMagic[3]
         ) {
             return null
         }
@@ -157,7 +160,8 @@ object Png8Compressor {
         height: Int,
         argbPixels: IntArray,
         maxColors: Int = 128,
-        stegoPayload: ByteArray? = null
+        stegoPayload: ByteArray? = null,
+        stegoMagic: ByteArray = STEG_MAGIC
     ): ByteArray {
         require(width > 0 && height > 0) { "Width and height must be positive" }
         val totalPixelsLong = width.toLong() * height.toLong()
@@ -165,7 +169,7 @@ object Png8Compressor {
         require(argbPixels.size.toLong() >= totalPixelsLong) { "Pixel array size does not match width * height" }
         val targetColors = maxColors.coerceIn(2, 256)
 
-        val stegoEnvelope = stegoPayload?.let { packStegoEnvelope(it) }
+        val stegoEnvelope = stegoPayload?.let { packStegoEnvelope(it, stegoMagic) }
         val totalStegoBits = stegoEnvelope?.let { it.size * 8 } ?: 0
         if (totalStegoBits > 0) {
             require(totalPixelsLong >= totalStegoBits.toLong()) {
@@ -449,7 +453,8 @@ object Png8Compressor {
      * @param pngBytes Raw PNG file bytes
      * @return Decoded payload ByteArray or null if no valid steganographic carrier is found
      */
-    fun extractStegoFromPng8(pngBytes: ByteArray): ByteArray? {
+    fun extractStegoFromPng8(pngBytes: ByteArray, expectedMagic: ByteArray = STEG_MAGIC): ByteArray? {
+        require(expectedMagic.size == 4) { "Steganography magic must be 4 bytes" }
         if (pngBytes.size < 8) return null
         for (i in 0 until 8) {
             if (pngBytes[i] != PNG_MAGIC[i]) return null
@@ -539,15 +544,15 @@ object Png8Compressor {
         val scanlines = scanlinesBaos.toByteArray()
         if (scanlines.size.toLong() < expectedScanlinesLenLong) return null
 
-        // Fast reject check: first 4 bytes (32 bits) must match STEG_MAGIC
+        // Fast reject check: first 4 bytes (32 bits) must match expectedMagic
         val magic = ByteArray(4)
         for (b in 0 until 4) {
             magic[b] = readStegoByte(scanlines, width, b).toByte()
         }
-        if (magic[0] != STEG_MAGIC[0] ||
-            magic[1] != STEG_MAGIC[1] ||
-            magic[2] != STEG_MAGIC[2] ||
-            magic[3] != STEG_MAGIC[3]
+        if (magic[0] != expectedMagic[0] ||
+            magic[1] != expectedMagic[1] ||
+            magic[2] != expectedMagic[2] ||
+            magic[3] != expectedMagic[3]
         ) {
             return null
         }
@@ -573,7 +578,7 @@ object Png8Compressor {
             envelope[b] = readStegoByte(scanlines, width, b).toByte()
         }
 
-        return unpackStegoEnvelope(envelope)
+        return unpackStegoEnvelope(envelope, expectedMagic)
     }
 
     private fun readStegoByte(scanlines: ByteArray, width: Int, byteIndex: Int): Int {
@@ -593,8 +598,14 @@ object Png8Compressor {
     /**
      * Embeds arbitrary payload into the LSB of the Blue channel of an ARGB pixel buffer.
      */
-    fun embedInArgbPixels(width: Int, height: Int, argbPixels: IntArray, payload: ByteArray): IntArray {
-        val envelope = packStegoEnvelope(payload)
+    fun embedInArgbPixels(
+        width: Int,
+        height: Int,
+        argbPixels: IntArray,
+        payload: ByteArray,
+        magic: ByteArray = STEG_MAGIC
+    ): IntArray {
+        val envelope = packStegoEnvelope(payload, magic)
         val totalBits = envelope.size * 8
         require(width * height >= totalBits) {
             "Pixel array capacity (${width * height}) is smaller than required bits ($totalBits)"
@@ -614,7 +625,13 @@ object Png8Compressor {
     /**
      * Extracts and authenticates an embedded payload from the LSB of the Blue channel of ARGB pixels.
      */
-    fun extractFromArgbPixels(width: Int, height: Int, argbPixels: IntArray): ByteArray? {
+    fun extractFromArgbPixels(
+        width: Int,
+        height: Int,
+        argbPixels: IntArray,
+        expectedMagic: ByteArray = STEG_MAGIC
+    ): ByteArray? {
+        require(expectedMagic.size == 4) { "Steganography magic must be 4 bytes" }
         if (width <= 0 || height <= 0) return null
         val totalPixelsLong = minOf(width.toLong() * height.toLong(), argbPixels.size.toLong())
         if (totalPixelsLong < STEG_HEADER_OVERHEAD.toLong() * 8L) return null
@@ -630,10 +647,10 @@ object Png8Compressor {
             headerBytes[b] = byteVal.toByte()
         }
 
-        if (headerBytes[0] != STEG_MAGIC[0] ||
-            headerBytes[1] != STEG_MAGIC[1] ||
-            headerBytes[2] != STEG_MAGIC[2] ||
-            headerBytes[3] != STEG_MAGIC[3]
+        if (headerBytes[0] != expectedMagic[0] ||
+            headerBytes[1] != expectedMagic[1] ||
+            headerBytes[2] != expectedMagic[2] ||
+            headerBytes[3] != expectedMagic[3]
         ) {
             return null
         }
@@ -654,7 +671,7 @@ object Png8Compressor {
             envelope[b] = byteVal.toByte()
         }
 
-        return unpackStegoEnvelope(envelope)
+        return unpackStegoEnvelope(envelope, expectedMagic)
     }
 
     private fun writeChunk(dos: DataOutputStream, type: ByteArray, data: ByteArray) {
