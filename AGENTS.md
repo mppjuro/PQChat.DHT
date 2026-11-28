@@ -143,7 +143,7 @@ Use the routing table and detailed subsystem flows below to navigate directly to
 * **Data Flow (Source Files):**
   1. `app/src/main/java/org/pqchat/dht/service/PollingLifecycleCoordinator.kt`
   2. `app/src/main/java/org/pqchat/dht/service/PollingScheduler.kt`
-  3. `app/src/main/java/org/pqchat/dht/service/DhtWorker.kt` / `app/src/main/java/org/pqchat/dht/traffic/PollingWorker.kt` / `app/src/main/java/org/pqchat/dht/traffic/RepublishWorker.kt`
+  3. `app/src/main/java/org/pqchat/dht/traffic/PollingWorker.kt` / `app/src/main/java/org/pqchat/dht/traffic/RepublishWorker.kt`
   4. `app/src/main/java/org/pqchat/dht/service/ChatHeadService.kt`
 * **Key Responsibilities:** Central lifecycle coordination via `ProcessLifecycleOwner` and `ScreenStateReceiver` (`ON_STOP` with screen interactive transitions to `BACKGROUND_IDLE`, never `DOZE_SLEEP`), `WorkManager` periodic jobs, Doze-aware `AlarmManager.setAndAllowWhileIdle` scheduling, and Android 15 (`targetSdk 35`) `dataSync` Foreground Service timeout compliance.
 * **Targeted JVM Unit Tests:**

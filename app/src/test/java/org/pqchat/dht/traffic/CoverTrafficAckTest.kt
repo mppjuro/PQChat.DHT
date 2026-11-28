@@ -410,7 +410,7 @@ class CoverTrafficAckTest {
         assertNotNull("ackTarget must be computed", sentMsg.ackTarget)
         assertNotNull("ackRatchetKey must be stored", sentMsg.ackRatchetKey)
 
-        // Verify republish task registered in PollingWorker / DhtWorker
+        // Verify republish task registered in PollingWorker
         assertTrue("Republish task must be registered", PollingWorker.isRepublishTaskRegistered(sentMsg.id))
 
         // Start republish loop with fast interval

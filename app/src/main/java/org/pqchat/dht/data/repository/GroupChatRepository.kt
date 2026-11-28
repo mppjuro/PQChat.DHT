@@ -1,0 +1,3846 @@
+package org.pqchat.dht.data.repository
+
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONArray
+import org.pqchat.dht.crypto.BinaryFrameCodec
+import org.pqchat.dht.crypto.CryptoUtils
+import org.pqchat.dht.crypto.HkdfSha512
+import org.pqchat.dht.data.db.EncryptedBlob
+import org.pqchat.dht.data.db.GroupEntity
+import org.pqchat.dht.data.db.GroupMemberEntity
+import org.pqchat.dht.data.db.MessageEntity
+import org.pqchat.dht.data.db.PollEntity
+import org.pqchat.dht.data.db.PollVoteEntity
+import org.pqchat.dht.debug.MessageDebugLogger
+import org.pqchat.dht.dht.leaf.DhtClient
+import org.pqchat.dht.dht.leaf.DhtLeafNode
+import org.pqchat.dht.media.voice.VoiceCodec
+import org.pqchat.dht.protocol.CompressedMicroDocData
+import org.pqchat.dht.protocol.ContactIntroducerData
+import org.pqchat.dht.protocol.CoverAckProtocol
+import org.pqchat.dht.protocol.LocationPinData
+import org.pqchat.dht.protocol.RatchetChain
+import org.pqchat.dht.protocol.SlidingWindowBitmap
+import org.pqchat.dht.research.PacketRole
+import org.pqchat.dht.traffic.OutboundPoissonFrame
+import org.pqchat.dht.traffic.OutboundPoissonQueue
+import org.pqchat.dht.traffic.PacketClass
+import org.pqchat.dht.traffic.PollingWorker
+import org.pqchat.dht.traffic.RepublishPolicy
+import java.util.Collections
+import java.util.UUID
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+
+/**
+ * Manages decentralized sender-key group chats: creation, invitations (`0x06`/`0x0D`),
+ * key synchronization & epoch rotation, group messages/media/polls (`0x0A`), and group polling.
+ */
+internal class GroupChatRepository(
+    private val ctx: ChatRepositoryContext
+) {
+    private enum class GroupSlotStepStatus {
+        PROCESSED,
+        STALE_RETRY,
+        FAILED
+    }
+
+    fun getAllGroupsFlow(): Flow<List<GroupEntity>> =
+        (ctx.groupDao?.getAllGroupsFlow() ?: flowOf(emptyList())).catch { emit(emptyList()) }
+
+    fun getGroupMembersFlow(groupId: String): Flow<List<GroupMemberEntity>> =
+        (ctx.groupMemberDao?.getMembersForGroupFlow(groupId) ?: flowOf(emptyList())).catch { emit(emptyList()) }
+
+    suspend fun getGroup(groupId: String): GroupEntity? = withContext(Dispatchers.IO) {
+        ctx.groupDao?.getGroupById(groupId)
+    }
+
+    suspend fun getGroupMembers(groupId: String): List<GroupMemberEntity> = withContext(Dispatchers.IO) {
+        ctx.groupMemberDao?.getMembersForGroup(groupId) ?: emptyList()
+    }
+
+    fun getPollFlow(pollId: String): Flow<PollEntity?> =
+        ctx.pollDao?.getPollFlow(pollId) ?: flowOf(null)
+
+    fun getPollVotesFlow(pollId: String): Flow<List<PollVoteEntity>> =
+        ctx.pollDao?.getVotesForPollFlow(pollId) ?: flowOf(emptyList())
+
+    fun getPollsForGroupFlow(groupId: String): Flow<List<PollEntity>> =
+        ctx.pollDao?.getPollsForGroupFlow(groupId) ?: flowOf(emptyList())
+
+    suspend fun getPoll(pollId: String): PollEntity? = withContext(Dispatchers.IO) {
+        ctx.pollDao?.getPoll(pollId)
+    }
+
+    suspend fun getVotesForPoll(pollId: String): List<PollVoteEntity> = withContext(Dispatchers.IO) {
+        ctx.pollDao?.getVotesForPoll(pollId) ?: emptyList()
+    }
+
+    suspend fun createGroup(
+        groupName: String,
+        invitedContactIds: List<String>
+    ): GroupEntity = withContext(Dispatchers.IO) {
+        val groupId = UUID.randomUUID().toString()
+        ctx.activeGroupCreations.add(groupId)
+        try {
+            val myMemberId = UUID.randomUUID().toString()
+            val groupSeed = CryptoUtils.secureRandomBytes(64)
+            val myChainKeyOut = groupSeed
+            val group = GroupEntity(
+                groupId = groupId,
+                groupName = groupName,
+                myMemberId = myMemberId,
+                myChainKeyOut = myChainKeyOut,
+                myCounterOut = 0,
+                groupEpoch = 1L,
+                createdAt = System.currentTimeMillis(),
+                lastActive = System.currentTimeMillis(),
+                isActive = true
+            )
+            ctx.groupDao?.insertOrUpdate(group)
+
+            val groupIdBytes = ctx.uuidStringToBytes(groupId)
+            val myMemberIdBytes = ctx.uuidStringToBytes(myMemberId)
+
+            val membersSummary = mutableListOf<BinaryFrameCodec.DecodedPayload.GroupMemberSummary>()
+            membersSummary.add(BinaryFrameCodec.DecodedPayload.GroupMemberSummary(myMemberIdBytes, "Me"))
+
+            val memberEntities = mutableListOf<GroupMemberEntity>()
+            memberEntities.add(
+                GroupMemberEntity(
+                    groupId = groupId,
+                    memberId = myMemberId,
+                    contactId = null,
+                    memberName = "Me",
+                    chainKeyIn = myChainKeyOut,
+                    counterIn = 0,
+                    joinedAt = System.currentTimeMillis(),
+                    isActive = true
+                )
+            )
+            for (contactId in invitedContactIds) {
+                val contact = ctx.contactDao.getContactById(contactId) ?: continue
+                val memberId = UUID.randomUUID().toString()
+                val memberIdBytes = ctx.uuidStringToBytes(memberId)
+                val memberName = contact.rawName
+                membersSummary.add(BinaryFrameCodec.DecodedPayload.GroupMemberSummary(memberIdBytes, memberName))
+                val memberSenderKey = RatchetChain.deriveGroupMemberSenderKey(groupSeed, groupIdBytes, memberIdBytes)
+                memberEntities.add(
+                    GroupMemberEntity(
+                        groupId = groupId,
+                        memberId = memberId,
+                        contactId = contactId,
+                        memberName = memberName,
+                        chainKeyIn = memberSenderKey,
+                        counterIn = 0,
+                        joinedAt = System.currentTimeMillis(),
+                        isActive = true
+                    )
+                )
+            }
+            if (memberEntities.isNotEmpty()) {
+                ctx.groupMemberDao?.insertOrUpdateAll(memberEntities)
+            }
+
+            val allActiveMembers = ctx.groupMemberDao?.getMembersForGroup(groupId)?.filter { it.isActive } ?: emptyList()
+            val allKeysReady = allActiveMembers.isNotEmpty() && allActiveMembers.all { !it.rawChainKeyIn.all { b -> b == 0.toByte() } }
+            if (allKeysReady) {
+                ctx.logI("GroupKeySync", "GroupKeySync: All ${allActiveMembers.size} member keys synchronized for group=$groupId")
+            }
+
+            val shuffledContactIds = if (invitedContactIds.size > 1) {
+                invitedContactIds.shuffled(CryptoUtils.secureRandom)
+            } else {
+                invitedContactIds
+            }
+            val inviteFrames = Collections.synchronizedList(mutableListOf<OutboundPoissonFrame>())
+            coroutineScope {
+                shuffledContactIds.map { contactId ->
+                    async {
+                        try {
+                            val recipientMemberId = memberEntities.firstOrNull { it.contactId == contactId }?.memberId
+                            val recipientSummary = membersSummary.firstOrNull {
+                                recipientMemberId != null && it.memberId.contentEquals(ctx.uuidStringToBytes(recipientMemberId))
+                            }
+                            val inviteMembers = if (recipientSummary != null) {
+                                listOf(membersSummary.first(), recipientSummary) +
+                                    membersSummary.drop(1).filterNot {
+                                        it.memberId.contentEquals(recipientSummary.memberId)
+                                    }
+                            } else {
+                                membersSummary
+                            }
+                            sendGroupControlInvite(
+                                contactId = contactId,
+                                groupIdBytes = groupIdBytes,
+                                groupEpoch = 1L,
+                                myMemberIdBytes = myMemberIdBytes,
+                                myChainKeyOut = myChainKeyOut,
+                                currentCounter = 0L,
+                                groupName = groupName,
+                                membersSummary = inviteMembers,
+                                outboundCollector = if (ctx.isStrictPoissonShaping()) inviteFrames else null
+                            )
+                        } catch (_: Exception) {}
+                    }
+                }.awaitAll()
+            }
+            if (inviteFrames.isNotEmpty()) {
+                ctx.outboundPoissonQueue.enqueueInterleaved(inviteFrames)
+            }
+
+            group
+        } finally {
+            ctx.activeGroupCreations.remove(groupId)
+        }
+    }
+
+    internal suspend fun drainDeferredGroupControlsInternal(contactId: String) {
+        if (ctx.pendingRekeyOfferDao?.getPendingOffer(contactId) != null) return
+        val actions = ctx.deferredGroupControls.remove(contactId) ?: return
+        if (actions.isEmpty()) return
+
+        for (idx in actions.indices) {
+            if (ctx.pendingRekeyOfferDao?.getPendingOffer(contactId) != null) {
+                val remaining = ctx.deferredGroupControls.computeIfAbsent(contactId) {
+                    CopyOnWriteArrayList()
+                }
+                remaining.addAll(0, actions.subList(idx, actions.size))
+                break
+            }
+            when (val action = actions[idx]) {
+                is ChatRepositoryContext.DeferredGroupControlAction.Invite -> {
+                    sendGroupControlInviteInternal(
+                        contactId = contactId,
+                        groupIdBytes = action.groupIdBytes,
+                        groupEpoch = action.groupEpoch,
+                        myMemberIdBytes = action.myMemberIdBytes,
+                        myChainKeyOut = action.myChainKeyOut,
+                        currentCounter = action.currentCounter,
+                        groupName = action.groupName,
+                        membersSummary = action.membersSummary,
+                        outboundCollector = null
+                    )
+                }
+                is ChatRepositoryContext.DeferredGroupControlAction.RekeyOrControl -> {
+                    sendGroupControlRekeyOrInviteInternal(
+                        contactId = contactId,
+                        controlSubType = action.controlSubType,
+                        groupIdBytes = action.groupIdBytes,
+                        groupEpoch = action.groupEpoch,
+                        myMemberIdBytes = action.myMemberIdBytes,
+                        myChainKeyOut = action.myChainKeyOut,
+                        currentCounter = action.currentCounter,
+                        groupName = action.groupName,
+                        outboundCollector = null
+                    )
+                }
+                is ChatRepositoryContext.DeferredGroupControlAction.KeysBundle -> {
+                    sendGroupControlKeysBundleInternal(
+                        contactId = contactId,
+                        groupIdBytes = action.groupIdBytes,
+                        groupEpoch = action.groupEpoch,
+                        myMemberIdBytes = action.myMemberIdBytes,
+                        memberKeys = action.memberKeys,
+                        groupName = action.groupName,
+                        outboundCollector = null
+                    )
+                }
+            }
+        }
+    }
+
+    private suspend fun sendGroupControlInvite(
+        contactId: String,
+        groupIdBytes: ByteArray,
+        groupEpoch: Long,
+        myMemberIdBytes: ByteArray,
+        myChainKeyOut: ByteArray,
+        currentCounter: Long,
+        groupName: String,
+        membersSummary: List<BinaryFrameCodec.DecodedPayload.GroupMemberSummary>,
+        outboundCollector: MutableList<OutboundPoissonFrame>? = null
+    ): Boolean {
+        return ctx.getContactMutex(contactId).withLock {
+            sendGroupControlInviteInternal(
+                contactId = contactId,
+                groupIdBytes = groupIdBytes,
+                groupEpoch = groupEpoch,
+                myMemberIdBytes = myMemberIdBytes,
+                myChainKeyOut = myChainKeyOut,
+                currentCounter = currentCounter,
+                groupName = groupName,
+                membersSummary = membersSummary,
+                outboundCollector = outboundCollector
+            )
+        }
+    }
+
+    private suspend fun sendGroupControlInviteInternal(
+        contactId: String,
+        groupIdBytes: ByteArray,
+        groupEpoch: Long,
+        myMemberIdBytes: ByteArray,
+        myChainKeyOut: ByteArray,
+        currentCounter: Long,
+        groupName: String,
+        membersSummary: List<BinaryFrameCodec.DecodedPayload.GroupMemberSummary>,
+        outboundCollector: MutableList<OutboundPoissonFrame>? = null
+    ): Boolean {
+        if (!ctx.handshakeRepo.resolvePendingRekeyBeforeControlSendInternal(contactId)) {
+            ctx.deferredGroupControls.computeIfAbsent(contactId) {
+                CopyOnWriteArrayList()
+            }.add(
+                ChatRepositoryContext.DeferredGroupControlAction.Invite(
+                    groupId = ctx.bytesToUuidString(groupIdBytes),
+                    groupIdBytes = groupIdBytes,
+                    groupEpoch = groupEpoch,
+                    myMemberIdBytes = myMemberIdBytes,
+                    myChainKeyOut = myChainKeyOut,
+                    currentCounter = currentCounter,
+                    groupName = groupName,
+                    membersSummary = membersSummary
+                )
+            )
+            return true
+        }
+
+        val contact = ctx.contactDao.getContactById(contactId) ?: return false
+        val slot = RatchetChain.deriveSlot(contact.chainKeyOut, contact.counterOut)
+
+        val plaintext = BinaryFrameCodec.encodeGroupControl(
+            seqNum = contact.counterOut and 0xFFFF,
+            ackNum = contact.counterIn and 0xFFFF,
+            timestampUTC = System.currentTimeMillis(),
+            controlSubType = BinaryFrameCodec.GROUP_SUBTYPE_INVITE,
+            groupId = groupIdBytes,
+            groupEpoch = groupEpoch,
+            senderMemberId = myMemberIdBytes,
+            senderGroupChainKey = myChainKeyOut,
+            currentCounter = currentCounter,
+            groupName = groupName,
+            members = membersSummary,
+            obfuscateTimestamp = true
+        )
+
+        val frame = BinaryFrameCodec.packAeadFrame(
+            key = slot.msgKey,
+            plaintext = plaintext,
+            target = slot.target,
+            direction = contact.outboundDirection
+        )
+
+        val isSelf = contactId == ChatRepository.SELF_CONTACT_ID
+        val targetAck = CoverAckProtocol.computeAckTarget(slot.msgKey, "${contact.counterOut}")
+        val controlTaskId = ctx.nextControlTaskId.decrementAndGet()
+
+        if (!isSelf) {
+            val republishTask = PollingWorker.RepublishTask(
+                messageId = controlTaskId,
+                contactId = contactId,
+                target = slot.target,
+                payload = frame,
+                edPrivateKeySeed = slot.edPrivateKeySeed,
+                initialSentTimestamp = System.currentTimeMillis()
+            )
+            PollingWorker.registerRepublishTask(republishTask)
+            ctx.pendingGroupControls[controlTaskId] = ChatRepository.PendingGroupControlRecord(
+                taskId = controlTaskId,
+                groupId = ctx.bytesToUuidString(groupIdBytes),
+                contactId = contactId,
+                controlSubType = BinaryFrameCodec.GROUP_SUBTYPE_INVITE,
+                groupEpoch = groupEpoch,
+                targetAck = targetAck,
+                ackRatchetKey = slot.msgKey,
+                seqNum = contact.counterOut,
+                slotTarget = slot.target,
+                slotEdSeed = slot.edPrivateKeySeed.copyOf(),
+                payload = frame
+            )
+            ctx.onRepublishTaskUpdated?.invoke()
+        }
+
+        if (ctx.isStrictPoissonShaping()) {
+            withContext(NonCancellable) {
+                ctx.contactDao.updateOutgoingState(
+                    id = contactId,
+                    counterOut = contact.counterOut + 1,
+                    chainKeyOut = slot.nextChainKey
+                )
+            }
+            val outboundFrame = OutboundPoissonFrame(
+                target = slot.target,
+                payload = frame,
+                seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                salt = null,
+                sk = slot.edPrivateKeySeed.copyOf(),
+                skipLocalStore = true,
+                seqNum = contact.counterOut,
+                contactId = contactId,
+                packetClass = PacketClass.URGENT_CONTROL,
+                onSent = { success ->
+                    if (success) {
+                        ctx.decoyTargetPool.registerPopulatedTarget(slot.target)
+                    }
+                }
+            )
+            if (outboundCollector != null) {
+                outboundCollector.add(outboundFrame)
+            } else {
+                ctx.outboundPoissonQueue.enqueue(outboundFrame)
+            }
+            return true
+        }
+
+        var success = false
+        val isLiveDht = !DhtLeafNode.isLocalTestbedActive() && ctx.dhtLeafNode is DhtLeafNode
+        val maxAttempts = if (ctx.isFastTestMode || isLiveDht) 3 else 1
+        withContext(NonCancellable) {
+            for (attempt in 1..maxAttempts) {
+                success = withTimeoutOrNull(if (ctx.isFastTestMode && !DhtLeafNode.isLocalTestbedActive()) 25_000L else if (ctx.isFastTestMode) 10_000L else 20_000L) {
+                    ctx.dhtLeafNode.putMutable(
+                        target = slot.target,
+                        v = frame,
+                        seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                        salt = null,
+                        sk = slot.edPrivateKeySeed,
+                        skipLocalStore = true
+                    )
+                } ?: false
+                if (success) break
+                if (attempt < maxAttempts) delay(if (isLiveDht) 1500L * attempt else 500L)
+            }
+
+            ctx.contactDao.updateOutgoingState(
+                id = contactId,
+                counterOut = contact.counterOut + 1,
+                chainKeyOut = slot.nextChainKey
+            )
+            if (success) {
+                ctx.decoyTargetPool.registerPopulatedTarget(slot.target)
+            }
+        }
+
+        if (!isSelf) {
+            ctx.repositoryScope.launch {
+                val intervals = if (ctx.isFastTestMode && isLiveDht) {
+                    listOf(3000L, 7000L, 13000L, 20000L)
+                } else if (ctx.isFastTestMode) {
+                    listOf(1500L, 4000L, 8000L, 14000L)
+                } else {
+                    listOf(3000L, 8000L, 18000L)
+                }
+                for (intv in intervals) {
+                    delay(intv)
+                    if (!ctx.pendingGroupControls.containsKey(controlTaskId)) break
+                    try {
+                        ctx.dhtLeafNode.putMutable(
+                            target = slot.target,
+                            v = frame,
+                            seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                            salt = null,
+                            sk = slot.edPrivateKeySeed,
+                            skipLocalStore = true
+                        )
+                    } catch (_: Exception) {}
+                }
+            }
+        }
+        return success
+    }
+
+    internal fun deriveSealedInviteWrappingKey(ratchetMsgKey: ByteArray): ByteArray {
+        val salt = "PQChat_Sealed_Invite_Wrap_V1".toByteArray(Charsets.UTF_8)
+        return HkdfSha512.derive(
+            salt = salt,
+            ikm = ratchetMsgKey,
+            info = "sealed-group-invite-key".toByteArray(Charsets.UTF_8),
+            length = 32
+        )
+    }
+
+    suspend fun sendSealedGroupInvite(
+        contactId: String,
+        groupId: String,
+        recipientMemberId: String = UUID.randomUUID().toString(),
+        dhtChannelSalt: ByteArray = CryptoUtils.secureRandomBytes(BinaryFrameCodec.SEALED_INVITE_SALT_SIZE),
+        dhtReplicationK: Int = ctx.dhtLeafNode.replicationK.coerceIn(1, 64),
+        dhtTtlHours: Int = 48,
+        dhtTransportFlags: Byte = BinaryFrameCodec.SEALED_INVITE_TRANSPORT_DUAL_STACK,
+        dhtBootstrapHint: String = ""
+    ): Boolean = withContext(Dispatchers.IO) {
+        val group = ctx.groupDao?.getGroupById(groupId) ?: return@withContext false
+        val groupIdBytes = ctx.uuidStringToBytes(groupId)
+        val inviterMemberIdBytes = ctx.uuidStringToBytes(group.myMemberId)
+        val recipientMemberIdBytes = ctx.uuidStringToBytes(recipientMemberId)
+
+        ctx.getContactMutex(contactId).withLock {
+            if (!ctx.handshakeRepo.resolvePendingRekeyBeforeControlSendInternal(contactId)) {
+                return@withContext false
+            }
+            val contact = ctx.contactDao.getContactById(contactId) ?: return@withContext false
+            val slot = RatchetChain.deriveSlot(contact.chainKeyOut, contact.counterOut)
+            val wrappingKey = deriveSealedInviteWrappingKey(slot.msgKey)
+            val frame = try {
+                val (nonce, sealedKey) = BinaryFrameCodec.sealGroupKeyForInvite(
+                    wrappingKey = wrappingKey,
+                    groupChainKey = group.rawMyChainKeyOut,
+                    groupId = groupIdBytes,
+                    groupEpoch = group.groupEpoch,
+                    inviterMemberId = inviterMemberIdBytes,
+                    recipientMemberId = recipientMemberIdBytes,
+                    dhtChannelSalt = dhtChannelSalt,
+                    dhtReplicationK = dhtReplicationK,
+                    dhtTtlHours = dhtTtlHours,
+                    dhtTransportFlags = dhtTransportFlags
+                )
+                val plaintext = BinaryFrameCodec.encodeSealedGroupInvite(
+                    seqNum = contact.counterOut and 0xFFFF,
+                    ackNum = contact.counterIn and 0xFFFF,
+                    timestampUTC = System.currentTimeMillis(),
+                    groupId = groupIdBytes,
+                    groupEpoch = group.groupEpoch,
+                    inviterMemberId = inviterMemberIdBytes,
+                    recipientMemberId = recipientMemberIdBytes,
+                    currentCounter = group.myCounterOut.toLong(),
+                    dhtChannelSalt = dhtChannelSalt,
+                    dhtReplicationK = dhtReplicationK,
+                    dhtTtlHours = dhtTtlHours,
+                    dhtTransportFlags = dhtTransportFlags,
+                    sealedKeyNonce = nonce,
+                    sealedGroupKey = sealedKey,
+                    groupName = group.rawGroupName,
+                    dhtBootstrapHint = dhtBootstrapHint,
+                    obfuscateTimestamp = true
+                )
+                BinaryFrameCodec.packAeadFrame(
+                    key = slot.msgKey,
+                    plaintext = plaintext,
+                    target = slot.target,
+                    direction = contact.outboundDirection
+                )
+            } finally {
+                wrappingKey.fill(0)
+            }
+
+            if (ctx.isStrictPoissonShaping()) {
+                withContext(NonCancellable) {
+                    ctx.contactDao.updateOutgoingState(
+                        id = contactId,
+                        counterOut = contact.counterOut + 1,
+                        chainKeyOut = slot.nextChainKey
+                    )
+                }
+                ctx.outboundPoissonQueue.enqueue(
+                    OutboundPoissonFrame(
+                        target = slot.target,
+                        payload = frame,
+                        seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                        salt = null,
+                        sk = slot.edPrivateKeySeed.copyOf(),
+                        skipLocalStore = true,
+                        seqNum = contact.counterOut,
+                        contactId = contactId,
+                        packetClass = PacketClass.URGENT_CONTROL
+                    )
+                )
+                return@withContext true
+            }
+
+            val ok = withContext(NonCancellable) {
+                val putOk = withTimeoutOrNull(20_000L) {
+                    ctx.dhtLeafNode.putMutable(
+                        target = slot.target,
+                        v = frame,
+                        seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                        salt = null,
+                        sk = slot.edPrivateKeySeed,
+                        skipLocalStore = true
+                    )
+                } ?: false
+                ctx.contactDao.updateOutgoingState(
+                    id = contactId,
+                    counterOut = contact.counterOut + 1,
+                    chainKeyOut = slot.nextChainKey
+                )
+                if (putOk) {
+                    ctx.decoyTargetPool.registerPopulatedTarget(slot.target)
+                }
+                putOk
+            }
+            ok
+        }
+    }
+
+    suspend fun processIncomingSealedGroupInvite(
+        contactId: String,
+        invite: BinaryFrameCodec.DecodedPayload.SealedGroupInvite,
+        ratchetMsgKey: ByteArray
+    ): Boolean = withContext(Dispatchers.IO) {
+        val wrappingKey = deriveSealedInviteWrappingKey(ratchetMsgKey)
+        val unsealedGroupKey = try {
+            BinaryFrameCodec.unsealGroupKeyFromInvite(wrappingKey, invite)
+        } catch (e: Exception) {
+            ctx.logW("GroupKeySync", "Rejected Type 0x0D sealed group invite from $contactId: ${e.message}")
+            return@withContext false
+        } finally {
+            wrappingKey.fill(0)
+        }
+
+        val groupId = ctx.bytesToUuidString(invite.groupId)
+        val inviterMemberId = ctx.bytesToUuidString(invite.inviterMemberId)
+        val recipientMemberId = ctx.bytesToUuidString(invite.recipientMemberId)
+        val senderContact = ctx.contactDao.getContactById(contactId)
+        val senderName = senderContact?.rawName ?: "Participant"
+
+        return@withContext try {
+            ctx.getGroupMemberStateLock(groupId).withLock {
+                val existingGroup = ctx.groupDao?.getGroupById(groupId)
+                if (existingGroup == null) {
+                    val myChainKeyOut = RatchetChain.deriveGroupMemberSenderKey(
+                        unsealedGroupKey,
+                        invite.groupId,
+                        invite.recipientMemberId
+                    )
+                    ctx.groupDao?.insertOrUpdate(
+                        GroupEntity(
+                            groupId = groupId,
+                            groupName = invite.groupName,
+                            myMemberId = recipientMemberId,
+                            myChainKeyOut = myChainKeyOut,
+                            myCounterOut = 0,
+                            groupEpoch = invite.groupEpoch,
+                            createdAt = System.currentTimeMillis(),
+                            lastActive = System.currentTimeMillis(),
+                            isActive = true
+                        )
+                    )
+                    ctx.groupMemberDao?.insertOrUpdate(
+                        GroupMemberEntity(
+                            groupId = groupId,
+                            memberId = inviterMemberId,
+                            contactId = contactId,
+                            memberName = senderName,
+                            chainKeyIn = unsealedGroupKey,
+                            counterIn = invite.currentCounter.toInt(),
+                            joinedAt = System.currentTimeMillis(),
+                            isActive = true
+                        )
+                    )
+                    ctx.groupMemberDao?.insertOrUpdate(
+                        GroupMemberEntity(
+                            groupId = groupId,
+                            memberId = recipientMemberId,
+                            contactId = null,
+                            memberName = "Me",
+                            chainKeyIn = myChainKeyOut,
+                            counterIn = 0,
+                            joinedAt = System.currentTimeMillis(),
+                            isActive = true
+                        )
+                    )
+                    ctx.groupMemberLastRekeyEpoch["${groupId}_${inviterMemberId}"] = invite.groupEpoch
+                } else {
+                    ctx.groupMemberDao?.insertOrUpdate(
+                        GroupMemberEntity(
+                            groupId = groupId,
+                            memberId = inviterMemberId,
+                            contactId = contactId,
+                            memberName = senderName,
+                            chainKeyIn = unsealedGroupKey,
+                            counterIn = invite.currentCounter.toInt(),
+                            joinedAt = System.currentTimeMillis(),
+                            isActive = true
+                        )
+                    )
+                }
+                true
+            }
+        } finally {
+            unsealedGroupKey.fill(0)
+        }
+    }
+
+    private suspend fun sendGroupControlRekeyOrInvite(
+        contactId: String,
+        controlSubType: Byte,
+        groupIdBytes: ByteArray,
+        groupEpoch: Long,
+        myMemberIdBytes: ByteArray,
+        myChainKeyOut: ByteArray,
+        currentCounter: Long,
+        groupName: String,
+        outboundCollector: MutableList<OutboundPoissonFrame>? = null
+    ): Boolean {
+        return ctx.getContactMutex(contactId).withLock {
+            sendGroupControlRekeyOrInviteInternal(
+                contactId,
+                controlSubType,
+                groupIdBytes,
+                groupEpoch,
+                myMemberIdBytes,
+                myChainKeyOut,
+                currentCounter,
+                groupName,
+                outboundCollector
+            )
+        }
+    }
+
+    private suspend fun sendGroupControlRekeyOrInviteInternal(
+        contactId: String,
+        controlSubType: Byte,
+        groupIdBytes: ByteArray,
+        groupEpoch: Long,
+        myMemberIdBytes: ByteArray,
+        myChainKeyOut: ByteArray,
+        currentCounter: Long,
+        groupName: String,
+        outboundCollector: MutableList<OutboundPoissonFrame>? = null
+    ): Boolean {
+        if (!ctx.handshakeRepo.resolvePendingRekeyBeforeControlSendInternal(contactId)) {
+            ctx.deferredGroupControls.computeIfAbsent(contactId) {
+                CopyOnWriteArrayList()
+            }.add(
+                ChatRepositoryContext.DeferredGroupControlAction.RekeyOrControl(
+                    groupId = ctx.bytesToUuidString(groupIdBytes),
+                    controlSubType = controlSubType,
+                    groupIdBytes = groupIdBytes,
+                    groupEpoch = groupEpoch,
+                    myMemberIdBytes = myMemberIdBytes,
+                    myChainKeyOut = myChainKeyOut,
+                    currentCounter = currentCounter,
+                    groupName = groupName
+                )
+            )
+            return true
+        }
+
+        val contact = ctx.contactDao.getContactById(contactId) ?: return false
+        val slot = RatchetChain.deriveSlot(contact.chainKeyOut, contact.counterOut)
+
+        val plaintext = when (controlSubType) {
+            BinaryFrameCodec.GROUP_SUBTYPE_REKEY -> BinaryFrameCodec.encodeGroupRekey(
+                seqNum = contact.counterOut and 0xFFFF,
+                ackNum = contact.counterIn and 0xFFFF,
+                timestampUTC = System.currentTimeMillis(),
+                groupId = groupIdBytes,
+                groupEpoch = groupEpoch,
+                senderMemberId = myMemberIdBytes,
+                senderGroupChainKey = myChainKeyOut,
+                currentCounter = currentCounter,
+                groupName = groupName,
+                obfuscateTimestamp = true
+            )
+            BinaryFrameCodec.GROUP_SUBTYPE_LEAVE -> BinaryFrameCodec.encodeGroupLeave(
+                seqNum = contact.counterOut and 0xFFFF,
+                ackNum = contact.counterIn and 0xFFFF,
+                timestampUTC = System.currentTimeMillis(),
+                groupId = groupIdBytes,
+                groupEpoch = groupEpoch,
+                senderMemberId = myMemberIdBytes,
+                groupName = groupName,
+                obfuscateTimestamp = true
+            )
+            else -> BinaryFrameCodec.encodeGroupControl(
+                seqNum = contact.counterOut and 0xFFFF,
+                ackNum = contact.counterIn and 0xFFFF,
+                timestampUTC = System.currentTimeMillis(),
+                controlSubType = controlSubType,
+                groupId = groupIdBytes,
+                groupEpoch = groupEpoch,
+                senderMemberId = myMemberIdBytes,
+                senderGroupChainKey = myChainKeyOut,
+                currentCounter = currentCounter,
+                groupName = groupName,
+                members = emptyList(),
+                obfuscateTimestamp = true
+            )
+        }
+
+        val frame = BinaryFrameCodec.packAeadFrame(
+            key = slot.msgKey,
+            plaintext = plaintext,
+            target = slot.target,
+            direction = contact.outboundDirection
+        )
+
+        val isSelf = contactId == ChatRepository.SELF_CONTACT_ID
+        val targetAck = CoverAckProtocol.computeAckTarget(slot.msgKey, "${contact.counterOut}")
+        val controlTaskId = ctx.nextControlTaskId.decrementAndGet()
+
+        if (!isSelf && controlSubType != BinaryFrameCodec.GROUP_SUBTYPE_LEAVE) {
+            val republishTask = PollingWorker.RepublishTask(
+                messageId = controlTaskId,
+                contactId = contactId,
+                target = slot.target,
+                payload = frame,
+                edPrivateKeySeed = slot.edPrivateKeySeed,
+                initialSentTimestamp = System.currentTimeMillis()
+            )
+            PollingWorker.registerRepublishTask(republishTask)
+            ctx.pendingGroupControls[controlTaskId] = ChatRepository.PendingGroupControlRecord(
+                taskId = controlTaskId,
+                groupId = ctx.bytesToUuidString(groupIdBytes),
+                contactId = contactId,
+                controlSubType = controlSubType,
+                groupEpoch = groupEpoch,
+                targetAck = targetAck,
+                ackRatchetKey = slot.msgKey,
+                seqNum = contact.counterOut,
+                slotTarget = slot.target,
+                slotEdSeed = slot.edPrivateKeySeed.copyOf(),
+                payload = frame
+            )
+            ctx.onRepublishTaskUpdated?.invoke()
+        }
+
+        if (ctx.isStrictPoissonShaping()) {
+            withContext(NonCancellable) {
+                ctx.contactDao.updateOutgoingState(
+                    id = contactId,
+                    counterOut = contact.counterOut + 1,
+                    chainKeyOut = slot.nextChainKey
+                )
+            }
+            val outboundFrame = OutboundPoissonFrame(
+                target = slot.target,
+                payload = frame,
+                seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                salt = null,
+                sk = slot.edPrivateKeySeed.copyOf(),
+                skipLocalStore = true,
+                seqNum = contact.counterOut,
+                contactId = contactId,
+                packetClass = PacketClass.URGENT_CONTROL,
+                onSent = { success ->
+                    if (success) {
+                        ctx.decoyTargetPool.registerPopulatedTarget(slot.target)
+                    }
+                }
+            )
+            if (outboundCollector != null) {
+                outboundCollector.add(outboundFrame)
+            } else {
+                ctx.outboundPoissonQueue.enqueue(outboundFrame)
+            }
+            return true
+        }
+
+        var success = false
+        val maxAttempts = if (ctx.isFastTestMode) 3 else 1
+        withContext(NonCancellable) {
+            for (attempt in 1..maxAttempts) {
+                success = withTimeoutOrNull(if (ctx.isFastTestMode && !DhtLeafNode.isLocalTestbedActive()) 25_000L else if (ctx.isFastTestMode) 20_000L else 25_000L) {
+                    ctx.dhtLeafNode.putMutable(
+                        target = slot.target,
+                        v = frame,
+                        seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                        salt = null,
+                        sk = slot.edPrivateKeySeed,
+                        skipLocalStore = true
+                    )
+                } ?: false
+                if (success) break
+                if (attempt < maxAttempts) delay(500L)
+            }
+
+            ctx.contactDao.updateOutgoingState(
+                id = contactId,
+                counterOut = contact.counterOut + 1,
+                chainKeyOut = slot.nextChainKey
+            )
+
+            if (success) {
+                ctx.decoyTargetPool.registerPopulatedTarget(slot.target)
+            }
+        }
+
+        if (success && ctx.isFastTestMode && !isSelf) {
+            ctx.repositoryScope.launch {
+                delay(2500L)
+                ctx.dhtLeafNode.putMutable(
+                    target = slot.target,
+                    v = frame,
+                    seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                    salt = null,
+                    sk = slot.edPrivateKeySeed.copyOf(),
+                    skipLocalStore = true
+                )
+            }
+        }
+        return success
+    }
+
+    private suspend fun sendGroupControlKeysBundle(
+        contactId: String,
+        groupIdBytes: ByteArray,
+        groupEpoch: Long,
+        myMemberIdBytes: ByteArray,
+        memberKeys: List<BinaryFrameCodec.DecodedPayload.GroupMemberKey>,
+        groupName: String,
+        outboundCollector: MutableList<OutboundPoissonFrame>? = null
+    ): Boolean {
+        return ctx.getContactMutex(contactId).withLock {
+            sendGroupControlKeysBundleInternal(
+                contactId,
+                groupIdBytes,
+                groupEpoch,
+                myMemberIdBytes,
+                memberKeys,
+                groupName,
+                outboundCollector
+            )
+        }
+    }
+
+    private suspend fun sendGroupControlKeysBundleInternal(
+        contactId: String,
+        groupIdBytes: ByteArray,
+        groupEpoch: Long,
+        myMemberIdBytes: ByteArray,
+        memberKeys: List<BinaryFrameCodec.DecodedPayload.GroupMemberKey>,
+        groupName: String,
+        outboundCollector: MutableList<OutboundPoissonFrame>? = null
+    ): Boolean {
+        if (!ctx.handshakeRepo.resolvePendingRekeyBeforeControlSendInternal(contactId)) {
+            ctx.deferredGroupControls.computeIfAbsent(contactId) {
+                CopyOnWriteArrayList()
+            }.add(
+                ChatRepositoryContext.DeferredGroupControlAction.KeysBundle(
+                    groupId = ctx.bytesToUuidString(groupIdBytes),
+                    groupIdBytes = groupIdBytes,
+                    groupEpoch = groupEpoch,
+                    myMemberIdBytes = myMemberIdBytes,
+                    memberKeys = memberKeys,
+                    groupName = groupName
+                )
+            )
+            return true
+        }
+
+        val contact = ctx.contactDao.getContactById(contactId) ?: return false
+        val slot = RatchetChain.deriveSlot(contact.chainKeyOut, contact.counterOut)
+
+        val plaintext = BinaryFrameCodec.encodeGroupKeysBundle(
+            seqNum = contact.counterOut and 0xFFFF,
+            ackNum = contact.counterIn and 0xFFFF,
+            timestampUTC = System.currentTimeMillis(),
+            groupId = groupIdBytes,
+            groupEpoch = groupEpoch,
+            senderMemberId = myMemberIdBytes,
+            memberKeys = memberKeys,
+            groupName = groupName,
+            obfuscateTimestamp = true
+        )
+
+        val frame = BinaryFrameCodec.packAeadFrame(
+            key = slot.msgKey,
+            plaintext = plaintext,
+            target = slot.target,
+            direction = contact.outboundDirection
+        )
+
+        val isSelf = contactId == ChatRepository.SELF_CONTACT_ID
+        val targetAck = CoverAckProtocol.computeAckTarget(slot.msgKey, "${contact.counterOut}")
+        val controlTaskId = ctx.nextControlTaskId.decrementAndGet()
+
+        if (!isSelf) {
+            val republishTask = PollingWorker.RepublishTask(
+                messageId = controlTaskId,
+                contactId = contactId,
+                target = slot.target,
+                payload = frame,
+                edPrivateKeySeed = slot.edPrivateKeySeed,
+                initialSentTimestamp = System.currentTimeMillis()
+            )
+            PollingWorker.registerRepublishTask(republishTask)
+            ctx.pendingGroupControls[controlTaskId] = ChatRepository.PendingGroupControlRecord(
+                taskId = controlTaskId,
+                groupId = ctx.bytesToUuidString(groupIdBytes),
+                contactId = contactId,
+                controlSubType = BinaryFrameCodec.GROUP_SUBTYPE_KEY_BUNDLE,
+                groupEpoch = groupEpoch,
+                targetAck = targetAck,
+                ackRatchetKey = slot.msgKey,
+                seqNum = contact.counterOut,
+                slotTarget = slot.target,
+                slotEdSeed = slot.edPrivateKeySeed.copyOf(),
+                payload = frame
+            )
+            ctx.onRepublishTaskUpdated?.invoke()
+        }
+
+        if (ctx.isStrictPoissonShaping()) {
+            withContext(NonCancellable) {
+                ctx.contactDao.updateOutgoingState(
+                    id = contactId,
+                    counterOut = contact.counterOut + 1,
+                    chainKeyOut = slot.nextChainKey
+                )
+            }
+            val outboundFrame = OutboundPoissonFrame(
+                target = slot.target,
+                payload = frame,
+                seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                salt = null,
+                sk = slot.edPrivateKeySeed.copyOf(),
+                skipLocalStore = true,
+                seqNum = contact.counterOut,
+                contactId = contactId,
+                packetClass = PacketClass.URGENT_CONTROL,
+                onSent = { success ->
+                    if (success) {
+                        ctx.decoyTargetPool.registerPopulatedTarget(slot.target)
+                    }
+                }
+            )
+            if (outboundCollector != null) {
+                outboundCollector.add(outboundFrame)
+            } else {
+                ctx.outboundPoissonQueue.enqueue(outboundFrame)
+            }
+            return true
+        }
+
+        var success = false
+        val maxAttempts = if (ctx.isFastTestMode) 3 else 1
+        withContext(NonCancellable) {
+            for (attempt in 1..maxAttempts) {
+                success = withTimeoutOrNull(if (ctx.isFastTestMode && !DhtLeafNode.isLocalTestbedActive()) 25_000L else if (ctx.isFastTestMode) 20_000L else 25_000L) {
+                    ctx.dhtLeafNode.putMutable(
+                        target = slot.target,
+                        v = frame,
+                        seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                        salt = null,
+                        sk = slot.edPrivateKeySeed,
+                        skipLocalStore = true
+                    )
+                } ?: false
+                if (success) break
+                if (attempt < maxAttempts) delay(500L)
+            }
+
+            ctx.contactDao.updateOutgoingState(
+                id = contactId,
+                counterOut = contact.counterOut + 1,
+                chainKeyOut = slot.nextChainKey
+            )
+
+            if (success) {
+                ctx.decoyTargetPool.registerPopulatedTarget(slot.target)
+            }
+        }
+
+        if (success && ctx.isFastTestMode && !isSelf) {
+            ctx.repositoryScope.launch {
+                delay(2500L)
+                ctx.dhtLeafNode.putMutable(
+                    target = slot.target,
+                    v = frame,
+                    seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                    salt = null,
+                    sk = slot.edPrivateKeySeed.copyOf(),
+                    skipLocalStore = true
+                )
+            }
+        }
+        return success
+    }
+
+    suspend fun retransmitGroupInviteToOfflineMember(groupId: String, memberContactId: String): Boolean {
+        val previousTasks = ctx.pendingGroupControls.values.filter {
+            it.groupId == groupId && it.contactId == memberContactId && it.controlSubType == BinaryFrameCodec.GROUP_SUBTYPE_INVITE
+        }
+        if (previousTasks.isNotEmpty()) {
+            var allSuccess = true
+            for (task in previousTasks) {
+                val retransmitSeq = DhtClient.DEFAULT_MUTABLE_SEQ + (task.currentAttempts + 1).toLong()
+                val ok = if (ctx.isStrictPoissonShaping()) {
+                    val outboundFrame = OutboundPoissonFrame(
+                        target = task.slotTarget,
+                        payload = task.payload,
+                        seq = retransmitSeq,
+                        salt = null,
+                        sk = task.slotEdSeed.copyOf(),
+                        skipLocalStore = true,
+                        seqNum = task.seqNum,
+                        contactId = task.contactId,
+                        packetClass = PacketClass.URGENT_CONTROL,
+                        onSent = { success ->
+                            if (success) {
+                                ctx.decoyTargetPool.registerPopulatedTarget(task.slotTarget)
+                            }
+                        }
+                    )
+                    ctx.outboundPoissonQueue.enqueue(outboundFrame)
+                    true
+                } else {
+                    val success = ctx.dhtLeafNode.putMutable(
+                        target = task.slotTarget,
+                        v = task.payload,
+                        seq = retransmitSeq,
+                        salt = null,
+                        sk = task.slotEdSeed,
+                        skipLocalStore = true
+                    )
+                    if (success) {
+                        ctx.decoyTargetPool.registerPopulatedTarget(task.slotTarget)
+                    }
+                    success
+                }
+                if (!ok) allSuccess = false
+            }
+            return allSuccess
+        }
+
+        val group = ctx.groupDao?.getGroupById(groupId) ?: return false
+        val groupIdBytes = ctx.uuidStringToBytes(groupId)
+        val myMemberIdBytes = ctx.uuidStringToBytes(group.myMemberId)
+        val allMembers = ctx.groupMemberDao?.getMembersForGroup(groupId) ?: emptyList()
+        val membersSummary = allMembers.map { m ->
+            BinaryFrameCodec.DecodedPayload.GroupMemberSummary(
+                ctx.uuidStringToBytes(m.memberId),
+                m.rawMemberName
+            )
+        }
+
+        return sendGroupControlInvite(
+            contactId = memberContactId,
+            groupIdBytes = groupIdBytes,
+            groupEpoch = group.groupEpoch,
+            myMemberIdBytes = myMemberIdBytes,
+            myChainKeyOut = group.rawMyChainKeyOut,
+            currentCounter = group.myCounterOut.toLong(),
+            groupName = group.rawGroupName,
+            membersSummary = membersSummary
+        )
+    }
+
+    suspend fun retransmitGroupRekeyToOfflineMember(groupId: String, memberContactId: String): Boolean {
+        val previousTasks = ctx.pendingGroupControls.values.filter {
+            it.groupId == groupId && it.contactId == memberContactId && it.controlSubType == BinaryFrameCodec.GROUP_SUBTYPE_REKEY
+        }
+        if (previousTasks.isNotEmpty()) {
+            var allSuccess = true
+            for (task in previousTasks) {
+                val retransmitSeq = DhtClient.DEFAULT_MUTABLE_SEQ + (task.currentAttempts + 1).toLong()
+                val ok = if (ctx.isStrictPoissonShaping()) {
+                    val outboundFrame = OutboundPoissonFrame(
+                        target = task.slotTarget,
+                        payload = task.payload,
+                        seq = retransmitSeq,
+                        salt = null,
+                        sk = task.slotEdSeed.copyOf(),
+                        skipLocalStore = true,
+                        seqNum = task.seqNum,
+                        contactId = task.contactId,
+                        packetClass = PacketClass.URGENT_CONTROL,
+                        onSent = { success ->
+                            if (success) {
+                                ctx.decoyTargetPool.registerPopulatedTarget(task.slotTarget)
+                            }
+                        }
+                    )
+                    ctx.outboundPoissonQueue.enqueue(outboundFrame)
+                    true
+                } else {
+                    val success = ctx.dhtLeafNode.putMutable(
+                        target = task.slotTarget,
+                        v = task.payload,
+                        seq = retransmitSeq,
+                        salt = null,
+                        sk = task.slotEdSeed,
+                        skipLocalStore = true
+                    )
+                    if (success) {
+                        ctx.decoyTargetPool.registerPopulatedTarget(task.slotTarget)
+                    }
+                    success
+                }
+                if (!ok) allSuccess = false
+            }
+            return allSuccess
+        }
+
+        val group = ctx.groupDao?.getGroupById(groupId) ?: return false
+        val groupIdBytes = ctx.uuidStringToBytes(groupId)
+        val myMemberIdBytes = ctx.uuidStringToBytes(group.myMemberId)
+
+        return sendGroupControlRekeyOrInvite(
+            contactId = memberContactId,
+            controlSubType = BinaryFrameCodec.GROUP_SUBTYPE_REKEY,
+            groupIdBytes = groupIdBytes,
+            groupEpoch = group.groupEpoch,
+            myMemberIdBytes = myMemberIdBytes,
+            myChainKeyOut = group.rawMyChainKeyOut,
+            currentCounter = group.myCounterOut.toLong(),
+            groupName = group.rawGroupName
+        )
+    }
+
+    suspend fun retransmitGroupKeysBundleToOfflineMember(groupId: String, memberContactId: String): Boolean {
+        val previousTasks = ctx.pendingGroupControls.values.filter {
+            it.groupId == groupId && it.contactId == memberContactId && it.controlSubType == BinaryFrameCodec.GROUP_SUBTYPE_KEY_BUNDLE
+        }
+        if (previousTasks.isNotEmpty()) {
+            var allSuccess = true
+            for (task in previousTasks) {
+                val retransmitSeq = DhtClient.DEFAULT_MUTABLE_SEQ + (task.currentAttempts + 1).toLong()
+                val ok = if (ctx.isStrictPoissonShaping()) {
+                    val outboundFrame = OutboundPoissonFrame(
+                        target = task.slotTarget,
+                        payload = task.payload,
+                        seq = retransmitSeq,
+                        salt = null,
+                        sk = task.slotEdSeed.copyOf(),
+                        skipLocalStore = true,
+                        seqNum = task.seqNum,
+                        contactId = task.contactId,
+                        packetClass = PacketClass.URGENT_CONTROL,
+                        onSent = { success ->
+                            if (success) {
+                                ctx.decoyTargetPool.registerPopulatedTarget(task.slotTarget)
+                            }
+                        }
+                    )
+                    ctx.outboundPoissonQueue.enqueue(outboundFrame)
+                    true
+                } else {
+                    val success = ctx.dhtLeafNode.putMutable(
+                        target = task.slotTarget,
+                        v = task.payload,
+                        seq = retransmitSeq,
+                        salt = null,
+                        sk = task.slotEdSeed,
+                        skipLocalStore = true
+                    )
+                    if (success) {
+                        ctx.decoyTargetPool.registerPopulatedTarget(task.slotTarget)
+                    }
+                    success
+                }
+                if (!ok) allSuccess = false
+            }
+            return allSuccess
+        }
+        return false
+    }
+
+    suspend fun retransmitGroupControlToOfflineMember(groupId: String, memberContactId: String): Boolean {
+        val record = ctx.pendingGroupControls.values.firstOrNull {
+            it.groupId == groupId && it.contactId == memberContactId
+        } ?: return false
+        return when (record.controlSubType) {
+            BinaryFrameCodec.GROUP_SUBTYPE_INVITE -> retransmitGroupInviteToOfflineMember(groupId, memberContactId)
+            BinaryFrameCodec.GROUP_SUBTYPE_REKEY -> retransmitGroupRekeyToOfflineMember(groupId, memberContactId)
+            BinaryFrameCodec.GROUP_SUBTYPE_KEY_BUNDLE -> retransmitGroupKeysBundleToOfflineMember(groupId, memberContactId)
+            else -> false
+        }
+    }
+
+    suspend fun retransmitUnconfirmedGroupControls(
+        policy: RepublishPolicy = RepublishPolicy(),
+        currentTimeMs: Long = System.currentTimeMillis()
+    ): Int = withContext(Dispatchers.IO) {
+        var retransmittedCount = 0
+        val deferredContactIds = (ctx.deferredGroupControls.keys + ctx.pendingRekeyOfferFrames.keys).toSet()
+        for (contactId in deferredContactIds) {
+            val hasDeferred = ctx.deferredGroupControls[contactId]?.isNotEmpty() == true
+            val pendingOffer = ctx.pendingRekeyOfferDao?.getPendingOffer(contactId)
+            if (pendingOffer != null) {
+                ctx.pendingRekeyOfferFrames[contactId]?.let { offerFrame ->
+                    try {
+                        val ok = ctx.dhtLeafNode.putMutable(
+                            target = offerFrame.target,
+                            v = offerFrame.frame,
+                            seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                            salt = null,
+                            sk = offerFrame.edSeed.copyOf(),
+                            skipLocalStore = true
+                        )
+                        if (ok) retransmittedCount++
+                    } catch (_: Exception) {}
+                }
+                if (hasDeferred) {
+                    try {
+                        ctx.directMessageRepo.pollContactIncoming(contactId)
+                    } catch (_: Exception) {}
+                }
+            } else if (hasDeferred) {
+                ctx.getContactMutex(contactId).withLock {
+                    drainDeferredGroupControlsInternal(contactId)
+                }
+                retransmittedCount++
+            }
+        }
+
+        val effectivePolicy = if ((ctx.isFastTestMode || DhtLeafNode.isLocalTestbedActive()) && policy == RepublishPolicy()) {
+            RepublishPolicy(
+                tier1IntervalMs = 8_000L,
+                tier1ThresholdMs = 40_000L,
+                tier2IntervalMs = 20_000L,
+                tier2ThresholdMs = 80_000L,
+                tier3IntervalMs = 40_000L,
+                maxTtlMs = 600_000L
+            )
+        } else {
+            policy
+        }
+        val unconfirmed = ctx.pendingGroupControls.values.toList()
+        if (unconfirmed.isEmpty()) return@withContext retransmittedCount
+
+        for (record in unconfirmed) {
+            val age = (currentTimeMs - record.timestamp).coerceAtLeast(0L)
+            if (effectivePolicy.isExpired(age)) {
+                PollingWorker.unregisterRepublishTask(record.taskId)
+                ctx.pendingGroupControls.remove(record.taskId)
+                continue
+            }
+
+            if (record.currentAttempts >= 40) {
+                PollingWorker.unregisterRepublishTask(record.taskId)
+                ctx.pendingGroupControls.remove(record.taskId)
+                continue
+            }
+
+            val interval = effectivePolicy.getIntervalForAge(age)
+            val timeSinceLast = if (record.lastRepublishedTimestamp == 0L) {
+                Long.MAX_VALUE
+            } else {
+                (currentTimeMs - record.lastRepublishedTimestamp).coerceAtLeast(0L)
+            }
+
+            if (timeSinceLast >= interval) {
+                val success = when (record.controlSubType) {
+                    BinaryFrameCodec.GROUP_SUBTYPE_INVITE -> retransmitGroupInviteToOfflineMember(record.groupId, record.contactId)
+                    BinaryFrameCodec.GROUP_SUBTYPE_REKEY -> retransmitGroupRekeyToOfflineMember(record.groupId, record.contactId)
+                    BinaryFrameCodec.GROUP_SUBTYPE_KEY_BUNDLE -> retransmitGroupKeysBundleToOfflineMember(record.groupId, record.contactId)
+                    else -> false
+                }
+                if (success) {
+                    record.lastRepublishedTimestamp = currentTimeMs
+                    record.currentAttempts++
+                    retransmittedCount++
+                }
+            }
+        }
+        retransmittedCount
+    }
+
+    internal fun stepChainForward(
+        startKey: ByteArray,
+        startCounter: Int,
+        targetCounter: Int
+    ): ByteArray {
+        var ck = startKey
+        for (c in startCounter until targetCounter) {
+            ck = RatchetChain.deriveSlot(ck, c).nextChainKey
+        }
+        return ck
+    }
+
+    private fun isSameOrOlderChainState(
+        existingChainKey: ByteArray,
+        existingCounter: Int,
+        incomingChainKey: ByteArray,
+        incomingCounter: Int
+    ): Boolean {
+        if (existingChainKey.all { it == 0.toByte() }) return false
+        if (incomingCounter == existingCounter) {
+            return existingChainKey.contentEquals(incomingChainKey)
+        }
+        if (incomingCounter in 0 until existingCounter && (existingCounter - incomingCounter) <= 128) {
+            return stepChainForward(incomingChainKey, incomingCounter, existingCounter).contentEquals(existingChainKey)
+        }
+        if (existingCounter in 0 until incomingCounter && (incomingCounter - existingCounter) <= 128) {
+            return stepChainForward(existingChainKey, existingCounter, incomingCounter).contentEquals(incomingChainKey)
+        }
+        return false
+    }
+
+    private fun confirmPendingGroupInvitesForContact(groupId: String, contactId: String) {
+        var removedAny = false
+        val it = ctx.pendingGroupControls.entries.iterator()
+        while (it.hasNext()) {
+            val entry = it.next()
+            val rec = entry.value
+            if (rec.groupId == groupId && rec.contactId == contactId && rec.controlSubType == BinaryFrameCodec.GROUP_SUBTYPE_INVITE) {
+                PollingWorker.unregisterRepublishTask(rec.taskId)
+                it.remove()
+                removedAny = true
+            }
+        }
+        if (removedAny) {
+            ctx.onRepublishTaskUpdated?.invoke()
+        }
+    }
+
+    private fun invalidateRelayedMemberKey(groupId: String, memberId: String) {
+        val prefix = "${groupId}_"
+        for (cacheKey in ctx.relayedGroupMemberKeys.keys) {
+            if (cacheKey.startsWith(prefix)) {
+                ctx.relayedGroupMemberKeys.computeIfPresent(cacheKey) { _, existing -> existing - memberId }
+            }
+        }
+    }
+
+    suspend fun relayMissingGroupKeys(
+        groupId: String,
+        force: Boolean = false,
+        currentLockedContactId: String? = null
+    ) = withContext(Dispatchers.IO) {
+        if (ctx.activeGroupCreations.contains(groupId)) return@withContext
+        val group = ctx.groupDao?.getGroupById(groupId) ?: return@withContext
+        val allMembers = ctx.groupMemberDao?.getMembersForGroup(groupId) ?: return@withContext
+        val activeMembers = allMembers.filter { it.isActive }
+        val groupIdBytes = ctx.uuidStringToBytes(groupId)
+
+        val directContacts = activeMembers.filter { it.contactId != null }
+        if (directContacts.isEmpty()) return@withContext
+
+        if (!force) {
+            val cooldownMs = if (ctx.isFastTestMode) 1500L else 4000L
+            val now = System.currentTimeMillis()
+            val last = ctx.groupKeyRelayTimestamps[groupId] ?: 0L
+            val count = ctx.groupKeyRelayCounts[groupId] ?: 0
+            if (now - last < cooldownMs || (!ctx.isFastTestMode && count >= 8)) return@withContext
+        } else {
+            ctx.groupKeyRelayTimestamps[groupId] = System.currentTimeMillis()
+            ctx.groupKeyRelayCounts[groupId] = 0
+        }
+
+        val membersWithKeys = activeMembers.filter { !it.rawChainKeyIn.all { b -> b == 0.toByte() } }
+        var anyBundleSent = false
+
+        for (recipient in directContacts) {
+            val recipientContactId = recipient.contactId ?: continue
+            if (!force) {
+                val hasPendingInvite = ctx.pendingGroupControls.values.any {
+                    it.groupId == groupId && it.contactId == recipientContactId && it.controlSubType == BinaryFrameCodec.GROUP_SUBTYPE_INVITE
+                } || ctx.deferredGroupControls[recipientContactId]?.any {
+                    it is ChatRepositoryContext.DeferredGroupControlAction.Invite && it.groupId == groupId
+                } == true
+                if (hasPendingInvite) continue
+            }
+
+            val relayCacheKey = "${groupId}_${group.groupEpoch}_${recipientContactId}"
+            val alreadyRelayed = ctx.relayedGroupMemberKeys[relayCacheKey] ?: emptySet()
+
+            val keysToRelay = mutableListOf<BinaryFrameCodec.DecodedPayload.GroupMemberKey>()
+            val newlyRelayedMemberIds = mutableSetOf<String>()
+            for (sender in membersWithKeys) {
+                if (sender.memberId == recipient.memberId) continue
+                if (alreadyRelayed.contains(sender.memberId) && !force) continue
+
+                val senderMemberIdBytes = ctx.uuidStringToBytes(sender.memberId)
+                val senderCounter = if (sender.memberId == group.myMemberId) {
+                    group.myCounterOut.toLong()
+                } else {
+                    sender.counterIn.toLong()
+                }
+                val senderChainKey = if (sender.memberId == group.myMemberId) {
+                    group.rawMyChainKeyOut
+                } else {
+                    sender.rawChainKeyIn
+                }
+                keysToRelay.add(
+                    BinaryFrameCodec.DecodedPayload.GroupMemberKey(
+                        memberId = senderMemberIdBytes,
+                        counter = senderCounter,
+                        chainKey = senderChainKey
+                    )
+                )
+                newlyRelayedMemberIds.add(sender.memberId)
+            }
+
+            if (keysToRelay.isNotEmpty()) {
+                try {
+                    val sentOk = if (recipientContactId == currentLockedContactId) {
+                        sendGroupControlKeysBundleInternal(
+                            contactId = recipientContactId,
+                            groupIdBytes = groupIdBytes,
+                            groupEpoch = group.groupEpoch,
+                            myMemberIdBytes = ctx.uuidStringToBytes(group.myMemberId),
+                            memberKeys = keysToRelay,
+                            groupName = group.rawGroupName
+                        )
+                    } else {
+                        sendGroupControlKeysBundle(
+                            contactId = recipientContactId,
+                            groupIdBytes = groupIdBytes,
+                            groupEpoch = group.groupEpoch,
+                            myMemberIdBytes = ctx.uuidStringToBytes(group.myMemberId),
+                            memberKeys = keysToRelay,
+                            groupName = group.rawGroupName
+                        )
+                    }
+                    if (sentOk) {
+                        anyBundleSent = true
+                        ctx.relayedGroupMemberKeys[relayCacheKey] = alreadyRelayed + newlyRelayedMemberIds
+                    }
+                } catch (e: Exception) {
+                    ctx.logW("GroupKeySync", "Failed to relay key bundle to " + recipientContactId + ": " + e.message)
+                }
+            }
+        }
+
+        if (!force && anyBundleSent) {
+            ctx.groupKeyRelayTimestamps[groupId] = System.currentTimeMillis()
+            ctx.groupKeyRelayCounts[groupId] = (ctx.groupKeyRelayCounts[groupId] ?: 0) + 1
+        }
+    }
+
+    suspend fun processIncomingGroupControl(
+        contactId: String,
+        control: BinaryFrameCodec.DecodedPayload.GroupControl
+    ): Unit = withContext(Dispatchers.IO) {
+        val groupId = ctx.bytesToUuidString(control.groupId)
+        val senderMemberId = ctx.bytesToUuidString(control.senderMemberId)
+        val senderContact = ctx.contactDao.getContactById(contactId)
+        val senderName = senderContact?.rawName ?: "Participant"
+
+        when (control.controlSubType) {
+            BinaryFrameCodec.GROUP_SUBTYPE_KEY_BUNDLE -> {
+                var bufferedEarly = false
+                val anyNewKeys = ctx.getGroupMemberStateLock(groupId).withLock {
+                    val existingGroup = ctx.groupDao?.getGroupById(groupId)
+                    if (existingGroup == null) {
+                        ctx.logI("GroupKeySync", "Buffering early KEY_BUNDLE for unknown group=$groupId from contact=$contactId")
+                        ctx.pendingEarlyGroupControls.computeIfAbsent(groupId) { CopyOnWriteArrayList() }.add(control)
+                        bufferedEarly = true
+                        return@withLock false
+                    }
+                    var changed = false
+                    for (mk in control.memberKeys) {
+                        val mkMemberId = ctx.bytesToUuidString(mk.memberId)
+                        if (mkMemberId == existingGroup.myMemberId) continue
+                        val existingMember = ctx.groupMemberDao?.getMember(groupId, mkMemberId)
+                        val allMembers = ctx.groupMemberDao?.getMembersForGroup(groupId) ?: emptyList()
+                        val placeholderMember = allMembers.firstOrNull { it.memberId == mkMemberId || (it.contactId == null && it.rawChainKeyIn.all { b -> b == 0.toByte() }) }
+
+                        if (existingMember != null) {
+                            val memberEpochKey = "${groupId}_${mkMemberId}"
+                            val knownEpoch = ctx.groupMemberLastRekeyEpoch[memberEpochKey] ?: 0L
+                            val staleEpoch = knownEpoch > 0L && control.groupEpoch < knownEpoch &&
+                                !existingMember.rawChainKeyIn.all { b -> b == 0.toByte() }
+                            val sameOrOlder = staleEpoch || isSameOrOlderChainState(
+                                existingChainKey = existingMember.rawChainKeyIn,
+                                existingCounter = existingMember.counterIn,
+                                incomingChainKey = mk.chainKey,
+                                incomingCounter = mk.counter.toInt()
+                            )
+                            val isNewEpochChain = !sameOrOlder && (
+                                control.groupEpoch > knownEpoch ||
+                                    mk.counter.toInt() < existingMember.counterIn
+                            )
+                            if (!staleEpoch && control.groupEpoch > 0L) {
+                                ctx.groupMemberLastRekeyEpoch[memberEpochKey] = maxOf(knownEpoch, control.groupEpoch)
+                            }
+                            if (!sameOrOlder) {
+                                changed = true
+                                val updated = existingMember.copy(
+                                    chainKeyIn = EncryptedBlob(mk.chainKey, "group_members", "${groupId}_${mkMemberId}", "chainKeyIn"),
+                                    counterIn = mk.counter.toInt(),
+                                    receivedBitmapBase = if (isNewEpochChain) 0 else existingMember.receivedBitmapBase,
+                                    receivedBitmap = if (isNewEpochChain) ByteArray(128) else existingMember.receivedBitmap,
+                                    isActive = true
+                                )
+                                ctx.groupMemberDao.insertOrUpdate(updated)
+                                invalidateRelayedMemberKey(groupId, mkMemberId)
+                            } else if (!existingMember.isActive) {
+                                ctx.groupMemberDao.insertOrUpdate(existingMember.copy(isActive = true))
+                            }
+                        } else if (placeholderMember != null) {
+                            changed = true
+                            if (control.groupEpoch > 0L) {
+                                val memberEpochKey = "${groupId}_${mkMemberId}"
+                                ctx.groupMemberLastRekeyEpoch[memberEpochKey] = maxOf(ctx.groupMemberLastRekeyEpoch[memberEpochKey] ?: 0L, control.groupEpoch)
+                            }
+                            if (placeholderMember.memberId != mkMemberId) {
+                                ctx.groupMemberDao?.deleteMember(groupId, placeholderMember.memberId)
+                            }
+                            val updated = GroupMemberEntity(
+                                groupId = groupId,
+                                memberId = mkMemberId,
+                                contactId = placeholderMember.contactId,
+                                memberName = placeholderMember.rawMemberName,
+                                chainKeyIn = mk.chainKey,
+                                counterIn = mk.counter.toInt(),
+                                joinedAt = placeholderMember.joinedAt,
+                                isActive = true
+                            )
+                            ctx.groupMemberDao?.insertOrUpdate(updated)
+                            invalidateRelayedMemberKey(groupId, mkMemberId)
+                        } else {
+                            changed = true
+                            if (control.groupEpoch > 0L) {
+                                val memberEpochKey = "${groupId}_${mkMemberId}"
+                                ctx.groupMemberLastRekeyEpoch[memberEpochKey] = maxOf(ctx.groupMemberLastRekeyEpoch[memberEpochKey] ?: 0L, control.groupEpoch)
+                            }
+                            val newMember = GroupMemberEntity(
+                                groupId = groupId,
+                                memberId = mkMemberId,
+                                contactId = null,
+                                memberName = "Participant",
+                                chainKeyIn = mk.chainKey,
+                                counterIn = mk.counter.toInt(),
+                                joinedAt = System.currentTimeMillis(),
+                                isActive = true
+                            )
+                            ctx.groupMemberDao?.insertOrUpdate(newMember)
+                            invalidateRelayedMemberKey(groupId, mkMemberId)
+                        }
+                        ctx.logI("GroupKeySync", "GroupKeySync: Ingested sender key for member=$mkMemberId in group=$groupId")
+                    }
+
+                    val allActiveMembers = ctx.groupMemberDao?.getMembersForGroup(groupId)?.filter { it.isActive } ?: emptyList()
+                    val allKeysReady = allActiveMembers.isNotEmpty() && allActiveMembers.all { !it.rawChainKeyIn.all { b -> b == 0.toByte() } }
+                    if (allKeysReady) {
+                        ctx.logI("GroupKeySync", "GroupKeySync: All ${allActiveMembers.size} member keys synchronized for group=$groupId")
+                    }
+                    changed
+                }
+                if (bufferedEarly) return@withContext
+                confirmPendingGroupInvitesForContact(groupId, contactId)
+
+                if (anyNewKeys) {
+                    relayMissingGroupKeys(groupId, force = false, currentLockedContactId = contactId)
+                }
+            }
+            BinaryFrameCodec.GROUP_SUBTYPE_INVITE -> {
+                var rekeyResponseKeys: Pair<ByteArray, ByteArray>? = null
+                val earlyControls = ctx.getGroupMemberStateLock(groupId).withLock {
+                    val existingGroup = ctx.groupDao?.getGroupById(groupId)
+                    val groupSeed = control.senderGroupChainKey
+                    if (existingGroup == null) {
+                        val assignedMemberId = control.members
+                            .firstOrNull { !it.memberId.contentEquals(control.senderMemberId) }
+                            ?.memberId
+                        val myMemberId = assignedMemberId?.let(ctx::bytesToUuidString)
+                            ?: UUID.randomUUID().toString()
+                        val myMemberIdBytes = ctx.uuidStringToBytes(myMemberId)
+                        val myChainKeyOut = RatchetChain.deriveGroupMemberSenderKey(groupSeed, control.groupId, myMemberIdBytes)
+                        val newGroup = GroupEntity(
+                            groupId = groupId,
+                            groupName = control.groupName,
+                            myMemberId = myMemberId,
+                            myChainKeyOut = myChainKeyOut,
+                            myCounterOut = 0,
+                            groupEpoch = control.groupEpoch,
+                            createdAt = System.currentTimeMillis(),
+                            lastActive = System.currentTimeMillis(),
+                            isActive = true
+                        )
+                        ctx.groupDao?.insertOrUpdate(newGroup)
+
+                        val senderMember = GroupMemberEntity(
+                            groupId = groupId,
+                            memberId = senderMemberId,
+                            contactId = contactId,
+                            memberName = senderName,
+                            chainKeyIn = control.senderGroupChainKey,
+                            counterIn = control.currentCounter.toInt(),
+                            joinedAt = System.currentTimeMillis(),
+                            isActive = true
+                        )
+                        ctx.groupMemberDao?.insertOrUpdate(senderMember)
+                        ctx.groupMemberLastRekeyEpoch["${groupId}_${senderMemberId}"] = control.groupEpoch
+
+                        val myMember = GroupMemberEntity(
+                            groupId = groupId,
+                            memberId = myMemberId,
+                            contactId = null,
+                            memberName = "Me",
+                            chainKeyIn = myChainKeyOut,
+                            counterIn = 0,
+                            joinedAt = System.currentTimeMillis(),
+                            isActive = true
+                        )
+                        ctx.groupMemberDao?.insertOrUpdate(myMember)
+
+                        for (m in control.members) {
+                            val mId = ctx.bytesToUuidString(m.memberId)
+                            if (mId != senderMemberId && mId != myMemberId) {
+                                val mSenderKey = RatchetChain.deriveGroupMemberSenderKey(groupSeed, control.groupId, m.memberId)
+                                val existing = ctx.groupMemberDao?.getMember(groupId, mId)
+                                if (existing == null) {
+                                    ctx.groupMemberDao?.insertOrUpdate(
+                                        GroupMemberEntity(
+                                            groupId = groupId,
+                                            memberId = mId,
+                                            contactId = null,
+                                            memberName = m.memberName,
+                                            chainKeyIn = mSenderKey,
+                                            counterIn = 0,
+                                            joinedAt = System.currentTimeMillis(),
+                                            isActive = true
+                                        )
+                                    )
+                                    if (control.groupEpoch > 0L) {
+                                        ctx.groupMemberLastRekeyEpoch["${groupId}_${mId}"] = control.groupEpoch
+                                    }
+                                } else if (existing.rawChainKeyIn.all { b -> b == 0.toByte() }) {
+                                    ctx.groupMemberDao.insertOrUpdate(
+                                        existing.copy(
+                                            chainKeyIn = EncryptedBlob(mSenderKey, "group_members", "${groupId}_${mId}", "chainKeyIn")
+                                        )
+                                    )
+                                    if (control.groupEpoch > 0L) {
+                                        ctx.groupMemberLastRekeyEpoch["${groupId}_${mId}"] = maxOf(ctx.groupMemberLastRekeyEpoch["${groupId}_${mId}"] ?: 0L, control.groupEpoch)
+                                    }
+                                }
+                            }
+                        }
+
+                        val allActiveMembers = ctx.groupMemberDao?.getMembersForGroup(groupId)?.filter { it.isActive } ?: emptyList()
+                        val allKeysReady = allActiveMembers.isNotEmpty() && allActiveMembers.all { !it.rawChainKeyIn.all { b -> b == 0.toByte() } }
+                        if (allKeysReady) {
+                            ctx.logI("GroupKeySync", "GroupKeySync: All ${allActiveMembers.size} member keys synchronized for group=$groupId")
+                        }
+
+                        rekeyResponseKeys = Pair(myMemberIdBytes, myChainKeyOut)
+                    } else {
+                        val existingSender = ctx.groupMemberDao?.getMember(groupId, senderMemberId)
+                        val memberEpochKey = "${groupId}_${senderMemberId}"
+                        val knownEpoch = ctx.groupMemberLastRekeyEpoch[memberEpochKey] ?: 0L
+                        val staleEpoch = existingSender != null &&
+                            !existingSender.rawChainKeyIn.all { b -> b == 0.toByte() } &&
+                            control.groupEpoch < knownEpoch
+                        val sameOrOlderSender = existingSender != null && (
+                            staleEpoch || isSameOrOlderChainState(
+                                existingChainKey = existingSender.rawChainKeyIn,
+                                existingCounter = existingSender.counterIn,
+                                incomingChainKey = control.senderGroupChainKey,
+                                incomingCounter = control.currentCounter.toInt()
+                            )
+                        )
+                        if (!staleEpoch) {
+                            ctx.groupMemberLastRekeyEpoch[memberEpochKey] = maxOf(knownEpoch, control.groupEpoch)
+                        }
+                        if (existingSender == null || !sameOrOlderSender || !existingSender.isActive || existingSender.contactId == null) {
+                            val member = GroupMemberEntity(
+                                groupId = groupId,
+                                memberId = senderMemberId,
+                                contactId = existingSender?.contactId ?: contactId,
+                                memberName = senderName,
+                                chainKeyIn = if (!sameOrOlderSender) control.senderGroupChainKey else existingSender.rawChainKeyIn,
+                                counterIn = if (!sameOrOlderSender) control.currentCounter.toInt() else existingSender.counterIn,
+                                receivedBitmapBase = existingSender?.receivedBitmapBase ?: 0,
+                                receivedBitmap = existingSender?.receivedBitmap ?: ByteArray(128),
+                                joinedAt = existingSender?.joinedAt ?: System.currentTimeMillis(),
+                                isActive = true
+                            )
+                            ctx.groupMemberDao?.insertOrUpdate(member)
+                        }
+
+                        for (m in control.members) {
+                            val mId = ctx.bytesToUuidString(m.memberId)
+                            if (mId != senderMemberId && mId != existingGroup.myMemberId) {
+                                val mSenderKey = RatchetChain.deriveGroupMemberSenderKey(groupSeed, control.groupId, m.memberId)
+                                val existing = ctx.groupMemberDao?.getMember(groupId, mId)
+                                if (existing == null) {
+                                    ctx.groupMemberDao?.insertOrUpdate(
+                                        GroupMemberEntity(
+                                            groupId = groupId,
+                                            memberId = mId,
+                                            contactId = null,
+                                            memberName = m.memberName,
+                                            chainKeyIn = mSenderKey,
+                                            counterIn = 0,
+                                            joinedAt = System.currentTimeMillis(),
+                                            isActive = true
+                                        )
+                                    )
+                                    if (control.groupEpoch > 0L) {
+                                        ctx.groupMemberLastRekeyEpoch["${groupId}_${mId}"] = control.groupEpoch
+                                    }
+                                } else if (existing.rawChainKeyIn.all { b -> b == 0.toByte() }) {
+                                    ctx.groupMemberDao.insertOrUpdate(
+                                        existing.copy(
+                                            chainKeyIn = EncryptedBlob(mSenderKey, "group_members", "${groupId}_${mId}", "chainKeyIn")
+                                        )
+                                    )
+                                    if (control.groupEpoch > 0L) {
+                                        ctx.groupMemberLastRekeyEpoch["${groupId}_${mId}"] = maxOf(ctx.groupMemberLastRekeyEpoch["${groupId}_${mId}"] ?: 0L, control.groupEpoch)
+                                    }
+                                }
+                            }
+                        }
+
+                        val allActiveMembers = ctx.groupMemberDao?.getMembersForGroup(groupId)?.filter { it.isActive } ?: emptyList()
+                        val allKeysReady = allActiveMembers.isNotEmpty() && allActiveMembers.all { !it.rawChainKeyIn.all { b -> b == 0.toByte() } }
+                        if (allKeysReady) {
+                            ctx.logI("GroupKeySync", "GroupKeySync: All ${allActiveMembers.size} member keys synchronized for group=$groupId")
+                        }
+                    }
+
+                    ctx.pendingEarlyGroupControls.remove(groupId)
+                }
+
+                rekeyResponseKeys?.let { (myMemberIdBytes, myChainKeyOut) ->
+                    val rekeySent = sendGroupControlRekeyOrInviteInternal(
+                        contactId = contactId,
+                        controlSubType = BinaryFrameCodec.GROUP_SUBTYPE_REKEY,
+                        groupIdBytes = control.groupId,
+                        groupEpoch = control.groupEpoch,
+                        myMemberIdBytes = myMemberIdBytes,
+                        myChainKeyOut = myChainKeyOut,
+                        currentCounter = 0L,
+                        groupName = control.groupName
+                    )
+                    if (rekeySent) {
+                        ctx.broadcastedGroupSenderKeyEpochs["${groupId}_${contactId}"] = control.groupEpoch
+                    }
+                }
+
+                if (!earlyControls.isNullOrEmpty()) {
+                    ctx.logI("GroupKeySync", "Replaying ${earlyControls.size} early group controls for newly created group=$groupId")
+                    for (early in earlyControls) {
+                        try {
+                            processIncomingGroupControl(contactId, early)
+                        } catch (e: Exception) {
+                            ctx.logW("GroupKeySync", "Failed to replay early group control: ${e.message}")
+                        }
+                    }
+                }
+            }
+            BinaryFrameCodec.GROUP_SUBTYPE_REKEY -> {
+                val processedRekey = ctx.getGroupMemberStateLock(groupId).withLock {
+                    val existingGroup = ctx.groupDao?.getGroupById(groupId)
+                    if (existingGroup == null) {
+                        ctx.logI("GroupKeySync", "Buffering early REKEY for unknown group=$groupId from contact=$contactId")
+                        ctx.pendingEarlyGroupControls.computeIfAbsent(groupId) { CopyOnWriteArrayList() }.add(control)
+                        return@withLock false
+                    }
+                    val existingMember = ctx.groupMemberDao?.getMember(groupId, senderMemberId)
+                    val allMembers = ctx.groupMemberDao?.getMembersForGroup(groupId) ?: emptyList()
+                    val placeholderMember = allMembers.firstOrNull { it.contactId == contactId && it.memberId != senderMemberId && it.rawChainKeyIn.all { b -> b == 0.toByte() } }
+
+                    if (existingMember != null) {
+                        val memberEpochKey = "${groupId}_${senderMemberId}"
+                        val knownEpoch = ctx.groupMemberLastRekeyEpoch[memberEpochKey] ?: 0L
+                        val staleEpoch = !existingMember.rawChainKeyIn.all { b -> b == 0.toByte() } &&
+                            control.groupEpoch < knownEpoch
+                        val sameOrOlder = staleEpoch || isSameOrOlderChainState(
+                            existingChainKey = existingMember.rawChainKeyIn,
+                            existingCounter = existingMember.counterIn,
+                            incomingChainKey = control.senderGroupChainKey,
+                            incomingCounter = control.currentCounter.toInt()
+                        )
+                        val isNewEpochChain = !sameOrOlder && (
+                            control.groupEpoch > knownEpoch ||
+                                control.currentCounter.toInt() < existingMember.counterIn
+                        )
+                        if (!staleEpoch) {
+                            ctx.groupMemberLastRekeyEpoch[memberEpochKey] = maxOf(knownEpoch, control.groupEpoch)
+                        }
+                        if (!sameOrOlder || !existingMember.isActive || existingMember.contactId == null) {
+                            val updated = existingMember.copy(
+                                contactId = existingMember.contactId ?: contactId,
+                                chainKeyIn = if (!sameOrOlder) {
+                                    EncryptedBlob(control.senderGroupChainKey, "group_members", "${groupId}_${senderMemberId}", "chainKeyIn")
+                                } else {
+                                    existingMember.chainKeyIn
+                                },
+                                counterIn = if (!sameOrOlder) control.currentCounter.toInt() else existingMember.counterIn,
+                                receivedBitmapBase = if (isNewEpochChain) 0 else existingMember.receivedBitmapBase,
+                                receivedBitmap = if (isNewEpochChain) ByteArray(128) else existingMember.receivedBitmap,
+                                isActive = true
+                            )
+                            ctx.groupMemberDao.insertOrUpdate(updated)
+                            if (!sameOrOlder) {
+                                invalidateRelayedMemberKey(groupId, senderMemberId)
+                            }
+                        }
+                    } else if (placeholderMember != null) {
+                        ctx.groupMemberLastRekeyEpoch["${groupId}_${senderMemberId}"] = control.groupEpoch
+                        ctx.groupMemberDao?.deleteMember(groupId, placeholderMember.memberId)
+                        val updated = GroupMemberEntity(
+                            groupId = groupId,
+                            memberId = senderMemberId,
+                            contactId = placeholderMember.contactId ?: contactId,
+                            memberName = placeholderMember.rawMemberName,
+                            chainKeyIn = control.senderGroupChainKey,
+                            counterIn = control.currentCounter.toInt(),
+                            joinedAt = placeholderMember.joinedAt,
+                            isActive = true
+                        )
+                        ctx.groupMemberDao?.insertOrUpdate(updated)
+                        invalidateRelayedMemberKey(groupId, senderMemberId)
+                    } else {
+                        ctx.groupMemberLastRekeyEpoch["${groupId}_${senderMemberId}"] = control.groupEpoch
+                        val newMember = GroupMemberEntity(
+                            groupId = groupId,
+                            memberId = senderMemberId,
+                            contactId = contactId,
+                            memberName = senderName,
+                            chainKeyIn = control.senderGroupChainKey,
+                            counterIn = control.currentCounter.toInt(),
+                            joinedAt = System.currentTimeMillis(),
+                            isActive = true
+                        )
+                        ctx.groupMemberDao?.insertOrUpdate(newMember)
+                        invalidateRelayedMemberKey(groupId, senderMemberId)
+                    }
+
+                    ctx.logI("GroupKeySync", "GroupKeySync: Ingested sender key for member=$senderMemberId in group=$groupId")
+                    val allActiveMembers = ctx.groupMemberDao?.getMembersForGroup(groupId)?.filter { it.isActive } ?: emptyList()
+                    val allKeysReady = allActiveMembers.isNotEmpty() && allActiveMembers.all { !it.rawChainKeyIn.all { b -> b == 0.toByte() } }
+                    if (allKeysReady) {
+                        ctx.logI("GroupKeySync", "GroupKeySync: All ${allActiveMembers.size} member keys synchronized for group=$groupId")
+                    }
+                    true
+                }
+                if (!processedRekey) return@withContext
+                confirmPendingGroupInvitesForContact(groupId, contactId)
+                relayMissingGroupKeys(groupId, force = false, currentLockedContactId = contactId)
+            }
+            BinaryFrameCodec.GROUP_SUBTYPE_LEAVE -> {
+                ctx.getGroupMemberStateLock(groupId).withLock {
+                    ctx.groupMemberDao?.markMemberInactive(groupId, senderMemberId)
+                }
+                ctx.getGroupMutex(groupId).withLock {
+                    val existingGroup = ctx.groupDao?.getGroupById(groupId)
+                    if (existingGroup != null && existingGroup.isActive) {
+                        rotateGroupSenderKeyInternal(existingGroup)
+                    }
+                }
+            }
+        }
+    }
+
+    suspend fun sendGroupMessage(
+        groupId: String,
+        text: String,
+        ephemeralTtlSeconds: Long = 0L
+    ): Boolean = withContext(Dispatchers.IO) {
+        var immediateReturn: Boolean? = null
+        val dispatchPair: Pair<Long, List<ChatRepository.CachedGroupOutboundFrame>>? = ctx.getGroupMutex(groupId).withLock {
+            val group = ctx.groupDao?.getGroupById(groupId)
+            if (group == null || !group.isActive) {
+                immediateReturn = false
+                return@withLock null
+            }
+
+            if (group.myCounterOut > 0 && group.myCounterOut % BinaryFrameCodec.GROUP_REKEY_MESSAGE_INTERVAL == 0) {
+                rotateGroupSenderKeyInternal(group)
+            }
+            val currentGroup = ctx.groupDao.getGroupById(groupId) ?: group
+
+            val baseSlot = RatchetChain.deriveSlot(currentGroup.rawMyChainKeyOut, currentGroup.myCounterOut)
+            val groupIdBytes = ctx.uuidStringToBytes(groupId)
+            val myMemberIdBytes = ctx.uuidStringToBytes(currentGroup.myMemberId)
+            val expiresAt = if (ephemeralTtlSeconds > 0L) System.currentTimeMillis() + ephemeralTtlSeconds * 1000L else null
+
+            val plaintext = BinaryFrameCodec.encodeTextMessage(
+                seqNum = currentGroup.myCounterOut and 0xFFFF,
+                ackNum = 0,
+                timestampUTC = System.currentTimeMillis(),
+                text = text,
+                ephemeralTtlSeconds = ephemeralTtlSeconds,
+                obfuscateTimestamp = true
+            )
+
+            val activeMembers = ctx.groupMemberDao?.getMembersForGroup(groupId)?.filter {
+                it.memberId != currentGroup.myMemberId && it.isActive
+            } ?: emptyList()
+
+            val shuffledMembers = if (activeMembers.size > 1) {
+                activeMembers.shuffled(CryptoUtils.secureRandom)
+            } else {
+                activeMembers
+            }
+
+            val targetSlots = if (shuffledMembers.isNotEmpty()) {
+                shuffledMembers.map { member ->
+                    val recipientMemberIdBytes = ctx.uuidStringToBytes(member.memberId)
+                    RatchetChain.deriveGroupRecipientSlot(
+                        chainKey = currentGroup.rawMyChainKeyOut,
+                        counter = currentGroup.myCounterOut,
+                        groupId = groupIdBytes,
+                        senderMemberId = myMemberIdBytes,
+                        recipientMemberId = recipientMemberIdBytes
+                    )
+                }
+            } else {
+                listOf(baseSlot)
+            }
+
+            val msgId = ctx.messageDao.insertMessage(
+                MessageEntity(
+                    contactId = groupId,
+                    isOutgoing = true,
+                    seqEpoch = currentGroup.myCounterOut / 65536,
+                    seqNum = currentGroup.myCounterOut,
+                    ackNum = 0,
+                    timestamp = System.currentTimeMillis(),
+                    textContent = text,
+                    status = if (ctx.isStrictPoissonShaping()) "QUEUED_POISSON" else "SENT_DHT",
+                    senderMemberId = currentGroup.myMemberId,
+                    senderName = "You",
+                    ephemeralTtlSeconds = ephemeralTtlSeconds,
+                    expiresAtTimestamp = expiresAt
+                )
+            )
+
+            ctx.groupDao.updateOutgoingState(
+                groupId = groupId,
+                counterOut = currentGroup.myCounterOut + 1,
+                chainKeyOut = EncryptedBlob(baseSlot.nextChainKey, "groups", groupId, "myChainKeyOut"),
+                lastActive = System.currentTimeMillis()
+            )
+
+            val cachedFrames = targetSlots.map { slot ->
+                val frame = BinaryFrameCodec.packGroupAeadFrame(
+                    key = slot.msgKey,
+                    plaintext = plaintext,
+                    target = slot.target,
+                    groupId = groupIdBytes,
+                    senderMemberId = myMemberIdBytes
+                )
+                MessageDebugLogger.logOutgoingTextMessage(
+                    contactId = groupId,
+                    textLength = text.toByteArray(Charsets.UTF_8).size,
+                    slot = slot,
+                    seqNum = currentGroup.myCounterOut,
+                    ackNum = 0,
+                    frame = frame
+                )
+                ChatRepository.CachedGroupOutboundFrame(slot.target, frame, slot.edPrivateKeySeed.copyOf(), System.currentTimeMillis())
+            }
+            val cachedList = ctx.recentGroupOutboundFrames.getOrPut(groupId) { Collections.synchronizedList(mutableListOf()) }
+            synchronized(cachedList) {
+                cachedList.addAll(cachedFrames)
+                while (cachedList.size > 30) {
+                    cachedList.removeAt(0)
+                }
+            }
+
+            val framesRemaining = AtomicInteger(targetSlots.size)
+            val anySuccess = AtomicBoolean(false)
+
+            if (ctx.isStrictPoissonShaping()) {
+                val outboundFrames = targetSlots.mapIndexed { idx, slot ->
+                    val frame = cachedFrames[idx].frame
+                    OutboundPoissonFrame(
+                        target = slot.target,
+                        payload = frame,
+                        seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                        salt = null,
+                        sk = slot.edPrivateKeySeed.copyOf(),
+                        skipLocalStore = true,
+                        seqNum = currentGroup.myCounterOut,
+                        messageId = msgId,
+                        contactId = groupId,
+                        packetClass = PacketClass.GROUP_MESSAGE,
+                        onSent = { success ->
+                            if (success) {
+                                anySuccess.set(true)
+                                ctx.decoyTargetPool.registerPopulatedTarget(slot.target)
+                            }
+                            if (framesRemaining.decrementAndGet() == 0) {
+                                if (anySuccess.get()) {
+                                    ctx.messageDao.updateStatus(msgId, "SENT_DHT")
+                                }
+                            }
+                        }
+                    )
+                }
+                ctx.outboundPoissonQueue.enqueueInterleaved(outboundFrames)
+                immediateReturn = true
+                return@withLock null
+            }
+
+            Pair(msgId, cachedFrames)
+        }
+
+        val (msgId, cachedFrames) = dispatchPair ?: return@withContext (immediateReturn ?: false)
+
+        val fanOutStartMs = System.currentTimeMillis()
+        var firstCompletionMs = 0L
+        var lastCompletionMs = 0L
+        var overallSuccess = false
+        withContext(NonCancellable) {
+            if (ctx.isFastTestMode) {
+                val results = coroutineScope {
+                    cachedFrames.mapIndexed { idx, cached ->
+                        async {
+                            if (idx > 0) delay(idx * 40L)
+                            val putStart = System.currentTimeMillis()
+                            val success = ctx.pollingCoordinator.putGroupFrameWithRetries(
+                                target = cached.target,
+                                frame = cached.frame,
+                                signingKey = cached.signingKey
+                            )
+                            val putRtt = System.currentTimeMillis() - putStart
+                            ctx.researchTelemetry?.recordPacketEvent(
+                                role = PacketRole.GROUP_FAN_OUT,
+                                target = cached.target,
+                                payloadBytes = cached.frame.size,
+                                rttMs = putRtt,
+                                nodesQueried = ctx.dhtLeafNode.lastNodesQueried,
+                                nodesResponded = ctx.dhtLeafNode.lastNodesResponded,
+                                lookupHops = ctx.dhtLeafNode.lastLookupHops,
+                                success = success
+                            )
+                            if (success) {
+                                ctx.decoyTargetPool.registerPopulatedTarget(cached.target)
+                            }
+                            success
+                        }
+                    }.awaitAll()
+                }
+                overallSuccess = results.any { it }
+                lastCompletionMs = System.currentTimeMillis()
+                firstCompletionMs = fanOutStartMs
+            } else {
+                for ((idx, cached) in cachedFrames.withIndex()) {
+                    if (idx > 0) {
+                        val jitterMs = 40L + (CryptoUtils.secureRandomBytes(1)[0].toInt() and 0x7F)
+                        delay(jitterMs)
+                    }
+                    val putStart = System.currentTimeMillis()
+                    val success = ctx.pollingCoordinator.putGroupFrameWithRetries(
+                        target = cached.target,
+                        frame = cached.frame,
+                        signingKey = cached.signingKey
+                    )
+                    val doneMs = System.currentTimeMillis()
+                    if (firstCompletionMs == 0L) firstCompletionMs = doneMs
+                    lastCompletionMs = doneMs
+                    ctx.researchTelemetry?.recordPacketEvent(
+                        role = PacketRole.GROUP_FAN_OUT,
+                        target = cached.target,
+                        payloadBytes = cached.frame.size,
+                        rttMs = doneMs - putStart,
+                        nodesQueried = ctx.dhtLeafNode.lastNodesQueried,
+                        nodesResponded = ctx.dhtLeafNode.lastNodesResponded,
+                        lookupHops = ctx.dhtLeafNode.lastLookupHops,
+                        success = success
+                    )
+                    if (success) {
+                        ctx.decoyTargetPool.registerPopulatedTarget(cached.target)
+                        overallSuccess = true
+                    }
+                }
+            }
+        }
+
+        if (overallSuccess) {
+            ctx.messageDao.updateStatus(msgId, "SENT_DHT")
+            if (ctx.researchTelemetry?.isEnabled == true) {
+                val uniqueTargets = cachedFrames.map { CryptoUtils.toHex(it.target).take(8) }.distinct().size
+                val totalLatency = (lastCompletionMs - fanOutStartMs).coerceAtLeast(1L)
+                val skew = if (cachedFrames.size > 1 && lastCompletionMs >= firstCompletionMs) {
+                    lastCompletionMs - firstCompletionMs
+                } else 0L
+                ctx.researchTelemetry?.recordGroupMessageDelivery(
+                    groupId = ctx.uuidStringToBytes(groupId),
+                    groupSizeM = cachedFrames.size,
+                    latencyMs = totalLatency,
+                    fanOutSkewMs = skew,
+                    uniqueTargetCount = uniqueTargets,
+                    interleavedCoverCount = 0
+                )
+            }
+        }
+        overallSuccess
+    }
+
+    suspend fun sendGroupReaction(
+        groupId: String,
+        targetMessage: MessageEntity,
+        emoji: String
+    ): Boolean = sendGroupReaction(groupId, targetMessage.seqEpoch, targetMessage.seqNum, emoji)
+
+    suspend fun sendGroupReaction(
+        groupId: String,
+        targetSeqEpoch: Int,
+        targetSeqNum: Int,
+        emoji: String
+    ): Boolean = withContext(Dispatchers.IO) {
+        ctx.getGroupMutex(groupId).withLock {
+            val group = ctx.groupDao?.getGroupById(groupId) ?: return@withLock false
+            if (!group.isActive) return@withLock false
+
+            val currentGroup = ctx.groupDao.getGroupById(groupId) ?: group
+            val baseSlot = RatchetChain.deriveSlot(currentGroup.rawMyChainKeyOut, currentGroup.myCounterOut)
+            val groupIdBytes = ctx.uuidStringToBytes(groupId)
+            val myMemberIdBytes = ctx.uuidStringToBytes(currentGroup.myMemberId)
+
+            val plaintext = BinaryFrameCodec.encodeReaction(
+                seqNum = currentGroup.myCounterOut and 0xFFFF,
+                ackNum = 0,
+                timestampUTC = System.currentTimeMillis(),
+                targetSeqEpoch = targetSeqEpoch,
+                targetSeqNum = targetSeqNum,
+                emoji = emoji,
+                obfuscateTimestamp = true
+            )
+
+            val activeMembers = ctx.groupMemberDao?.getMembersForGroup(groupId)?.filter {
+                it.memberId != currentGroup.myMemberId && it.isActive
+            } ?: emptyList()
+
+            val targetSlots = if (activeMembers.isNotEmpty()) {
+                activeMembers.map { member ->
+                    val recipientMemberIdBytes = ctx.uuidStringToBytes(member.memberId)
+                    RatchetChain.deriveGroupRecipientSlot(
+                        chainKey = currentGroup.rawMyChainKeyOut,
+                        counter = currentGroup.myCounterOut,
+                        groupId = groupIdBytes,
+                        senderMemberId = myMemberIdBytes,
+                        recipientMemberId = recipientMemberIdBytes
+                    )
+                }
+            } else {
+                listOf(baseSlot)
+            }
+
+            ctx.messageDao.updateMessageReactionAnyDirection(groupId, targetSeqEpoch, targetSeqNum, emoji)
+
+            ctx.groupDao.updateOutgoingState(
+                groupId = groupId,
+                counterOut = currentGroup.myCounterOut + 1,
+                chainKeyOut = EncryptedBlob(baseSlot.nextChainKey, "groups", groupId, "myChainKeyOut"),
+                lastActive = System.currentTimeMillis()
+            )
+
+            val anySuccess = AtomicBoolean(false)
+
+            if (ctx.isStrictPoissonShaping()) {
+                val outboundFrames = targetSlots.map { slot ->
+                    val frame = BinaryFrameCodec.packGroupAeadFrame(
+                        key = slot.msgKey,
+                        plaintext = plaintext,
+                        target = slot.target,
+                        groupId = groupIdBytes,
+                        senderMemberId = myMemberIdBytes
+                    )
+                    OutboundPoissonFrame(
+                        target = slot.target,
+                        payload = frame,
+                        seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                        salt = null,
+                        sk = slot.edPrivateKeySeed.copyOf(),
+                        skipLocalStore = true,
+                        seqNum = currentGroup.myCounterOut,
+                        messageId = -1L,
+                        contactId = groupId,
+                        packetClass = PacketClass.GROUP_MESSAGE,
+                        onSent = { success ->
+                            if (success) {
+                                anySuccess.set(true)
+                                ctx.decoyTargetPool.registerPopulatedTarget(slot.target)
+                            }
+                        }
+                    )
+                }
+                ctx.outboundPoissonQueue.enqueueInterleaved(outboundFrames)
+                return@withLock true
+            }
+
+            var overallSuccess = false
+            for ((idx, slot) in targetSlots.withIndex()) {
+                if (idx > 0) {
+                    val jitterMs = 40L + (CryptoUtils.secureRandomBytes(1)[0].toInt() and 0x7F)
+                    delay(jitterMs)
+                }
+                val frame = BinaryFrameCodec.packGroupAeadFrame(
+                    key = slot.msgKey,
+                    plaintext = plaintext,
+                    target = slot.target,
+                    groupId = groupIdBytes,
+                    senderMemberId = myMemberIdBytes
+                )
+                val success = ctx.dhtLeafNode.putMutable(
+                    target = slot.target,
+                    v = frame,
+                    seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                    salt = null,
+                    sk = slot.edPrivateKeySeed,
+                    skipLocalStore = true
+                )
+                if (success) {
+                    ctx.decoyTargetPool.registerPopulatedTarget(slot.target)
+                    overallSuccess = true
+                }
+            }
+            overallSuccess
+        }
+    }
+
+    suspend fun sendGroupLocationPin(
+        groupId: String,
+        latitude: Double,
+        longitude: Double,
+        altitude: Double = 0.0,
+        accuracy: Float = 0.0f,
+        note: String = "",
+        ephemeralTtlSeconds: Long = 0L
+    ): Boolean = withContext(Dispatchers.IO) {
+        val locText = LocationPinData(
+            latitude = latitude,
+            longitude = longitude,
+            altitude = altitude,
+            accuracy = accuracy,
+            note = note
+        ).toPayloadText()
+
+        ctx.getGroupMutex(groupId).withLock {
+            val group = ctx.groupDao?.getGroupById(groupId) ?: return@withLock false
+            if (!group.isActive) return@withLock false
+
+            val currentGroup = ctx.groupDao.getGroupById(groupId) ?: group
+            val baseSlot = RatchetChain.deriveSlot(currentGroup.rawMyChainKeyOut, currentGroup.myCounterOut)
+            val groupIdBytes = ctx.uuidStringToBytes(groupId)
+            val myMemberIdBytes = ctx.uuidStringToBytes(currentGroup.myMemberId)
+            val expiresAt = if (ephemeralTtlSeconds > 0L) System.currentTimeMillis() + ephemeralTtlSeconds * 1000L else null
+
+            val plaintext = BinaryFrameCodec.encodeLocationPin(
+                seqNum = currentGroup.myCounterOut and 0xFFFF,
+                ackNum = 0,
+                timestampUTC = System.currentTimeMillis(),
+                latitude = latitude,
+                longitude = longitude,
+                altitude = altitude,
+                accuracy = accuracy,
+                note = note,
+                ephemeralTtlSeconds = ephemeralTtlSeconds,
+                obfuscateTimestamp = true
+            )
+
+            val activeMembers = ctx.groupMemberDao?.getMembersForGroup(groupId)?.filter {
+                it.memberId != currentGroup.myMemberId && it.isActive
+            } ?: emptyList()
+
+            val targetSlots = if (activeMembers.isNotEmpty()) {
+                activeMembers.map { member ->
+                    val recipientMemberIdBytes = ctx.uuidStringToBytes(member.memberId)
+                    RatchetChain.deriveGroupRecipientSlot(
+                        chainKey = currentGroup.rawMyChainKeyOut,
+                        counter = currentGroup.myCounterOut,
+                        groupId = groupIdBytes,
+                        senderMemberId = myMemberIdBytes,
+                        recipientMemberId = recipientMemberIdBytes
+                    )
+                }
+            } else {
+                listOf(baseSlot)
+            }
+
+            val msgId = ctx.messageDao.insertMessage(
+                MessageEntity(
+                    contactId = groupId,
+                    isOutgoing = true,
+                    seqEpoch = currentGroup.myCounterOut / 65536,
+                    seqNum = currentGroup.myCounterOut,
+                    ackNum = 0,
+                    timestamp = System.currentTimeMillis(),
+                    textContent = locText,
+                    status = if (ctx.isStrictPoissonShaping()) "QUEUED_POISSON" else "SENT_DHT",
+                    senderMemberId = currentGroup.myMemberId,
+                    senderName = "Me",
+                    ephemeralTtlSeconds = ephemeralTtlSeconds,
+                    expiresAtTimestamp = expiresAt
+                )
+            )
+
+            ctx.groupDao.updateOutgoingState(
+                groupId = groupId,
+                counterOut = currentGroup.myCounterOut + 1,
+                chainKeyOut = EncryptedBlob(baseSlot.nextChainKey, "groups", groupId, "myChainKeyOut"),
+                lastActive = System.currentTimeMillis()
+            )
+
+            val framesRemaining = AtomicInteger(targetSlots.size)
+            val anySuccess = AtomicBoolean(false)
+
+            if (ctx.isStrictPoissonShaping()) {
+                val outboundFrames = targetSlots.map { slot ->
+                    val frame = BinaryFrameCodec.packGroupAeadFrame(
+                        key = slot.msgKey,
+                        plaintext = plaintext,
+                        target = slot.target,
+                        groupId = groupIdBytes,
+                        senderMemberId = myMemberIdBytes
+                    )
+                    OutboundPoissonFrame(
+                        target = slot.target,
+                        payload = frame,
+                        seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                        salt = null,
+                        sk = slot.edPrivateKeySeed.copyOf(),
+                        skipLocalStore = true,
+                        seqNum = currentGroup.myCounterOut,
+                        messageId = msgId,
+                        contactId = groupId,
+                        packetClass = PacketClass.GROUP_MESSAGE,
+                        onSent = { success ->
+                            if (success) {
+                                anySuccess.set(true)
+                                ctx.decoyTargetPool.registerPopulatedTarget(slot.target)
+                            }
+                            if (framesRemaining.decrementAndGet() == 0) {
+                                if (anySuccess.get()) {
+                                    ctx.messageDao.updateStatus(msgId, "SENT_DHT")
+                                }
+                            }
+                        }
+                    )
+                }
+                ctx.outboundPoissonQueue.enqueueInterleaved(outboundFrames)
+                return@withLock true
+            }
+
+            var overallSuccess = false
+            for ((idx, slot) in targetSlots.withIndex()) {
+                if (idx > 0) {
+                    val jitterMs = 40L + (CryptoUtils.secureRandomBytes(1)[0].toInt() and 0x7F)
+                    delay(jitterMs)
+                }
+                val frame = BinaryFrameCodec.packGroupAeadFrame(
+                    key = slot.msgKey,
+                    plaintext = plaintext,
+                    target = slot.target,
+                    groupId = groupIdBytes,
+                    senderMemberId = myMemberIdBytes
+                )
+                val success = ctx.dhtLeafNode.putMutable(
+                    target = slot.target,
+                    v = frame,
+                    seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                    salt = null,
+                    sk = slot.edPrivateKeySeed,
+                    skipLocalStore = true
+                )
+                if (success) {
+                    ctx.decoyTargetPool.registerPopulatedTarget(slot.target)
+                    overallSuccess = true
+                }
+            }
+
+            if (overallSuccess) {
+                ctx.messageDao.updateStatus(msgId, "SENT_DHT")
+            }
+            overallSuccess
+        }
+    }
+
+    suspend fun sendGroupCompressedMicroDoc(
+        groupId: String,
+        title: String,
+        markdownBody: String,
+        ephemeralTtlSeconds: Long = 0L
+    ): Boolean = withContext(Dispatchers.IO) {
+        val docText = CompressedMicroDocData(title, markdownBody).toPayloadText()
+        ctx.getGroupMutex(groupId).withLock {
+            val group = ctx.groupDao?.getGroupById(groupId) ?: return@withLock false
+            if (!group.isActive) return@withLock false
+
+            val currentGroup = ctx.groupDao.getGroupById(groupId) ?: group
+            val baseSlot = RatchetChain.deriveSlot(currentGroup.rawMyChainKeyOut, currentGroup.myCounterOut)
+            val groupIdBytes = ctx.uuidStringToBytes(groupId)
+            val myMemberIdBytes = ctx.uuidStringToBytes(currentGroup.myMemberId)
+            val expiresAt = if (ephemeralTtlSeconds > 0L) System.currentTimeMillis() + ephemeralTtlSeconds * 1000L else null
+
+            val plaintext = BinaryFrameCodec.encodeCompressedMicroDoc(
+                seqNum = currentGroup.myCounterOut and 0xFFFF,
+                ackNum = 0,
+                timestampUTC = System.currentTimeMillis(),
+                title = title,
+                markdownBody = markdownBody,
+                ephemeralTtlSeconds = ephemeralTtlSeconds,
+                obfuscateTimestamp = true
+            )
+
+            val activeMembers = ctx.groupMemberDao?.getMembersForGroup(groupId)?.filter {
+                it.memberId != currentGroup.myMemberId && it.isActive
+            } ?: emptyList()
+
+            val targetSlots = if (activeMembers.isNotEmpty()) {
+                activeMembers.map { member ->
+                    val recipientMemberIdBytes = ctx.uuidStringToBytes(member.memberId)
+                    RatchetChain.deriveGroupRecipientSlot(
+                        chainKey = currentGroup.rawMyChainKeyOut,
+                        counter = currentGroup.myCounterOut,
+                        groupId = groupIdBytes,
+                        senderMemberId = myMemberIdBytes,
+                        recipientMemberId = recipientMemberIdBytes
+                    )
+                }
+            } else {
+                listOf(baseSlot)
+            }
+
+            val msgId = ctx.messageDao.insertMessage(
+                MessageEntity(
+                    contactId = groupId,
+                    isOutgoing = true,
+                    seqEpoch = currentGroup.myCounterOut / 65536,
+                    seqNum = currentGroup.myCounterOut,
+                    ackNum = 0,
+                    timestamp = System.currentTimeMillis(),
+                    textContent = docText,
+                    status = if (ctx.isStrictPoissonShaping()) "QUEUED_POISSON" else "SENT_DHT",
+                    senderMemberId = currentGroup.myMemberId,
+                    senderName = "Me",
+                    ephemeralTtlSeconds = ephemeralTtlSeconds,
+                    expiresAtTimestamp = expiresAt
+                )
+            )
+
+            ctx.groupDao.updateOutgoingState(
+                groupId = groupId,
+                counterOut = currentGroup.myCounterOut + 1,
+                chainKeyOut = EncryptedBlob(baseSlot.nextChainKey, "groups", groupId, "myChainKeyOut"),
+                lastActive = System.currentTimeMillis()
+            )
+
+            if (ctx.isStrictPoissonShaping()) {
+                val framesRemaining = AtomicInteger(targetSlots.size)
+                val anySuccess = AtomicBoolean(false)
+                val outboundFrames = targetSlots.map { slot ->
+                    val frame = BinaryFrameCodec.packGroupAeadFrame(
+                        key = slot.msgKey,
+                        plaintext = plaintext,
+                        target = slot.target,
+                        groupId = groupIdBytes,
+                        senderMemberId = myMemberIdBytes
+                    )
+                    OutboundPoissonFrame(
+                        target = slot.target,
+                        payload = frame,
+                        seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                        salt = null,
+                        sk = slot.edPrivateKeySeed.copyOf(),
+                        skipLocalStore = true,
+                        seqNum = currentGroup.myCounterOut,
+                        messageId = msgId,
+                        contactId = groupId,
+                        packetClass = PacketClass.GROUP_MESSAGE,
+                        onSent = { success ->
+                            if (success) {
+                                anySuccess.set(true)
+                                ctx.decoyTargetPool.registerPopulatedTarget(slot.target)
+                            }
+                            if (framesRemaining.decrementAndGet() == 0 && anySuccess.get()) {
+                                ctx.messageDao.updateStatus(msgId, "SENT_DHT")
+                            }
+                        }
+                    )
+                }
+                ctx.outboundPoissonQueue.enqueueInterleaved(outboundFrames)
+                return@withLock true
+            }
+
+            var overallSuccess = false
+            for ((idx, slot) in targetSlots.withIndex()) {
+                if (idx > 0) {
+                    val jitterMs = 40L + (CryptoUtils.secureRandomBytes(1)[0].toInt() and 0x7F)
+                    delay(jitterMs)
+                }
+                val frame = BinaryFrameCodec.packGroupAeadFrame(
+                    key = slot.msgKey,
+                    plaintext = plaintext,
+                    target = slot.target,
+                    groupId = groupIdBytes,
+                    senderMemberId = myMemberIdBytes
+                )
+                val success = ctx.dhtLeafNode.putMutable(
+                    target = slot.target,
+                    v = frame,
+                    seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                    salt = null,
+                    sk = slot.edPrivateKeySeed,
+                    skipLocalStore = true
+                )
+                if (success) {
+                    ctx.decoyTargetPool.registerPopulatedTarget(slot.target)
+                    overallSuccess = true
+                }
+            }
+            plaintext.fill(0)
+            if (overallSuccess) {
+                ctx.messageDao.updateStatus(msgId, "SENT_DHT")
+            }
+            overallSuccess
+        }
+    }
+
+    suspend fun sendGroupVoiceNote(
+        groupId: String,
+        pcm16Samples: ShortArray,
+        ephemeralTtlSeconds: Long = 0L
+    ): Boolean = withContext(Dispatchers.IO) {
+        val durationMs = (pcm16Samples.size * 1000L / VoiceCodec.SAMPLE_RATE).toInt()
+        val voiceBytes = VoiceCodec.encode(pcm16Samples)
+        sendGroupVoiceNote(groupId, voiceBytes, durationMs, ephemeralTtlSeconds)
+    }
+
+    suspend fun sendGroupVoiceNote(
+        groupId: String,
+        voiceBytes: ByteArray,
+        durationMs: Int,
+        ephemeralTtlSeconds: Long = 0L
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (voiceBytes.isEmpty()) return@withContext false
+        val totalSegments = ((voiceBytes.size + BinaryFrameCodec.T9_MAX_VOICE_SIZE - 1) / BinaryFrameCodec.T9_MAX_VOICE_SIZE).coerceIn(1, 3)
+        val voiceClipId = CryptoUtils.secureRandom.nextLong()
+
+        ctx.getGroupMutex(groupId).withLock {
+            val group = ctx.groupDao?.getGroupById(groupId) ?: return@withLock false
+            if (!group.isActive) return@withLock false
+
+            if (group.myCounterOut > 0 && group.myCounterOut % BinaryFrameCodec.GROUP_REKEY_MESSAGE_INTERVAL == 0) {
+                rotateGroupSenderKeyInternal(group)
+            }
+            val currentGroup = ctx.groupDao.getGroupById(groupId) ?: group
+
+            val groupIdBytes = ctx.uuidStringToBytes(groupId)
+            val myMemberIdBytes = ctx.uuidStringToBytes(currentGroup.myMemberId)
+            val expiresAt = if (ephemeralTtlSeconds > 0L) System.currentTimeMillis() + ephemeralTtlSeconds * 1000L else null
+
+            val initialCounter = currentGroup.myCounterOut
+            val seqEpoch = initialCounter / 65536
+
+            val msgId = ctx.messageDao.insertMessage(
+                MessageEntity(
+                    contactId = groupId,
+                    isOutgoing = true,
+                    seqEpoch = seqEpoch,
+                    seqNum = initialCounter,
+                    ackNum = 0,
+                    timestamp = System.currentTimeMillis(),
+                    voiceBytes = voiceBytes,
+                    voiceDurationMs = durationMs,
+                    status = if (ctx.isStrictPoissonShaping()) "QUEUED_POISSON" else "SENT_DHT",
+                    senderMemberId = currentGroup.myMemberId,
+                    senderName = "Me",
+                    ephemeralTtlSeconds = ephemeralTtlSeconds,
+                    expiresAtTimestamp = expiresAt
+                )
+            )
+
+            var currentCounter = initialCounter
+            var currentChainKey = currentGroup.rawMyChainKeyOut
+            val segmentDurationMs = (durationMs / totalSegments).coerceAtLeast(1)
+
+            val activeMembers = ctx.groupMemberDao?.getMembersForGroup(groupId)?.filter {
+                it.memberId != currentGroup.myMemberId && it.isActive
+            } ?: emptyList()
+
+            val shuffledMembers = if (activeMembers.size > 1) {
+                activeMembers.shuffled(CryptoUtils.secureRandom)
+            } else {
+                activeMembers
+            }
+
+            val cachedFrames = mutableListOf<ChatRepository.CachedGroupOutboundFrame>()
+            val pendingFrames = mutableListOf<Triple<RatchetChain.SlotParameters, ByteArray, Int>>()
+
+            for (segIdx in 0 until totalSegments) {
+                val offset = segIdx * BinaryFrameCodec.T9_MAX_VOICE_SIZE
+                val len = (voiceBytes.size - offset).coerceAtMost(BinaryFrameCodec.T9_MAX_VOICE_SIZE)
+                val segBytes = voiceBytes.copyOfRange(offset, offset + len)
+                val thisSegDuration = if (segIdx == totalSegments - 1) {
+                    durationMs - segmentDurationMs * (totalSegments - 1)
+                } else {
+                    segmentDurationMs
+                }
+
+                val baseSlot = RatchetChain.deriveSlot(currentChainKey, currentCounter)
+                val targetSlots = if (shuffledMembers.isNotEmpty()) {
+                    shuffledMembers.map { member ->
+                        val recipientMemberIdBytes = ctx.uuidStringToBytes(member.memberId)
+                        RatchetChain.deriveGroupRecipientSlot(
+                            chainKey = currentChainKey,
+                            counter = currentCounter,
+                            groupId = groupIdBytes,
+                            senderMemberId = myMemberIdBytes,
+                            recipientMemberId = recipientMemberIdBytes
+                        )
+                    }
+                } else {
+                    listOf(baseSlot)
+                }
+
+                val plaintext = BinaryFrameCodec.encodeVoiceNote(
+                    seqNum = currentCounter and 0xFFFF,
+                    ackNum = 0,
+                    timestampUTC = System.currentTimeMillis(),
+                    voiceClipId = voiceClipId,
+                    segmentIndex = segIdx,
+                    totalSegments = totalSegments,
+                    durationMs = thisSegDuration,
+                    codecMode = VoiceCodec.CODEC_MODE_LPC10_COMPACT,
+                    ephemeralTtlSeconds = ephemeralTtlSeconds,
+                    voiceBytes = segBytes,
+                    obfuscateTimestamp = true
+                )
+
+                val frameCounter = currentCounter
+                currentCounter++
+                currentChainKey = baseSlot.nextChainKey
+
+                for (slot in targetSlots) {
+                    val frame = BinaryFrameCodec.packGroupAeadFrame(
+                        key = slot.msgKey,
+                        plaintext = plaintext,
+                        target = slot.target,
+                        groupId = groupIdBytes,
+                        senderMemberId = myMemberIdBytes
+                    )
+                    cachedFrames.add(ChatRepository.CachedGroupOutboundFrame(slot.target, frame, slot.edPrivateKeySeed.copyOf(), System.currentTimeMillis()))
+                    pendingFrames.add(Triple(slot, frame, frameCounter))
+                }
+            }
+
+            val cachedList = ctx.recentGroupOutboundFrames.getOrPut(groupId) { Collections.synchronizedList(mutableListOf()) }
+            synchronized(cachedList) {
+                cachedList.addAll(cachedFrames)
+                while (cachedList.size > 30) {
+                    cachedList.removeAt(0)
+                }
+            }
+
+            ctx.groupDao.updateOutgoingState(
+                groupId = groupId,
+                counterOut = currentCounter,
+                chainKeyOut = EncryptedBlob(currentChainKey, "groups", groupId, "myChainKeyOut"),
+                lastActive = System.currentTimeMillis()
+            )
+
+            if (ctx.isStrictPoissonShaping()) {
+                val framesRemaining = AtomicInteger(pendingFrames.size)
+                val anySuccess = AtomicBoolean(false)
+                val outboundFrames = pendingFrames.map { (slot, frame, frameCounter) ->
+                    OutboundPoissonFrame(
+                        target = slot.target,
+                        payload = frame,
+                        seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                        salt = null,
+                        sk = slot.edPrivateKeySeed.copyOf(),
+                        skipLocalStore = true,
+                        seqNum = frameCounter,
+                        messageId = msgId,
+                        contactId = groupId,
+                        packetClass = PacketClass.GROUP_MESSAGE,
+                        onSent = { success ->
+                            if (success) {
+                                anySuccess.set(true)
+                                ctx.decoyTargetPool.registerPopulatedTarget(slot.target)
+                            }
+                            if (framesRemaining.decrementAndGet() == 0 && anySuccess.get()) {
+                                ctx.messageDao.updateStatus(msgId, "SENT_DHT")
+                            }
+                        }
+                    )
+                }
+                ctx.outboundPoissonQueue.enqueueInterleaved(
+                    outboundFrames,
+                    dummyFactory = { OutboundPoissonQueue.createDummyFrame() }
+                )
+                return@withLock true
+            }
+
+            var overallSuccess = false
+            for ((idx, entry) in pendingFrames.withIndex()) {
+                val (slot, frame, _) = entry
+                if (idx > 0 && !ctx.isFastTestMode) {
+                    val jitterMs = 40L + (CryptoUtils.secureRandomBytes(1)[0].toInt() and 0x7F)
+                    delay(jitterMs)
+                }
+                val success = ctx.dhtLeafNode.putMutable(
+                    target = slot.target,
+                    v = frame,
+                    seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                    salt = null,
+                    sk = slot.edPrivateKeySeed,
+                    skipLocalStore = true
+                )
+                if (success) {
+                    ctx.decoyTargetPool.registerPopulatedTarget(slot.target)
+                    overallSuccess = true
+                }
+            }
+
+            if (overallSuccess) {
+                ctx.messageDao.updateStatus(msgId, "SENT_DHT")
+            }
+            overallSuccess
+        }
+    }
+
+    suspend fun createGroupPoll(
+        groupId: String,
+        question: String,
+        options: List<String>,
+        isMultiChoice: Boolean,
+        durationHours: Int = 24
+    ): String? = withContext(Dispatchers.IO) {
+        ctx.getGroupMutex(groupId).withLock {
+            val group = ctx.groupDao?.getGroupById(groupId) ?: return@withLock null
+            if (!group.isActive) return@withLock null
+
+            if (group.myCounterOut > 0 && group.myCounterOut % BinaryFrameCodec.GROUP_REKEY_MESSAGE_INTERVAL == 0) {
+                rotateGroupSenderKeyInternal(group)
+            }
+            val currentGroup = ctx.groupDao.getGroupById(groupId) ?: group
+
+            val baseSlot = RatchetChain.deriveSlot(currentGroup.rawMyChainKeyOut, currentGroup.myCounterOut)
+            val groupIdBytes = ctx.uuidStringToBytes(groupId)
+            val myMemberIdBytes = ctx.uuidStringToBytes(currentGroup.myMemberId)
+
+            val pollUuid = UUID.randomUUID()
+            val pollIdBytes = ctx.uuidStringToBytes(pollUuid.toString())
+            val pollIdStr = pollUuid.toString()
+            val expirationTimestamp = System.currentTimeMillis() + durationHours * 3600_000L
+            val flags = if (isMultiChoice) BinaryFrameCodec.POLL_FLAG_MULTI_CHOICE else 0.toByte()
+
+            val plaintext = BinaryFrameCodec.encodeGroupPollCreate(
+                seqNum = currentGroup.myCounterOut and 0xFFFF,
+                ackNum = 0,
+                timestampUTC = System.currentTimeMillis(),
+                pollId = pollIdBytes,
+                expirationTimestamp = expirationTimestamp,
+                flags = flags,
+                question = question,
+                options = options,
+                obfuscateTimestamp = true
+            )
+
+            val activeMembers = ctx.groupMemberDao?.getMembersForGroup(groupId)?.filter {
+                it.memberId != currentGroup.myMemberId && it.isActive
+            } ?: emptyList()
+
+            val shuffledMembers = if (activeMembers.size > 1) {
+                activeMembers.shuffled(CryptoUtils.secureRandom)
+            } else {
+                activeMembers
+            }
+
+            val targetSlots = if (shuffledMembers.isNotEmpty()) {
+                shuffledMembers.map { member ->
+                    val recipientMemberIdBytes = ctx.uuidStringToBytes(member.memberId)
+                    RatchetChain.deriveGroupRecipientSlot(
+                        chainKey = currentGroup.rawMyChainKeyOut,
+                        counter = currentGroup.myCounterOut,
+                        groupId = groupIdBytes,
+                        senderMemberId = myMemberIdBytes,
+                        recipientMemberId = recipientMemberIdBytes
+                    )
+                }
+            } else {
+                listOf(baseSlot)
+            }
+
+            val optionsJson = JSONArray(options).toString()
+            val pollEntity = PollEntity(
+                pollId = pollIdStr,
+                groupId = groupId,
+                creatorMemberId = currentGroup.myMemberId,
+                creatorName = "Me",
+                question = question,
+                optionsJson = optionsJson,
+                isMultiChoice = isMultiChoice,
+                expirationTimestamp = expirationTimestamp,
+                createdAt = System.currentTimeMillis()
+            )
+            ctx.pollDao?.insertOrUpdatePoll(pollEntity)
+
+            ctx.messageDao.insertMessage(
+                MessageEntity(
+                    contactId = groupId,
+                    isOutgoing = true,
+                    seqEpoch = currentGroup.myCounterOut / 65536,
+                    seqNum = currentGroup.myCounterOut,
+                    ackNum = 0,
+                    timestamp = System.currentTimeMillis(),
+                    textContent = "[Poll] $question",
+                    status = if (ctx.isStrictPoissonShaping()) "QUEUED_POISSON" else "SENT_DHT",
+                    senderMemberId = currentGroup.myMemberId,
+                    senderName = "Me",
+                    pollId = pollIdStr
+                )
+            )
+
+            ctx.groupDao.updateOutgoingState(
+                groupId = groupId,
+                counterOut = currentGroup.myCounterOut + 1,
+                chainKeyOut = EncryptedBlob(baseSlot.nextChainKey, "groups", groupId, "myChainKeyOut"),
+                lastActive = System.currentTimeMillis()
+            )
+
+            val outboundFrames = targetSlots.map { slot ->
+                val frame = BinaryFrameCodec.packGroupAeadFrame(
+                    key = slot.msgKey,
+                    plaintext = plaintext,
+                    target = slot.target,
+                    groupId = groupIdBytes,
+                    senderMemberId = myMemberIdBytes
+                )
+                OutboundPoissonFrame(
+                    target = slot.target,
+                    payload = frame,
+                    seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                    salt = null,
+                    sk = slot.edPrivateKeySeed.copyOf(),
+                    skipLocalStore = true,
+                    seqNum = currentGroup.myCounterOut,
+                    contactId = groupId,
+                    timestamp = System.currentTimeMillis(),
+                    packetClass = PacketClass.GROUP_MESSAGE
+                )
+            }
+
+            if (ctx.isStrictPoissonShaping()) {
+                ctx.outboundPoissonQueue.enqueueInterleaved(
+                    outboundFrames,
+                    dummyFactory = { OutboundPoissonQueue.createDummyFrame() }
+                )
+            } else {
+                ctx.repositoryScope.launch {
+                    outboundFrames.forEach { frame ->
+                        ctx.dhtLeafNode.putMutable(
+                            target = frame.target,
+                            v = frame.payload,
+                            seq = frame.seq,
+                            salt = frame.salt,
+                            sk = frame.sk,
+                            skipLocalStore = true
+                        )
+                    }
+                }
+            }
+
+            pollIdStr
+        }
+    }
+
+    private suspend fun dispatchGroupControlOrPollPayloadLocked(
+        group: GroupEntity,
+        plaintext: ByteArray,
+        timestampMs: Long
+    ) {
+        val baseSlot = RatchetChain.deriveSlot(group.rawMyChainKeyOut, group.myCounterOut)
+        val groupIdBytes = ctx.uuidStringToBytes(group.groupId)
+        val myMemberIdBytes = ctx.uuidStringToBytes(group.myMemberId)
+
+        val activeMembers = ctx.groupMemberDao?.getMembersForGroup(group.groupId)?.filter {
+            it.memberId != group.myMemberId && it.isActive
+        } ?: emptyList()
+
+        val shuffledMembers = if (activeMembers.size > 1) {
+            activeMembers.shuffled(CryptoUtils.secureRandom)
+        } else {
+            activeMembers
+        }
+
+        val targetSlots = if (shuffledMembers.isNotEmpty()) {
+            shuffledMembers.map { member ->
+                val recipientMemberIdBytes = ctx.uuidStringToBytes(member.memberId)
+                RatchetChain.deriveGroupRecipientSlot(
+                    chainKey = group.rawMyChainKeyOut,
+                    counter = group.myCounterOut,
+                    groupId = groupIdBytes,
+                    senderMemberId = myMemberIdBytes,
+                    recipientMemberId = recipientMemberIdBytes
+                )
+            }
+        } else {
+            listOf(baseSlot)
+        }
+
+        ctx.groupDao?.updateOutgoingState(
+            groupId = group.groupId,
+            counterOut = group.myCounterOut + 1,
+            chainKeyOut = EncryptedBlob(baseSlot.nextChainKey, "groups", group.groupId, "myChainKeyOut"),
+            lastActive = System.currentTimeMillis()
+        )
+
+        val outboundFrames = targetSlots.map { slot ->
+            val frame = BinaryFrameCodec.packGroupAeadFrame(
+                key = slot.msgKey,
+                plaintext = plaintext,
+                target = slot.target,
+                groupId = groupIdBytes,
+                senderMemberId = myMemberIdBytes
+            )
+            OutboundPoissonFrame(
+                target = slot.target,
+                payload = frame,
+                seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                salt = null,
+                sk = slot.edPrivateKeySeed.copyOf(),
+                skipLocalStore = true,
+                seqNum = group.myCounterOut,
+                contactId = group.groupId,
+                timestamp = timestampMs,
+                packetClass = PacketClass.GROUP_MESSAGE
+            )
+        }
+
+        if (ctx.isStrictPoissonShaping()) {
+            ctx.outboundPoissonQueue.enqueueInterleaved(
+                outboundFrames,
+                dummyFactory = { OutboundPoissonQueue.createDummyFrame() }
+            )
+        } else {
+            ctx.repositoryScope.launch {
+                outboundFrames.forEach { frame ->
+                    ctx.dhtLeafNode.putMutable(
+                        target = frame.target,
+                        v = frame.payload,
+                        seq = frame.seq,
+                        salt = frame.salt,
+                        sk = frame.sk,
+                        skipLocalStore = true
+                    )
+                }
+            }
+        }
+    }
+
+    suspend fun voteGroupPoll(
+        groupId: String,
+        pollId: String,
+        selectedBitmask: Int
+    ): Boolean = withContext(Dispatchers.IO) {
+        ctx.getGroupMutex(groupId).withLock {
+            val group = ctx.groupDao?.getGroupById(groupId) ?: return@withLock false
+            if (!group.isActive) return@withLock false
+
+            val poll = ctx.pollDao?.getPoll(pollId) ?: return@withLock false
+            if (poll.isClosed || System.currentTimeMillis() > poll.expirationTimestamp) return@withLock false
+
+            if (group.myCounterOut > 0 && group.myCounterOut % BinaryFrameCodec.GROUP_REKEY_MESSAGE_INTERVAL == 0) {
+                rotateGroupSenderKeyInternal(group)
+            }
+            val currentGroup = ctx.groupDao.getGroupById(groupId) ?: group
+
+            val pollIdBytes = ctx.uuidStringToBytes(pollId)
+            val voteTs = System.currentTimeMillis()
+
+            val plaintext = BinaryFrameCodec.encodeGroupPollVote(
+                seqNum = currentGroup.myCounterOut and 0xFFFF,
+                ackNum = 0,
+                timestampUTC = voteTs,
+                pollId = pollIdBytes,
+                selectedOptionsBitmask = selectedBitmask,
+                voteTimestamp = voteTs,
+                obfuscateTimestamp = true
+            )
+
+            ctx.pollDao.insertOrUpdateVote(
+                PollVoteEntity(
+                    pollId = pollId,
+                    memberId = currentGroup.myMemberId,
+                    memberName = "Me",
+                    selectedBitmask = selectedBitmask,
+                    voteTimestamp = voteTs
+                )
+            )
+
+            dispatchGroupControlOrPollPayloadLocked(currentGroup, plaintext, voteTs)
+            true
+        }
+    }
+
+    suspend fun closeGroupPoll(
+        groupId: String,
+        pollId: String
+    ): Boolean = withContext(Dispatchers.IO) {
+        ctx.getGroupMutex(groupId).withLock {
+            val group = ctx.groupDao?.getGroupById(groupId) ?: return@withLock false
+            if (!group.isActive) return@withLock false
+
+            val poll = ctx.pollDao?.getPoll(pollId) ?: return@withLock false
+            if (poll.isClosed) return@withLock true
+
+            if (group.myCounterOut > 0 && group.myCounterOut % BinaryFrameCodec.GROUP_REKEY_MESSAGE_INTERVAL == 0) {
+                rotateGroupSenderKeyInternal(group)
+            }
+            val currentGroup = ctx.groupDao.getGroupById(groupId) ?: group
+
+            val pollIdBytes = ctx.uuidStringToBytes(pollId)
+            val closeTs = System.currentTimeMillis()
+            val plaintext = BinaryFrameCodec.encodeGroupPollClose(
+                seqNum = currentGroup.myCounterOut and 0xFFFF,
+                ackNum = 0,
+                timestampUTC = closeTs,
+                pollId = pollIdBytes,
+                closedTimestamp = closeTs,
+                obfuscateTimestamp = true
+            )
+
+            ctx.pollDao.closePoll(pollId)
+            dispatchGroupControlOrPollPayloadLocked(currentGroup, plaintext, closeTs)
+            true
+        }
+    }
+
+    suspend fun rotateGroupSenderKey(groupId: String): Boolean = withContext(Dispatchers.IO) {
+        ctx.getGroupMutex(groupId).withLock {
+            val group = ctx.groupDao?.getGroupById(groupId) ?: return@withLock false
+            rotateGroupSenderKeyInternal(group)
+            true
+        }
+    }
+
+    private suspend fun rotateGroupSenderKeyInternal(group: GroupEntity) {
+        val newChainKeyOut = CryptoUtils.secureRandomBytes(64)
+        val newEpoch = group.groupEpoch + 1
+        val newCounterOut = 0
+
+        ctx.logI("GroupKeySync", "GroupKeySync: Rotated sender key for group=${group.groupId} to epoch=$newEpoch (prevCounter=${group.myCounterOut})")
+
+        ctx.groupDao?.updateRekeyedState(
+            groupId = group.groupId,
+            epoch = newEpoch,
+            counterOut = newCounterOut,
+            chainKeyOut = EncryptedBlob(newChainKeyOut, "groups", group.groupId, "myChainKeyOut"),
+            lastActive = System.currentTimeMillis()
+        )
+
+        val members = ctx.groupMemberDao?.getMembersForGroup(group.groupId) ?: emptyList()
+        val groupIdBytes = ctx.uuidStringToBytes(group.groupId)
+        val myMemberIdBytes = ctx.uuidStringToBytes(group.myMemberId)
+
+        val eligibleMembers = members.filter {
+            it.isActive && it.memberId != group.myMemberId && it.contactId != null
+        }.let {
+            if (it.size > 1) it.shuffled(CryptoUtils.secureRandom) else it
+        }
+
+        val rekeyFrames = Collections.synchronizedList(mutableListOf<OutboundPoissonFrame>())
+        coroutineScope {
+            eligibleMembers.map { member ->
+                async {
+                    val contactId = member.contactId ?: return@async
+                    try {
+                        sendGroupControlRekeyOrInvite(
+                            contactId = contactId,
+                            controlSubType = BinaryFrameCodec.GROUP_SUBTYPE_REKEY,
+                            groupIdBytes = groupIdBytes,
+                            groupEpoch = newEpoch,
+                            myMemberIdBytes = myMemberIdBytes,
+                            myChainKeyOut = newChainKeyOut,
+                            currentCounter = 0L,
+                            groupName = group.rawGroupName,
+                            outboundCollector = if (ctx.isStrictPoissonShaping()) rekeyFrames else null
+                        )
+                    } catch (_: Exception) {}
+                }
+            }.awaitAll()
+        }
+        if (rekeyFrames.isNotEmpty()) {
+            ctx.outboundPoissonQueue.enqueueInterleaved(rekeyFrames)
+        }
+    }
+
+    suspend fun leaveGroup(groupId: String): Boolean = withContext(Dispatchers.IO) {
+        ctx.getGroupMutex(groupId).withLock {
+            val group = ctx.groupDao?.getGroupById(groupId) ?: return@withLock false
+            ctx.groupDao.updateActiveStatus(groupId, false)
+
+            val members = ctx.groupMemberDao?.getMembersForGroup(groupId) ?: emptyList()
+            val groupIdBytes = ctx.uuidStringToBytes(groupId)
+            val myMemberIdBytes = ctx.uuidStringToBytes(group.myMemberId)
+
+            val eligibleMembers = members.filter {
+                it.isActive && it.memberId != group.myMemberId && it.contactId != null
+            }.let {
+                if (it.size > 1) it.shuffled(CryptoUtils.secureRandom) else it
+            }
+
+            val leaveFrames = Collections.synchronizedList(mutableListOf<OutboundPoissonFrame>())
+            coroutineScope {
+                eligibleMembers.map { member ->
+                    async {
+                        val contactId = member.contactId ?: return@async
+                        try {
+                            sendGroupControlRekeyOrInvite(
+                                contactId = contactId,
+                                controlSubType = BinaryFrameCodec.GROUP_SUBTYPE_LEAVE,
+                                groupIdBytes = groupIdBytes,
+                                groupEpoch = group.groupEpoch,
+                                myMemberIdBytes = myMemberIdBytes,
+                                myChainKeyOut = group.rawMyChainKeyOut,
+                                currentCounter = group.myCounterOut.toLong(),
+                                groupName = group.rawGroupName,
+                                outboundCollector = if (ctx.isStrictPoissonShaping()) leaveFrames else null
+                            )
+                        } catch (_: Exception) {}
+                    }
+                }.awaitAll()
+            }
+            if (leaveFrames.isNotEmpty()) {
+                ctx.outboundPoissonQueue.enqueueInterleaved(leaveFrames)
+            }
+            true
+        }
+    }
+
+    internal fun isGroupMemberSlotValidForState(
+        groupId: String,
+        capturedCounter: Int,
+        expectedEpoch: Long,
+        expectedChainKey: ByteArray,
+        slotCounter: Int,
+        freshMember: GroupMemberEntity?
+    ): Boolean {
+        if (freshMember == null || !freshMember.isActive) return false
+        val currentEpoch = ctx.groupMemberLastRekeyEpoch["${groupId}_${freshMember.memberId}"] ?: 0L
+        if (currentEpoch != expectedEpoch) return false
+        if (slotCounter < freshMember.counterIn) return false
+        if (freshMember.counterIn < capturedCounter) return false
+        return if (freshMember.counterIn == capturedCounter) {
+            freshMember.rawChainKeyIn.contentEquals(expectedChainKey)
+        } else {
+            val delta = freshMember.counterIn - capturedCounter
+            delta <= 512 && stepChainForward(expectedChainKey, capturedCounter, freshMember.counterIn).contentEquals(freshMember.rawChainKeyIn)
+        }
+    }
+
+    internal suspend fun advanceGroupMemberIncomingState(
+        groupId: String,
+        member: GroupMemberEntity,
+        bitmap: SlidingWindowBitmap,
+        receivedSlotCounter: Int? = null
+    ): GroupMemberEntity {
+        if (receivedSlotCounter != null) {
+            bitmap.markReceived(receivedSlotCounter)
+        }
+        var nextCounterIn = member.counterIn
+        var nextChainKeyIn = member.rawChainKeyIn
+        var steps = 0
+        val maxAdvanceSteps = bitmap.windowSizeBits
+        while (steps < maxAdvanceSteps && (nextCounterIn == receivedSlotCounter || bitmap.isReceived(nextCounterIn))) {
+            nextChainKeyIn = RatchetChain.deriveSlot(nextChainKeyIn, nextCounterIn).nextChainKey
+            nextCounterIn++
+            steps++
+        }
+        val bitmapBytes = bitmap.toByteArray()
+        ctx.groupMemberDao?.updateMemberIncomingStateWithBitmap(
+            groupId = groupId,
+            memberId = member.memberId,
+            counterIn = nextCounterIn,
+            chainKeyIn = nextChainKeyIn,
+            bitmapBase = bitmap.windowBase,
+            bitmap = bitmapBytes
+        )
+        return member.copy(
+            counterIn = nextCounterIn,
+            chainKeyIn = EncryptedBlob(nextChainKeyIn, "group_members", "${groupId}_${member.memberId}", "chainKeyIn"),
+            receivedBitmapBase = bitmap.windowBase,
+            receivedBitmap = bitmapBytes
+        )
+    }
+
+    internal suspend fun ingestGroupMemberFramePayload(
+        groupId: String,
+        senderMember: GroupMemberEntity,
+        slot: RatchetChain.SlotParameters,
+        frameMsg: BinaryFrameCodec.FrameMessage
+    ): Pair<String, Boolean>? {
+        when (frameMsg.msgType) {
+            BinaryFrameCodec.TYPE_TEXT_MESSAGE -> {
+                val textPayload = frameMsg.payload as BinaryFrameCodec.DecodedPayload.TextMessage
+                val seqEpoch = slot.counter / 65536
+                if (!ctx.messageDao.existsMessageWithSlotTarget(slot.target)) {
+                    ctx.messageDao.insertMessage(
+                        MessageEntity(
+                            contactId = groupId,
+                            isOutgoing = false,
+                            seqEpoch = seqEpoch,
+                            seqNum = slot.counter,
+                            ackNum = frameMsg.ackNum,
+                            timestamp = frameMsg.timestampUTC,
+                            textContent = textPayload.text,
+                            status = "DELIVERED",
+                            slotTarget = slot.target,
+                            slotEdSeed = slot.edPrivateKeySeed,
+                            senderMemberId = senderMember.memberId,
+                            senderName = senderMember.rawMemberName,
+                            ephemeralTtlSeconds = textPayload.ephemeralTtlSeconds,
+                            expiresAtTimestamp = null
+                        )
+                    )
+                    return Pair(textPayload.text, false)
+                }
+            }
+            BinaryFrameCodec.TYPE_REACTION -> {
+                val reactionPayload = frameMsg.payload as BinaryFrameCodec.DecodedPayload.Reaction
+                ctx.messageDao.updateMessageReactionAnyDirection(
+                    groupId,
+                    reactionPayload.targetSeqEpoch,
+                    reactionPayload.targetSeqNum,
+                    reactionPayload.emoji
+                )
+            }
+            BinaryFrameCodec.TYPE_LOCATION_PIN -> {
+                val locPayload = frameMsg.payload as BinaryFrameCodec.DecodedPayload.LocationPin
+                val seqEpoch = slot.counter / 65536
+                if (!ctx.messageDao.existsMessageWithSlotTarget(slot.target)) {
+                    val locText = LocationPinData(
+                        locPayload.latitude,
+                        locPayload.longitude,
+                        locPayload.altitude,
+                        locPayload.accuracy,
+                        locPayload.note
+                    ).toPayloadText()
+                    ctx.messageDao.insertMessage(
+                        MessageEntity(
+                            contactId = groupId,
+                            isOutgoing = false,
+                            seqEpoch = seqEpoch,
+                            seqNum = slot.counter,
+                            ackNum = frameMsg.ackNum,
+                            timestamp = frameMsg.timestampUTC,
+                            textContent = locText,
+                            status = "DELIVERED",
+                            slotTarget = slot.target,
+                            slotEdSeed = slot.edPrivateKeySeed,
+                            senderMemberId = senderMember.memberId,
+                            senderName = senderMember.rawMemberName,
+                            ephemeralTtlSeconds = locPayload.ephemeralTtlSeconds,
+                            expiresAtTimestamp = null
+                        )
+                    )
+                    return Pair(locText, false)
+                }
+            }
+            BinaryFrameCodec.TYPE_VOICE_NOTE -> {
+                val voicePayload = frameMsg.payload as BinaryFrameCodec.DecodedPayload.VoiceNote
+                val assembled = ctx.voiceSegmentAssembler.ingest(voicePayload)
+                if (assembled != null) {
+                    val seqEpoch = slot.counter / 65536
+                    if (!ctx.messageDao.existsMessageWithSlotTarget(slot.target)) {
+                        ctx.messageDao.insertMessage(
+                            MessageEntity(
+                                contactId = groupId,
+                                isOutgoing = false,
+                                seqEpoch = seqEpoch,
+                                seqNum = slot.counter,
+                                ackNum = frameMsg.ackNum,
+                                timestamp = frameMsg.timestampUTC,
+                                voiceBytes = assembled.voiceBytes,
+                                voiceDurationMs = assembled.totalDurationMs,
+                                status = "DELIVERED",
+                                slotTarget = slot.target,
+                                slotEdSeed = slot.edPrivateKeySeed,
+                                senderMemberId = senderMember.memberId,
+                                senderName = senderMember.rawMemberName,
+                                ephemeralTtlSeconds = assembled.ephemeralTtlSeconds,
+                                expiresAtTimestamp = null
+                            )
+                        )
+                        return Pair("Voice Note (${assembled.totalDurationMs / 1000}s)", false)
+                    }
+                }
+            }
+            BinaryFrameCodec.TYPE_GROUP_POLL -> {
+                when (val pollPayload = frameMsg.payload) {
+                    is BinaryFrameCodec.DecodedPayload.GroupPollCreate -> {
+                        val pollIdStr = ctx.bytesToUuidString(pollPayload.pollId)
+                        val seqEpoch = slot.counter / 65536
+                        val optionsJson = JSONArray(pollPayload.options).toString()
+                        ctx.pollDao?.insertOrUpdatePoll(
+                            PollEntity(
+                                pollId = pollIdStr,
+                                groupId = groupId,
+                                creatorMemberId = senderMember.memberId,
+                                creatorName = senderMember.rawMemberName,
+                                question = pollPayload.question,
+                                optionsJson = optionsJson,
+                                isMultiChoice = pollPayload.isMultiChoice,
+                                expirationTimestamp = pollPayload.expirationTimestamp,
+                                createdAt = frameMsg.timestampUTC
+                            )
+                        )
+                        if (!ctx.messageDao.existsMessageWithSlotTarget(slot.target)) {
+                            ctx.messageDao.insertMessage(
+                                MessageEntity(
+                                    contactId = groupId,
+                                    isOutgoing = false,
+                                    seqEpoch = seqEpoch,
+                                    seqNum = slot.counter,
+                                    ackNum = frameMsg.ackNum,
+                                    timestamp = frameMsg.timestampUTC,
+                                    textContent = "[Poll] ${pollPayload.question}",
+                                    status = "DELIVERED",
+                                    slotTarget = slot.target,
+                                    slotEdSeed = slot.edPrivateKeySeed,
+                                    senderMemberId = senderMember.memberId,
+                                    senderName = senderMember.rawMemberName,
+                                    pollId = pollIdStr
+                                )
+                            )
+                            return Pair("[Poll] ${pollPayload.question}", false)
+                        }
+                    }
+                    is BinaryFrameCodec.DecodedPayload.GroupPollVote -> {
+                        val pollIdStr = ctx.bytesToUuidString(pollPayload.pollId)
+                        val existingPoll = ctx.pollDao?.getPoll(pollIdStr)
+                        if (existingPoll != null && !existingPoll.isClosed && System.currentTimeMillis() <= existingPoll.expirationTimestamp) {
+                            ctx.pollDao.insertOrUpdateVote(
+                                PollVoteEntity(
+                                    pollId = pollIdStr,
+                                    memberId = senderMember.memberId,
+                                    memberName = senderMember.rawMemberName,
+                                    selectedBitmask = pollPayload.selectedOptionsBitmask,
+                                    voteTimestamp = pollPayload.voteTimestamp
+                                )
+                            )
+                        }
+                    }
+                    is BinaryFrameCodec.DecodedPayload.GroupPollClose -> {
+                        val pollIdStr = ctx.bytesToUuidString(pollPayload.pollId)
+                        val existingPoll = ctx.pollDao?.getPoll(pollIdStr)
+                        if (existingPoll != null && (existingPoll.rawCreatorMemberId == senderMember.memberId || existingPoll.rawCreatorMemberId.isEmpty())) {
+                            ctx.pollDao.closePoll(pollIdStr)
+                        }
+                    }
+                    else -> {}
+                }
+            }
+            BinaryFrameCodec.TYPE_COMPRESSED_MICRO_DOC -> {
+                val payloadText = when (val docPayload = frameMsg.payload) {
+                    is BinaryFrameCodec.DecodedPayload.CompressedMicroDoc ->
+                        CompressedMicroDocData(docPayload.title, docPayload.markdownBody).toPayloadText()
+                    is BinaryFrameCodec.DecodedPayload.ContactIntroducer ->
+                        ContactIntroducerData(docPayload.introducedName, docPayload.qrPayload).toPayloadText()
+                    else -> null
+                }
+                val ttl = (frameMsg.payload as? BinaryFrameCodec.DecodedPayload.CompressedMicroDoc)?.ephemeralTtlSeconds ?: 0L
+                val preview = when (val docPayload = frameMsg.payload) {
+                    is BinaryFrameCodec.DecodedPayload.CompressedMicroDoc -> "[Micro-Doc] ${docPayload.title}"
+                    is BinaryFrameCodec.DecodedPayload.ContactIntroducer -> "[Contact Introducer] ${docPayload.introducedName}"
+                    else -> "[Micro-Doc]"
+                }
+                val seqEpoch = slot.counter / 65536
+                if (payloadText != null && !ctx.messageDao.existsMessageWithSlotTarget(slot.target)) {
+                    ctx.messageDao.insertMessage(
+                        MessageEntity(
+                            contactId = groupId,
+                            isOutgoing = false,
+                            seqEpoch = seqEpoch,
+                            seqNum = slot.counter,
+                            ackNum = frameMsg.ackNum,
+                            timestamp = frameMsg.timestampUTC,
+                            textContent = payloadText,
+                            status = "DELIVERED",
+                            slotTarget = slot.target,
+                            slotEdSeed = slot.edPrivateKeySeed,
+                            senderMemberId = senderMember.memberId,
+                            senderName = senderMember.rawMemberName,
+                            ephemeralTtlSeconds = ttl,
+                            expiresAtTimestamp = null
+                        )
+                    )
+                    return Pair(preview, false)
+                }
+            }
+            else -> {}
+        }
+        return null
+    }
+
+    suspend fun republishRecentGroupMessages(groupId: String, force: Boolean = false): Int = withContext(Dispatchers.IO) {
+        val list = ctx.recentGroupOutboundFrames[groupId] ?: return@withContext 0
+        val now = System.currentTimeMillis()
+        val framesToRepublish = synchronized(list) {
+            list.removeAll { item ->
+                (now - item.timestamp) > 180_000L ||
+                    (ctx.targetLastSeenSeq[CryptoUtils.toHex(item.target)] ?: 0L) > DhtClient.DEFAULT_MUTABLE_SEQ
+            }
+            list.filter { item -> force || (now - item.lastRepublishAt) >= 10_000L }
+        }
+        if (framesToRepublish.isEmpty()) return@withContext 0
+
+        if (ctx.isStrictPoissonShaping()) {
+            val shuffled = if (framesToRepublish.size > 1) {
+                framesToRepublish.shuffled(CryptoUtils.secureRandom)
+            } else {
+                framesToRepublish
+            }
+            val outboundFrames = shuffled.map { item ->
+                OutboundPoissonFrame(
+                    target = item.target,
+                    payload = item.frame,
+                    seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                    salt = null,
+                    sk = item.signingKey.copyOf(),
+                    skipLocalStore = true,
+                    contactId = groupId,
+                    packetClass = PacketClass.GROUP_MESSAGE,
+                    onSent = { ok ->
+                        if (ok) {
+                            item.lastRepublishAt = System.currentTimeMillis()
+                            ctx.decoyTargetPool.registerPopulatedTarget(item.target)
+                        }
+                    }
+                )
+            }
+            ctx.outboundPoissonQueue.enqueueInterleaved(
+                outboundFrames,
+                dummyFactory = { OutboundPoissonQueue.createDummyFrame() }
+            )
+            return@withContext outboundFrames.size
+        }
+
+        val republishCount = AtomicInteger(0)
+        coroutineScope {
+            framesToRepublish.map { item ->
+                async {
+                    val slotHex = CryptoUtils.toHex(item.target)
+                    val remoteExisting = try {
+                        ctx.dhtLeafNode.getMutable(item.target, skipLocalStore = true, minSeq = 0L)
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (remoteExisting != null &&
+                        remoteExisting.seq > DhtClient.DEFAULT_MUTABLE_SEQ &&
+                        !remoteExisting.v.contentEquals(item.frame)
+                    ) {
+                        ctx.targetLastSeenSeq[slotHex] = maxOf(ctx.targetLastSeenSeq[slotHex] ?: 0L, remoteExisting.seq)
+                        synchronized(list) {
+                            list.remove(item)
+                        }
+                        return@async
+                    }
+                    val ok = ctx.pollingCoordinator.putGroupFrameWithRetries(
+                        target = item.target,
+                        frame = item.frame,
+                        signingKey = item.signingKey
+                    )
+                    if (ok) {
+                        item.lastRepublishAt = System.currentTimeMillis()
+                        republishCount.incrementAndGet()
+                    }
+                }
+            }.awaitAll()
+        }
+        republishCount.get()
+    }
+
+    private suspend fun pollGroupMembersSlotsInternal(
+        groupId: String,
+        myMemberId: String,
+        myMemberIdBytes: ByteArray,
+        groupIdBytes: ByteArray,
+        members: List<GroupMemberEntity>
+    ): Boolean {
+        val eligibleMembers = members.filter {
+            it.memberId != myMemberId && !it.rawChainKeyIn.all { b -> b == 0.toByte() }
+        }
+        if (eligibleMembers.isEmpty()) return false
+        val results = coroutineScope {
+            eligibleMembers.map { member ->
+                async {
+                    pollSingleGroupMemberSlotsInternal(
+                        groupId = groupId,
+                        myMemberIdBytes = myMemberIdBytes,
+                        groupIdBytes = groupIdBytes,
+                        member = member
+                    )
+                }
+            }.awaitAll()
+        }
+        return results.any { it }
+    }
+
+    private suspend fun pollSingleGroupMemberSlotsInternal(
+        groupId: String,
+        myMemberIdBytes: ByteArray,
+        groupIdBytes: ByteArray,
+        member: GroupMemberEntity
+    ): Boolean {
+        var anyReceived = false
+        var curMember = member
+        var consecutive = 0
+        var staleRetries = 0
+        while (consecutive < 25) {
+            val stateSnapshot = ctx.getGroupMemberStateLock(groupId).withLock {
+                val refreshed = ctx.groupMemberDao?.getMember(groupId, curMember.memberId) ?: return@withLock null
+                if (!refreshed.isActive || refreshed.rawChainKeyIn.all { b -> b == 0.toByte() }) {
+                    return@withLock null
+                }
+                val curBitmap = SlidingWindowBitmap(refreshed.receivedBitmapBase, 1024, refreshed.receivedBitmap)
+                val synced = if (curBitmap.isReceived(refreshed.counterIn)) {
+                    advanceGroupMemberIncomingState(groupId, refreshed, curBitmap, receivedSlotCounter = null)
+                } else {
+                    refreshed
+                }
+                Pair(synced, ctx.groupMemberLastRekeyEpoch["${groupId}_${synced.memberId}"] ?: 0L)
+            } ?: break
+
+            curMember = stateSnapshot.first
+            val expectedEpoch = stateSnapshot.second
+            val capturedCounter = curMember.counterIn
+            val expectedChainKey = curMember.rawChainKeyIn.copyOf()
+
+            val memberIdBytes = ctx.uuidStringToBytes(curMember.memberId)
+            val individualSlot = RatchetChain.deriveGroupRecipientSlot(
+                chainKey = expectedChainKey,
+                counter = capturedCounter,
+                groupId = groupIdBytes,
+                senderMemberId = memberIdBytes,
+                recipientMemberId = myMemberIdBytes
+            )
+
+            val slotHex = CryptoUtils.toHex(individualSlot.target)
+            val minExpectedSeq = ctx.targetLastSeenSeq[slotHex] ?: -1L
+            val item = ctx.dhtLeafNode.getMutable(individualSlot.target, skipLocalStore = false, minSeq = minExpectedSeq) ?: break
+            val activeSlot = individualSlot
+            val isIndividualSlot = true
+
+            var deliveryNotification: Pair<String, Boolean>? = null
+            var updatedMemberAfterStep: GroupMemberEntity? = null
+            val stepStatus = ctx.getGroupMutex(groupId).withLock {
+                ctx.getGroupMemberStateLock(groupId).withLock {
+                    val freshMember = ctx.groupMemberDao?.getMember(groupId, curMember.memberId)
+                    if (!isGroupMemberSlotValidForState(
+                            groupId = groupId,
+                            capturedCounter = capturedCounter,
+                            expectedEpoch = expectedEpoch,
+                            expectedChainKey = expectedChainKey,
+                            slotCounter = activeSlot.counter,
+                            freshMember = freshMember
+                        )
+                    ) {
+                        updatedMemberAfterStep = freshMember
+                        return@withLock GroupSlotStepStatus.STALE_RETRY
+                    }
+                    try {
+                        val frameMsg = BinaryFrameCodec.unpackGroupAeadFrame(
+                            key = activeSlot.msgKey,
+                            frame = item.v,
+                            target = activeSlot.target,
+                            groupId = groupIdBytes,
+                            senderMemberId = memberIdBytes
+                        )
+                        MessageDebugLogger.logIncomingMessage(
+                            contactId = groupId,
+                            target = activeSlot.target,
+                            seq = item.seq,
+                            senderEdPublicKey = item.k,
+                            senderSignature = item.sig,
+                            frame = item.v,
+                            frameMsg = frameMsg
+                        )
+
+                        val bitmap = SlidingWindowBitmap(freshMember!!.receivedBitmapBase, 1024, freshMember.receivedBitmap)
+                        if (!bitmap.isReceived(activeSlot.counter)) {
+                            deliveryNotification = ingestGroupMemberFramePayload(
+                                groupId = groupId,
+                                senderMember = freshMember,
+                                slot = activeSlot,
+                                frameMsg = frameMsg
+                            )
+                        }
+
+                        updatedMemberAfterStep = advanceGroupMemberIncomingState(
+                            groupId = groupId,
+                            member = freshMember,
+                            bitmap = bitmap,
+                            receivedSlotCounter = activeSlot.counter
+                        )
+                        GroupSlotStepStatus.PROCESSED
+                    } catch (_: Exception) {
+                        GroupSlotStepStatus.FAILED
+                    }
+                }
+            }
+
+            if (stepStatus == GroupSlotStepStatus.STALE_RETRY) {
+                val nextMember = updatedMemberAfterStep ?: break
+                if (!nextMember.isActive || nextMember.rawChainKeyIn.all { b -> b == 0.toByte() }) {
+                    break
+                }
+                curMember = nextMember
+                if (++staleRetries > 5) break
+                continue
+            }
+            if (stepStatus == GroupSlotStepStatus.FAILED) {
+                ctx.pollingCoordinator.harvestUndecryptableItem(activeSlot.target, item)
+                break
+            }
+
+            deliveryNotification?.let { (text, isImage) ->
+                ctx.onIncomingMessageDelivered?.invoke(groupId, text, isImage)
+            }
+            curMember = updatedMemberAfterStep ?: curMember
+            anyReceived = true
+            staleRetries = 0
+            ctx.targetLastSeenSeq[slotHex] = maxOf(ctx.targetLastSeenSeq[slotHex] ?: 0L, item.seq)
+
+            if (isIndividualSlot) {
+                try {
+                    val tombSeq = item.seq + 1
+                    ctx.targetLastSeenSeq[CryptoUtils.toHex(activeSlot.target)] = maxOf(ctx.targetLastSeenSeq[CryptoUtils.toHex(activeSlot.target)] ?: 0L, tombSeq)
+                    ctx.dhtLeafNode.putMutable(
+                        target = activeSlot.target,
+                        v = BinaryFrameCodec.createTombstonePayload(),
+                        seq = tombSeq,
+                        salt = null,
+                        sk = activeSlot.edPrivateKeySeed,
+                        skipLocalStore = true
+                    )
+                } catch (_: Exception) {}
+            }
+
+            consecutive++
+        }
+        return anyReceived
+    }
+
+    private suspend fun pollGroupContactsConcurrently(members: List<GroupMemberEntity>) {
+        val contactIds = members.mapNotNull { it.contactId }.distinct()
+        if (contactIds.isEmpty()) return
+        coroutineScope {
+            contactIds.map { cId ->
+                async {
+                    try {
+                        ctx.directMessageRepo.pollContactIncoming(cId)
+                    } catch (_: Exception) {}
+                }
+            }.awaitAll()
+        }
+    }
+
+    suspend fun pollGroupIncoming(groupId: String): Boolean = withContext(Dispatchers.IO) {
+        withTimeoutOrNull(if (ctx.isFastLocalTestbedMode) 25_000L else 50_000L) {
+            val group = ctx.groupDao?.getGroupById(groupId) ?: return@withTimeoutOrNull false
+            val initialMembers = ctx.groupMemberDao?.getMembersForGroup(groupId) ?: return@withTimeoutOrNull false
+            val groupIdBytes = ctx.uuidStringToBytes(groupId)
+            val myMemberIdBytes = ctx.uuidStringToBytes(group.myMemberId)
+
+            val initialMissingKeys = initialMembers.any {
+                it.memberId != group.myMemberId && it.isActive && it.rawChainKeyIn.all { b -> b == 0.toByte() }
+            }
+            var polledDirectContacts = false
+            if (initialMissingKeys) {
+                polledDirectContacts = true
+                pollGroupContactsConcurrently(initialMembers)
+                relayMissingGroupKeys(groupId, force = false)
+            }
+
+            val members = ctx.groupMemberDao.getMembersForGroup(groupId)
+            val allActiveMembers = members.filter { it.isActive }
+            val allKeysReady = allActiveMembers.isNotEmpty() && allActiveMembers.all { !it.rawChainKeyIn.all { b -> b == 0.toByte() } }
+            if (allKeysReady) {
+                ctx.logI("GroupKeySync", "GroupKeySync: All ${allActiveMembers.size} member keys synchronized for group=$groupId")
+            }
+
+            var anyReceived = pollGroupMembersSlotsInternal(
+                groupId = groupId,
+                myMemberId = group.myMemberId,
+                myMemberIdBytes = myMemberIdBytes,
+                groupIdBytes = groupIdBytes,
+                members = members
+            )
+
+            if (!polledDirectContacts) {
+                val preContactPollState = members.associate {
+                    it.memberId to Pair(it.rawChainKeyIn.copyOf(), it.counterIn)
+                }
+                pollGroupContactsConcurrently(members)
+
+                val refreshedMembers = ctx.groupMemberDao.getMembersForGroup(groupId)
+                val refreshedActive = refreshedMembers.filter { it.isActive }
+                val refreshedKeysReady = refreshedActive.isNotEmpty() && refreshedActive.all { !it.rawChainKeyIn.all { b -> b == 0.toByte() } }
+                if (refreshedKeysReady) {
+                    ctx.logI("GroupKeySync", "GroupKeySync: All ${refreshedActive.size} member keys synchronized for group=$groupId")
+                }
+
+                val changedMembers = refreshedMembers.filter { m ->
+                    m.memberId != group.myMemberId &&
+                        m.isActive &&
+                        !m.rawChainKeyIn.all { b -> b == 0.toByte() } &&
+                        preContactPollState[m.memberId].let { prev ->
+                            prev == null || !prev.first.contentEquals(m.rawChainKeyIn) || prev.second != m.counterIn
+                        }
+                }
+                if (changedMembers.isNotEmpty()) {
+                    if (pollGroupMembersSlotsInternal(
+                            groupId = groupId,
+                            myMemberId = group.myMemberId,
+                            myMemberIdBytes = myMemberIdBytes,
+                            groupIdBytes = groupIdBytes,
+                            members = changedMembers
+                        )
+                    ) {
+                        anyReceived = true
+                    }
+                }
+            }
+
+            anyReceived
+        } ?: false
+    }
+
+    suspend fun pollAllGroupsIncoming(): List<Boolean> = coroutineScope {
+        val groups = ctx.groupDao?.getAllActiveGroups() ?: emptyList()
+        groups.map { group ->
+            async {
+                pollGroupIncoming(group.groupId)
+            }
+        }.awaitAll()
+    }
+
+    suspend fun broadcastMyGroupSenderKey(groupId: String) = withContext(Dispatchers.IO) {
+        if (ctx.activeGroupCreations.contains(groupId)) return@withContext
+        val group = ctx.groupDao?.getGroupById(groupId) ?: return@withContext
+        if (!group.isActive) return@withContext
+        val members = ctx.groupMemberDao?.getMembersForGroup(groupId)?.filter { it.isActive && it.contactId != null } ?: emptyList()
+        val groupIdBytes = ctx.uuidStringToBytes(groupId)
+        val myMemberIdBytes = ctx.uuidStringToBytes(group.myMemberId)
+        for (member in members) {
+            val contactId = member.contactId ?: continue
+            val broadcastCacheKey = "${groupId}_${contactId}"
+            if (ctx.broadcastedGroupSenderKeyEpochs[broadcastCacheKey] == group.groupEpoch && group.myCounterOut == 0) {
+                continue
+            }
+            val hasPendingInvite = ctx.pendingGroupControls.values.any {
+                it.groupId == groupId && it.contactId == contactId && it.controlSubType == BinaryFrameCodec.GROUP_SUBTYPE_INVITE
+            } || ctx.deferredGroupControls[contactId]?.any {
+                it is ChatRepositoryContext.DeferredGroupControlAction.Invite && it.groupId == groupId
+            } == true
+            if (hasPendingInvite) {
+                ctx.logI("GroupKeySync", "Skipping broadcastMyGroupSenderKey to $contactId: invite still pending")
+                continue
+            }
+            try {
+                val sent = sendGroupControlRekeyOrInvite(
+                    contactId = contactId,
+                    controlSubType = BinaryFrameCodec.GROUP_SUBTYPE_REKEY,
+                    groupIdBytes = groupIdBytes,
+                    groupEpoch = group.groupEpoch,
+                    myMemberIdBytes = myMemberIdBytes,
+                    myChainKeyOut = group.rawMyChainKeyOut,
+                    currentCounter = group.myCounterOut.toLong(),
+                    groupName = group.rawGroupName
+                )
+                if (sent) {
+                    ctx.broadcastedGroupSenderKeyEpochs[broadcastCacheKey] = group.groupEpoch
+                }
+            } catch (_: Exception) {}
+        }
+    }
+}

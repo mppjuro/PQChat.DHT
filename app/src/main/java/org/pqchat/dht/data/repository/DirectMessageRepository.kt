@@ -1,0 +1,2305 @@
+package org.pqchat.dht.data.repository
+
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import org.pqchat.dht.crypto.BinaryFrameCodec
+import org.pqchat.dht.crypto.CryptoUtils
+import org.pqchat.dht.data.db.EncryptedBlob
+import org.pqchat.dht.data.db.EncryptedText
+import org.pqchat.dht.data.db.MessageEntity
+import org.pqchat.dht.data.db.SkippedKeyEntity
+import org.pqchat.dht.debug.MessageDebugLogger
+import org.pqchat.dht.dht.leaf.DhtClient
+import org.pqchat.dht.dht.leaf.DhtLeafNode
+import org.pqchat.dht.network.transport.DualStackDhtClient
+import org.pqchat.dht.protocol.ChunkingEngine
+import org.pqchat.dht.protocol.CompressedMicroDocData
+import org.pqchat.dht.protocol.ContactIntroducerData
+import org.pqchat.dht.protocol.CoverAckProtocol
+import org.pqchat.dht.protocol.LocationPinData
+import org.pqchat.dht.protocol.RatchetChain
+import org.pqchat.dht.protocol.RekeyCoordinator
+import org.pqchat.dht.protocol.SlidingWindowBitmap
+import org.pqchat.dht.research.PacketRole
+import org.pqchat.dht.traffic.OutboundPoissonFrame
+import org.pqchat.dht.traffic.PacketClass
+import org.pqchat.dht.traffic.PendingAck
+import org.pqchat.dht.traffic.PollingWorker
+import java.util.Locale
+import java.util.UUID
+
+/**
+ * Handles 1-on-1 message encryption, outbox queuing/draining, resends, read receipts,
+ * ephemeral expiration/wiping, safety canaries, and single-slot/lookahead polling.
+ */
+internal class DirectMessageRepository(
+    private val ctx: ChatRepositoryContext
+) {
+    fun getMessagesFlow(contactId: String): Flow<List<MessageEntity>> =
+        ctx.messageDao.getMessagesForContactFlow(contactId).catch { emit(emptyList()) }
+
+    suspend fun triggerSafetyCanary(
+        triggerReason: Byte,
+        latitude: Double = 0.0,
+        longitude: Double = 0.0,
+        customNote: String? = null
+    ): Int = withContext(Dispatchers.IO) {
+        val sm = ctx.settingsManager
+        val configuredIds = sm?.deadManTrustedContactIds?.value ?: emptySet()
+        val trustedIds = if (configuredIds.isNotEmpty()) {
+            configuredIds
+        } else if (triggerReason == BinaryFrameCodec.CANARY_REASON_DURESS_PIN || triggerReason == BinaryFrameCodec.CANARY_REASON_MANUAL_SOS) {
+            ctx.contactDao.getAllContactsFlow().first().map { it.id }.toSet()
+        } else {
+            emptySet()
+        }
+        if (trustedIds.isEmpty()) return@withContext 0
+
+        val note = customNote ?: sm?.deadManEmergencyNote?.value ?: "Safety canary emergency alarm"
+        var queuedCount = 0
+
+        for (contactId in trustedIds) {
+            ctx.getContactMutex(contactId).withLock {
+                val contact = ctx.contactDao.getContactById(contactId) ?: return@withLock
+                val slot = RatchetChain.deriveSlot(contact.chainKeyOut, contact.counterOut)
+                val canaryUuid = UUID.randomUUID()
+                val canaryIdBytes = ctx.uuidStringToBytes(canaryUuid.toString())
+                val now = System.currentTimeMillis()
+
+                val plaintext = BinaryFrameCodec.encodeSafetyCanary(
+                    seqNum = contact.counterOut and 0xFFFF,
+                    ackNum = contact.counterIn and 0xFFFF,
+                    timestampUTC = now,
+                    triggerReason = triggerReason,
+                    canaryId = canaryIdBytes,
+                    triggerTimestamp = now,
+                    latitude = latitude,
+                    longitude = longitude,
+                    note = note,
+                    obfuscateTimestamp = true
+                )
+
+                val ciphertext = BinaryFrameCodec.packAeadFrame(
+                    key = slot.msgKey,
+                    plaintext = plaintext,
+                    target = slot.target,
+                    direction = "A_TO_B"
+                )
+
+                val frame = OutboundPoissonFrame(
+                    target = slot.target,
+                    payload = ciphertext,
+                    seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                    salt = null,
+                    sk = slot.edPrivateKeySeed.copyOf(),
+                    skipLocalStore = true,
+                    seqNum = contact.counterOut,
+                    contactId = contactId,
+                    timestamp = now,
+                    packetClass = PacketClass.URGENT_CONTROL
+                )
+
+                ctx.contactDao.updateOutgoingState(
+                    id = contact.id,
+                    counterOut = contact.counterOut + 1,
+                    chainKeyOut = slot.nextChainKey
+                )
+
+                ctx.canaryQueue.add(frame)
+                queuedCount++
+            }
+        }
+        queuedCount
+    }
+
+    suspend fun checkAndTriggerDeadManSwitch(): Boolean = withContext(Dispatchers.IO) {
+        val sm = ctx.settingsManager ?: return@withContext false
+        if (sm.isDeadManSwitchExpired()) {
+            sm.setCanaryTriggered(true)
+            val queued = triggerSafetyCanary(BinaryFrameCodec.CANARY_REASON_DEAD_MAN_TIMEOUT)
+            queued > 0
+        } else {
+            false
+        }
+    }
+
+    suspend fun sendTextMessage(
+        contactId: String,
+        text: String,
+        ephemeralTtlSeconds: Long = 0L
+    ): Boolean = withContext(Dispatchers.IO) {
+        ctx.getContactMutex(contactId).withLock {
+            val isSelf = contactId == ChatRepository.SELF_CONTACT_ID
+            val expiresAt = if (ephemeralTtlSeconds > 0L) System.currentTimeMillis() + ephemeralTtlSeconds * 1000L else null
+
+            if (isSelf) {
+                val currentContact = ctx.contactDao.getContactById(contactId)
+                val seqNum = currentContact?.counterOut ?: 0
+                val seqEpoch = seqNum / 65536
+                ctx.messageDao.insertMessage(
+                    MessageEntity(
+                        contactId = contactId,
+                        isOutgoing = true,
+                        seqEpoch = seqEpoch,
+                        seqNum = seqNum,
+                        ackNum = 0,
+                        timestamp = System.currentTimeMillis(),
+                        textContent = text,
+                        status = "SENT_DHT",
+                        ackTarget = null,
+                        ackRatchetKey = null,
+                        slotTarget = null,
+                        slotEdSeed = null,
+                        ephemeralTtlSeconds = ephemeralTtlSeconds,
+                        expiresAtTimestamp = expiresAt
+                    )
+                )
+                if (currentContact != null) {
+                    ctx.contactDao.updateOutgoingState(
+                        id = contactId,
+                        counterOut = seqNum + 1,
+                        chainKeyOut = currentContact.chainKeyOut
+                    )
+                }
+                ctx.recordSelfNoteTelemetryIfEnabled(seqNum)
+                return@withLock true
+            }
+
+            val contact = ctx.contactDao.getContactById(contactId) ?: return@withLock false
+
+            // 1. Drain existing outbox if any messages are queued
+            val queued = ctx.messageDao.getQueuedMessagesForContact(contactId)
+            if (queued.isNotEmpty()) {
+                drainOutboxInternal(contactId, force = false)
+                val remaining = ctx.messageDao.getQueuedMessagesForContact(contactId)
+                if (remaining.isNotEmpty()) {
+                    val fullSeq = contact.counterOut + remaining.size
+                    ctx.messageDao.insertMessage(
+                        MessageEntity(
+                            contactId = contactId,
+                            isOutgoing = true,
+                            seqEpoch = fullSeq / 65536,
+                            seqNum = fullSeq,
+                            ackNum = contact.counterIn,
+                            timestamp = System.currentTimeMillis(),
+                            textContent = text,
+                            status = "QUEUED",
+                            ephemeralTtlSeconds = ephemeralTtlSeconds,
+                            expiresAtTimestamp = expiresAt
+                        )
+                    )
+                    return@withLock false
+                }
+            }
+
+            // 2. Check if a PQC rekey offer is currently pending awaiting response
+            if (ctx.pendingRekeyOfferDao?.getPendingOffer(contactId) != null) {
+                ctx.messageDao.insertMessage(
+                    MessageEntity(
+                        contactId = contactId,
+                        isOutgoing = true,
+                        seqEpoch = contact.counterOut / 65536,
+                        seqNum = contact.counterOut,
+                        ackNum = contact.counterIn,
+                        timestamp = System.currentTimeMillis(),
+                        textContent = text,
+                        status = "QUEUED",
+                        ephemeralTtlSeconds = ephemeralTtlSeconds,
+                        expiresAtTimestamp = expiresAt
+                    )
+                )
+                return@withLock false
+            }
+
+            // 3. Check if PQC rekey offer is due (every 50 messages)
+            if (RekeyCoordinator.shouldOfferRekey(contact.counterOut)) {
+                ctx.handshakeRepo.sendRekeyOfferInternal(contact)
+                val updatedContact = ctx.contactDao.getContactById(contactId) ?: contact
+                ctx.messageDao.insertMessage(
+                    MessageEntity(
+                        contactId = contactId,
+                        isOutgoing = true,
+                        seqEpoch = updatedContact.counterOut / 65536,
+                        seqNum = updatedContact.counterOut,
+                        ackNum = updatedContact.counterIn,
+                        timestamp = System.currentTimeMillis(),
+                        textContent = text,
+                        status = "QUEUED",
+                        ephemeralTtlSeconds = ephemeralTtlSeconds,
+                        expiresAtTimestamp = expiresAt
+                    )
+                )
+                return@withLock false
+            }
+
+            // 4. Derive slot parameters for current counter
+            val slot = RatchetChain.deriveSlot(contact.chainKeyOut, contact.counterOut)
+
+            // 5. Encode Type 0x02 message (wire seqNum is 16-bit)
+            val plaintext = BinaryFrameCodec.encodeTextMessage(
+                seqNum = contact.counterOut and 0xFFFF,
+                ackNum = contact.counterIn and 0xFFFF,
+                timestampUTC = System.currentTimeMillis(),
+                text = text,
+                ephemeralTtlSeconds = ephemeralTtlSeconds,
+                obfuscateTimestamp = true
+            )
+            val frame = BinaryFrameCodec.packAeadFrame(
+                key = slot.msgKey,
+                plaintext = plaintext,
+                target = slot.target,
+                direction = contact.outboundDirection
+            )
+
+            MessageDebugLogger.logOutgoingTextMessage(
+                contactId = contactId,
+                textLength = text.toByteArray(Charsets.UTF_8).size,
+                slot = slot,
+                seqNum = contact.counterOut,
+                ackNum = contact.counterIn,
+                frame = frame
+            )
+
+            val targetAck = CoverAckProtocol.computeAckTarget(slot.msgKey, "${contact.counterOut}")
+
+            if (ctx.isStrictPoissonShaping()) {
+                val msgId = ctx.messageDao.insertMessage(
+                    MessageEntity(
+                        contactId = contactId,
+                        isOutgoing = true,
+                        seqEpoch = contact.counterOut / 65536,
+                        seqNum = contact.counterOut,
+                        ackNum = contact.counterIn,
+                        timestamp = System.currentTimeMillis(),
+                        textContent = text,
+                        status = "QUEUED_POISSON",
+                        ackTarget = targetAck,
+                        ackRatchetKey = slot.msgKey,
+                        slotTarget = slot.target,
+                        slotEdSeed = slot.edPrivateKeySeed,
+                        ephemeralTtlSeconds = ephemeralTtlSeconds,
+                        expiresAtTimestamp = expiresAt
+                    )
+                )
+
+                ctx.pendingAckQueue.removeForContact(contactId, contact.counterIn)
+
+                ctx.contactDao.updateOutgoingState(
+                    id = contactId,
+                    counterOut = contact.counterOut + 1,
+                    chainKeyOut = slot.nextChainKey
+                )
+
+                ctx.outboundPoissonQueue.enqueue(
+                    OutboundPoissonFrame(
+                        target = slot.target,
+                        payload = frame,
+                        seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                        salt = null,
+                        sk = slot.edPrivateKeySeed.copyOf(),
+                        skipLocalStore = true,
+                        seqNum = contact.counterOut,
+                        messageId = msgId,
+                        contactId = contactId,
+                        onSent = { success ->
+                            if (success) {
+                                ctx.decoyTargetPool.registerPopulatedTarget(slot.target)
+                                val newStatus = if (isSelf) "SENT_DHT" else "PENDING_DELIVERY"
+                                ctx.messageDao.updateStatus(msgId, newStatus)
+                                if (!isSelf) {
+                                    PollingWorker.registerRepublishTask(
+                                        PollingWorker.RepublishTask(
+                                            messageId = msgId,
+                                            contactId = contactId,
+                                            target = slot.target,
+                                            payload = frame,
+                                            edPrivateKeySeed = slot.edPrivateKeySeed,
+                                            initialSentTimestamp = System.currentTimeMillis()
+                                        )
+                                    )
+                                    ctx.onRepublishTaskUpdated?.invoke()
+                                }
+                            } else {
+                                ctx.messageDao.updateStatus(msgId, "EXPIRED_DHT")
+                            }
+                        }
+                    )
+                )
+                return@withLock true
+            }
+
+            // 6. Store message in database with seqEpoch and ACK metadata
+            val msgId = ctx.messageDao.insertMessage(
+                MessageEntity(
+                    contactId = contactId,
+                    isOutgoing = true,
+                    seqEpoch = contact.counterOut / 65536,
+                    seqNum = contact.counterOut,
+                    ackNum = contact.counterIn,
+                    timestamp = System.currentTimeMillis(),
+                    textContent = text,
+                    status = "SENDING",
+                    ackTarget = targetAck,
+                    ackRatchetKey = slot.msgKey,
+                    slotTarget = slot.target,
+                    slotEdSeed = slot.edPrivateKeySeed,
+                    ephemeralTtlSeconds = ephemeralTtlSeconds,
+                    expiresAtTimestamp = expiresAt
+                )
+            )
+
+            ctx.pendingAckQueue.removeForContact(contactId, contact.counterIn)
+
+            if (ctx.delayedPutMaxMs > 0L && !isSelf) {
+                val delayMs = (CryptoUtils.secureRandom.nextDouble() * ctx.delayedPutMaxMs).toLong().coerceAtLeast(0L)
+                if (delayMs > 0L) {
+                    delay(delayMs)
+                }
+            }
+
+            if (ctx.decoyPutSlotsCount > 0 && !isSelf) {
+                ctx.pollingCoordinator.publishDecoyPutSlots(ctx.decoyPutSlotsCount)
+            }
+
+            // 7. Put to DHT under Target_i
+            val tStart = System.currentTimeMillis()
+            var success = false
+            val isLiveDht = !DhtLeafNode.isLocalTestbedActive() &&
+                (ctx.dhtLeafNode is DhtLeafNode ||
+                    (ctx.dhtLeafNode is DualStackDhtClient && ctx.dhtLeafNode.primaryDht is DhtLeafNode))
+            val maxPutAttempts = if (ctx.isFastTestMode || isLiveDht) 3 else 1
+            withContext(NonCancellable) {
+                for (attempt in 1..maxPutAttempts) {
+                    success = withTimeoutOrNull(if (ctx.isFastTestMode && !DhtLeafNode.isLocalTestbedActive()) 25_000L else if (ctx.isFastTestMode) 20_000L else 25_000L) {
+                        ctx.dhtLeafNode.putMutable(
+                            target = slot.target,
+                            v = frame,
+                            seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                            salt = null,
+                            sk = slot.edPrivateKeySeed,
+                            skipLocalStore = true
+                        )
+                    } ?: false
+                    if (success) break
+                    if (attempt < maxPutAttempts) delay(if (isLiveDht) 1500L * attempt else 500L)
+                }
+                val rttMs = System.currentTimeMillis() - tStart
+                ctx.researchTelemetry?.recordPacketEvent(
+                    role = PacketRole.FIRST_SEND,
+                    target = slot.target,
+                    seqNum = contact.counterOut.toLong(),
+                    payloadBytes = frame.size,
+                    rttMs = rttMs,
+                    nodesQueried = ctx.dhtLeafNode.lastNodesQueried,
+                    nodesResponded = ctx.dhtLeafNode.lastNodesResponded,
+                    lookupHops = ctx.dhtLeafNode.lastLookupHops,
+                    success = success,
+                    republishAttempt = 0
+                )
+
+                if (success) {
+                    ctx.decoyTargetPool.registerPopulatedTarget(slot.target)
+                    val newStatus = if (isSelf) "SENT_DHT" else "PENDING_DELIVERY"
+                    ctx.messageDao.updateStatus(msgId, newStatus)
+                    if (!isSelf) {
+                        PollingWorker.registerRepublishTask(
+                            PollingWorker.RepublishTask(
+                                messageId = msgId,
+                                contactId = contactId,
+                                target = slot.target,
+                                payload = frame,
+                                edPrivateKeySeed = slot.edPrivateKeySeed,
+                                initialSentTimestamp = System.currentTimeMillis()
+                            )
+                        )
+                        ctx.onRepublishTaskUpdated?.invoke()
+
+                        if (ctx.isFastTestMode) {
+                            ctx.repositoryScope.launch {
+                                val republishDelays = if (isLiveDht) listOf(4000L, 10000L) else listOf(3000L, 3000L)
+                                for (republishDelayMs in republishDelays) {
+                                    delay(republishDelayMs)
+                                    if (ctx.messageDao.getMessageById(msgId)?.status != "PENDING_DELIVERY") break
+                                    ctx.dhtLeafNode.putMutable(
+                                        target = slot.target,
+                                        v = frame,
+                                        seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                                        salt = null,
+                                        sk = slot.edPrivateKeySeed,
+                                        skipLocalStore = true
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    ctx.contactDao.updateOutgoingState(
+                        id = contactId,
+                        counterOut = contact.counterOut + 1,
+                        chainKeyOut = slot.nextChainKey
+                    )
+                } else {
+                    ctx.messageDao.updateMessageRetry(msgId, "QUEUED", retryCount = 1, timestamp = System.currentTimeMillis())
+                }
+            }
+
+            if (success) {
+                if (isSelf) {
+                    delay(2000L)
+                    pollContactIncomingInternal(contactId)
+                    val c = ctx.contactDao.getContactById(contactId)
+                    if (c != null && c.counterIn <= contact.counterIn) {
+                        delay(3000L)
+                        pollContactIncomingInternal(contactId)
+                    }
+                }
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    suspend fun sendReaction(
+        contactId: String,
+        targetMessage: MessageEntity,
+        emoji: String
+    ): Boolean = sendReaction(contactId, targetMessage.seqEpoch, targetMessage.seqNum, emoji)
+
+    suspend fun sendReaction(
+        contactId: String,
+        targetSeqEpoch: Int,
+        targetSeqNum: Int,
+        emoji: String
+    ): Boolean = withContext(Dispatchers.IO) {
+        ctx.getContactMutex(contactId).withLock {
+            val isSelf = (contactId == ChatRepository.SELF_CONTACT_ID)
+            ctx.messageDao.updateMessageReactionAnyDirection(contactId, targetSeqEpoch, targetSeqNum, emoji)
+            if (isSelf) {
+                return@withLock true
+            }
+
+            val contact = ctx.contactDao.getContactById(contactId) ?: return@withLock false
+            val slot = RatchetChain.deriveSlot(contact.chainKeyOut, contact.counterOut)
+
+            val plaintext = BinaryFrameCodec.encodeReaction(
+                seqNum = contact.counterOut and 0xFFFF,
+                ackNum = contact.counterIn and 0xFFFF,
+                timestampUTC = System.currentTimeMillis(),
+                targetSeqEpoch = targetSeqEpoch,
+                targetSeqNum = targetSeqNum,
+                emoji = emoji,
+                obfuscateTimestamp = true
+            )
+            val frame = BinaryFrameCodec.packAeadFrame(
+                key = slot.msgKey,
+                plaintext = plaintext,
+                target = slot.target,
+                direction = contact.outboundDirection
+            )
+
+            ctx.contactDao.updateOutgoingState(
+                id = contactId,
+                counterOut = contact.counterOut + 1,
+                chainKeyOut = slot.nextChainKey
+            )
+
+            if (ctx.isStrictPoissonShaping()) {
+                ctx.outboundPoissonQueue.enqueue(
+                    OutboundPoissonFrame(
+                        target = slot.target,
+                        payload = frame,
+                        seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                        salt = null,
+                        sk = slot.edPrivateKeySeed.copyOf(),
+                        skipLocalStore = true,
+                        seqNum = contact.counterOut,
+                        messageId = -1L,
+                        contactId = contactId,
+                        onSent = { success ->
+                            if (success) {
+                                ctx.decoyTargetPool.registerPopulatedTarget(slot.target)
+                            }
+                        }
+                    )
+                )
+                true
+            } else {
+                val success = ctx.dhtLeafNode.putMutable(
+                    target = slot.target,
+                    v = frame,
+                    seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                    salt = null,
+                    sk = slot.edPrivateKeySeed,
+                    skipLocalStore = true
+                )
+                if (success) {
+                    ctx.decoyTargetPool.registerPopulatedTarget(slot.target)
+                }
+                success
+            }
+        }
+    }
+
+    suspend fun sendLocationPin(
+        contactId: String,
+        latitude: Double,
+        longitude: Double,
+        altitude: Double = 0.0,
+        accuracy: Float = 0.0f,
+        note: String = "",
+        ephemeralTtlSeconds: Long = 0L
+    ): Boolean = withContext(Dispatchers.IO) {
+        val locText = LocationPinData(
+            latitude = latitude,
+            longitude = longitude,
+            altitude = altitude,
+            accuracy = accuracy,
+            note = note
+        ).toPayloadText()
+
+        ctx.getContactMutex(contactId).withLock {
+            val isSelf = contactId == ChatRepository.SELF_CONTACT_ID
+            val expiresAt = if (ephemeralTtlSeconds > 0L) System.currentTimeMillis() + ephemeralTtlSeconds * 1000L else null
+
+            if (isSelf) {
+                val currentContact = ctx.contactDao.getContactById(contactId)
+                val seqNum = currentContact?.counterOut ?: 0
+                val seqEpoch = seqNum / 65536
+                ctx.messageDao.insertMessage(
+                    MessageEntity(
+                        contactId = contactId,
+                        isOutgoing = true,
+                        seqEpoch = seqEpoch,
+                        seqNum = seqNum,
+                        ackNum = 0,
+                        timestamp = System.currentTimeMillis(),
+                        textContent = locText,
+                        status = "SENT_DHT",
+                        ackTarget = null,
+                        ackRatchetKey = null,
+                        slotTarget = null,
+                        slotEdSeed = null,
+                        ephemeralTtlSeconds = ephemeralTtlSeconds,
+                        expiresAtTimestamp = expiresAt
+                    )
+                )
+                if (currentContact != null) {
+                    ctx.contactDao.updateOutgoingState(
+                        id = contactId,
+                        counterOut = seqNum + 1,
+                        chainKeyOut = currentContact.chainKeyOut
+                    )
+                }
+                ctx.recordSelfNoteTelemetryIfEnabled(seqNum)
+                return@withLock true
+            }
+
+            val contact = ctx.contactDao.getContactById(contactId) ?: return@withLock false
+            val slot = RatchetChain.deriveSlot(contact.chainKeyOut, contact.counterOut)
+
+            val plaintext = BinaryFrameCodec.encodeLocationPin(
+                seqNum = contact.counterOut and 0xFFFF,
+                ackNum = contact.counterIn and 0xFFFF,
+                timestampUTC = System.currentTimeMillis(),
+                latitude = latitude,
+                longitude = longitude,
+                altitude = altitude,
+                accuracy = accuracy,
+                note = note,
+                ephemeralTtlSeconds = ephemeralTtlSeconds,
+                obfuscateTimestamp = true
+            )
+            val frame = BinaryFrameCodec.packAeadFrame(
+                key = slot.msgKey,
+                plaintext = plaintext,
+                target = slot.target,
+                direction = contact.outboundDirection
+            )
+
+            val targetAck = CoverAckProtocol.computeAckTarget(slot.msgKey, "${contact.counterOut}")
+
+            val msgId = ctx.messageDao.insertMessage(
+                MessageEntity(
+                    contactId = contactId,
+                    isOutgoing = true,
+                    seqEpoch = contact.counterOut / 65536,
+                    seqNum = contact.counterOut,
+                    ackNum = contact.counterIn,
+                    timestamp = System.currentTimeMillis(),
+                    textContent = locText,
+                    status = if (ctx.isStrictPoissonShaping()) "QUEUED_POISSON" else "SENDING",
+                    ackTarget = targetAck,
+                    ackRatchetKey = slot.msgKey,
+                    slotTarget = slot.target,
+                    slotEdSeed = slot.edPrivateKeySeed,
+                    ephemeralTtlSeconds = ephemeralTtlSeconds,
+                    expiresAtTimestamp = expiresAt
+                )
+            )
+
+            ctx.contactDao.updateOutgoingState(
+                id = contactId,
+                counterOut = contact.counterOut + 1,
+                chainKeyOut = slot.nextChainKey
+            )
+
+            if (ctx.isStrictPoissonShaping() && !isSelf) {
+                ctx.outboundPoissonQueue.enqueue(
+                    OutboundPoissonFrame(
+                        target = slot.target,
+                        payload = frame,
+                        seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                        salt = null,
+                        sk = slot.edPrivateKeySeed.copyOf(),
+                        skipLocalStore = true,
+                        seqNum = contact.counterOut,
+                        messageId = msgId,
+                        contactId = contactId,
+                        onSent = { success ->
+                            if (success) {
+                                ctx.decoyTargetPool.registerPopulatedTarget(slot.target)
+                                val newStatus = if (isSelf) "SENT_DHT" else "PENDING_DELIVERY"
+                                ctx.messageDao.updateStatus(msgId, newStatus)
+                            } else {
+                                ctx.messageDao.updateStatus(msgId, "EXPIRED_DHT")
+                            }
+                        }
+                    )
+                )
+                true
+            } else {
+                val success = ctx.dhtLeafNode.putMutable(
+                    target = slot.target,
+                    v = frame,
+                    seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                    salt = null,
+                    sk = slot.edPrivateKeySeed,
+                    skipLocalStore = true
+                )
+                if (success) {
+                    ctx.messageDao.updateStatus(msgId, if (isSelf) "SENT_DHT" else "PENDING_DELIVERY")
+                } else {
+                    ctx.messageDao.updateStatus(msgId, "EXPIRED_DHT")
+                }
+                success
+            }
+        }
+    }
+
+    suspend fun sendCompressedMicroDoc(
+        contactId: String,
+        title: String,
+        markdownBody: String,
+        ephemeralTtlSeconds: Long = 0L
+    ): Boolean {
+        val docText = CompressedMicroDocData(title, markdownBody).toPayloadText()
+        return sendSingleFrameMicroDocPayload(contactId, docText, ephemeralTtlSeconds) { seq, ack ->
+            BinaryFrameCodec.encodeCompressedMicroDoc(
+                seqNum = seq,
+                ackNum = ack,
+                timestampUTC = System.currentTimeMillis(),
+                title = title,
+                markdownBody = markdownBody,
+                ephemeralTtlSeconds = ephemeralTtlSeconds,
+                obfuscateTimestamp = true
+            )
+        }
+    }
+
+    suspend fun sendContactIntroducer(
+        contactId: String,
+        introducedName: String,
+        qrPayload: ByteArray
+    ): Boolean {
+        if (contactId == ChatRepository.SELF_CONTACT_ID) return false
+        val cleanName = introducedName.trim().ifEmpty { "Contact" }.take(32)
+        val introText = ContactIntroducerData(cleanName, qrPayload).toPayloadText()
+        return sendSingleFrameMicroDocPayload(contactId, introText, 0L) { seq, ack ->
+            BinaryFrameCodec.encodeContactIntroducer(
+                seqNum = seq,
+                ackNum = ack,
+                timestampUTC = System.currentTimeMillis(),
+                introducedName = cleanName,
+                qrPayload = qrPayload,
+                obfuscateTimestamp = true
+            )
+        }
+    }
+
+    private suspend fun sendSingleFrameMicroDocPayload(
+        contactId: String,
+        storedPayloadText: String,
+        ephemeralTtlSeconds: Long,
+        encodePlaintext: (seq: Int, ack: Int) -> ByteArray
+    ): Boolean = withContext(Dispatchers.IO) {
+        ctx.getContactMutex(contactId).withLock {
+            val isSelf = contactId == ChatRepository.SELF_CONTACT_ID
+            val expiresAt = if (ephemeralTtlSeconds > 0L) System.currentTimeMillis() + ephemeralTtlSeconds * 1000L else null
+
+            if (isSelf) {
+                val currentContact = ctx.contactDao.getContactById(contactId)
+                val seqNum = currentContact?.counterOut ?: 0
+                ctx.messageDao.insertMessage(
+                    MessageEntity(
+                        contactId = contactId,
+                        isOutgoing = true,
+                        seqEpoch = seqNum / 65536,
+                        seqNum = seqNum,
+                        ackNum = 0,
+                        timestamp = System.currentTimeMillis(),
+                        textContent = storedPayloadText,
+                        status = "SENT_DHT",
+                        ephemeralTtlSeconds = ephemeralTtlSeconds,
+                        expiresAtTimestamp = expiresAt
+                    )
+                )
+                if (currentContact != null) {
+                    ctx.contactDao.updateOutgoingState(
+                        id = contactId,
+                        counterOut = seqNum + 1,
+                        chainKeyOut = currentContact.chainKeyOut
+                    )
+                }
+                ctx.recordSelfNoteTelemetryIfEnabled(seqNum)
+                return@withLock true
+            }
+
+            val contact = ctx.contactDao.getContactById(contactId) ?: return@withLock false
+            val slot = RatchetChain.deriveSlot(contact.chainKeyOut, contact.counterOut)
+            val plaintext = encodePlaintext(contact.counterOut and 0xFFFF, contact.counterIn and 0xFFFF)
+            val frame = try {
+                BinaryFrameCodec.packAeadFrame(
+                    key = slot.msgKey,
+                    plaintext = plaintext,
+                    target = slot.target,
+                    direction = contact.outboundDirection
+                )
+            } finally {
+                plaintext.fill(0)
+            }
+            val targetAck = CoverAckProtocol.computeAckTarget(slot.msgKey, "${contact.counterOut}")
+
+            val msgId = ctx.messageDao.insertMessage(
+                MessageEntity(
+                    contactId = contactId,
+                    isOutgoing = true,
+                    seqEpoch = contact.counterOut / 65536,
+                    seqNum = contact.counterOut,
+                    ackNum = contact.counterIn,
+                    timestamp = System.currentTimeMillis(),
+                    textContent = storedPayloadText,
+                    status = if (ctx.isStrictPoissonShaping()) "QUEUED_POISSON" else "SENDING",
+                    ackTarget = targetAck,
+                    ackRatchetKey = slot.msgKey,
+                    slotTarget = slot.target,
+                    slotEdSeed = slot.edPrivateKeySeed,
+                    ephemeralTtlSeconds = ephemeralTtlSeconds,
+                    expiresAtTimestamp = expiresAt
+                )
+            )
+
+            ctx.contactDao.updateOutgoingState(
+                id = contactId,
+                counterOut = contact.counterOut + 1,
+                chainKeyOut = slot.nextChainKey
+            )
+
+            if (ctx.isStrictPoissonShaping()) {
+                ctx.outboundPoissonQueue.enqueue(
+                    OutboundPoissonFrame(
+                        target = slot.target,
+                        payload = frame,
+                        seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                        salt = null,
+                        sk = slot.edPrivateKeySeed.copyOf(),
+                        skipLocalStore = true,
+                        seqNum = contact.counterOut,
+                        messageId = msgId,
+                        contactId = contactId,
+                        onSent = { success ->
+                            if (success) {
+                                ctx.decoyTargetPool.registerPopulatedTarget(slot.target)
+                                ctx.messageDao.updateStatus(msgId, "PENDING_DELIVERY")
+                            } else {
+                                ctx.messageDao.updateStatus(msgId, "EXPIRED_DHT")
+                            }
+                        }
+                    )
+                )
+                true
+            } else {
+                val success = ctx.dhtLeafNode.putMutable(
+                    target = slot.target,
+                    v = frame,
+                    seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                    salt = null,
+                    sk = slot.edPrivateKeySeed,
+                    skipLocalStore = true
+                )
+                ctx.messageDao.updateStatus(msgId, if (success) "PENDING_DELIVERY" else "EXPIRED_DHT")
+                success
+            }
+        }
+    }
+
+    suspend fun drainOutbox(contactId: String, force: Boolean = false): Int = withContext(Dispatchers.IO) {
+        ctx.getContactMutex(contactId).withLock {
+            drainOutboxInternal(contactId, force)
+        }
+    }
+
+    suspend fun drainAllOutboxes(force: Boolean = false): Int = withContext(Dispatchers.IO) {
+        val contactIds = ctx.messageDao.getAllQueuedMessages().map { it.contactId }.distinct()
+        var totalSent = 0
+        for (contactId in contactIds) {
+            totalSent += drainOutbox(contactId, force)
+        }
+        totalSent
+    }
+
+    internal suspend fun drainOutboxInternal(contactId: String, force: Boolean): Int {
+        if (ctx.contactDao.getContactById(contactId) == null) return 0
+        val queued = ctx.messageDao.getQueuedMessagesForContact(contactId)
+        if (queued.isEmpty()) return 0
+
+        var sentCount = 0
+        val now = System.currentTimeMillis()
+
+        for (msg in queued) {
+            val backoff = ChatRepository.getBackoffDelayMs(msg.retryCount)
+            if (!force && (now - msg.lastAttemptTimestamp) < backoff) {
+                break
+            }
+
+            val currentContact = ctx.contactDao.getContactById(contactId) ?: break
+
+            if (ctx.pendingRekeyOfferDao?.getPendingOffer(contactId) != null) {
+                break
+            }
+
+            if (RekeyCoordinator.shouldOfferRekey(currentContact.counterOut)) {
+                ctx.handshakeRepo.sendRekeyOfferInternal(currentContact)
+                break
+            }
+
+            val isSelf = contactId == ChatRepository.SELF_CONTACT_ID
+
+            if (msg.imageBytes != null) {
+                val ok = ctx.mediaTransferRepo.drainQueuedImageMessage(contactId, currentContact, msg, isSelf)
+                if (ok) {
+                    sentCount++
+                } else {
+                    break
+                }
+            } else if (msg.textContent != null) {
+                val slot = RatchetChain.deriveSlot(currentContact.chainKeyOut, currentContact.counterOut)
+                val plaintext = BinaryFrameCodec.encodeTextMessage(
+                    seqNum = currentContact.counterOut and 0xFFFF,
+                    ackNum = currentContact.counterIn and 0xFFFF,
+                    timestampUTC = System.currentTimeMillis(),
+                    text = msg.textContent.raw,
+                    ephemeralTtlSeconds = msg.rawEphemeralTtlSeconds,
+                    obfuscateTimestamp = true
+                )
+                val frame = BinaryFrameCodec.packAeadFrame(
+                    key = slot.msgKey,
+                    plaintext = plaintext,
+                    target = slot.target,
+                    direction = currentContact.outboundDirection
+                )
+                if (ctx.isStrictPoissonShaping()) {
+                    ctx.messageDao.updateMessageStatusAndSeq(msg.id, "QUEUED_POISSON", currentContact.counterOut)
+                    ctx.pendingAckQueue.removeForContact(contactId, currentContact.counterIn)
+                    ctx.contactDao.updateOutgoingState(
+                        id = contactId,
+                        counterOut = currentContact.counterOut + 1,
+                        chainKeyOut = slot.nextChainKey
+                    )
+                    ctx.outboundPoissonQueue.enqueue(
+                        OutboundPoissonFrame(
+                            target = slot.target,
+                            payload = frame,
+                            seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                            salt = null,
+                            sk = slot.edPrivateKeySeed.copyOf(),
+                            skipLocalStore = true,
+                            seqNum = currentContact.counterOut,
+                            messageId = msg.id,
+                            contactId = contactId,
+                            packetClass = PacketClass.IMAGE_CHUNK,
+                            onSent = { success ->
+                                if (success) {
+                                    ctx.decoyTargetPool.registerPopulatedTarget(slot.target)
+                                    val newStatus = if (isSelf) "SENT_DHT" else "PENDING_DELIVERY"
+                                    ctx.messageDao.updateStatus(msg.id, newStatus)
+                                    if (!isSelf) {
+                                        PollingWorker.registerRepublishTask(
+                                            PollingWorker.RepublishTask(
+                                                messageId = msg.id,
+                                                contactId = contactId,
+                                                target = slot.target,
+                                                payload = frame,
+                                                edPrivateKeySeed = slot.edPrivateKeySeed,
+                                                initialSentTimestamp = msg.timestamp
+                                            )
+                                        )
+                                        ctx.onRepublishTaskUpdated?.invoke()
+                                    }
+                                } else {
+                                    ctx.messageDao.updateMessageRetry(msg.id, "QUEUED", msg.retryCount + 1, System.currentTimeMillis())
+                                }
+                            }
+                        )
+                    )
+                    sentCount++
+                } else {
+                    val ok = ctx.dhtLeafNode.putMutable(
+                        target = slot.target,
+                        v = frame,
+                        seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                        salt = null,
+                        sk = slot.edPrivateKeySeed,
+                        skipLocalStore = true
+                    )
+                    if (ok) {
+                        ctx.pendingAckQueue.removeForContact(contactId, currentContact.counterIn)
+                        val newStatus = if (isSelf) "SENT_DHT" else "PENDING_DELIVERY"
+                        ctx.messageDao.updateMessageStatusAndSeq(msg.id, newStatus, currentContact.counterOut)
+                        if (!isSelf) {
+                            PollingWorker.registerRepublishTask(
+                                PollingWorker.RepublishTask(
+                                    messageId = msg.id,
+                                    contactId = contactId,
+                                    target = slot.target,
+                                    payload = frame,
+                                    edPrivateKeySeed = slot.edPrivateKeySeed,
+                                    initialSentTimestamp = msg.timestamp
+                                )
+                            )
+                            ctx.onRepublishTaskUpdated?.invoke()
+                        }
+                        ctx.contactDao.updateOutgoingState(
+                            id = contactId,
+                            counterOut = currentContact.counterOut + 1,
+                            chainKeyOut = slot.nextChainKey
+                        )
+                        sentCount++
+                    } else {
+                        ctx.messageDao.updateMessageRetry(msg.id, "QUEUED", msg.retryCount + 1, System.currentTimeMillis())
+                        break
+                    }
+                }
+            }
+        }
+        return sentCount
+    }
+
+    suspend fun pollContactIncoming(contactId: String): Boolean = withContext(Dispatchers.IO) {
+        withTimeoutOrNull(if (ctx.isFastLocalTestbedMode) 15_000L else 40_000L) {
+            ctx.getContactMutex(contactId).withLock {
+                pollContactIncomingInternal(contactId)
+            }
+        } ?: false
+    }
+
+    internal suspend fun pollPendingSkippedKeys(contactId: String): Boolean {
+        if (ctx.skippedKeyDao == null) return false
+        ctx.skippedKeyDao.deleteExpiredKeys()
+        val skipped = ctx.skippedKeyDao.getSkippedKeysForContact(contactId)
+        if (skipped.isEmpty()) return false
+
+        val isSelf = contactId == ChatRepository.SELF_CONTACT_ID
+        var anyProcessed = false
+
+        for (sk in skipped) {
+            val item = ctx.dhtLeafNode.getMutable(sk.target, skipLocalStore = isSelf) ?: continue
+            try {
+                val contact = ctx.contactDao.getContactById(contactId) ?: continue
+                val frameMsg = BinaryFrameCodec.unpackAeadFrame(
+                    key = sk.rawMsgKey,
+                    frame = item.v,
+                    target = sk.target,
+                    direction = contact.inboundDirection
+                )
+                val bitmap = SlidingWindowBitmap(contact.receivedBitmapBase, 1024, contact.receivedBitmap)
+
+                when (frameMsg.msgType) {
+                    BinaryFrameCodec.TYPE_TEXT_MESSAGE -> {
+                        val textPayload = frameMsg.payload as BinaryFrameCodec.DecodedPayload.TextMessage
+                        val seqEpoch = sk.slotIndex / 65536
+                        if (!ctx.messageDao.existsMessageWithEpoch(contactId, seqEpoch, sk.slotIndex, false)) {
+                            val targetAck = CoverAckProtocol.computeAckTarget(sk.rawMsgKey, "${sk.slotIndex}")
+                            ctx.messageDao.insertMessage(
+                                MessageEntity(
+                                    contactId = contactId,
+                                    isOutgoing = false,
+                                    seqEpoch = seqEpoch,
+                                    seqNum = sk.slotIndex,
+                                    ackNum = frameMsg.ackNum,
+                                    timestamp = frameMsg.timestampUTC,
+                                    textContent = textPayload.text,
+                                    status = "DELIVERED",
+                                    ackTarget = targetAck,
+                                    ackRatchetKey = sk.rawMsgKey,
+                                    slotTarget = sk.target,
+                                    slotEdSeed = sk.rawEdPrivateKeySeed,
+                                    ephemeralTtlSeconds = textPayload.ephemeralTtlSeconds,
+                                    expiresAtTimestamp = null
+                                )
+                            )
+                            ctx.onIncomingMessageDelivered?.invoke(contactId, textPayload.text, false)
+                        }
+                        bitmap.markReceived(sk.slotIndex)
+                        ctx.contactDao.updateIncomingStateWithBitmap(
+                            id = contactId,
+                            counterIn = contact.counterIn,
+                            chainKeyIn = contact.chainKeyIn,
+                            bitmapBase = bitmap.windowBase,
+                            bitmap = bitmap.toByteArray()
+                        )
+                        sk.destroy()
+                        ctx.skippedKeyDao.deleteSkippedKey(contactId, sk.slotIndex)
+                        anyProcessed = true
+                    }
+                    BinaryFrameCodec.TYPE_CHUNK_DATA -> {
+                        val chunkPayload = frameMsg.payload as BinaryFrameCodec.DecodedPayload.ChunkData
+                        val transferIdHex = CryptoUtils.toHex(chunkPayload.transferId)
+                        ctx.chunkDao.insertChunk(
+                            org.pqchat.dht.data.db.ChunkEntity(
+                                transferId = transferIdHex,
+                                chunkIndex = chunkPayload.chunkIndex,
+                                totalChunks = chunkPayload.totalChunks,
+                                data = chunkPayload.data
+                            )
+                        )
+                        bitmap.markReceived(sk.slotIndex)
+                        ctx.contactDao.updateIncomingStateWithBitmap(
+                            id = contactId,
+                            counterIn = contact.counterIn,
+                            chainKeyIn = contact.chainKeyIn,
+                            bitmapBase = bitmap.windowBase,
+                            bitmap = bitmap.toByteArray()
+                        )
+                        sk.destroy()
+                        ctx.skippedKeyDao.deleteSkippedKey(contactId, sk.slotIndex)
+                        anyProcessed = true
+                    }
+                    BinaryFrameCodec.TYPE_REACTION -> {
+                        val reactionPayload = frameMsg.payload as BinaryFrameCodec.DecodedPayload.Reaction
+                        ctx.messageDao.updateMessageReaction(contactId, reactionPayload.targetSeqEpoch, reactionPayload.targetSeqNum, true, reactionPayload.emoji)
+                        ctx.messageDao.updateMessageReactionAnyDirection(contactId, reactionPayload.targetSeqEpoch, reactionPayload.targetSeqNum, reactionPayload.emoji)
+                        bitmap.markReceived(sk.slotIndex)
+                        ctx.contactDao.updateIncomingStateWithBitmap(
+                            id = contactId,
+                            counterIn = contact.counterIn,
+                            chainKeyIn = contact.chainKeyIn,
+                            bitmapBase = bitmap.windowBase,
+                            bitmap = bitmap.toByteArray()
+                        )
+                        sk.destroy()
+                        ctx.skippedKeyDao.deleteSkippedKey(contactId, sk.slotIndex)
+                        anyProcessed = true
+                    }
+                    BinaryFrameCodec.TYPE_LOCATION_PIN -> {
+                        val locPayload = frameMsg.payload as BinaryFrameCodec.DecodedPayload.LocationPin
+                        val seqEpoch = sk.slotIndex / 65536
+                        if (!ctx.messageDao.existsMessageWithEpoch(contactId, seqEpoch, sk.slotIndex, false)) {
+                            val targetAck = CoverAckProtocol.computeAckTarget(sk.rawMsgKey, "${sk.slotIndex}")
+                            val locText = LocationPinData(
+                                locPayload.latitude,
+                                locPayload.longitude,
+                                locPayload.altitude,
+                                locPayload.accuracy,
+                                locPayload.note
+                            ).toPayloadText()
+                            ctx.messageDao.insertMessage(
+                                MessageEntity(
+                                    contactId = contactId,
+                                    isOutgoing = false,
+                                    seqEpoch = seqEpoch,
+                                    seqNum = sk.slotIndex,
+                                    ackNum = frameMsg.ackNum,
+                                    timestamp = frameMsg.timestampUTC,
+                                    textContent = locText,
+                                    status = "DELIVERED",
+                                    ackTarget = targetAck,
+                                    ackRatchetKey = sk.rawMsgKey,
+                                    slotTarget = sk.target,
+                                    slotEdSeed = sk.rawEdPrivateKeySeed,
+                                    ephemeralTtlSeconds = locPayload.ephemeralTtlSeconds,
+                                    expiresAtTimestamp = null
+                                )
+                            )
+                            ctx.onIncomingMessageDelivered?.invoke(contactId, locText, false)
+                        }
+                        bitmap.markReceived(sk.slotIndex)
+                        ctx.contactDao.updateIncomingStateWithBitmap(
+                            id = contactId,
+                            counterIn = contact.counterIn,
+                            chainKeyIn = contact.chainKeyIn,
+                            bitmapBase = bitmap.windowBase,
+                            bitmap = bitmap.toByteArray()
+                        )
+                        sk.destroy()
+                        ctx.skippedKeyDao.deleteSkippedKey(contactId, sk.slotIndex)
+                        anyProcessed = true
+                    }
+                    BinaryFrameCodec.TYPE_VOICE_NOTE -> {
+                        val voicePayload = frameMsg.payload as BinaryFrameCodec.DecodedPayload.VoiceNote
+                        val assembled = ctx.voiceSegmentAssembler.ingest(voicePayload)
+                        if (assembled != null) {
+                            val seqEpoch = sk.slotIndex / 65536
+                            if (!ctx.messageDao.existsMessageWithEpoch(contactId, seqEpoch, sk.slotIndex, false)) {
+                                val targetAck = CoverAckProtocol.computeAckTarget(sk.rawMsgKey, "${sk.slotIndex}")
+                                ctx.messageDao.insertMessage(
+                                    MessageEntity(
+                                        contactId = contactId,
+                                        isOutgoing = false,
+                                        seqEpoch = seqEpoch,
+                                        seqNum = sk.slotIndex,
+                                        ackNum = frameMsg.ackNum,
+                                        timestamp = frameMsg.timestampUTC,
+                                        voiceBytes = assembled.voiceBytes,
+                                        voiceDurationMs = assembled.totalDurationMs,
+                                        status = "DELIVERED",
+                                        ackTarget = targetAck,
+                                        ackRatchetKey = sk.rawMsgKey,
+                                        slotTarget = sk.target,
+                                        slotEdSeed = sk.rawEdPrivateKeySeed,
+                                        ephemeralTtlSeconds = assembled.ephemeralTtlSeconds,
+                                        expiresAtTimestamp = null
+                                    )
+                                )
+                                ctx.onIncomingMessageDelivered?.invoke(contactId, "Voice Note (${assembled.totalDurationMs / 1000}s)", false)
+                            }
+                        }
+                        bitmap.markReceived(sk.slotIndex)
+                        ctx.contactDao.updateIncomingStateWithBitmap(
+                            id = contactId,
+                            counterIn = contact.counterIn,
+                            chainKeyIn = contact.chainKeyIn,
+                            bitmapBase = bitmap.windowBase,
+                            bitmap = bitmap.toByteArray()
+                        )
+                        sk.destroy()
+                        ctx.skippedKeyDao.deleteSkippedKey(contactId, sk.slotIndex)
+                        anyProcessed = true
+                    }
+                    BinaryFrameCodec.TYPE_GROUP_CONTROL -> {
+                        val controlPayload = frameMsg.payload as BinaryFrameCodec.DecodedPayload.GroupControl
+                        ctx.groupChatRepo.processIncomingGroupControl(contactId, controlPayload)
+                        bitmap.markReceived(sk.slotIndex)
+                        ctx.contactDao.updateIncomingStateWithBitmap(
+                            id = contactId,
+                            counterIn = contact.counterIn,
+                            chainKeyIn = contact.chainKeyIn,
+                            bitmapBase = bitmap.windowBase,
+                            bitmap = bitmap.toByteArray()
+                        )
+                        val rawRatchetKey = sk.rawMsgKey.copyOf()
+                        sk.destroy()
+                        ctx.skippedKeyDao.deleteSkippedKey(contactId, sk.slotIndex)
+                        if (!isSelf) {
+                            ctx.pendingAckQueue.enqueue(
+                                PendingAck(
+                                    contactId = contactId,
+                                    messageId = "${sk.slotIndex}",
+                                    ratchetKey = rawRatchetKey,
+                                    seqNum = sk.slotIndex
+                                )
+                            )
+                        }
+                        anyProcessed = true
+                    }
+                    BinaryFrameCodec.TYPE_SEALED_GROUP_INVITE -> {
+                        val invitePayload = frameMsg.payload as BinaryFrameCodec.DecodedPayload.SealedGroupInvite
+                        ctx.groupChatRepo.processIncomingSealedGroupInvite(contactId, invitePayload, sk.rawMsgKey)
+                        bitmap.markReceived(sk.slotIndex)
+                        ctx.contactDao.updateIncomingStateWithBitmap(
+                            id = contactId,
+                            counterIn = contact.counterIn,
+                            chainKeyIn = contact.chainKeyIn,
+                            bitmapBase = bitmap.windowBase,
+                            bitmap = bitmap.toByteArray()
+                        )
+                        val rawRatchetKey = sk.rawMsgKey.copyOf()
+                        sk.destroy()
+                        ctx.skippedKeyDao.deleteSkippedKey(contactId, sk.slotIndex)
+                        if (!isSelf) {
+                            ctx.pendingAckQueue.enqueue(
+                                PendingAck(
+                                    contactId = contactId,
+                                    messageId = "${sk.slotIndex}",
+                                    ratchetKey = rawRatchetKey,
+                                    seqNum = sk.slotIndex
+                                )
+                            )
+                        }
+                        anyProcessed = true
+                    }
+                    BinaryFrameCodec.TYPE_SAFETY_CANARY -> {
+                        val canaryPayload = frameMsg.payload as BinaryFrameCodec.DecodedPayload.SafetyCanary
+                        val seqEpoch = sk.slotIndex / 65536
+                        if (!ctx.messageDao.existsMessageWithEpoch(contactId, seqEpoch, sk.slotIndex, false)) {
+                            val reasonStr = when (canaryPayload.triggerReason) {
+                                BinaryFrameCodec.CANARY_REASON_DEAD_MAN_TIMEOUT -> "Dead Man's Switch timeout"
+                                BinaryFrameCodec.CANARY_REASON_DURESS_PIN -> "Duress PIN emergency"
+                                BinaryFrameCodec.CANARY_REASON_MANUAL_SOS -> "Manual SOS trigger"
+                                else -> "Emergency trigger"
+                            }
+                            val locPart = if (canaryPayload.latitude != 0.0 || canaryPayload.longitude != 0.0) {
+                                " Location: %.5f, %.5f.".format(Locale.US, canaryPayload.latitude, canaryPayload.longitude)
+                            } else ""
+                            val alertText = "[SAFETY CANARY ALERT] Reason: $reasonStr.$locPart Note: ${canaryPayload.note}"
+                            val targetAck = CoverAckProtocol.computeAckTarget(sk.rawMsgKey, "${sk.slotIndex}")
+                            ctx.messageDao.insertMessage(
+                                MessageEntity(
+                                    contactId = contactId,
+                                    isOutgoing = false,
+                                    seqEpoch = seqEpoch,
+                                    seqNum = sk.slotIndex,
+                                    ackNum = frameMsg.ackNum,
+                                    timestamp = frameMsg.timestampUTC,
+                                    textContent = alertText,
+                                    status = "DELIVERED",
+                                    ackTarget = targetAck,
+                                    ackRatchetKey = sk.rawMsgKey,
+                                    slotTarget = sk.target,
+                                    slotEdSeed = sk.rawEdPrivateKeySeed
+                                )
+                            )
+                            ctx.onIncomingMessageDelivered?.invoke(contactId, alertText, true)
+                        }
+                        bitmap.markReceived(sk.slotIndex)
+                        ctx.contactDao.updateIncomingStateWithBitmap(
+                            id = contactId,
+                            counterIn = contact.counterIn,
+                            chainKeyIn = contact.chainKeyIn,
+                            bitmapBase = bitmap.windowBase,
+                            bitmap = bitmap.toByteArray()
+                        )
+                        val rawRatchetKey = sk.rawMsgKey.copyOf()
+                        sk.destroy()
+                        ctx.skippedKeyDao.deleteSkippedKey(contactId, sk.slotIndex)
+                        if (!isSelf) {
+                            ctx.pendingAckQueue.enqueue(
+                                PendingAck(
+                                    contactId = contactId,
+                                    messageId = "${sk.slotIndex}",
+                                    ratchetKey = rawRatchetKey,
+                                    seqNum = sk.slotIndex
+                                )
+                            )
+                        }
+                        anyProcessed = true
+                    }
+                    BinaryFrameCodec.TYPE_COMPRESSED_MICRO_DOC -> {
+                        val payloadText = when (val docPayload = frameMsg.payload) {
+                            is BinaryFrameCodec.DecodedPayload.CompressedMicroDoc ->
+                                CompressedMicroDocData(docPayload.title, docPayload.markdownBody).toPayloadText()
+                            is BinaryFrameCodec.DecodedPayload.ContactIntroducer ->
+                                ContactIntroducerData(docPayload.introducedName, docPayload.qrPayload).toPayloadText()
+                            else -> null
+                        }
+                        val ttl = (frameMsg.payload as? BinaryFrameCodec.DecodedPayload.CompressedMicroDoc)?.ephemeralTtlSeconds ?: 0L
+                        val preview = when (val docPayload = frameMsg.payload) {
+                            is BinaryFrameCodec.DecodedPayload.CompressedMicroDoc -> "[Micro-Doc] ${docPayload.title}"
+                            is BinaryFrameCodec.DecodedPayload.ContactIntroducer -> "[Contact Introducer] ${docPayload.introducedName}"
+                            else -> "[Micro-Doc]"
+                        }
+                        val seqEpoch = sk.slotIndex / 65536
+                        if (payloadText != null && !ctx.messageDao.existsMessageWithEpoch(contactId, seqEpoch, sk.slotIndex, false)) {
+                            val targetAck = CoverAckProtocol.computeAckTarget(sk.rawMsgKey, "${sk.slotIndex}")
+                            ctx.messageDao.insertMessage(
+                                MessageEntity(
+                                    contactId = contactId,
+                                    isOutgoing = false,
+                                    seqEpoch = seqEpoch,
+                                    seqNum = sk.slotIndex,
+                                    ackNum = frameMsg.ackNum,
+                                    timestamp = frameMsg.timestampUTC,
+                                    textContent = payloadText,
+                                    status = "DELIVERED",
+                                    ackTarget = targetAck,
+                                    ackRatchetKey = sk.rawMsgKey,
+                                    slotTarget = sk.target,
+                                    slotEdSeed = sk.rawEdPrivateKeySeed,
+                                    ephemeralTtlSeconds = ttl,
+                                    expiresAtTimestamp = null
+                                )
+                            )
+                            ctx.onIncomingMessageDelivered?.invoke(contactId, preview, false)
+                        }
+                        bitmap.markReceived(sk.slotIndex)
+                        ctx.contactDao.updateIncomingStateWithBitmap(
+                            id = contactId,
+                            counterIn = contact.counterIn,
+                            chainKeyIn = contact.chainKeyIn,
+                            bitmapBase = bitmap.windowBase,
+                            bitmap = bitmap.toByteArray()
+                        )
+                        val rawRatchetKey = sk.rawMsgKey.copyOf()
+                        sk.destroy()
+                        ctx.skippedKeyDao.deleteSkippedKey(contactId, sk.slotIndex)
+                        if (!isSelf) {
+                            ctx.enqueueCoverAck(
+                                contactId = contactId,
+                                messageId = "${sk.slotIndex}",
+                                ratchetKey = rawRatchetKey,
+                                seqNum = sk.slotIndex
+                            )
+                        }
+                        anyProcessed = true
+                    }
+                    else -> {}
+                }
+            } catch (_: Exception) {
+                ctx.pollingCoordinator.harvestUndecryptableItem(sk.target, item)
+            }
+        }
+        return anyProcessed
+    }
+
+    internal suspend fun pollContactIncomingInternal(contactId: String): Boolean {
+        var contact = ctx.contactDao.getContactById(contactId) ?: return false
+        val isSelf = contactId == ChatRepository.SELF_CONTACT_ID
+        var anyProcessed = false
+
+        ctx.pollingCoordinator.checkPendingAcks(contactId)
+        ctx.pollingCoordinator.executeDecoyGets(contactId)
+
+        if (pollPendingSkippedKeys(contactId)) {
+            anyProcessed = true
+            contact = ctx.contactDao.getContactById(contactId) ?: return true
+        }
+
+        if (ctx.mediaTransferRepo.resumePendingChunkTransfers(contactId)) {
+            anyProcessed = true
+            contact = ctx.contactDao.getContactById(contactId) ?: return true
+        }
+
+        while (true) {
+            val currentSlot = RatchetChain.deriveSlot(contact.chainKeyIn, contact.counterIn)
+            val currentTargetHex = CryptoUtils.toHex(currentSlot.target)
+            val minExpectedSeq = ctx.targetLastSeenSeq[currentTargetHex] ?: -1L
+            val tStart = System.currentTimeMillis()
+            var item = ctx.dhtLeafNode.getMutable(currentSlot.target, skipLocalStore = isSelf, minSeq = minExpectedSeq)
+            val rttMs = System.currentTimeMillis() - tStart
+            if (item != null) {
+                ctx.researchTelemetry?.recordPacketEvent(
+                    role = PacketRole.PACKET_RECEIVED,
+                    target = currentSlot.target,
+                    seqNum = contact.counterIn.toLong(),
+                    payloadBytes = item.v.size,
+                    rttMs = rttMs,
+                    nodesQueried = item.nodesQueried.takeIf { it > 0 } ?: ctx.dhtLeafNode.lastNodesQueried,
+                    nodesResponded = item.nodesResponded.takeIf { it > 0 } ?: ctx.dhtLeafNode.lastNodesResponded,
+                    lookupHops = item.lookupHops.takeIf { it > 0 } ?: ctx.dhtLeafNode.lastLookupHops,
+                    success = true
+                )
+            }
+            var isChunkTransfer = false
+            var initialChunkPayload: BinaryFrameCodec.DecodedPayload.ChunkData? = null
+            var initialChunkIndex = -1
+            var initialFrameMsg: BinaryFrameCodec.FrameMessage? = null
+
+            if (item == null) {
+                val probeResults = coroutineScope {
+                    (0..1).map { probeIdx ->
+                        async {
+                            val chunkTarget = ChunkingEngine.deriveChunkTarget(currentSlot.edPrivateKeySeed, probeIdx)
+                            val tChunkStart = System.currentTimeMillis()
+                            val chunkItem = ctx.dhtLeafNode.getMutable(chunkTarget, skipLocalStore = isSelf)
+                            val chunkRttMs = System.currentTimeMillis() - tChunkStart
+                            if (chunkItem != null) {
+                                ctx.researchTelemetry?.recordPacketEvent(
+                                    role = PacketRole.PACKET_RECEIVED,
+                                    target = chunkTarget,
+                                    seqNum = contact.counterIn.toLong(),
+                                    payloadBytes = chunkItem.v.size,
+                                    rttMs = chunkRttMs,
+                                    nodesQueried = chunkItem.nodesQueried.takeIf { it > 0 } ?: ctx.dhtLeafNode.lastNodesQueried,
+                                    nodesResponded = chunkItem.nodesResponded.takeIf { it > 0 } ?: ctx.dhtLeafNode.lastNodesResponded,
+                                    lookupHops = chunkItem.lookupHops.takeIf { it > 0 } ?: ctx.dhtLeafNode.lastLookupHops,
+                                    success = true
+                                )
+                                val chunkKey = ChunkingEngine.deriveChunkMsgKey(currentSlot.msgKey, probeIdx)
+                                try {
+                                    val decoded = BinaryFrameCodec.unpackAeadFrame(
+                                        key = chunkKey,
+                                        frame = chunkItem.v,
+                                        target = chunkTarget,
+                                        direction = contact.inboundDirection
+                                    )
+                                    if (decoded.msgType == BinaryFrameCodec.TYPE_CHUNK_DATA) {
+                                        return@async Triple(probeIdx, chunkItem, decoded)
+                                    }
+                                } catch (_: Exception) {}
+                            }
+                            null
+                        }
+                    }.awaitAll()
+                }
+                val matchedProbe = probeResults.filterNotNull().minByOrNull { it.first }
+                if (matchedProbe != null) {
+                    initialChunkIndex = matchedProbe.first
+                    item = matchedProbe.second
+                    initialFrameMsg = matchedProbe.third
+                    initialChunkPayload = matchedProbe.third.payload as BinaryFrameCodec.DecodedPayload.ChunkData
+                    isChunkTransfer = true
+                }
+            }
+
+            if (item == null) break
+
+            if (isChunkTransfer && initialChunkPayload != null && initialFrameMsg != null) {
+                val completed = ctx.mediaTransferRepo.processIncomingChunkTransfer(
+                    contactId = contactId,
+                    slot = currentSlot,
+                    chunkPayload = initialChunkPayload,
+                    initialChunkIndex = initialChunkIndex,
+                    frameMsg = initialFrameMsg,
+                    isSelf = isSelf,
+                    contact = contact
+                )
+                ctx.targetLastSeenSeq[currentTargetHex] = maxOf(ctx.targetLastSeenSeq[currentTargetHex] ?: 0L, item.seq)
+                anyProcessed = true
+                if (!completed) {
+                    break
+                }
+            } else {
+                val processed = processIncomingItem(contactId, currentSlot, item, isSelf)
+                if (!processed) {
+                    ctx.pollingCoordinator.harvestUndecryptableItem(currentSlot.target, item)
+                    break
+                }
+                ctx.targetLastSeenSeq[currentTargetHex] = maxOf(ctx.targetLastSeenSeq[currentTargetHex] ?: 0L, item.seq)
+                anyProcessed = true
+            }
+            contact = ctx.contactDao.getContactById(contactId) ?: break
+        }
+
+        if (anyProcessed) {
+            drainOutboxInternal(contactId, force = true)
+            ctx.groupChatRepo.drainDeferredGroupControlsInternal(contactId)
+            triggerLookaheadWindowAsync(contactId)
+        } else if (ctx.deferredGroupControls[contactId]?.isNotEmpty() == true) {
+            ctx.groupChatRepo.drainDeferredGroupControlsInternal(contactId)
+        }
+
+        return anyProcessed
+    }
+
+    fun triggerLookaheadWindowAsync(contactId: String): Job {
+        return ctx.repositoryScope.launch {
+            checkLookaheadWindow(contactId)
+        }
+    }
+
+    suspend fun checkLookaheadWindow(contactId: String) = withContext(Dispatchers.IO) {
+        ctx.getContactMutex(contactId).withLock {
+            checkLookaheadWindowInternal(contactId)
+        }
+    }
+
+    internal suspend fun checkLookaheadWindowInternal(contactId: String) {
+        val isSelf = contactId == ChatRepository.SELF_CONTACT_ID
+        var currentContact = ctx.contactDao.getContactById(contactId) ?: return
+        var hasMore = true
+
+        while (hasMore) {
+            hasMore = false
+            val lookaheadSlots = RatchetChain.computeLookaheadSlots(
+                startChainKey = currentContact.chainKeyIn,
+                startCounter = currentContact.counterIn,
+                windowSize = 4
+            )
+
+            for (idx in lookaheadSlots.indices) {
+                val slot = lookaheadSlots[idx]
+                val slotHex = CryptoUtils.toHex(slot.target)
+                val minExpectedSeq = ctx.targetLastSeenSeq[slotHex] ?: -1L
+                val item = ctx.dhtLeafNode.getMutable(slot.target, skipLocalStore = isSelf, minSeq = minExpectedSeq) ?: continue
+
+                if (slot.counter > currentContact.counterIn) {
+                    for (skipIdx in 0 until idx) {
+                        val skippedSlot = lookaheadSlots[skipIdx]
+                        val bitmap = SlidingWindowBitmap(currentContact.receivedBitmapBase, 1024, currentContact.receivedBitmap)
+                        if (!bitmap.isReceived(skippedSlot.counter)) {
+                            if (ctx.skippedKeyDao != null) {
+                                val count = ctx.skippedKeyDao.countSkippedKeys(contactId)
+                                if (count >= ChatRepository.MAX_SKIPPED_KEYS_PER_CONTACT) {
+                                    ctx.skippedKeyDao.deleteOldestSkippedKeys(contactId, count - ChatRepository.MAX_SKIPPED_KEYS_PER_CONTACT + 1)
+                                }
+                                ctx.skippedKeyDao.insertOrUpdate(
+                                    SkippedKeyEntity(
+                                        contactId = contactId,
+                                        slotIndex = skippedSlot.counter,
+                                        msgKey = skippedSlot.msgKey,
+                                        target = skippedSlot.target,
+                                        edPrivateKeySeed = skippedSlot.edPrivateKeySeed
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+
+                val success = processIncomingItem(contactId, slot, item, isSelf)
+                if (success) {
+                    ctx.targetLastSeenSeq[slotHex] = maxOf(ctx.targetLastSeenSeq[slotHex] ?: 0L, item.seq)
+                    val updated = ctx.contactDao.getContactById(contactId)
+                    if (updated != null && updated.counterIn > currentContact.counterIn) {
+                        currentContact = updated
+                        hasMore = true
+                        break
+                    }
+                } else {
+                    ctx.pollingCoordinator.harvestUndecryptableItem(slot.target, item)
+                }
+            }
+        }
+
+        drainOutboxInternal(contactId, force = true)
+        ctx.groupChatRepo.drainDeferredGroupControlsInternal(contactId)
+    }
+
+    suspend fun processIncomingItem(
+        contactId: String,
+        slot: RatchetChain.SlotParameters,
+        item: DhtLeafNode.MutableItem,
+        isSelf: Boolean
+    ): Boolean = withContext(Dispatchers.IO) {
+        val contact = ctx.contactDao.getContactById(contactId) ?: return@withContext false
+
+        try {
+            val frameMsg = BinaryFrameCodec.unpackAeadFrame(
+                key = slot.msgKey,
+                frame = item.v,
+                target = slot.target,
+                direction = contact.inboundDirection
+            )
+
+            ctx.pollingCoordinator.processPiggybackedAck(contactId, frameMsg.last_received_seq)
+
+            MessageDebugLogger.logIncomingMessage(
+                contactId = contactId,
+                target = slot.target,
+                seq = item.seq,
+                senderEdPublicKey = item.k,
+                senderSignature = item.sig,
+                frame = item.v,
+                frameMsg = frameMsg
+            )
+
+            val bitmap = SlidingWindowBitmap(contact.receivedBitmapBase, 1024, contact.receivedBitmap)
+
+            if (!isSelf && bitmap.isReceived(slot.counter)) {
+                ctx.researchTelemetry?.recordAdversarialEvent(
+                    anomalyType = "REPLAY_ATTACK_ATTEMPT",
+                    target = slot.target,
+                    details = "Blocked duplicate message slot counter=${slot.counter} via sliding window",
+                    mitigated = true
+                )
+                return@withContext true
+            }
+
+            when (frameMsg.msgType) {
+                BinaryFrameCodec.TYPE_TEXT_MESSAGE -> {
+                    val textPayload = frameMsg.payload as BinaryFrameCodec.DecodedPayload.TextMessage
+                    bitmap.markReceived(slot.counter)
+
+                    if (isSelf) {
+                        ctx.messageDao.updateMessageStatusAndDirection(
+                            contactId = contactId,
+                            seqNum = slot.counter,
+                            isOutgoing = false,
+                            status = "CONFIRMED_DHT"
+                        )
+                        ctx.contactDao.updateIncomingStateWithBitmap(
+                            id = contactId,
+                            counterIn = slot.counter + 1,
+                            chainKeyIn = slot.nextChainKey,
+                            bitmapBase = bitmap.windowBase,
+                            bitmap = bitmap.toByteArray()
+                        )
+                        ctx.preWarmNextIncomingTarget(slot.nextChainKey, slot.counter + 1)
+                    } else {
+                        val seqEpoch = slot.counter / 65536
+                        val alreadyExists = ctx.messageDao.existsMessageWithEpoch(contactId, seqEpoch, slot.counter, false)
+                        if (!alreadyExists) {
+                            val targetAck = CoverAckProtocol.computeAckTarget(slot.msgKey, "${slot.counter}")
+                            ctx.messageDao.insertMessage(
+                                MessageEntity(
+                                    contactId = contactId,
+                                    isOutgoing = false,
+                                    seqEpoch = seqEpoch,
+                                    seqNum = slot.counter,
+                                    ackNum = frameMsg.ackNum,
+                                    timestamp = frameMsg.timestampUTC,
+                                    textContent = textPayload.text,
+                                    status = "DELIVERED",
+                                    ackTarget = targetAck,
+                                    ackRatchetKey = slot.msgKey,
+                                    slotTarget = slot.target,
+                                    slotEdSeed = slot.edPrivateKeySeed,
+                                    ephemeralTtlSeconds = textPayload.ephemeralTtlSeconds,
+                                    expiresAtTimestamp = null
+                                )
+                            )
+
+                            ctx.contactDao.updateIncomingStateWithBitmap(
+                                id = contactId,
+                                counterIn = slot.counter + 1,
+                                chainKeyIn = slot.nextChainKey,
+                                bitmapBase = bitmap.windowBase,
+                                bitmap = bitmap.toByteArray()
+                            )
+                            ctx.preWarmNextIncomingTarget(slot.nextChainKey, slot.counter + 1)
+                            ctx.onIncomingMessageDelivered?.invoke(contactId, textPayload.text, false)
+
+                            if (!isSelf) {
+                                ctx.enqueueCoverAck(
+                                    contactId = contactId,
+                                    messageId = "${slot.counter}",
+                                    ratchetKey = slot.msgKey,
+                                    seqNum = slot.counter
+                                )
+                            }
+                        }
+                    }
+                    true
+                }
+
+                BinaryFrameCodec.TYPE_REKEY_OFFER -> {
+                    ctx.handshakeRepo.handleIncomingRekeyOffer(contactId, contact, slot, frameMsg, bitmap, isSelf)
+                }
+
+                BinaryFrameCodec.TYPE_REKEY_RESPONSE -> {
+                    ctx.handshakeRepo.handleIncomingRekeyResponse(contactId, contact, slot, frameMsg, bitmap)
+                }
+
+                BinaryFrameCodec.TYPE_CHUNK_DATA -> {
+                    val chunkPayload = frameMsg.payload as BinaryFrameCodec.DecodedPayload.ChunkData
+                    ctx.mediaTransferRepo.processIncomingChunkTransfer(
+                        contactId = contactId,
+                        slot = slot,
+                        chunkPayload = chunkPayload,
+                        initialChunkIndex = chunkPayload.chunkIndex,
+                        frameMsg = frameMsg,
+                        isSelf = isSelf,
+                        contact = contact
+                    )
+                }
+
+                BinaryFrameCodec.TYPE_GROUP_CONTROL -> {
+                    val controlPayload = frameMsg.payload as BinaryFrameCodec.DecodedPayload.GroupControl
+                    bitmap.markReceived(slot.counter)
+                    ctx.groupChatRepo.processIncomingGroupControl(contactId, controlPayload)
+                    ctx.contactDao.updateIncomingStateWithBitmap(
+                        id = contactId,
+                        counterIn = slot.counter + 1,
+                        chainKeyIn = slot.nextChainKey,
+                        bitmapBase = bitmap.windowBase,
+                        bitmap = bitmap.toByteArray()
+                    )
+                    ctx.preWarmNextIncomingTarget(slot.nextChainKey, slot.counter + 1)
+                    if (!isSelf) {
+                        ctx.pendingAckQueue.enqueue(
+                            PendingAck(
+                                contactId = contactId,
+                                messageId = "${slot.counter}",
+                                ratchetKey = slot.msgKey,
+                                seqNum = slot.counter
+                            )
+                        )
+                    }
+                    true
+                }
+
+                BinaryFrameCodec.TYPE_SEALED_GROUP_INVITE -> {
+                    val invitePayload = frameMsg.payload as BinaryFrameCodec.DecodedPayload.SealedGroupInvite
+                    bitmap.markReceived(slot.counter)
+                    ctx.groupChatRepo.processIncomingSealedGroupInvite(contactId, invitePayload, slot.msgKey)
+                    ctx.contactDao.updateIncomingStateWithBitmap(
+                        id = contactId,
+                        counterIn = slot.counter + 1,
+                        chainKeyIn = slot.nextChainKey,
+                        bitmapBase = bitmap.windowBase,
+                        bitmap = bitmap.toByteArray()
+                    )
+                    ctx.preWarmNextIncomingTarget(slot.nextChainKey, slot.counter + 1)
+                    if (!isSelf) {
+                        ctx.pendingAckQueue.enqueue(
+                            PendingAck(
+                                contactId = contactId,
+                                messageId = "${slot.counter}",
+                                ratchetKey = slot.msgKey,
+                                seqNum = slot.counter
+                            )
+                        )
+                    }
+                    true
+                }
+
+                BinaryFrameCodec.TYPE_REACTION -> {
+                    val reactionPayload = frameMsg.payload as BinaryFrameCodec.DecodedPayload.Reaction
+                    bitmap.markReceived(slot.counter)
+                    ctx.messageDao.updateMessageReaction(contactId, reactionPayload.targetSeqEpoch, reactionPayload.targetSeqNum, true, reactionPayload.emoji)
+                    ctx.messageDao.updateMessageReactionAnyDirection(contactId, reactionPayload.targetSeqEpoch, reactionPayload.targetSeqNum, reactionPayload.emoji)
+                    ctx.contactDao.updateIncomingStateWithBitmap(
+                        id = contactId,
+                        counterIn = slot.counter + 1,
+                        chainKeyIn = slot.nextChainKey,
+                        bitmapBase = bitmap.windowBase,
+                        bitmap = bitmap.toByteArray()
+                    )
+                    ctx.preWarmNextIncomingTarget(slot.nextChainKey, slot.counter + 1)
+                    if (!isSelf) {
+                        ctx.pendingAckQueue.enqueue(
+                            PendingAck(
+                                contactId = contactId,
+                                messageId = "${slot.counter}",
+                                ratchetKey = slot.msgKey,
+                                seqNum = slot.counter
+                            )
+                        )
+                    }
+                    true
+                }
+
+                BinaryFrameCodec.TYPE_LOCATION_PIN -> {
+                    val locPayload = frameMsg.payload as BinaryFrameCodec.DecodedPayload.LocationPin
+                    bitmap.markReceived(slot.counter)
+                    val seqEpoch = slot.counter / 65536
+                    val alreadyExists = ctx.messageDao.existsMessageWithEpoch(contactId, seqEpoch, slot.counter, false)
+                    if (!alreadyExists) {
+                        val targetAck = CoverAckProtocol.computeAckTarget(slot.msgKey, "${slot.counter}")
+                        val locText = LocationPinData(
+                            locPayload.latitude,
+                            locPayload.longitude,
+                            locPayload.altitude,
+                            locPayload.accuracy,
+                            locPayload.note
+                        ).toPayloadText()
+                        ctx.messageDao.insertMessage(
+                            MessageEntity(
+                                contactId = contactId,
+                                isOutgoing = false,
+                                seqEpoch = seqEpoch,
+                                seqNum = slot.counter,
+                                ackNum = frameMsg.ackNum,
+                                timestamp = frameMsg.timestampUTC,
+                                textContent = locText,
+                                status = "DELIVERED",
+                                ackTarget = targetAck,
+                                ackRatchetKey = slot.msgKey,
+                                slotTarget = slot.target,
+                                slotEdSeed = slot.edPrivateKeySeed,
+                                ephemeralTtlSeconds = locPayload.ephemeralTtlSeconds,
+                                expiresAtTimestamp = null
+                            )
+                        )
+                        ctx.contactDao.updateIncomingStateWithBitmap(
+                            id = contactId,
+                            counterIn = slot.counter + 1,
+                            chainKeyIn = slot.nextChainKey,
+                            bitmapBase = bitmap.windowBase,
+                            bitmap = bitmap.toByteArray()
+                        )
+                        ctx.preWarmNextIncomingTarget(slot.nextChainKey, slot.counter + 1)
+                        ctx.onIncomingMessageDelivered?.invoke(contactId, locText, false)
+
+                        if (!isSelf) {
+                            ctx.pendingAckQueue.enqueue(
+                                PendingAck(
+                                    contactId = contactId,
+                                    messageId = "${slot.counter}",
+                                    ratchetKey = slot.msgKey,
+                                    seqNum = slot.counter
+                                )
+                            )
+                        }
+                    }
+                    true
+                }
+
+                BinaryFrameCodec.TYPE_VOICE_NOTE -> {
+                    val voicePayload = frameMsg.payload as BinaryFrameCodec.DecodedPayload.VoiceNote
+                    bitmap.markReceived(slot.counter)
+                    val assembled = ctx.voiceSegmentAssembler.ingest(voicePayload)
+                    if (assembled != null) {
+                        val seqEpoch = slot.counter / 65536
+                        val alreadyExists = ctx.messageDao.existsMessageWithEpoch(contactId, seqEpoch, slot.counter, false)
+                        if (!alreadyExists) {
+                            val targetAck = CoverAckProtocol.computeAckTarget(slot.msgKey, "${slot.counter}")
+                            ctx.messageDao.insertMessage(
+                                MessageEntity(
+                                    contactId = contactId,
+                                    isOutgoing = false,
+                                    seqEpoch = seqEpoch,
+                                    seqNum = slot.counter,
+                                    ackNum = frameMsg.ackNum,
+                                    timestamp = frameMsg.timestampUTC,
+                                    voiceBytes = assembled.voiceBytes,
+                                    voiceDurationMs = assembled.totalDurationMs,
+                                    status = "DELIVERED",
+                                    ackTarget = targetAck,
+                                    ackRatchetKey = slot.msgKey,
+                                    slotTarget = slot.target,
+                                    slotEdSeed = slot.edPrivateKeySeed,
+                                    ephemeralTtlSeconds = assembled.ephemeralTtlSeconds,
+                                    expiresAtTimestamp = null
+                                )
+                            )
+                            ctx.onIncomingMessageDelivered?.invoke(contactId, "Voice Note (${assembled.totalDurationMs / 1000}s)", false)
+                        }
+                    }
+                    ctx.contactDao.updateIncomingStateWithBitmap(
+                        id = contactId,
+                        counterIn = slot.counter + 1,
+                        chainKeyIn = slot.nextChainKey,
+                        bitmapBase = bitmap.windowBase,
+                        bitmap = bitmap.toByteArray()
+                    )
+                    ctx.preWarmNextIncomingTarget(slot.nextChainKey, slot.counter + 1)
+                    if (!isSelf) {
+                        ctx.pendingAckQueue.enqueue(
+                            PendingAck(
+                                contactId = contactId,
+                                messageId = "${slot.counter}",
+                                ratchetKey = slot.msgKey,
+                                seqNum = slot.counter
+                            )
+                        )
+                    }
+                    true
+                }
+
+                BinaryFrameCodec.TYPE_SAFETY_CANARY -> {
+                    val canaryPayload = frameMsg.payload as BinaryFrameCodec.DecodedPayload.SafetyCanary
+                    bitmap.markReceived(slot.counter)
+                    val seqEpoch = slot.counter / 65536
+                    val alreadyExists = ctx.messageDao.existsMessageWithEpoch(contactId, seqEpoch, slot.counter, false)
+                    if (!alreadyExists) {
+                        val reasonStr = when (canaryPayload.triggerReason) {
+                            BinaryFrameCodec.CANARY_REASON_DEAD_MAN_TIMEOUT -> "Dead Man's Switch timeout"
+                            BinaryFrameCodec.CANARY_REASON_DURESS_PIN -> "Duress PIN emergency"
+                            BinaryFrameCodec.CANARY_REASON_MANUAL_SOS -> "Manual SOS trigger"
+                            else -> "Emergency trigger"
+                        }
+                        val locPart = if (canaryPayload.latitude != 0.0 || canaryPayload.longitude != 0.0) {
+                            " Location: %.5f, %.5f.".format(Locale.US, canaryPayload.latitude, canaryPayload.longitude)
+                        } else ""
+                        val alertText = "[SAFETY CANARY ALERT] Reason: $reasonStr.$locPart Note: ${canaryPayload.note}"
+                        val targetAck = CoverAckProtocol.computeAckTarget(slot.msgKey, "${slot.counter}")
+                        ctx.messageDao.insertMessage(
+                            MessageEntity(
+                                contactId = contactId,
+                                isOutgoing = false,
+                                seqEpoch = seqEpoch,
+                                seqNum = slot.counter,
+                                ackNum = frameMsg.ackNum,
+                                timestamp = frameMsg.timestampUTC,
+                                textContent = alertText,
+                                status = "DELIVERED",
+                                ackTarget = targetAck,
+                                ackRatchetKey = slot.msgKey,
+                                slotTarget = slot.target,
+                                slotEdSeed = slot.edPrivateKeySeed
+                            )
+                        )
+                        ctx.onIncomingMessageDelivered?.invoke(contactId, alertText, true)
+                    }
+                    ctx.contactDao.updateIncomingStateWithBitmap(
+                        id = contactId,
+                        counterIn = slot.counter + 1,
+                        chainKeyIn = slot.nextChainKey,
+                        bitmapBase = bitmap.windowBase,
+                        bitmap = bitmap.toByteArray()
+                    )
+                    ctx.preWarmNextIncomingTarget(slot.nextChainKey, slot.counter + 1)
+                    if (!isSelf) {
+                        ctx.pendingAckQueue.enqueue(
+                            PendingAck(
+                                contactId = contactId,
+                                messageId = "${slot.counter}",
+                                ratchetKey = slot.msgKey,
+                                seqNum = slot.counter
+                            )
+                        )
+                    }
+                    true
+                }
+
+                BinaryFrameCodec.TYPE_COMPRESSED_MICRO_DOC -> {
+                    val payloadText = when (val docPayload = frameMsg.payload) {
+                        is BinaryFrameCodec.DecodedPayload.CompressedMicroDoc ->
+                            CompressedMicroDocData(docPayload.title, docPayload.markdownBody).toPayloadText()
+                        is BinaryFrameCodec.DecodedPayload.ContactIntroducer ->
+                            ContactIntroducerData(docPayload.introducedName, docPayload.qrPayload).toPayloadText()
+                        else -> null
+                    }
+                    val ttl = (frameMsg.payload as? BinaryFrameCodec.DecodedPayload.CompressedMicroDoc)?.ephemeralTtlSeconds ?: 0L
+                    val preview = when (val docPayload = frameMsg.payload) {
+                        is BinaryFrameCodec.DecodedPayload.CompressedMicroDoc -> "[Micro-Doc] ${docPayload.title}"
+                        is BinaryFrameCodec.DecodedPayload.ContactIntroducer -> "[Contact Introducer] ${docPayload.introducedName}"
+                        else -> "[Micro-Doc]"
+                    }
+                    bitmap.markReceived(slot.counter)
+                    val seqEpoch = slot.counter / 65536
+                    if (payloadText != null && !ctx.messageDao.existsMessageWithEpoch(contactId, seqEpoch, slot.counter, false)) {
+                        val targetAck = CoverAckProtocol.computeAckTarget(slot.msgKey, "${slot.counter}")
+                        ctx.messageDao.insertMessage(
+                            MessageEntity(
+                                contactId = contactId,
+                                isOutgoing = false,
+                                seqEpoch = seqEpoch,
+                                seqNum = slot.counter,
+                                ackNum = frameMsg.ackNum,
+                                timestamp = frameMsg.timestampUTC,
+                                textContent = payloadText,
+                                status = "DELIVERED",
+                                ackTarget = targetAck,
+                                ackRatchetKey = slot.msgKey,
+                                slotTarget = slot.target,
+                                slotEdSeed = slot.edPrivateKeySeed,
+                                ephemeralTtlSeconds = ttl,
+                                expiresAtTimestamp = null
+                            )
+                        )
+                        ctx.contactDao.updateIncomingStateWithBitmap(
+                            id = contactId,
+                            counterIn = slot.counter + 1,
+                            chainKeyIn = slot.nextChainKey,
+                            bitmapBase = bitmap.windowBase,
+                            bitmap = bitmap.toByteArray()
+                        )
+                        ctx.preWarmNextIncomingTarget(slot.nextChainKey, slot.counter + 1)
+                        ctx.onIncomingMessageDelivered?.invoke(contactId, preview, false)
+                        if (!isSelf) {
+                            ctx.enqueueCoverAck(
+                                contactId = contactId,
+                                messageId = "${slot.counter}",
+                                ratchetKey = slot.msgKey,
+                                seqNum = slot.counter
+                            )
+                        }
+                    }
+                    true
+                }
+
+                else -> false
+            }
+        } catch (e: Exception) {
+            if (item.seq > DhtClient.DEFAULT_MUTABLE_SEQ) {
+                val bitmap = SlidingWindowBitmap(contact.receivedBitmapBase, 1024, contact.receivedBitmap)
+                bitmap.markReceived(slot.counter)
+                ctx.contactDao.updateIncomingStateWithBitmap(
+                    id = contactId,
+                    counterIn = maxOf(contact.counterIn, slot.counter + 1),
+                    chainKeyIn = slot.nextChainKey,
+                    bitmapBase = bitmap.windowBase,
+                    bitmap = bitmap.toByteArray()
+                )
+                ctx.researchTelemetry?.recordAdversarialEvent(
+                    anomalyType = "TOMBSTONE_SLOT_DETECTED",
+                    target = slot.target,
+                    details = "Slot counter=${slot.counter} tombstoned with seq=${item.seq}",
+                    mitigated = true
+                )
+                return@withContext true
+            }
+
+            ctx.logW("ChatRepository", "Failed to decrypt/process incoming frame at target=${CryptoUtils.toHex(slot.target)} counter=${slot.counter}: ${e.message}")
+            ctx.researchTelemetry?.recordAdversarialEvent(
+                anomalyType = "BAD_AEAD_TAG",
+                target = slot.target,
+                details = "Corrupted frame, IV, AEAD tag or structure: ${e.message}",
+                mitigated = true
+            )
+            false
+        }
+    }
+
+    suspend fun resendMessage(messageId: Long): Boolean = withContext(Dispatchers.IO) {
+        val msg = ctx.messageDao.getMessageById(messageId) ?: return@withContext false
+        if (!msg.isOutgoing) return@withContext false
+        if (msg.status != "EXPIRED_OFFLINE" && msg.status != "EXPIRED_DHT" && msg.status != "QUEUED" && msg.status != "QUEUED_POISSON" && msg.status != "FAILED") {
+            return@withContext false
+        }
+        ctx.getContactMutex(msg.contactId).withLock {
+            val contact = ctx.contactDao.getContactById(msg.contactId) ?: return@withLock false
+            val isSelf = msg.contactId == ChatRepository.SELF_CONTACT_ID
+
+            val slot = RatchetChain.deriveSlot(contact.chainKeyOut, contact.counterOut)
+            val text = msg.textContent?.raw
+            val image = msg.imageBytes?.raw
+
+            val frame = if (text != null) {
+                val plaintext = BinaryFrameCodec.encodeTextMessage(
+                    seqNum = contact.counterOut and 0xFFFF,
+                    ackNum = contact.counterIn and 0xFFFF,
+                    timestampUTC = System.currentTimeMillis(),
+                    text = text,
+                    obfuscateTimestamp = true
+                )
+                BinaryFrameCodec.packAeadFrame(
+                    key = slot.msgKey,
+                    plaintext = plaintext,
+                    target = slot.target,
+                    direction = contact.outboundDirection
+                )
+            } else if (image != null) {
+                val plaintext = BinaryFrameCodec.encodeChunkData(
+                    seqNum = contact.counterOut and 0xFFFF,
+                    ackNum = contact.counterIn and 0xFFFF,
+                    timestampUTC = System.currentTimeMillis(),
+                    transferId = CryptoUtils.secureRandomBytes(16),
+                    chunkIndex = 0,
+                    totalChunks = 1,
+                    chunkData = image,
+                    obfuscateTimestamp = true
+                )
+                BinaryFrameCodec.packAeadFrame(
+                    key = slot.msgKey,
+                    plaintext = plaintext,
+                    target = slot.target,
+                    direction = contact.outboundDirection
+                )
+            } else {
+                return@withLock false
+            }
+
+            val targetAck = CoverAckProtocol.computeAckTarget(slot.msgKey, "${contact.counterOut}")
+
+            if (ctx.isStrictPoissonShaping()) {
+                ctx.messageDao.updateMessageRetry(
+                    id = msg.id,
+                    status = "QUEUED_POISSON",
+                    retryCount = msg.retryCount + 1,
+                    timestamp = System.currentTimeMillis()
+                )
+                ctx.contactDao.updateOutgoingState(
+                    id = contact.id,
+                    counterOut = contact.counterOut + 1,
+                    chainKeyOut = slot.nextChainKey
+                )
+                ctx.outboundPoissonQueue.enqueue(
+                    OutboundPoissonFrame(
+                        target = slot.target,
+                        payload = frame,
+                        seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                        salt = null,
+                        sk = slot.edPrivateKeySeed.copyOf(),
+                        skipLocalStore = true,
+                        seqNum = contact.counterOut,
+                        messageId = msg.id,
+                        contactId = msg.contactId,
+                        onSent = { success ->
+                            if (success) {
+                                ctx.decoyTargetPool.registerPopulatedTarget(slot.target)
+                                val newStatus = if (isSelf) "SENT_DHT" else "PENDING_DELIVERY"
+                                val newRowId = MessageEntity.computeMessageRowId(msg.contactId, msg.seqEpoch, contact.counterOut, msg.isOutgoing)
+                                ctx.messageDao.updateMessageForResend(
+                                    id = msg.id,
+                                    status = newStatus,
+                                    seqNum = contact.counterOut,
+                                    ackNum = contact.counterIn,
+                                    timestamp = System.currentTimeMillis(),
+                                    slotTarget = slot.target,
+                                    slotEdSeed = EncryptedBlob(slot.edPrivateKeySeed, "messages", newRowId, "slotEdSeed"),
+                                    ackTarget = targetAck,
+                                    ackRatchetKey = EncryptedBlob(slot.msgKey, "messages", newRowId, "ackRatchetKey"),
+                                    retryCount = msg.retryCount + 1,
+                                    textContent = text?.let { EncryptedText(it, "messages", newRowId, "textContent") },
+                                    imageBytes = image?.let { EncryptedBlob(it, "messages", newRowId, "imageBytes") }
+                                )
+                                if (!isSelf) {
+                                    PollingWorker.registerRepublishTask(
+                                        PollingWorker.RepublishTask(
+                                            messageId = msg.id,
+                                            contactId = msg.contactId,
+                                            target = slot.target,
+                                            payload = frame,
+                                            edPrivateKeySeed = slot.edPrivateKeySeed,
+                                            initialSentTimestamp = System.currentTimeMillis()
+                                        )
+                                    )
+                                    ctx.onRepublishTaskUpdated?.invoke()
+                                }
+                            } else {
+                                ctx.messageDao.updateStatus(msg.id, "EXPIRED_DHT")
+                            }
+                        }
+                    )
+                )
+                return@withLock true
+            }
+
+            ctx.messageDao.updateMessageRetry(
+                id = msg.id,
+                status = "SENDING",
+                retryCount = msg.retryCount + 1,
+                timestamp = System.currentTimeMillis()
+            )
+
+            val success = withTimeoutOrNull(if (ctx.isFastLocalTestbedMode) 8_000L else 20_000L) {
+                ctx.dhtLeafNode.putMutable(
+                    target = slot.target,
+                    v = frame,
+                    seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                    salt = null,
+                    sk = slot.edPrivateKeySeed,
+                    skipLocalStore = true
+                )
+            } ?: false
+
+            if (success) {
+                ctx.decoyTargetPool.registerPopulatedTarget(slot.target)
+                val newStatus = if (isSelf) "SENT_DHT" else "PENDING_DELIVERY"
+                val newRowId = MessageEntity.computeMessageRowId(msg.contactId, msg.seqEpoch, contact.counterOut, msg.isOutgoing)
+                ctx.messageDao.updateMessageForResend(
+                    id = msg.id,
+                    status = newStatus,
+                    seqNum = contact.counterOut,
+                    ackNum = contact.counterIn,
+                    timestamp = System.currentTimeMillis(),
+                    slotTarget = slot.target,
+                    slotEdSeed = EncryptedBlob(slot.edPrivateKeySeed, "messages", newRowId, "slotEdSeed"),
+                    ackTarget = targetAck,
+                    ackRatchetKey = EncryptedBlob(slot.msgKey, "messages", newRowId, "ackRatchetKey"),
+                    retryCount = msg.retryCount + 1,
+                    textContent = text?.let { EncryptedText(it, "messages", newRowId, "textContent") },
+                    imageBytes = image?.let { EncryptedBlob(it, "messages", newRowId, "imageBytes") }
+                )
+
+                if (!isSelf) {
+                    PollingWorker.registerRepublishTask(
+                        PollingWorker.RepublishTask(
+                            messageId = msg.id,
+                            contactId = msg.contactId,
+                            target = slot.target,
+                            payload = frame,
+                            edPrivateKeySeed = slot.edPrivateKeySeed,
+                            initialSentTimestamp = System.currentTimeMillis()
+                        )
+                    )
+                    ctx.onRepublishTaskUpdated?.invoke()
+                }
+
+                ctx.contactDao.updateOutgoingState(
+                    id = contact.id,
+                    counterOut = contact.counterOut + 1,
+                    chainKeyOut = slot.nextChainKey
+                )
+                true
+            } else {
+                ctx.messageDao.updateStatus(msg.id, "EXPIRED_DHT")
+                false
+            }
+        }
+    }
+
+    suspend fun markIncomingMessagesAsRead(contactId: String) = withContext(Dispatchers.IO) {
+        val unread = ctx.messageDao.getUnreadEphemeralMessagesForContact(contactId)
+        val now = System.currentTimeMillis()
+        for (msg in unread) {
+            val expiresAt = now + msg.ephemeralTtlSeconds * 1000L
+            ctx.messageDao.markMessageReadAndStartTtl(msg.id, expiresAt)
+        }
+
+        val recentIncoming = ctx.messageDao.getRecentIncomingMessagesForContact(contactId)
+        if (recentIncoming.isEmpty()) return@withContext
+        ctx.recordReadSeqs(contactId, recentIncoming.map { it.seqNum })
+
+        if (!ctx.areReadReceiptsEnabled() || contactId == ChatRepository.SELF_CONTACT_ID) return@withContext
+
+        val window = ctx.currentReadReceiptWindow(contactId) ?: return@withContext
+        val updatedInQueue = ctx.pendingAckQueue.attachReadReceiptForContact(contactId, window.first, window.second)
+        if (updatedInQueue > 0) {
+            ctx.lastPublishedReadBitmapByContact[contactId] = window
+            return@withContext
+        }
+        if (ctx.lastPublishedReadBitmapByContact[contactId] == window) return@withContext
+
+        val anchorMsg = recentIncoming.firstOrNull { it.ackRatchetKey != null } ?: return@withContext
+        val ratchetKey = anchorMsg.ackRatchetKey?.raw ?: return@withContext
+        ctx.pendingAckQueue.enqueue(
+            PendingAck(
+                contactId = contactId,
+                messageId = "${anchorMsg.seqNum}",
+                ratchetKey = ratchetKey,
+                seqNum = anchorMsg.seqNum,
+                readBaseSeq = window.first,
+                readSeqBitmap = window.second,
+                dhtSeq = DhtClient.DEFAULT_MUTABLE_SEQ + 1L
+            )
+        )
+        ctx.lastPublishedReadBitmapByContact[contactId] = window
+    }
+
+    suspend fun purgeExpiredMessages(now: Long = System.currentTimeMillis()): Int = withContext(Dispatchers.IO) {
+        val expired = ctx.messageDao.getExpiredMessages(now)
+        var count = 0
+        for (msg in expired) {
+            purgeSingleExpiredMessage(msg)
+            count++
+        }
+        count
+    }
+
+    suspend fun purgeSingleExpiredMessage(msg: MessageEntity) = withContext(Dispatchers.IO) {
+        val rowId = MessageEntity.computeMessageRowId(msg.contactId, msg.seqEpoch, msg.seqNum, msg.isOutgoing)
+        val noiseText = CryptoUtils.toHex(CryptoUtils.secureRandomBytes(32))
+        val noiseBytes = CryptoUtils.secureRandomBytes(64)
+        val wipedEncText = EncryptedText(noiseText, "messages", rowId, "textContent")
+        val wipedEncBlob = EncryptedBlob(noiseBytes, "messages", rowId, "imageBytes")
+        val wipedEncVoice = EncryptedBlob(noiseBytes, "messages", rowId, "voiceBytes")
+        ctx.messageDao.wipeMessageContent(msg.id, wipedEncText, wipedEncBlob, wipedEncVoice)
+
+        ctx.messageDao.deleteMessageById(msg.id)
+
+        val tombstonePayload = BinaryFrameCodec.createTombstonePayload()
+
+        if (msg.slotTarget != null && msg.slotEdSeed != null) {
+            try {
+                ctx.dhtLeafNode.putMutable(
+                    target = msg.slotTarget,
+                    v = tombstonePayload,
+                    seq = DhtClient.DEFAULT_MUTABLE_SEQ + 1L,
+                    salt = null,
+                    sk = msg.slotEdSeed.raw,
+                    skipLocalStore = true
+                )
+            } catch (_: Exception) {}
+        }
+
+        if (msg.ackRatchetKey != null) {
+            try {
+                val ackSeed = CoverAckProtocol.deriveAckSeed(msg.ackRatchetKey.raw, "${msg.seqNum}")
+                val ackTarget = msg.ackTarget ?: CoverAckProtocol.computeAckTarget(msg.ackRatchetKey.raw, "${msg.seqNum}")
+                ctx.dhtLeafNode.putMutable(
+                    target = ackTarget,
+                    v = tombstonePayload,
+                    seq = DhtClient.DEFAULT_MUTABLE_SEQ + 1L,
+                    salt = null,
+                    sk = ackSeed,
+                    skipLocalStore = true
+                )
+            } catch (_: Exception) {}
+        }
+    }
+}
