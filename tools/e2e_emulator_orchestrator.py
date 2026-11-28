@@ -2099,20 +2099,26 @@ class MultiEmulatorOrchestrator:
                 self.log_step(f"{dev.name} Poll Vote Submitted (0x0A)", "FAIL", f"{dev.name} failed physical vote tap (opt={tapped_option}, btn={tapped_vote})", sc_voted)
 
         # Wait for Alice to ingest participant votes, then physically close the poll
-        self.alice.scroll_down()
-        alice_saw_votes = self.alice.wait_for_element(
-            text="Total votes: 1",
-            timeout=35,
-            sync_chip_tag="chat_sync_chip"
-        ) or self.alice.wait_for_element(text="Total votes: 2", timeout=10, sync_chip_tag="chat_sync_chip") or (self.args.dry_run)
-        if not alice_saw_votes:
-            # Also accept non-zero vote count string Total votes: [1-9]
-            root = self.alice.dump_ui()
-            if root is not None:
-                alice_saw_votes = any(
+        alice_saw_votes = self.args.dry_run
+        if not self.args.dry_run:
+            vote_timeout = 80 if self.args.real_dht else 45
+            vote_deadline = time.time() + vote_timeout
+            last_sync_tap = 0.0
+            while time.time() < vote_deadline:
+                now_t = time.time()
+                if now_t - last_sync_tap >= 8.0:
+                    self.alice.scroll_down()
+                    self.alice.click_element(test_tag="chat_sync_chip", capture_on_fail=False, auto_scroll=False)
+                    last_sync_tap = now_t
+                self.alice.invalidate_ui_cache()
+                root = self.alice.dump_ui()
+                if root is not None and any(
                     re.search(r"Total votes:\s*[1-9]", n.attrib.get("text", "")) is not None
                     for n in root.iter("node")
-                )
+                ):
+                    alice_saw_votes = True
+                    break
+                self.sleep(2.0)
 
         sc_alice_votes = self.alice.screencap("09_alice_poll_votes_tallied")
         self.log_step(
@@ -2241,13 +2247,20 @@ class MultiEmulatorOrchestrator:
             current_epoch = 2
             print(f"[Alice DRY-RUN] Simulated {needed_to_cross_50} physical coordinate burst taps -> Epoch 2", flush=True)
         else:
-            max_burst = needed_to_cross_50 + 8
+            max_burst = max(needed_to_cross_50 * 2 + 25, 110)
+            burst_deadline = time.time() + (360 if self.args.real_dht else 240)
+            cur_tx = start_tx
+            prev_checked_tx = start_tx
+            stalled_checks = 0
             for idx in range(1, max_burst + 1):
-                burst_txt = f"RekeyBurst_{idx:02d}"
+                if time.time() >= burst_deadline:
+                    print(f"[Alice] Reached Phase 8 burst wall-clock deadline at attempt #{idx} (Epoch {current_epoch}, TX: {cur_tx})", flush=True)
+                    break
+                burst_txt = f"R{idx:02d}"
                 self.alice.shell(f"input tap {in_cx} {in_cy}")
-                self.alice.sleep(0.20)
+                self.alice.sleep(0.25)
                 self.alice.shell(f"input text {burst_txt}")
-                self.alice.sleep(0.20)
+                self.alice.sleep(0.25)
                 if send_coords is None:
                     self.alice.invalidate_ui_cache()
                     sb = self.alice.find_node(test_tag="chat_send_button", content_desc="Send")
@@ -2261,7 +2274,7 @@ class MultiEmulatorOrchestrator:
 
                 self.sleep(0.32 if not self.args.real_dht else 0.9)
 
-                if idx >= needed_to_cross_50 - 1 or (idx % 12 == 0):
+                if idx >= needed_to_cross_50 or cur_tx >= 44 or (idx % 10 == 0):
                     self.alice.close_keyboard()
                     cur = self.alice.get_group_epoch_and_tx()
                     if cur:
@@ -2269,12 +2282,28 @@ class MultiEmulatorOrchestrator:
                         print(f"[Alice] Rekey progress after burst #{idx}: Epoch {current_epoch}, TX: {cur_tx}", flush=True)
                         if current_epoch >= target_epoch:
                             break
+                        if cur_tx <= prev_checked_tx:
+                            stalled_checks += 1
+                            if stalled_checks >= 2:
+                                refreshed_in = self.alice.find_node(test_tag="chat_message_input")
+                                if refreshed_in:
+                                    in_cx = (refreshed_in[0] + refreshed_in[2]) // 2
+                                    in_cy = (refreshed_in[1] + refreshed_in[3]) // 2
+                                send_coords = None
+                                stalled_checks = 0
+                                print(f"[Alice] Refreshed input coordinates to ({in_cx}, {in_cy}) after UI stall", flush=True)
+                        else:
+                            stalled_checks = 0
+                            prev_checked_tx = cur_tx
 
             if current_epoch < target_epoch:
-                self.sleep(2.0)
-                cur = self.alice.get_group_epoch_and_tx()
-                if cur:
-                    current_epoch = cur[0]
+                for _ in range(4):
+                    self.sleep(1.5)
+                    cur = self.alice.get_group_epoch_and_tx()
+                    if cur:
+                        current_epoch, cur_tx = cur
+                        if current_epoch >= target_epoch:
+                            break
 
         sc_epoch2 = self.alice.screencap("11_alice_epoch2_rekey")
         if current_epoch >= 2:
