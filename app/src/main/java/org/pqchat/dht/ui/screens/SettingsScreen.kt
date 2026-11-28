@@ -1632,13 +1632,12 @@ fun SettingsScreen(
                                 )
                                 Spacer(modifier = Modifier.height(6.dp))
                                 Text(
-                                    text = String.format(
-                                        Locale.US,
-                                        "Mainline BEP-44: %d ops | %.1f%% ok | avg %d ms | opt republish %.0f min",
-                                        researchMainlineOpsCount,
-                                        researchMainlineSuccessRatePct,
-                                        researchMainlineAvgRttMs,
-                                        mainlineRecMin
+                                    text = formatTransportComparisonLine(
+                                        label = "Mainline BEP-44",
+                                        ops = researchMainlineOpsCount,
+                                        successRatePct = researchMainlineSuccessRatePct,
+                                        avgRttMs = researchMainlineAvgRttMs,
+                                        optimalRepublishMin = mainlineRecMin
                                     ),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = appColors.textPrimary,
@@ -1646,13 +1645,12 @@ fun SettingsScreen(
                                 )
                                 Spacer(modifier = Modifier.height(4.dp))
                                 Text(
-                                    text = String.format(
-                                        Locale.US,
-                                        "libp2p Kademlia: %d ops | %.1f%% ok | avg %d ms | opt republish %.0f min",
-                                        researchLibp2pOpsCount,
-                                        researchLibp2pSuccessRatePct,
-                                        researchLibp2pAvgRttMs,
-                                        libp2pRecMin
+                                    text = formatTransportComparisonLine(
+                                        label = "libp2p Kademlia",
+                                        ops = researchLibp2pOpsCount,
+                                        successRatePct = researchLibp2pSuccessRatePct,
+                                        avgRttMs = researchLibp2pAvgRttMs,
+                                        optimalRepublishMin = libp2pRecMin
                                     ),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = appColors.textPrimary,
@@ -2332,4 +2330,20 @@ fun TorStatusCard(
         }
     }
 }
+
+internal fun formatTransportComparisonLine(
+    label: String,
+    ops: Int,
+    successRatePct: Double,
+    avgRttMs: Double,
+    optimalRepublishMin: Double
+): String = String.format(
+    Locale.US,
+    "%s: %d ops | %.1f%% ok | avg %.0f ms | opt republish %.0f min",
+    label,
+    ops,
+    successRatePct,
+    avgRttMs,
+    optimalRepublishMin
+)
 

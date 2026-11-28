@@ -484,4 +484,66 @@ class DualStackDhtClientTest {
         assertEquals(4, bobContactAlice.counterIn)
         assertEquals(4, bobMsgDao.messages.count { it.contactId == "alice" })
     }
+
+    @Test
+    @Timeout(value = 10, unit = TimeUnit.SECONDS)
+    fun `auto fallback never degrades primary on healthy empty GET polls`() = runBlocking {
+        val primary = ControllableFakeDhtClient(activePeers = 16, errorMessage = null)
+        val secondary = ControllableFakeDhtClient(activePeers = 8)
+        val dual = DualStackDhtClient(primary, secondary, initialMode = TransportMode.AUTO_FALLBACK, failoverThreshold = 3)
+
+        val missingTarget = CryptoUtils.secureRandomBytes(20)
+        repeat(6) {
+            val res = dual.getMutable(missingTarget, null, skipLocalStore = true)
+            assertNull(res)
+        }
+        assertFalse(dual.isPrimaryDegraded.value)
+        assertEquals(0, dual.failoverCount.value)
+        assertEquals(TransportBackend.MAINLINE_BEP44, dual.activeBackend.value)
+    }
+
+    @Test
+    @Timeout(value = 10, unit = TimeUnit.SECONDS)
+    fun `auto fallback does not blackout primary when secondary has zero peers`() = runBlocking {
+        val savedLoopback = DhtLeafNode.isTestLoopbackMode
+        DhtLeafNode.isTestLoopbackMode = false
+        try {
+            val primary = ControllableFakeDhtClient(activePeers = 12, failPuts = true, errorMessage = "Transient timeout")
+            val secondary = ControllableFakeDhtClient(activePeers = 0)
+            val dual = DualStackDhtClient(
+                primaryDht = primary,
+                secondaryLibp2p = secondary,
+                initialMode = TransportMode.AUTO_FALLBACK,
+                failoverThreshold = 3,
+                primaryProbeIntervalMs = 60_000L
+            )
+
+            val kp = Ed25519Engine.generateEphemeralKeyPair()
+            val target = Ed25519Engine.computeTarget(kp.publicKey)
+            val frame = CryptoUtils.secureRandomBytes(900)
+
+            repeat(5) {
+                assertFalse(dual.putMutable(target, frame, 1L, null, kp.seed, true))
+            }
+            assertFalse(dual.isPrimaryDegraded.value)
+            assertEquals(0, dual.failoverCount.value)
+            assertEquals(0, secondary.putCalls.get())
+
+            // Recovery is immediate on next call without waiting 60s probe interval
+            primary.failPuts = false
+            assertTrue(dual.putMutable(target, frame, 1L, null, kp.seed, true))
+            assertEquals(6, primary.putCalls.get())
+        } finally {
+            DhtLeafNode.isTestLoopbackMode = savedLoopback
+        }
+    }
+
+    @Test
+    fun `formatTransportComparisonLine formats double RTT without IllegalFormatConversionException`() {
+        val zeroLine = org.pqchat.dht.ui.screens.formatTransportComparisonLine("Mainline BEP-44", 0, 0.0, 0.0, 0.0)
+        assertEquals("Mainline BEP-44: 0 ops | 0.0% ok | avg 0 ms | opt republish 0 min", zeroLine)
+
+        val fracLine = org.pqchat.dht.ui.screens.formatTransportComparisonLine("libp2p Kademlia", 42, 97.619, 128.7, 360.4)
+        assertEquals("libp2p Kademlia: 42 ops | 97.6% ok | avg 129 ms | opt republish 360 min", fracLine)
+    }
 }

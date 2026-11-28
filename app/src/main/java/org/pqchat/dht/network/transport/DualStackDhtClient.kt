@@ -433,8 +433,12 @@ class DualStackDhtClient(
         val now = clockProvider()
         val degraded = _isPrimaryDegraded.value
         val probeDue = degraded && (now - lastPrimaryProbeMs.get()) >= primaryProbeIntervalMs
+        val secondaryReady = isSecondaryAvailable()
+        val shouldTryPrimaryFirst = !degraded || probeDue || !secondaryReady
+        var triedPrimary = false
 
-        if (!degraded || probeDue) {
+        if (shouldTryPrimaryFirst) {
+            triedPrimary = true
             if (probeDue) {
                 lastPrimaryProbeMs.set(now)
             }
@@ -450,8 +454,13 @@ class DualStackDhtClient(
             recordPrimaryFailure()
         }
 
+        if (!secondaryReady) {
+            _lastOperationMetrics.set(primaryDht.lastOperationMetrics)
+            return false
+        }
+
         // Fallback execution on libp2p Kademlia
-        return executePutSingle(
+        val secOk = executePutSingle(
             client = secondaryLibp2p,
             backend = TransportBackend.LIBP2P_KADEMLIA,
             mode = TransportMode.AUTO_FALLBACK,
@@ -462,6 +471,22 @@ class DualStackDhtClient(
             wasFallback = true,
             block = putSecondary
         )
+        if (secOk) return true
+
+        // If primary was skipped via circuit breaker and secondary also failed, try primary as last resort
+        if (!triedPrimary) {
+            lastPrimaryProbeMs.set(clockProvider())
+            val t0 = clockProvider()
+            val rescueOk = try { putPrimary() } catch (_: Exception) { false }
+            val rtt = (clockProvider() - t0).coerceAtLeast(0L)
+            emitSample(TransportBackend.MAINLINE_BEP44, TransportMode.AUTO_FALLBACK, operation, targetPrefix, seq, payloadBytes, rtt, rescueOk, wasFallback = true, raceWinner = false, client = primaryDht)
+            if (rescueOk) {
+                recordPrimaryRecovery()
+                _lastOperationMetrics.set(primaryDht.lastOperationMetrics)
+                return true
+            }
+        }
+        return false
     }
 
     private suspend fun executeGetSingle(
@@ -601,8 +626,12 @@ class DualStackDhtClient(
         val now = clockProvider()
         val degraded = _isPrimaryDegraded.value
         val probeDue = degraded && (now - lastPrimaryProbeMs.get()) >= primaryProbeIntervalMs
+        val secondaryReady = isSecondaryAvailable()
+        val shouldTryPrimaryFirst = !degraded || probeDue || !secondaryReady
+        var triedPrimary = false
 
-        if (!degraded || probeDue) {
+        if (shouldTryPrimaryFirst) {
+            triedPrimary = true
             if (probeDue) {
                 lastPrimaryProbeMs.set(now)
             }
@@ -613,29 +642,29 @@ class DualStackDhtClient(
                 null
             }
             val rtt = (clockProvider() - t0).coerceAtLeast(0L)
-            val pErr = primaryDht.lastOperationMetrics.dhtError
+            val pMetrics = primaryDht.lastOperationMetrics
+            val pErr = pMetrics.dhtError
             if (pItem != null) {
                 recordPrimaryRecovery()
-                _lastOperationMetrics.set(primaryDht.lastOperationMetrics)
+                _lastOperationMetrics.set(pMetrics)
                 emitSample(TransportBackend.MAINLINE_BEP44, TransportMode.AUTO_FALLBACK, "GET", targetPrefix, pItem.seq, pItem.v.size, rtt, true, wasFallback = false, raceWinner = false, client = primaryDht)
                 return pItem
             }
             emitSample(TransportBackend.MAINLINE_BEP44, TransportMode.AUTO_FALLBACK, "GET", targetPrefix, 1L, 0, rtt, false, wasFallback = false, raceWinner = false, client = primaryDht)
-            if (pErr != null || primaryDht.getActivePeerCount() == 0) {
+            if (pMetrics.nodesResponded > 0 && pErr == null) {
+                // Primary queried peers and received healthy empty responses (target simply unoccupied)
+                recordPrimaryRecovery()
+            } else if (pMetrics.nodesResponded == 0 && (pErr != null || primaryDht.getActivePeerCount() == 0)) {
                 recordPrimaryFailure()
             }
         }
 
-        val shouldQuerySecondary = _isPrimaryDegraded.value ||
-            secondaryLibp2p.getActivePeerCount() > 0 ||
-            DhtLeafNode.isTestLoopbackMode ||
-            primaryDht.lastOperationMetrics.dhtError != null
-        if (!shouldQuerySecondary) {
+        if (!secondaryReady) {
             _lastOperationMetrics.set(primaryDht.lastOperationMetrics)
             return null
         }
 
-        return executeGetSingle(
+        val secItem = executeGetSingle(
             client = secondaryLibp2p,
             backend = TransportBackend.LIBP2P_KADEMLIA,
             mode = TransportMode.AUTO_FALLBACK,
@@ -648,11 +677,35 @@ class DualStackDhtClient(
             minSeq = minSeq,
             wasFallback = true
         )
+        if (secItem != null) return secItem
+
+        // If primary was skipped via circuit breaker and secondary returned an error, try primary once
+        if (!triedPrimary && secondaryLibp2p.lastOperationMetrics.dhtError != null) {
+            lastPrimaryProbeMs.set(clockProvider())
+            val t0 = clockProvider()
+            val pItem = try {
+                primaryDht.getMutable(target, salt, skipLocalStore, timeoutMs, probeAllReplicas, minSeq)
+            } catch (_: Exception) {
+                null
+            }
+            val rtt = (clockProvider() - t0).coerceAtLeast(0L)
+            if (pItem != null) {
+                recordPrimaryRecovery()
+                _lastOperationMetrics.set(primaryDht.lastOperationMetrics)
+                emitSample(TransportBackend.MAINLINE_BEP44, TransportMode.AUTO_FALLBACK, "GET", targetPrefix, pItem.seq, pItem.v.size, rtt, true, wasFallback = true, raceWinner = false, client = primaryDht)
+                return pItem
+            }
+            emitSample(TransportBackend.MAINLINE_BEP44, TransportMode.AUTO_FALLBACK, "GET", targetPrefix, 1L, 0, rtt, false, wasFallback = true, raceWinner = false, client = primaryDht)
+        }
+        return null
     }
+
+    private fun isSecondaryAvailable(): Boolean =
+        secondaryLibp2p.getActivePeerCount() > 0 || DhtLeafNode.isTestLoopbackMode
 
     private fun recordPrimaryFailure() {
         val count = consecutivePrimaryFailures.incrementAndGet()
-        if (count >= failoverThreshold && !_isPrimaryDegraded.value) {
+        if (count >= failoverThreshold && !_isPrimaryDegraded.value && isSecondaryAvailable()) {
             _isPrimaryDegraded.value = true
             lastPrimaryProbeMs.set(clockProvider())
             _failoverCount.value += 1

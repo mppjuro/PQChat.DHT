@@ -1963,6 +1963,10 @@ open class DhtLeafNode(
         }
         val hops = maxOf(1, hopsExecuted)
 
+        val getHealthy = foundItem.get() != null || totalResponded > 0
+        if (getHealthy) {
+            _lastDhtError.set(null)
+        }
         val metrics = DhtOpMetrics(
             nodesQueried = totalQueried,
             nodesResponded = totalResponded,
@@ -1970,7 +1974,7 @@ open class DhtLeafNode(
             tokensReceived = tokensReceived.get(),
             putNodesAttempted = 0,
             putNodesSucceeded = 0,
-            dhtError = _lastDhtError.get(),
+            dhtError = if (getHealthy) null else _lastDhtError.get(),
             isLiveNetwork = isLiveNetwork
         )
         _lastOperationMetrics.set(metrics)
@@ -2470,7 +2474,9 @@ open class DhtLeafNode(
             isLiveNetwork = isLiveNetwork
         )
         _lastOperationMetrics.set(finalMetrics)
-        if (finalMetrics.dhtError != null) {
+        if (putOkCount > 0) {
+            _lastDhtError.set(null)
+        } else if (finalMetrics.dhtError != null) {
             _lastDhtError.set(finalMetrics.dhtError)
         }
 
