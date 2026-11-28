@@ -141,16 +141,19 @@ object QrCodeUtil {
     }
 
     /**
-     * Generates a Bitmap containing the QR code for binary data.
+     * Generates a Bitmap containing the QR code for a generic UTF-8 string payload.
      */
-    fun generateQrBitmap(data: ByteArray, size: Int = 600): Bitmap {
-        val base64Data = base64Encode(data)
+    fun generateQrBitmapFromString(
+        payload: String,
+        size: Int = 600,
+        errorCorrection: ErrorCorrectionLevel = ErrorCorrectionLevel.L
+    ): Bitmap {
         val hints = EnumMap<EncodeHintType, Any>(EncodeHintType::class.java)
-        hints[EncodeHintType.ERROR_CORRECTION] = ErrorCorrectionLevel.L
+        hints[EncodeHintType.ERROR_CORRECTION] = errorCorrection
         hints[EncodeHintType.MARGIN] = 1
 
         val bitMatrix = QRCodeWriter().encode(
-            base64Data,
+            payload,
             BarcodeFormat.QR_CODE,
             size,
             size,
@@ -168,6 +171,53 @@ object QrCodeUtil {
         }
 
         return bitmap
+    }
+
+    /**
+     * Generates a Bitmap containing the QR code for binary data.
+     */
+    fun generateQrBitmap(data: ByteArray, size: Int = 600): Bitmap {
+        return generateQrBitmapFromString(base64Encode(data), size, ErrorCorrectionLevel.L)
+    }
+
+    /**
+     * Renders a single Shamir's Secret Sharing recovery share (`PQCHAT-SSS-V1:...`) as a QR code Bitmap.
+     */
+    fun generateShamirShareQrBitmap(
+        share: org.pqchat.dht.crypto.ShamirSecretSharing.Share,
+        size: Int = 512
+    ): Bitmap {
+        return generateQrBitmapFromString(share.encodeQrString(), size, ErrorCorrectionLevel.M)
+    }
+
+    /**
+     * Splits a 32-byte Master Identity Seed into 2-of-3 offline Shamir shares and generates QR bitmaps.
+     */
+    fun generateShamirRecoveryQrBitmaps(
+        masterSeed: ByteArray,
+        size: Int = 512
+    ): List<Pair<org.pqchat.dht.crypto.ShamirSecretSharing.Share, Bitmap>> {
+        val shares = org.pqchat.dht.crypto.ShamirSecretSharing.splitMasterIdentitySeed(masterSeed)
+        return shares.map { share -> share to generateShamirShareQrBitmap(share, size) }
+    }
+
+    /**
+     * Parses a scanned Shamir recovery share QR string into a validated [org.pqchat.dht.crypto.ShamirSecretSharing.Share].
+     */
+    fun parseShamirShareQr(rawText: String): org.pqchat.dht.crypto.ShamirSecretSharing.Share? {
+        return try {
+            org.pqchat.dht.crypto.ShamirSecretSharing.decodeQrString(rawText)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * Decodes a Shamir recovery QR share from an offline PNG/JPG image [Uri].
+     */
+    fun decodeShamirShareFromUri(context: Context, uri: Uri): org.pqchat.dht.crypto.ShamirSecretSharing.Share? {
+        val text = decodeQrFromUri(context, uri) ?: return null
+        return parseShamirShareQr(text)
     }
 
     /**

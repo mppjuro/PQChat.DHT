@@ -29,7 +29,8 @@ object BinaryFrameCodecFuzzTarget {
         BinaryFrameCodec.TYPE_VOICE_NOTE,
         BinaryFrameCodec.TYPE_GROUP_POLL,
         BinaryFrameCodec.TYPE_SAFETY_CANARY,
-        BinaryFrameCodec.TYPE_COMPRESSED_MICRO_DOC
+        BinaryFrameCodec.TYPE_COMPRESSED_MICRO_DOC,
+        BinaryFrameCodec.TYPE_SEALED_GROUP_INVITE
     )
 
     init {

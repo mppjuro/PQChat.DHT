@@ -273,6 +273,96 @@ class AppSettingsManager(
     )
     val transportMode: StateFlow<TransportMode> = _transportMode.asStateFlow()
 
+    @Volatile
+    private var cachedMasterSeed: ByteArray? = null
+
+    private val _masterIdentityFingerprint = MutableStateFlow(loadStoredIdentityFingerprint())
+    val masterIdentityFingerprint: StateFlow<String> = _masterIdentityFingerprint.asStateFlow()
+
+    private fun loadStoredIdentityFingerprint(): String {
+        val stored = prefs?.getString(KEY_MASTER_IDENTITY_FP, null)
+        if (!stored.isNullOrBlank()) return stored
+        return "UNINITIALIZED"
+    }
+
+    /**
+     * Retrieves the device's 32-byte Master Identity Seed encrypted at rest via AndroidKeyStore
+     * (`MAGIC_ROW_BOUND_V2`), generating and persisting a fresh CSPRNG seed on first invocation.
+     * In headless JVM unit tests without Keystore, keeps the seed strictly in memory.
+     */
+    @Synchronized
+    fun getOrCreateMasterIdentitySeed(): ByteArray {
+        cachedMasterSeed?.let { cached ->
+            if (cached.size == org.pqchat.dht.crypto.ShamirSecretSharing.MASTER_IDENTITY_SEED_SIZE) {
+                return cached.copyOf()
+            }
+        }
+        val encB64 = prefs?.getString(KEY_MASTER_IDENTITY_SEED_ENC, null)
+        if (!encB64.isNullOrBlank()) {
+            try {
+                val encBytes = java.util.Base64.getDecoder().decode(encB64)
+                val seed = org.pqchat.dht.crypto.KeystoreCrypto.decrypt(
+                    encrypted = encBytes,
+                    table = "settings",
+                    id = "identity",
+                    column = "masterSeed"
+                )
+                if (seed != null && seed.size == org.pqchat.dht.crypto.ShamirSecretSharing.MASTER_IDENTITY_SEED_SIZE) {
+                    cachedMasterSeed = seed.copyOf()
+                    val fp = org.pqchat.dht.crypto.ShamirSecretSharing.deriveIdentityFingerprint(seed)
+                    prefs.edit().putString(KEY_MASTER_IDENTITY_FP, fp).apply()
+                    _masterIdentityFingerprint.value = fp
+                    return seed
+                }
+                seed?.fill(0)
+            } catch (_: Throwable) {
+                // Key wiped or unavailable; fall through to regenerate/in-memory seed
+            }
+        }
+
+        val fresh = CryptoUtils.secureRandomBytes(org.pqchat.dht.crypto.ShamirSecretSharing.MASTER_IDENTITY_SEED_SIZE)
+        persistMasterIdentitySeed(fresh)
+        return fresh
+    }
+
+    @Synchronized
+    fun restoreMasterIdentitySeed(seed: ByteArray): String {
+        require(seed.size == org.pqchat.dht.crypto.ShamirSecretSharing.MASTER_IDENTITY_SEED_SIZE) {
+            "Master identity seed must be ${org.pqchat.dht.crypto.ShamirSecretSharing.MASTER_IDENTITY_SEED_SIZE} bytes"
+        }
+        persistMasterIdentitySeed(seed)
+        return _masterIdentityFingerprint.value
+    }
+
+    private fun persistMasterIdentitySeed(seed: ByteArray) {
+        cachedMasterSeed?.fill(0)
+        cachedMasterSeed = seed.copyOf()
+        val fp = org.pqchat.dht.crypto.ShamirSecretSharing.deriveIdentityFingerprint(seed)
+        _masterIdentityFingerprint.value = fp
+        val editor = prefs?.edit() ?: return
+        editor.putString(KEY_MASTER_IDENTITY_FP, fp)
+        try {
+            val enc = org.pqchat.dht.crypto.KeystoreCrypto.encrypt(
+                plaintext = seed,
+                table = "settings",
+                id = "identity",
+                column = "masterSeed"
+            )
+            if (enc != null) {
+                editor.putString(KEY_MASTER_IDENTITY_SEED_ENC, java.util.Base64.getEncoder().encodeToString(enc))
+            }
+        } catch (_: Throwable) {
+            // Headless JVM tests without Keystore retain seed in memory only
+        }
+        editor.apply()
+    }
+
+    @Synchronized
+    fun clearCachedMasterSeed() {
+        cachedMasterSeed?.fill(0)
+        cachedMasterSeed = null
+    }
+
     fun setThemeMode(mode: ThemeMode) {
         prefs?.edit()?.putString(KEY_THEME_MODE, mode.name)?.apply()
         _themeMode.value = mode
@@ -463,7 +553,11 @@ class AppSettingsManager(
                 ?.putString(KEY_DURESS_PIN_SALT, bytesToHex(CryptoUtils.secureRandomBytes(16)))
                 ?.remove(KEY_IS_DURESS_ACTIVE)
                 ?.remove(KEY_CANARY_TRIGGERED)
+                ?.remove(KEY_MASTER_IDENTITY_SEED_ENC)
+                ?.remove(KEY_MASTER_IDENTITY_FP)
                 ?.apply()
+            clearCachedMasterSeed()
+            _masterIdentityFingerprint.value = "UNINITIALIZED"
             _isDuressActive.value = true
         } else {
             prefs?.edit()?.remove(KEY_IS_DURESS_ACTIVE)?.apply()
@@ -672,6 +766,8 @@ class AppSettingsManager(
         private const val KEY_DEAD_MAN_LAST_ACTIVITY = "dead_man_last_activity"
         private const val KEY_CANARY_TRIGGERED = "canary_triggered"
         private const val KEY_TRANSPORT_MODE = "transport_mode"
+        private const val KEY_MASTER_IDENTITY_SEED_ENC = "master_identity_seed_enc"
+        private const val KEY_MASTER_IDENTITY_FP = "master_identity_fp"
     }
 }
 

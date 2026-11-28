@@ -498,4 +498,142 @@ class GroupChatCryptoTest {
         assertEquals(3L, decoded.groupEpoch)
         assertEquals(100L, decoded.currentCounter)
     }
+
+    @Test
+    fun testType0x0DSealedGroupInviteSingleFrameAndZeroThirdPartyMetadata() {
+        val groupId = uuidToBytes(UUID.randomUUID())
+        val inviterMemberId = uuidToBytes(UUID.randomUUID())
+        val recipientMemberId = uuidToBytes(UUID.randomUUID())
+        val rawGroupChainKey = CryptoUtils.secureRandomBytes(64)
+        val wrappingKey = CryptoUtils.secureRandomBytes(32)
+        val dhtSalt = CryptoUtils.secureRandomBytes(BinaryFrameCodec.SEALED_INVITE_SALT_SIZE)
+        val groupName = "Zero Metadata Compartment"
+        val hint = "kad://boot1.pqchat.invalid:4001"
+
+        val (nonce, sealedKey) = BinaryFrameCodec.sealGroupKeyForInvite(
+            wrappingKey = wrappingKey,
+            groupChainKey = rawGroupChainKey,
+            groupId = groupId,
+            groupEpoch = 4L,
+            inviterMemberId = inviterMemberId,
+            recipientMemberId = recipientMemberId,
+            dhtChannelSalt = dhtSalt,
+            dhtReplicationK = 16,
+            dhtTtlHours = 72,
+            dhtTransportFlags = BinaryFrameCodec.SEALED_INVITE_TRANSPORT_DUAL_STACK
+        )
+
+        val plaintext = BinaryFrameCodec.encodeSealedGroupInvite(
+            seqNum = 12,
+            ackNum = 7,
+            timestampUTC = 1718000100000L,
+            groupId = groupId,
+            groupEpoch = 4L,
+            inviterMemberId = inviterMemberId,
+            recipientMemberId = recipientMemberId,
+            currentCounter = 19L,
+            dhtChannelSalt = dhtSalt,
+            dhtReplicationK = 16,
+            dhtTtlHours = 72,
+            dhtTransportFlags = BinaryFrameCodec.SEALED_INVITE_TRANSPORT_DUAL_STACK,
+            sealedKeyNonce = nonce,
+            sealedGroupKey = sealedKey,
+            groupName = groupName,
+            dhtBootstrapHint = hint
+        )
+        assertEquals(BinaryFrameCodec.CIPHERTEXT_SIZE, plaintext.size)
+
+        val msgKey = CryptoUtils.secureRandomBytes(32)
+        val target = CryptoUtils.secureRandomBytes(20)
+        val wireFrame = BinaryFrameCodec.packAeadFrame(msgKey, plaintext, target, "AliceToBob")
+        assertEquals(BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES, wireFrame.size)
+        val bencoded = org.pqchat.dht.dht.bencode.Bencode.encode(wireFrame)
+        assertEquals(904, bencoded.size)
+        assertTrue(bencoded.size <= BinaryFrameCodec.MAX_DHT_VALUE_BYTES)
+
+        val frameMsg = BinaryFrameCodec.unpackAeadFrame(msgKey, wireFrame, target, "AliceToBob")
+        assertEquals(BinaryFrameCodec.TYPE_SEALED_GROUP_INVITE, frameMsg.msgType)
+        assertTrue(frameMsg.payload is BinaryFrameCodec.DecodedPayload.SealedGroupInvite)
+        val decoded = frameMsg.payload as BinaryFrameCodec.DecodedPayload.SealedGroupInvite
+
+        assertArrayEquals(groupId, decoded.groupId)
+        assertEquals(4L, decoded.groupEpoch)
+        assertArrayEquals(inviterMemberId, decoded.inviterMemberId)
+        assertArrayEquals(recipientMemberId, decoded.recipientMemberId)
+        assertEquals(19L, decoded.currentCounter)
+        assertArrayEquals(dhtSalt, decoded.dhtChannelSalt)
+        assertEquals(16, decoded.dhtReplicationK)
+        assertEquals(72, decoded.dhtTtlHours)
+        assertEquals(BinaryFrameCodec.SEALED_INVITE_TRANSPORT_DUAL_STACK, decoded.dhtTransportFlags)
+        assertEquals(groupName, decoded.groupName)
+        assertEquals(hint, decoded.dhtBootstrapHint)
+
+        // Verify SealedGroupInvite exposes no third-party member list or extra identities
+        val fieldNames = BinaryFrameCodec.DecodedPayload.SealedGroupInvite::class.java.declaredFields.map { it.name }.toSet()
+        assertFalse(fieldNames.contains("members"))
+        assertFalse(fieldNames.contains("memberKeys"))
+
+        val unsealedKey = BinaryFrameCodec.unsealGroupKeyFromInvite(wrappingKey, decoded)
+        assertArrayEquals(rawGroupChainKey, unsealedKey)
+    }
+
+    @Test
+    fun testType0x0DSealedGroupInviteAadTamperAndWrongWrappingKeyRejected() {
+        val groupId = uuidToBytes(UUID.randomUUID())
+        val inviterMemberId = uuidToBytes(UUID.randomUUID())
+        val recipientMemberId = uuidToBytes(UUID.randomUUID())
+        val rawGroupChainKey = CryptoUtils.secureRandomBytes(64)
+        val wrappingKey = CryptoUtils.secureRandomBytes(32)
+        val dhtSalt = CryptoUtils.secureRandomBytes(BinaryFrameCodec.SEALED_INVITE_SALT_SIZE)
+
+        val (nonce, sealedKey) = BinaryFrameCodec.sealGroupKeyForInvite(
+            wrappingKey = wrappingKey,
+            groupChainKey = rawGroupChainKey,
+            groupId = groupId,
+            groupEpoch = 2L,
+            inviterMemberId = inviterMemberId,
+            recipientMemberId = recipientMemberId,
+            dhtChannelSalt = dhtSalt,
+            dhtReplicationK = 8,
+            dhtTtlHours = 48,
+            dhtTransportFlags = BinaryFrameCodec.SEALED_INVITE_TRANSPORT_MAINLINE
+        )
+
+        val plaintext = BinaryFrameCodec.encodeSealedGroupInvite(
+            seqNum = 1,
+            ackNum = 0,
+            timestampUTC = System.currentTimeMillis(),
+            groupId = groupId,
+            groupEpoch = 2L,
+            inviterMemberId = inviterMemberId,
+            recipientMemberId = recipientMemberId,
+            dhtChannelSalt = dhtSalt,
+            dhtReplicationK = 8,
+            dhtTtlHours = 48,
+            dhtTransportFlags = BinaryFrameCodec.SEALED_INVITE_TRANSPORT_MAINLINE,
+            sealedKeyNonce = nonce,
+            sealedGroupKey = sealedKey,
+            groupName = "Locked Group"
+        )
+        val msgKey = CryptoUtils.secureRandomBytes(32)
+        val target = CryptoUtils.secureRandomBytes(20)
+        val frame = BinaryFrameCodec.packAeadFrame(msgKey, plaintext, target, "AliceToBob")
+        val decoded = BinaryFrameCodec.unpackAeadFrame(msgKey, frame, target, "AliceToBob").payload as BinaryFrameCodec.DecodedPayload.SealedGroupInvite
+
+        // Wrong wrapping key must throw AEADBadTagException
+        val wrongKey = CryptoUtils.secureRandomBytes(32)
+        assertThrows(javax.crypto.AEADBadTagException::class.java) {
+            BinaryFrameCodec.unsealGroupKeyFromInvite(wrongKey, decoded)
+        }
+
+        // Tampering with DHT channel salt or epoch in AAD must throw AEADBadTagException
+        val tamperedEpoch = decoded.copy(groupEpoch = 99L)
+        assertThrows(javax.crypto.AEADBadTagException::class.java) {
+            BinaryFrameCodec.unsealGroupKeyFromInvite(wrappingKey, tamperedEpoch)
+        }
+        val tamperedSalt = decoded.copy(dhtChannelSalt = dhtSalt.copyOf().also { it[0] = (it[0].toInt() xor 0xFF).toByte() })
+        assertThrows(javax.crypto.AEADBadTagException::class.java) {
+            BinaryFrameCodec.unsealGroupKeyFromInvite(wrappingKey, tamperedSalt)
+        }
+    }
 }

@@ -235,6 +235,40 @@ class ChatViewModel @JvmOverloads constructor(
         settingsManager.clearDuressActive()
     }
 
+    // Offline Shamir's Secret Sharing (k=2, n=3 over GF(256)) Identity Recovery
+    val masterIdentityFingerprint: StateFlow<String> = settingsManager.masterIdentityFingerprint
+
+    fun generateShamirRecoveryShares(): List<org.pqchat.dht.crypto.ShamirSecretSharing.Share> {
+        val seed = settingsManager.getOrCreateMasterIdentitySeed()
+        return try {
+            org.pqchat.dht.crypto.ShamirSecretSharing.splitMasterIdentitySeed(seed)
+        } finally {
+            seed.fill(0)
+        }
+    }
+
+    fun recoverIdentityFromShamirShares(share1Raw: String, share2Raw: String): Result<String> {
+        return try {
+            val s1 = org.pqchat.dht.crypto.ShamirSecretSharing.decodeQrString(share1Raw)
+            val s2 = org.pqchat.dht.crypto.ShamirSecretSharing.decodeQrString(share2Raw)
+            val reconstructed = try {
+                org.pqchat.dht.crypto.ShamirSecretSharing.combineMasterIdentitySeed(listOf(s1, s2))
+            } finally {
+                s1.zero()
+                s2.zero()
+            }
+            val fingerprint = try {
+                settingsManager.restoreMasterIdentitySeed(reconstructed)
+            } finally {
+                reconstructed.fill(0)
+            }
+            _statusNotification.value = "Identity seed restored offline ($fingerprint)"
+            Result.success(fingerprint)
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
+    }
+
     fun setStrictPoissonShapingEnabled(enabled: Boolean) {
         settingsManager.setStrictPoissonShapingEnabled(enabled)
     }

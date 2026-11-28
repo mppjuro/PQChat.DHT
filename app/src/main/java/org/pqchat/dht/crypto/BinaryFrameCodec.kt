@@ -39,6 +39,21 @@ object BinaryFrameCodec {
     const val TYPE_GROUP_POLL: Byte = 0x0A
     const val TYPE_SAFETY_CANARY: Byte = 0x0B
     const val TYPE_COMPRESSED_MICRO_DOC: Byte = 0x0C
+    const val TYPE_SEALED_GROUP_INVITE: Byte = 0x0D
+
+    // Type 0x0D (Sealed Group Invite) constants: zero third-party member metadata in a single 900B frame
+    const val SEALED_GROUP_INVITE_VERSION: Byte = 0x01
+    const val SEALED_INVITE_FLAG_ENCRYPTED_KEY: Byte = 0x01
+    const val SEALED_INVITE_TRANSPORT_MAINLINE: Byte = 0x01
+    const val SEALED_INVITE_TRANSPORT_LIBP2P: Byte = 0x02
+    const val SEALED_INVITE_TRANSPORT_DUAL_STACK: Byte = 0x03
+    const val SEALED_INVITE_SALT_SIZE = 16
+    const val SEALED_INVITE_NONCE_SIZE = 12
+    const val SEALED_INVITE_MIN_SEALED_KEY_SIZE = 48
+    const val SEALED_INVITE_MAX_SEALED_KEY_SIZE = 160
+    const val SEALED_INVITE_MAX_GROUP_NAME_BYTES = 64
+    const val SEALED_INVITE_MAX_DHT_HINT_BYTES = 256
+    const val SEALED_INVITE_FIXED_HEADER_SIZE = 95 // 1+1+16+4+16+16+4+16+1+2+1+12+2+1+2
 
     const val MICRO_DOC_SUBTYPE_MARKDOWN: Byte = 0x01
     const val MICRO_DOC_SUBTYPE_INTRODUCER: Byte = 0x02
@@ -478,6 +493,68 @@ object BinaryFrameCodec {
             }
 
             override fun hashCode(): Int = 31 * introducedName.hashCode() + qrPayload.contentHashCode()
+        }
+
+        /**
+         * Single-frame zero-metadata group invitation (`0x0D`): delivers an AES-256-GCM sealed group
+         * key and DHT channel parameters strictly for [recipientMemberId] without disclosing any
+         * other group member list or public keys.
+         */
+        data class SealedGroupInvite(
+            val version: Byte,
+            val flags: Byte,
+            val groupId: ByteArray,
+            val groupEpoch: Long,
+            val inviterMemberId: ByteArray,
+            val recipientMemberId: ByteArray,
+            val currentCounter: Long,
+            val dhtChannelSalt: ByteArray,
+            val dhtReplicationK: Int,
+            val dhtTtlHours: Int,
+            val dhtTransportFlags: Byte,
+            val sealedKeyNonce: ByteArray,
+            val sealedGroupKey: ByteArray,
+            val groupName: String,
+            val dhtBootstrapHint: String = ""
+        ) : DecodedPayload() {
+            override fun equals(other: Any?): Boolean {
+                if (this === other) return true
+                if (other !is SealedGroupInvite) return false
+                return version == other.version &&
+                    flags == other.flags &&
+                    groupId.contentEquals(other.groupId) &&
+                    groupEpoch == other.groupEpoch &&
+                    inviterMemberId.contentEquals(other.inviterMemberId) &&
+                    recipientMemberId.contentEquals(other.recipientMemberId) &&
+                    currentCounter == other.currentCounter &&
+                    dhtChannelSalt.contentEquals(other.dhtChannelSalt) &&
+                    dhtReplicationK == other.dhtReplicationK &&
+                    dhtTtlHours == other.dhtTtlHours &&
+                    dhtTransportFlags == other.dhtTransportFlags &&
+                    sealedKeyNonce.contentEquals(other.sealedKeyNonce) &&
+                    sealedGroupKey.contentEquals(other.sealedGroupKey) &&
+                    groupName == other.groupName &&
+                    dhtBootstrapHint == other.dhtBootstrapHint
+            }
+
+            override fun hashCode(): Int {
+                var result = version.toInt()
+                result = 31 * result + flags.toInt()
+                result = 31 * result + groupId.contentHashCode()
+                result = 31 * result + groupEpoch.hashCode()
+                result = 31 * result + inviterMemberId.contentHashCode()
+                result = 31 * result + recipientMemberId.contentHashCode()
+                result = 31 * result + currentCounter.hashCode()
+                result = 31 * result + dhtChannelSalt.contentHashCode()
+                result = 31 * result + dhtReplicationK
+                result = 31 * result + dhtTtlHours
+                result = 31 * result + dhtTransportFlags.toInt()
+                result = 31 * result + sealedKeyNonce.contentHashCode()
+                result = 31 * result + sealedGroupKey.contentHashCode()
+                result = 31 * result + groupName.hashCode()
+                result = 31 * result + dhtBootstrapHint.hashCode()
+                return result
+            }
         }
     }
 
@@ -1223,6 +1300,175 @@ object BinaryFrameCodec {
         return packPlaintext(TYPE_COMPRESSED_MICRO_DOC, seqNum, ackNum, timestampUTC, buffer.array(), obfuscateTimestamp)
     }
 
+    /**
+     * Builds domain-separated AAD binding [sealGroupKeyForInvite] to its exact group,
+     * epoch, recipient, and DHT channel parameters so any tampering invalidates the GCM tag.
+     */
+    fun buildSealedInviteKeyAad(
+        groupId: ByteArray,
+        groupEpoch: Long,
+        inviterMemberId: ByteArray,
+        recipientMemberId: ByteArray,
+        dhtChannelSalt: ByteArray,
+        dhtReplicationK: Int,
+        dhtTtlHours: Int,
+        dhtTransportFlags: Byte
+    ): ByteArray {
+        val domain = "PQCHAT_SEALED_GROUP_INVITE_V1".toByteArray(Charsets.UTF_8)
+        val bb = ByteBuffer.allocate(domain.size + 16 + 4 + 16 + 16 + 16 + 1 + 2 + 1)
+            .order(ByteOrder.BIG_ENDIAN)
+        bb.put(domain)
+        bb.put(groupId)
+        bb.putInt(groupEpoch.toInt())
+        bb.put(inviterMemberId)
+        bb.put(recipientMemberId)
+        bb.put(dhtChannelSalt)
+        bb.put(dhtReplicationK.toByte())
+        bb.putShort(dhtTtlHours.toShort())
+        bb.put(dhtTransportFlags)
+        return bb.array()
+    }
+
+    /**
+     * Seals [groupChainKey] with AES-256-GCM under [wrappingKey] bound to the single recipient's
+     * Type `0x0D` invite channel parameters. Returns `(nonce12B, ciphertextPlusTag)`.
+     */
+    fun sealGroupKeyForInvite(
+        wrappingKey: ByteArray,
+        groupChainKey: ByteArray,
+        groupId: ByteArray,
+        groupEpoch: Long,
+        inviterMemberId: ByteArray,
+        recipientMemberId: ByteArray,
+        dhtChannelSalt: ByteArray,
+        dhtReplicationK: Int = 8,
+        dhtTtlHours: Int = 48,
+        dhtTransportFlags: Byte = SEALED_INVITE_TRANSPORT_DUAL_STACK
+    ): Pair<ByteArray, ByteArray> {
+        require(wrappingKey.size == AesGcmEngine.KEY_SIZE_BYTES) { "Wrapping key must be 32 bytes" }
+        require(groupChainKey.size in 32..64) { "Group chain key must be 32..64 bytes" }
+        require(groupId.size == 16) { "groupId must be 16 bytes" }
+        require(inviterMemberId.size == 16) { "inviterMemberId must be 16 bytes" }
+        require(recipientMemberId.size == 16) { "recipientMemberId must be 16 bytes" }
+        require(dhtChannelSalt.size == SEALED_INVITE_SALT_SIZE) { "dhtChannelSalt must be $SEALED_INVITE_SALT_SIZE bytes" }
+        require(dhtReplicationK in 1..64) { "dhtReplicationK must be in 1..64" }
+        require(dhtTtlHours in 1..720) { "dhtTtlHours must be in 1..720" }
+
+        val nonce = CryptoUtils.secureRandomBytes(SEALED_INVITE_NONCE_SIZE)
+        val aad = buildSealedInviteKeyAad(
+            groupId = groupId,
+            groupEpoch = groupEpoch,
+            inviterMemberId = inviterMemberId,
+            recipientMemberId = recipientMemberId,
+            dhtChannelSalt = dhtChannelSalt,
+            dhtReplicationK = dhtReplicationK,
+            dhtTtlHours = dhtTtlHours,
+            dhtTransportFlags = dhtTransportFlags
+        )
+        val (tag, ciphertext) = AesGcmEngine.encrypt(wrappingKey, nonce, groupChainKey, aad)
+        val sealed = ByteArray(ciphertext.size + tag.size)
+        System.arraycopy(ciphertext, 0, sealed, 0, ciphertext.size)
+        System.arraycopy(tag, 0, sealed, ciphertext.size, tag.size)
+        return nonce to sealed
+    }
+
+    /**
+     * Unseals and authenticates the group chain key carried inside a Type `0x0D` [DecodedPayload.SealedGroupInvite].
+     */
+    fun unsealGroupKeyFromInvite(
+        wrappingKey: ByteArray,
+        invite: DecodedPayload.SealedGroupInvite
+    ): ByteArray {
+        require(wrappingKey.size == AesGcmEngine.KEY_SIZE_BYTES) { "Wrapping key must be 32 bytes" }
+        require(invite.sealedKeyNonce.size == SEALED_INVITE_NONCE_SIZE) { "Invalid sealed key nonce size" }
+        require(invite.sealedGroupKey.size >= SEALED_INVITE_MIN_SEALED_KEY_SIZE) { "Truncated sealed group key" }
+
+        val ctLen = invite.sealedGroupKey.size - TAG_SIZE
+        val ciphertext = invite.sealedGroupKey.copyOfRange(0, ctLen)
+        val tag = invite.sealedGroupKey.copyOfRange(ctLen, invite.sealedGroupKey.size)
+        val aad = buildSealedInviteKeyAad(
+            groupId = invite.groupId,
+            groupEpoch = invite.groupEpoch,
+            inviterMemberId = invite.inviterMemberId,
+            recipientMemberId = invite.recipientMemberId,
+            dhtChannelSalt = invite.dhtChannelSalt,
+            dhtReplicationK = invite.dhtReplicationK,
+            dhtTtlHours = invite.dhtTtlHours,
+            dhtTransportFlags = invite.dhtTransportFlags
+        )
+        return AesGcmEngine.decrypt(wrappingKey, invite.sealedKeyNonce, tag, ciphertext, aad)
+    }
+
+    /**
+     * Encodes a Type `0x0D` (`TYPE_SEALED_GROUP_INVITE`) single-frame zero-metadata group invite
+     * into an 872-byte AEAD plaintext buffer (exact 900 bytes on wire after [packAeadFrame]).
+     */
+    fun encodeSealedGroupInvite(
+        seqNum: Int,
+        ackNum: Int,
+        timestampUTC: Long,
+        groupId: ByteArray,
+        groupEpoch: Long,
+        inviterMemberId: ByteArray,
+        recipientMemberId: ByteArray,
+        currentCounter: Long = 0L,
+        dhtChannelSalt: ByteArray,
+        dhtReplicationK: Int = 8,
+        dhtTtlHours: Int = 48,
+        dhtTransportFlags: Byte = SEALED_INVITE_TRANSPORT_DUAL_STACK,
+        sealedKeyNonce: ByteArray,
+        sealedGroupKey: ByteArray,
+        groupName: String,
+        dhtBootstrapHint: String = "",
+        flags: Byte = SEALED_INVITE_FLAG_ENCRYPTED_KEY,
+        obfuscateTimestamp: Boolean = false
+    ): ByteArray {
+        require(groupId.size == 16) { "groupId must be 16 bytes" }
+        require(inviterMemberId.size == 16) { "inviterMemberId must be 16 bytes" }
+        require(recipientMemberId.size == 16) { "recipientMemberId must be 16 bytes" }
+        require(dhtChannelSalt.size == SEALED_INVITE_SALT_SIZE) { "dhtChannelSalt must be $SEALED_INVITE_SALT_SIZE bytes" }
+        require(dhtReplicationK in 1..64) { "dhtReplicationK must be in 1..64" }
+        require(dhtTtlHours in 1..720) { "dhtTtlHours must be in 1..720" }
+        require(sealedKeyNonce.size == SEALED_INVITE_NONCE_SIZE) { "sealedKeyNonce must be $SEALED_INVITE_NONCE_SIZE bytes" }
+        require(sealedGroupKey.size in SEALED_INVITE_MIN_SEALED_KEY_SIZE..SEALED_INVITE_MAX_SEALED_KEY_SIZE) {
+            "sealedGroupKey length (${sealedGroupKey.size}) out of range"
+        }
+
+        val nameBytes = truncateUtf8ToMaxBytes(groupName, SEALED_INVITE_MAX_GROUP_NAME_BYTES)
+        val hintBytes = truncateUtf8ToMaxBytes(dhtBootstrapHint, SEALED_INVITE_MAX_DHT_HINT_BYTES)
+        val totalUsed = SEALED_INVITE_FIXED_HEADER_SIZE + sealedGroupKey.size + nameBytes.size + hintBytes.size
+        require(totalUsed <= INNER_PAYLOAD_SIZE) {
+            "Sealed group invite payload ($totalUsed B) exceeds $INNER_PAYLOAD_SIZE B single-frame budget"
+        }
+
+        val buffer = ByteBuffer.allocate(INNER_PAYLOAD_SIZE).order(ByteOrder.BIG_ENDIAN)
+        buffer.put(SEALED_GROUP_INVITE_VERSION)
+        buffer.put(flags)
+        buffer.put(groupId)
+        buffer.putInt(groupEpoch.toInt())
+        buffer.put(inviterMemberId)
+        buffer.put(recipientMemberId)
+        buffer.putInt(currentCounter.toInt())
+        buffer.put(dhtChannelSalt)
+        buffer.put(dhtReplicationK.toByte())
+        buffer.putShort(dhtTtlHours.toShort())
+        buffer.put(dhtTransportFlags)
+        buffer.put(sealedKeyNonce)
+        buffer.putShort(sealedGroupKey.size.toShort())
+        buffer.put(nameBytes.size.toByte())
+        buffer.putShort(hintBytes.size.toShort())
+        buffer.put(sealedGroupKey)
+        buffer.put(nameBytes)
+        buffer.put(hintBytes)
+
+        val paddingNeeded = INNER_PAYLOAD_SIZE - buffer.position()
+        if (paddingNeeded > 0) {
+            buffer.put(CryptoUtils.secureRandomBytes(paddingNeeded))
+        }
+
+        return packPlaintext(TYPE_SEALED_GROUP_INVITE, seqNum, ackNum, timestampUTC, buffer.array(), obfuscateTimestamp)
+    }
+
     internal fun deflateBytes(input: ByteArray): ByteArray {
         val deflater = Deflater(Deflater.BEST_COMPRESSION)
         return try {
@@ -1760,6 +2006,66 @@ object BinaryFrameCodec {
                         }
                         else -> throw IllegalArgumentException("Unknown Type 0x0C micro-doc subtype: 0x%02X".format(subType))
                     }
+                }
+                TYPE_SEALED_GROUP_INVITE -> {
+                    require(buffer.remaining() >= SEALED_INVITE_FIXED_HEADER_SIZE) {
+                        "Malformed Type 0x0D sealed group invite header"
+                    }
+                    val version = buffer.get()
+                    require(version == SEALED_GROUP_INVITE_VERSION) {
+                        "Unsupported Type 0x0D sealed group invite version: $version"
+                    }
+                    val flags = buffer.get()
+                    val gId = ByteArray(16).also { buffer.get(it) }
+                    val gEpoch = buffer.int.toLong() and 0xFFFFFFFFL
+                    val inviterId = ByteArray(16).also { buffer.get(it) }
+                    val recipientId = ByteArray(16).also { buffer.get(it) }
+                    val counter = buffer.int.toLong() and 0xFFFFFFFFL
+                    val salt = ByteArray(SEALED_INVITE_SALT_SIZE).also { buffer.get(it) }
+                    val replK = buffer.get().toInt() and 0xFF
+                    val ttlHours = buffer.short.toInt() and 0xFFFF
+                    val transportFlags = buffer.get()
+                    val nonce = ByteArray(SEALED_INVITE_NONCE_SIZE).also { buffer.get(it) }
+                    val sealedKeyLen = buffer.short.toInt() and 0xFFFF
+                    val nameLen = buffer.get().toInt() and 0xFF
+                    val hintLen = buffer.short.toInt() and 0xFFFF
+
+                    require(replK in 1..64) { "Invalid sealed invite replication K: $replK" }
+                    require(ttlHours in 1..720) { "Invalid sealed invite TTL hours: $ttlHours" }
+                    require(sealedKeyLen in SEALED_INVITE_MIN_SEALED_KEY_SIZE..SEALED_INVITE_MAX_SEALED_KEY_SIZE) {
+                        "Invalid sealed group key length: $sealedKeyLen"
+                    }
+                    require(nameLen in 0..SEALED_INVITE_MAX_GROUP_NAME_BYTES) {
+                        "Invalid sealed invite group name length: $nameLen"
+                    }
+                    require(hintLen in 0..SEALED_INVITE_MAX_DHT_HINT_BYTES) {
+                        "Invalid sealed invite DHT hint length: $hintLen"
+                    }
+                    require(buffer.remaining() >= sealedKeyLen + nameLen + hintLen) {
+                        "Truncated Type 0x0D sealed group invite payload"
+                    }
+
+                    val sealedKey = ByteArray(sealedKeyLen).also { buffer.get(it) }
+                    val nameBytes = ByteArray(nameLen).also { buffer.get(it) }
+                    val hintBytes = ByteArray(hintLen).also { buffer.get(it) }
+
+                    DecodedPayload.SealedGroupInvite(
+                        version = version,
+                        flags = flags,
+                        groupId = gId,
+                        groupEpoch = gEpoch,
+                        inviterMemberId = inviterId,
+                        recipientMemberId = recipientId,
+                        currentCounter = counter,
+                        dhtChannelSalt = salt,
+                        dhtReplicationK = replK,
+                        dhtTtlHours = ttlHours,
+                        dhtTransportFlags = transportFlags,
+                        sealedKeyNonce = nonce,
+                        sealedGroupKey = sealedKey,
+                        groupName = String(nameBytes, Charsets.UTF_8),
+                        dhtBootstrapHint = String(hintBytes, Charsets.UTF_8)
+                    )
                 }
                 else -> throw IllegalArgumentException("Unknown message type: 0x%02X".format(msgType))
             }

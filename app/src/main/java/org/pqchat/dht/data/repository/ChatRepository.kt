@@ -2455,6 +2455,32 @@ class ChatRepository(
                         }
                         anyProcessed = true
                     }
+                    BinaryFrameCodec.TYPE_SEALED_GROUP_INVITE -> {
+                        val invitePayload = frameMsg.payload as BinaryFrameCodec.DecodedPayload.SealedGroupInvite
+                        processIncomingSealedGroupInvite(contactId, invitePayload, sk.rawMsgKey)
+                        bitmap.markReceived(sk.slotIndex)
+                        contactDao.updateIncomingStateWithBitmap(
+                            id = contactId,
+                            counterIn = contact.counterIn,
+                            chainKeyIn = contact.chainKeyIn,
+                            bitmapBase = bitmap.windowBase,
+                            bitmap = bitmap.toByteArray()
+                        )
+                        val rawRatchetKey = sk.rawMsgKey.copyOf()
+                        sk.destroy()
+                        skippedKeyDao.deleteSkippedKey(contactId, sk.slotIndex)
+                        if (!isSelf) {
+                            pendingAckQueue.enqueue(
+                                org.pqchat.dht.traffic.PendingAck(
+                                    contactId = contactId,
+                                    messageId = "${sk.slotIndex}",
+                                    ratchetKey = rawRatchetKey,
+                                    seqNum = sk.slotIndex
+                                )
+                            )
+                        }
+                        anyProcessed = true
+                    }
                     BinaryFrameCodec.TYPE_SAFETY_CANARY -> {
                         val canaryPayload = frameMsg.payload as BinaryFrameCodec.DecodedPayload.SafetyCanary
                         val seqEpoch = sk.slotIndex / 65536
@@ -3099,6 +3125,30 @@ class ChatRepository(
                     val controlPayload = frameMsg.payload as BinaryFrameCodec.DecodedPayload.GroupControl
                     bitmap.markReceived(slot.counter)
                     processIncomingGroupControl(contactId, controlPayload)
+                    contactDao.updateIncomingStateWithBitmap(
+                        id = contactId,
+                        counterIn = slot.counter + 1,
+                        chainKeyIn = slot.nextChainKey,
+                        bitmapBase = bitmap.windowBase,
+                        bitmap = bitmap.toByteArray()
+                    )
+                    preWarmNextIncomingTarget(slot.nextChainKey, slot.counter + 1)
+                    if (!isSelf) {
+                        pendingAckQueue.enqueue(
+                            org.pqchat.dht.traffic.PendingAck(
+                                contactId = contactId,
+                                messageId = "${slot.counter}",
+                                ratchetKey = slot.msgKey,
+                                seqNum = slot.counter
+                            )
+                        )
+                    }
+                    true
+                }
+                BinaryFrameCodec.TYPE_SEALED_GROUP_INVITE -> {
+                    val invitePayload = frameMsg.payload as BinaryFrameCodec.DecodedPayload.SealedGroupInvite
+                    bitmap.markReceived(slot.counter)
+                    processIncomingSealedGroupInvite(contactId, invitePayload, slot.msgKey)
                     contactDao.updateIncomingStateWithBitmap(
                         id = contactId,
                         counterIn = slot.counter + 1,
@@ -4266,6 +4316,32 @@ class ChatRepository(
                         BinaryFrameCodec.TYPE_GROUP_CONTROL -> {
                             val controlPayload = frameMsg.payload as BinaryFrameCodec.DecodedPayload.GroupControl
                             processIncomingGroupControl(contactId, controlPayload)
+                            bitmap.markReceived(skippedKey.slotIndex)
+                            contactDao.updateIncomingStateWithBitmap(
+                                id = contactId,
+                                counterIn = contact.counterIn,
+                                chainKeyIn = contact.chainKeyIn,
+                                bitmapBase = bitmap.windowBase,
+                                bitmap = bitmap.toByteArray()
+                            )
+                            val rawRatchetKey = skippedKey.rawMsgKey.copyOf()
+                            skippedKey.destroy()
+                            skippedKeyDao?.deleteSkippedKey(contactId, skippedKey.slotIndex)
+                            if (!isSelf) {
+                                pendingAckQueue.enqueue(
+                                    org.pqchat.dht.traffic.PendingAck(
+                                        contactId = contactId,
+                                        messageId = "${skippedKey.slotIndex}",
+                                        ratchetKey = rawRatchetKey,
+                                        seqNum = skippedKey.slotIndex
+                                    )
+                                )
+                            }
+                            true
+                        }
+                        BinaryFrameCodec.TYPE_SEALED_GROUP_INVITE -> {
+                            val invitePayload = frameMsg.payload as BinaryFrameCodec.DecodedPayload.SealedGroupInvite
+                            processIncomingSealedGroupInvite(contactId, invitePayload, skippedKey.rawMsgKey)
                             bitmap.markReceived(skippedKey.slotIndex)
                             contactDao.updateIncomingStateWithBitmap(
                                 id = contactId,
@@ -6251,6 +6327,226 @@ class ChatRepository(
             }
         }
         return success
+    }
+
+    internal fun deriveSealedInviteWrappingKey(ratchetMsgKey: ByteArray): ByteArray {
+        val salt = "PQChat_Sealed_Invite_Wrap_V1".toByteArray(Charsets.UTF_8)
+        return org.pqchat.dht.crypto.HkdfSha512.derive(
+            salt = salt,
+            ikm = ratchetMsgKey,
+            info = "sealed-group-invite-key".toByteArray(Charsets.UTF_8),
+            length = 32
+        )
+    }
+
+    /**
+     * Sends a single-frame zero-metadata Type `0x0D` sealed group invitation to [contactId],
+     * transferring only the group key (AES-256-GCM wrapped) and DHT channel parameters without
+     * exposing any other group members.
+     */
+    suspend fun sendSealedGroupInvite(
+        contactId: String,
+        groupId: String,
+        recipientMemberId: String = UUID.randomUUID().toString(),
+        dhtChannelSalt: ByteArray = CryptoUtils.secureRandomBytes(BinaryFrameCodec.SEALED_INVITE_SALT_SIZE),
+        dhtReplicationK: Int = dhtLeafNode.replicationK.coerceIn(1, 64),
+        dhtTtlHours: Int = 48,
+        dhtTransportFlags: Byte = BinaryFrameCodec.SEALED_INVITE_TRANSPORT_DUAL_STACK,
+        dhtBootstrapHint: String = ""
+    ): Boolean = withContext(Dispatchers.IO) {
+        val group = groupDao?.getGroupById(groupId) ?: return@withContext false
+        val groupIdBytes = uuidStringToBytes(groupId)
+        val inviterMemberIdBytes = uuidStringToBytes(group.myMemberId)
+        val recipientMemberIdBytes = uuidStringToBytes(recipientMemberId)
+
+        getContactMutex(contactId).withLock {
+            if (!resolvePendingRekeyBeforeControlSendInternal(contactId)) {
+                return@withContext false
+            }
+            val contact = contactDao.getContactById(contactId) ?: return@withContext false
+            val slot = RatchetChain.deriveSlot(contact.chainKeyOut, contact.counterOut)
+            val wrappingKey = deriveSealedInviteWrappingKey(slot.msgKey)
+            val frame = try {
+                val (nonce, sealedKey) = BinaryFrameCodec.sealGroupKeyForInvite(
+                    wrappingKey = wrappingKey,
+                    groupChainKey = group.rawMyChainKeyOut,
+                    groupId = groupIdBytes,
+                    groupEpoch = group.groupEpoch,
+                    inviterMemberId = inviterMemberIdBytes,
+                    recipientMemberId = recipientMemberIdBytes,
+                    dhtChannelSalt = dhtChannelSalt,
+                    dhtReplicationK = dhtReplicationK,
+                    dhtTtlHours = dhtTtlHours,
+                    dhtTransportFlags = dhtTransportFlags
+                )
+                val plaintext = BinaryFrameCodec.encodeSealedGroupInvite(
+                    seqNum = contact.counterOut and 0xFFFF,
+                    ackNum = contact.counterIn and 0xFFFF,
+                    timestampUTC = System.currentTimeMillis(),
+                    groupId = groupIdBytes,
+                    groupEpoch = group.groupEpoch,
+                    inviterMemberId = inviterMemberIdBytes,
+                    recipientMemberId = recipientMemberIdBytes,
+                    currentCounter = group.myCounterOut.toLong(),
+                    dhtChannelSalt = dhtChannelSalt,
+                    dhtReplicationK = dhtReplicationK,
+                    dhtTtlHours = dhtTtlHours,
+                    dhtTransportFlags = dhtTransportFlags,
+                    sealedKeyNonce = nonce,
+                    sealedGroupKey = sealedKey,
+                    groupName = group.rawGroupName,
+                    dhtBootstrapHint = dhtBootstrapHint,
+                    obfuscateTimestamp = true
+                )
+                BinaryFrameCodec.packAeadFrame(
+                    key = slot.msgKey,
+                    plaintext = plaintext,
+                    target = slot.target,
+                    direction = contact.outboundDirection
+                )
+            } finally {
+                wrappingKey.fill(0)
+            }
+
+            if (isStrictPoissonShaping()) {
+                withContext(NonCancellable) {
+                    contactDao.updateOutgoingState(
+                        id = contactId,
+                        counterOut = contact.counterOut + 1,
+                        chainKeyOut = slot.nextChainKey
+                    )
+                }
+                outboundPoissonQueue.enqueue(
+                    org.pqchat.dht.traffic.OutboundPoissonFrame(
+                        target = slot.target,
+                        payload = frame,
+                        seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                        salt = null,
+                        sk = slot.edPrivateKeySeed.copyOf(),
+                        skipLocalStore = true,
+                        seqNum = contact.counterOut,
+                        contactId = contactId,
+                        packetClass = org.pqchat.dht.traffic.PacketClass.URGENT_CONTROL
+                    )
+                )
+                return@withContext true
+            }
+
+            val ok = withContext(NonCancellable) {
+                val putOk = withTimeoutOrNull(20_000L) {
+                    dhtLeafNode.putMutable(
+                        target = slot.target,
+                        v = frame,
+                        seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                        salt = null,
+                        sk = slot.edPrivateKeySeed,
+                        skipLocalStore = true
+                    )
+                } ?: false
+                contactDao.updateOutgoingState(
+                    id = contactId,
+                    counterOut = contact.counterOut + 1,
+                    chainKeyOut = slot.nextChainKey
+                )
+                if (putOk) {
+                    decoyTargetPool.registerPopulatedTarget(slot.target)
+                }
+                putOk
+            }
+            ok
+        }
+    }
+
+    /**
+     * Unseals and ingests a zero-metadata Type `0x0D` group invitation from [contactId].
+     */
+    suspend fun processIncomingSealedGroupInvite(
+        contactId: String,
+        invite: BinaryFrameCodec.DecodedPayload.SealedGroupInvite,
+        ratchetMsgKey: ByteArray
+    ): Boolean = withContext(Dispatchers.IO) {
+        val wrappingKey = deriveSealedInviteWrappingKey(ratchetMsgKey)
+        val unsealedGroupKey = try {
+            BinaryFrameCodec.unsealGroupKeyFromInvite(wrappingKey, invite)
+        } catch (e: Exception) {
+            logW("GroupKeySync", "Rejected Type 0x0D sealed group invite from $contactId: ${e.message}")
+            return@withContext false
+        } finally {
+            wrappingKey.fill(0)
+        }
+
+        val groupId = bytesToUuidString(invite.groupId)
+        val inviterMemberId = bytesToUuidString(invite.inviterMemberId)
+        val recipientMemberId = bytesToUuidString(invite.recipientMemberId)
+        val senderContact = contactDao.getContactById(contactId)
+        val senderName = senderContact?.rawName ?: "Participant"
+
+        return@withContext try {
+            getGroupMemberStateLock(groupId).withLock {
+                val existingGroup = groupDao?.getGroupById(groupId)
+                if (existingGroup == null) {
+                    val myChainKeyOut = RatchetChain.deriveGroupMemberSenderKey(
+                        unsealedGroupKey,
+                        invite.groupId,
+                        invite.recipientMemberId
+                    )
+                    groupDao?.insertOrUpdate(
+                        GroupEntity(
+                            groupId = groupId,
+                            groupName = invite.groupName,
+                            myMemberId = recipientMemberId,
+                            myChainKeyOut = myChainKeyOut,
+                            myCounterOut = 0,
+                            groupEpoch = invite.groupEpoch,
+                            createdAt = System.currentTimeMillis(),
+                            lastActive = System.currentTimeMillis(),
+                            isActive = true
+                        )
+                    )
+                    groupMemberDao?.insertOrUpdate(
+                        GroupMemberEntity(
+                            groupId = groupId,
+                            memberId = inviterMemberId,
+                            contactId = contactId,
+                            memberName = senderName,
+                            chainKeyIn = unsealedGroupKey,
+                            counterIn = invite.currentCounter.toInt(),
+                            joinedAt = System.currentTimeMillis(),
+                            isActive = true
+                        )
+                    )
+                    groupMemberDao?.insertOrUpdate(
+                        GroupMemberEntity(
+                            groupId = groupId,
+                            memberId = recipientMemberId,
+                            contactId = null,
+                            memberName = "Me",
+                            chainKeyIn = myChainKeyOut,
+                            counterIn = 0,
+                            joinedAt = System.currentTimeMillis(),
+                            isActive = true
+                        )
+                    )
+                    groupMemberLastRekeyEpoch["${groupId}_${inviterMemberId}"] = invite.groupEpoch
+                } else {
+                    groupMemberDao?.insertOrUpdate(
+                        GroupMemberEntity(
+                            groupId = groupId,
+                            memberId = inviterMemberId,
+                            contactId = contactId,
+                            memberName = senderName,
+                            chainKeyIn = unsealedGroupKey,
+                            counterIn = invite.currentCounter.toInt(),
+                            joinedAt = System.currentTimeMillis(),
+                            isActive = true
+                        )
+                    )
+                }
+                true
+            }
+        } finally {
+            unsealedGroupKey.fill(0)
+        }
     }
 
     private suspend fun sendGroupControlRekeyOrInvite(

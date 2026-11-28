@@ -32,7 +32,12 @@ import java.util.*
 import org.pqchat.dht.data.repository.ChatRepository
 import org.pqchat.dht.ui.util.BatteryOptimizationHelper
 import android.content.Intent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
+import org.pqchat.dht.ui.util.QrCodeUtil
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.testTagsAsResourceId
@@ -78,6 +83,14 @@ fun SettingsScreen(
     var pinDialogInput by remember { mutableStateOf("") }
     var duressPinDialogInput by remember { mutableStateOf("") }
     var showResearchConsentDialog by remember { mutableStateOf(false) }
+
+    val masterIdentityFingerprint by viewModel.masterIdentityFingerprint.collectAsState()
+    var showShamirGenerateDialog by remember { mutableStateOf(false) }
+    var showShamirRecoverDialog by remember { mutableStateOf(false) }
+    var shamirGeneratedShares by remember { mutableStateOf<List<Pair<org.pqchat.dht.crypto.ShamirSecretSharing.Share, android.graphics.Bitmap>>>(emptyList()) }
+    var shamirShare1Input by remember { mutableStateOf("") }
+    var shamirShare2Input by remember { mutableStateOf("") }
+    var shamirRecoverStatus by remember { mutableStateOf<String?>(null) }
 
     val isStrictPoissonShapingEnabled by viewModel.isStrictPoissonShapingEnabled.collectAsState()
     val isReadReceiptsEnabled by viewModel.isReadReceiptsEnabled.collectAsState()
@@ -994,6 +1007,74 @@ fun SettingsScreen(
                                     fontWeight = FontWeight.Bold,
                                     color = Color.White
                                 )
+                            }
+                        }
+                    }
+
+                    HorizontalDivider(
+                        color = appColors.border,
+                        modifier = Modifier.padding(vertical = 12.dp)
+                    )
+
+                    // Offline Shamir's Secret Sharing (k=2, n=3 over GF(256)) Identity Recovery QR
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("settings_shamir_recovery_section")
+                    ) {
+                        Text(
+                            text = "Offline Identity Recovery (Shamir 2-of-3 QR)",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = appColors.textPrimary,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "Split your 32-byte Master Identity Seed into 3 QR shares over GF(256). Any 2 shares recover your identity 100% offline.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = appColors.textSecondary,
+                            modifier = Modifier.padding(top = 2.dp)
+                        )
+                        Text(
+                            text = "Identity ID: $masterIdentityFingerprint",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = appColors.primary,
+                            fontFamily = FontFamily.Monospace,
+                            modifier = Modifier
+                                .padding(top = 4.dp, bottom = 8.dp)
+                                .testTag("settings_shamir_fingerprint")
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = {
+                                    val shares = viewModel.generateShamirRecoveryShares()
+                                    shamirGeneratedShares = shares.map { s ->
+                                        s to QrCodeUtil.generateShamirShareQrBitmap(s, size = 380)
+                                    }
+                                    showShamirGenerateDialog = true
+                                },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("settings_shamir_generate_button")
+                            ) {
+                                Text("Generate 3 QR", fontSize = 12.sp)
+                            }
+                            Button(
+                                onClick = {
+                                    shamirRecoverStatus = null
+                                    showShamirRecoverDialog = true
+                                },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = appColors.primary,
+                                    contentColor = Color.Black
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("settings_shamir_recover_button")
+                            ) {
+                                Text("Recover (2 Shares)", fontSize = 12.sp, fontWeight = FontWeight.Bold)
                             }
                         }
                     }
@@ -1949,6 +2030,201 @@ fun SettingsScreen(
                     modifier = Modifier.testTag("research_consent_dismiss_button")
                 ) {
                     Text("Cancel", color = appColors.textSecondary)
+                }
+            }
+        )
+    }
+
+    if (showShamirGenerateDialog) {
+        @OptIn(ExperimentalComposeUiApi::class)
+        AlertDialog(
+            onDismissRequest = {
+                shamirGeneratedShares.forEach { it.first.zero() }
+                shamirGeneratedShares = emptyList()
+                showShamirGenerateDialog = false
+            },
+            modifier = Modifier.semantics { testTagsAsResourceId = true },
+            title = { Text("Shamir 2-of-3 Recovery Shares", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 440.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Text(
+                        text = "Store each QR code in a separate physical location. Any 2 of 3 shares reconstruct your 32-byte Master Identity Seed offline.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = appColors.textSecondary
+                    )
+                    shamirGeneratedShares.forEach { (share, bitmap) ->
+                        val qrStr = remember(share) { share.encodeQrString() }
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = appColors.surfaceVariant.copy(alpha = 0.5f),
+                            border = BorderStroke(1.dp, appColors.border),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                Text(
+                                    text = "Share ${share.index} / ${share.totalShares} (k=${share.threshold})",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.Bold,
+                                    color = appColors.primary
+                                )
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Image(
+                                    bitmap = bitmap.asImageBitmap(),
+                                    contentDescription = "Shamir Share ${share.index} QR Code",
+                                    modifier = Modifier.size(160.dp)
+                                )
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Text(
+                                    text = qrStr,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = appColors.textSecondary,
+                                    maxLines = 2
+                                )
+                                TextButton(
+                                    onClick = {
+                                        val cm = context.getSystemService(android.content.ClipboardManager::class.java)
+                                        cm?.setPrimaryClip(
+                                            android.content.ClipData.newPlainText("Shamir Share ${share.index}", qrStr)
+                                        )
+                                        android.widget.Toast.makeText(
+                                            context,
+                                            "Copied Share ${share.index}",
+                                            android.widget.Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
+                                ) {
+                                    Text("Copy Share ${share.index}", fontSize = 11.sp)
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        shamirGeneratedShares.forEach { it.first.zero() }
+                        shamirGeneratedShares = emptyList()
+                        showShamirGenerateDialog = false
+                    },
+                    modifier = Modifier.testTag("shamir_generate_close_button")
+                ) {
+                    Text("Close")
+                }
+            }
+        )
+    }
+
+    if (showShamirRecoverDialog) {
+        var activeShareSlot by remember { mutableStateOf(1) }
+        val qrImagePicker = rememberLauncherForActivityResult(
+            contract = ActivityResultContracts.GetContent()
+        ) { uri ->
+            if (uri != null) {
+                val decoded = QrCodeUtil.decodeShamirShareFromUri(context, uri)
+                if (decoded != null) {
+                    val str = decoded.encodeQrString()
+                    decoded.zero()
+                    if (activeShareSlot == 1) shamirShare1Input = str else shamirShare2Input = str
+                    shamirRecoverStatus = "Loaded QR share into Slot $activeShareSlot"
+                } else {
+                    shamirRecoverStatus = "Could not decode a valid PQCHAT-SSS-V1 QR share from selected image"
+                }
+            }
+        }
+
+        @OptIn(ExperimentalComposeUiApi::class)
+        AlertDialog(
+            onDismissRequest = { showShamirRecoverDialog = false },
+            modifier = Modifier.semantics { testTagsAsResourceId = true },
+            title = { Text("Recover Offline Identity (2-of-3)", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "Scan or paste any 2 recovery QR shares to reconstruct your Master Identity Seed locally.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = appColors.textSecondary
+                    )
+                    OutlinedTextField(
+                        value = shamirShare1Input,
+                        onValueChange = { shamirShare1Input = it },
+                        label = { Text("Share #1 (PQCHAT-SSS-V1:...)") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("shamir_recover_share1_input")
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            activeShareSlot = 1
+                            qrImagePicker.launch("image/*")
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Load Share #1 QR Image", fontSize = 12.sp)
+                    }
+                    OutlinedTextField(
+                        value = shamirShare2Input,
+                        onValueChange = { shamirShare2Input = it },
+                        label = { Text("Share #2 (PQCHAT-SSS-V1:...)") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("shamir_recover_share2_input")
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            activeShareSlot = 2
+                            qrImagePicker.launch("image/*")
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Load Share #2 QR Image", fontSize = 12.sp)
+                    }
+                    shamirRecoverStatus?.let { msg ->
+                        Text(
+                            text = msg,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (msg.startsWith("Restored") || msg.startsWith("Loaded")) ElectricGreen else Color(0xFFE53935),
+                            modifier = Modifier.testTag("shamir_recover_status")
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val res = viewModel.recoverIdentityFromShamirShares(shamirShare1Input, shamirShare2Input)
+                        res.onSuccess { fp ->
+                            shamirRecoverStatus = "Restored offline identity: $fp"
+                        }.onFailure { err ->
+                            shamirRecoverStatus = "Recovery failed: ${err.message}"
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = appColors.primary, contentColor = Color.Black),
+                    modifier = Modifier.testTag("shamir_recover_confirm_button")
+                ) {
+                    Text("Recover", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showShamirRecoverDialog = false }) {
+                    Text("Close")
                 }
             }
         )

@@ -458,6 +458,14 @@ object MessageDebugLogger {
                 "qrPayloadByteLength" to p.qrPayload.size,
                 "description" to "Single-frame Trusted Contact Introducer card (keys/seed omitted)"
             )
+            is BinaryFrameCodec.DecodedPayload.SealedGroupInvite -> linkedMapOf<String, Any?>(
+                "type" to "SealedGroupInvite (0x0D)",
+                "groupEpoch" to p.groupEpoch,
+                "dhtReplicationK" to p.dhtReplicationK,
+                "dhtTtlHours" to p.dhtTtlHours,
+                "sealedKeyBytes" to p.sealedGroupKey.size,
+                "description" to "Single-frame zero-metadata sealed group invite (no third-party member list)"
+            )
         }
 
         val pqcAnalysis = when (frameMsg.msgType) {
@@ -495,6 +503,7 @@ object MessageDebugLogger {
             BinaryFrameCodec.TYPE_LOCATION_PIN -> "LOCATION PIN"
             BinaryFrameCodec.TYPE_VOICE_NOTE -> "VOICE NOTE"
             BinaryFrameCodec.TYPE_COMPRESSED_MICRO_DOC -> "COMPRESSED MICRO-DOC / INTRODUCER"
+            BinaryFrameCodec.TYPE_SEALED_GROUP_INVITE -> "SEALED GROUP INVITE"
             else -> "TYPE 0x%02X".format(frameMsg.msgType)
         }
 
