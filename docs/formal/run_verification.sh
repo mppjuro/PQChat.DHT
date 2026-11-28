@@ -51,8 +51,24 @@ if [[ -z "${PROVERIF_CMD}" ]]; then
         echo "[*] Attempting fast compilation of ProVerif 2.05 from source..."
         TMP_BUILD_DIR="$(mktemp -d)"
         (
+            PROVERIF_SHA256="4871f53c32ab4a04669a060c4886ba5d9080496963fb980a9a62d2c429ceabc4"
             cd "${TMP_BUILD_DIR}"
-            curl -s https://bblanche.gitlabpages.inria.fr/proverif/proverif2.05.tar.gz | tar -xzf -
+            DOWNLOADED=false
+            for url in \
+                "https://opam.ocaml.org/cache/sha256/48/${PROVERIF_SHA256}" \
+                "https://proverif.inria.fr/proverif2.05.tar.gz" \
+                "https://bblanche.gitlabpages.inria.fr/proverif/proverif2.05.tar.gz"; do
+                if curl -fsSL --retry 3 --retry-delay 3 --connect-timeout 15 --max-time 120 "${url}" -o proverif2.05.tar.gz \
+                    && echo "${PROVERIF_SHA256}  proverif2.05.tar.gz" | sha256sum -c - >/dev/null 2>&1; then
+                    DOWNLOADED=true
+                    break
+                fi
+                rm -f proverif2.05.tar.gz
+            done
+            if [[ "${DOWNLOADED}" != "true" ]]; then
+                exit 1
+            fi
+            tar -xzf proverif2.05.tar.gz
             cd proverif2.05
             ./build -nointeract native >/dev/null 2>&1
             mkdir -p "${SCRIPT_DIR}/bin"

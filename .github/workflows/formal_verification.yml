@@ -18,14 +18,50 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
+      - name: Cache ProVerif 2.05 Binary
+        uses: actions/cache@v6
+        with:
+          path: ~/.local/proverif-2.05
+          key: proverif-2.05-${{ runner.os }}-${{ runner.arch }}
+
       - name: Install OCaml & Build ProVerif 2.05
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq ocaml
-          curl -s https://bblanche.gitlabpages.inria.fr/proverif/proverif2.05.tar.gz | tar -xzf -
-          cd proverif2.05
-          ./build -nointeract native
-          sudo cp proverif /usr/local/bin/proverif
+          PROVERIF_CACHE_BIN="$HOME/.local/proverif-2.05/proverif"
+          if [ ! -x "$PROVERIF_CACHE_BIN" ] || ! "$PROVERIF_CACHE_BIN" --help >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq ocaml
+            PROVERIF_SHA256="4871f53c32ab4a04669a060c4886ba5d9080496963fb980a9a62d2c429ceabc4"
+            TMP_BUILD_DIR="$(mktemp -d)"
+            cd "$TMP_BUILD_DIR"
+            DOWNLOADED=false
+            for url in \
+              "https://opam.ocaml.org/cache/sha256/48/${PROVERIF_SHA256}" \
+              "https://proverif.inria.fr/proverif2.05.tar.gz" \
+              "https://bblanche.gitlabpages.inria.fr/proverif/proverif2.05.tar.gz"; do
+              echo "Attempting to download ProVerif 2.05 from ${url}..."
+              if curl -fsSL --retry 3 --retry-delay 3 --connect-timeout 15 --max-time 120 "$url" -o proverif2.05.tar.gz \
+                && echo "${PROVERIF_SHA256}  proverif2.05.tar.gz" | sha256sum -c -; then
+                DOWNLOADED=true
+                break
+              fi
+              rm -f proverif2.05.tar.gz
+            done
+            if [ "$DOWNLOADED" != "true" ]; then
+              echo "ERROR: Failed to download verified ProVerif 2.05 archive from all mirrors."
+              exit 1
+            fi
+            tar -xzf proverif2.05.tar.gz
+            cd proverif2.05
+            ./build -nointeract native
+            mkdir -p "$HOME/.local/proverif-2.05"
+            cp proverif "$PROVERIF_CACHE_BIN"
+            chmod +x "$PROVERIF_CACHE_BIN"
+            cd /
+            rm -rf "$TMP_BUILD_DIR"
+          else
+            echo "Using cached ProVerif 2.05 binary at $PROVERIF_CACHE_BIN"
+          fi
+          sudo cp "$PROVERIF_CACHE_BIN" /usr/local/bin/proverif
           sudo chmod +x /usr/local/bin/proverif
 
       - name: Run Formal Verification Suite (44 Lemmas / 8 Models)
