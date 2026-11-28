@@ -5,7 +5,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
 import org.bouncycastle.jce.provider.BouncyCastleProvider
 import org.junit.Assert.*
+import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeAll
+import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.pqchat.dht.crypto.BinaryFrameCodec
@@ -15,9 +17,27 @@ import org.pqchat.dht.dht.leaf.DhtClient
 import org.pqchat.dht.dht.leaf.DhtLeafNode
 import org.pqchat.dht.protocol.RatchetChain
 import java.security.Security
+import java.util.concurrent.ConcurrentHashMap
 
 @Tag("slow")
 class ChatRepositoryPollingTest {
+
+    private var prevTestLoopbackMode: Boolean = false
+    private var prevLocalTestbedMode: Boolean = false
+
+    @BeforeEach
+    fun setUpLoopbackMode() {
+        prevTestLoopbackMode = DhtLeafNode.isTestLoopbackMode
+        prevLocalTestbedMode = DhtLeafNode.isLocalTestbedMode
+        DhtLeafNode.isTestLoopbackMode = true
+        DhtLeafNode.isLocalTestbedMode = false
+    }
+
+    @AfterEach
+    fun tearDownLoopbackMode() {
+        DhtLeafNode.isTestLoopbackMode = prevTestLoopbackMode
+        DhtLeafNode.isLocalTestbedMode = prevLocalTestbedMode
+    }
 
     companion object {
         @JvmStatic
@@ -29,7 +49,7 @@ class ChatRepositoryPollingTest {
     }
 
     private class FakeContactDao : ContactDao {
-        val contacts = mutableMapOf<String, ContactEntity>()
+        val contacts = ConcurrentHashMap<String, ContactEntity>()
         val flow = MutableStateFlow<List<ContactEntity>>(emptyList())
 
         override fun getAllContactsFlow(): Flow<List<ContactEntity>> = flow

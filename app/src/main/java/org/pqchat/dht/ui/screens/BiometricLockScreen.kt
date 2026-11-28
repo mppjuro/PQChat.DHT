@@ -4,8 +4,13 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.input.InputTransformation
+import androidx.compose.foundation.text.input.TextObfuscationMode
+import androidx.compose.foundation.text.input.clearText
+import androidx.compose.foundation.text.input.delete
+import androidx.compose.foundation.text.input.maxLengthReject
+import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Fingerprint
 import androidx.compose.material.icons.filled.Lock
@@ -19,8 +24,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
@@ -41,9 +44,15 @@ fun BiometricLockScreen(
 ) {
     val appColors = LocalAppColors.current
 
-    var pinInput by remember { mutableStateOf("") }
+    val pinState = rememberTextFieldState()
     var pinVisible by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(pinState.text) {
+        if (pinState.text.isNotEmpty()) {
+            errorMessage = null
+        }
+    }
 
     LaunchedEffect(Unit) {
         if (isBiometricAvailable) {
@@ -52,6 +61,7 @@ fun BiometricLockScreen(
     }
 
     fun submitPin() {
+        val pinInput = pinState.text.toString()
         if (pinInput.isBlank()) {
             errorMessage = "Enter PIN code"
             return
@@ -68,7 +78,7 @@ fun BiometricLockScreen(
             }
             PinAuthResult.INVALID -> {
                 errorMessage = "Invalid PIN code"
-                pinInput = ""
+                pinState.clearText()
             }
         }
     }
@@ -121,24 +131,16 @@ fun BiometricLockScreen(
             Spacer(modifier = Modifier.height(24.dp))
 
             // PIN Entry field
-            OutlinedTextField(
-                value = pinInput,
-                onValueChange = {
-                    if (it.length <= 16) {
-                        pinInput = it
-                        errorMessage = null
-                    }
-                },
+            OutlinedSecureTextField(
+                state = pinState,
                 label = { Text("PIN code / Duress PIN") },
-                singleLine = true,
-                visualTransformation = if (pinVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                inputTransformation = InputTransformation.maxLengthReject(16),
+                textObfuscationMode = if (pinVisible) TextObfuscationMode.Visible else TextObfuscationMode.Hidden,
                 keyboardOptions = KeyboardOptions(
                     keyboardType = KeyboardType.NumberPassword,
                     imeAction = ImeAction.Done
                 ),
-                keyboardActions = KeyboardActions(
-                    onDone = { submitPin() }
-                ),
+                onKeyboardAction = { submitPin() },
                 trailingIcon = {
                     IconButton(onClick = { pinVisible = !pinVisible }) {
                         Icon(
@@ -196,18 +198,18 @@ fun BiometricLockScreen(
                                     .clickable {
                                         when (key) {
                                             "C" -> {
-                                                pinInput = ""
+                                                pinState.clearText()
                                                 errorMessage = null
                                             }
                                             "⌫" -> {
-                                                if (pinInput.isNotEmpty()) {
-                                                    pinInput = pinInput.dropLast(1)
+                                                if (pinState.text.isNotEmpty()) {
+                                                    pinState.edit { delete(length - 1, length) }
                                                     errorMessage = null
                                                 }
                                             }
                                             else -> {
-                                                if (pinInput.length < 16) {
-                                                    pinInput += key
+                                                if (pinState.text.length < 16) {
+                                                    pinState.edit { append(key) }
                                                     errorMessage = null
                                                 }
                                             }

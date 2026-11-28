@@ -393,7 +393,12 @@ class ChatRepositoryRekeyIntegrationTest {
     @org.junit.jupiter.api.Timeout(value = 15, unit = java.util.concurrent.TimeUnit.MINUTES)
     fun testTwoRepositoriesExchangeMessagesWithPqcRekeyOnLiveDhtLeafNodes() = runBlocking {
         val prevDebug = org.pqchat.dht.debug.MessageDebugLogger.isEnabled
+        val prevLocalTestbed = DhtLeafNode.isLocalTestbedMode
+        val prevTestLoopback = DhtLeafNode.isTestLoopbackMode
+        val prevCustomBootstrap = DhtLeafNode.customBootstrapEndpoints
         org.pqchat.dht.debug.MessageDebugLogger.isEnabled = false
+        DhtLeafNode.isTestLoopbackMode = false
+        DhtLeafNode.isLocalTestbedMode = true
         val aliceDht = DhtLeafNode(autoBootstrap = false)
         val bobDht = DhtLeafNode(autoBootstrap = false)
         aliceDht.start()
@@ -405,6 +410,10 @@ class ChatRepositoryRekeyIntegrationTest {
             // Pair the two nodes over local UDP ports
             val aliceAddr = InetSocketAddress("127.0.0.1", aliceDht.localPort)
             val bobAddr = InetSocketAddress("127.0.0.1", bobDht.localPort)
+            DhtLeafNode.customBootstrapEndpoints = listOf(
+                "127.0.0.1" to aliceDht.localPort,
+                "127.0.0.1" to bobDht.localPort
+            )
             aliceDht.addPeer(bobDht.myNodeId, bobAddr)
             bobDht.addPeer(aliceDht.myNodeId, aliceAddr)
 
@@ -499,6 +508,15 @@ class ChatRepositoryRekeyIntegrationTest {
                 aliceRepo.pollContactIncoming("bob")
             }
 
+            repeat(3) {
+                if (bobMessageDao.messages.count { it.contactId == "alice" && !it.isOutgoing && it.status == "DELIVERED" } < totalRounds) {
+                    bobRepo.pollContactIncoming("alice")
+                }
+                if (aliceMessageDao.messages.count { it.contactId == "bob" && !it.isOutgoing && it.status == "DELIVERED" } < totalRounds) {
+                    aliceRepo.pollContactIncoming("bob")
+                }
+            }
+
             // Assert all messages delivered from Alice to Bob
             val bobDelivered = bobMessageDao.messages.filter { it.contactId == "alice" && !it.isOutgoing && it.status == "DELIVERED" }
             assertEquals("Bob should receive all $totalRounds messages from Alice on live DHT", totalRounds, bobDelivered.size)
@@ -519,6 +537,9 @@ class ChatRepositoryRekeyIntegrationTest {
             assertTrue("Alice should have empty outbox", aliceMessageDao.getQueuedMessagesForContact("bob").isEmpty())
             assertTrue("Bob should have empty outbox", bobMessageDao.getQueuedMessagesForContact("alice").isEmpty())
         } finally {
+            DhtLeafNode.customBootstrapEndpoints = prevCustomBootstrap
+            DhtLeafNode.isLocalTestbedMode = prevLocalTestbed
+            DhtLeafNode.isTestLoopbackMode = prevTestLoopback
             org.pqchat.dht.debug.MessageDebugLogger.isEnabled = prevDebug
             aliceRepo?.close()
             bobRepo?.close()

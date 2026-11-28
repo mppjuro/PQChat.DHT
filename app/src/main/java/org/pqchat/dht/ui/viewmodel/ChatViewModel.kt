@@ -967,14 +967,14 @@ class ChatViewModel @JvmOverloads constructor(
                         republishAttempt = 0
                     )
 
-                    val isLive = (dhtLeafNode as? org.pqchat.dht.dht.leaf.DhtLeafNode)?.isLastOperationOnLiveNetwork == true
+                    val isLive = dhtLeafNode.isLastOperationOnLiveNetwork
                     val putAck = dhtLeafNode.lastPutNodesSucceeded
                     val nodesResponded = dhtLeafNode.lastNodesResponded
                     val lookupHops = dhtLeafNode.lastLookupHops
                     val isWeakPut = isLive && (putAck <= 1 || nodesResponded <= 2 || lookupHops <= 1)
                     if (isWeakPut) {
                         android.util.Log.w("BobHandshake", "Initial PUT weakly replicated: putAck=$putAck, responded=$nodesResponded, hops=$lookupHops. Refreshing routing table...")
-                        (dhtLeafNode as? org.pqchat.dht.dht.leaf.DhtLeafNode)?.rebootstrap(force = true)
+                        dhtLeafNode.rebootstrap(force = true)
                     }
 
                     if (!success) {
@@ -1003,7 +1003,7 @@ class ChatViewModel @JvmOverloads constructor(
                         timeoutMs = 8_000L
                     )
 
-                    val isGetLive = (dhtLeafNode as? org.pqchat.dht.dht.leaf.DhtLeafNode)?.isLastOperationOnLiveNetwork == true
+                    val isGetLive = dhtLeafNode.isLastOperationOnLiveNetwork
                     val isShallowFalsePositive = isGetLive &&
                         verified != null &&
                         (verified.lookupHops <= 1 || dhtLeafNode.lastLookupHops <= 1) &&
@@ -1013,7 +1013,7 @@ class ChatViewModel @JvmOverloads constructor(
                     if (verified == null || isShallowFalsePositive) {
                         if (isShallowFalsePositive) {
                             android.util.Log.w("BobHandshake", "GET verified only on 1 shallow hop (hops=${dhtLeafNode.lastLookupHops}, responded=${dhtLeafNode.lastNodesResponded}, putAck=$putAck) - treating as unpropagated and continuing republish loop")
-                            (dhtLeafNode as? org.pqchat.dht.dht.leaf.DhtLeafNode)?.rebootstrap(force = true)
+                            dhtLeafNode.rebootstrap(force = true)
                         }
                         val q = dhtLeafNode.lastNodesQueried
                         val r = dhtLeafNode.lastNodesResponded
@@ -1128,8 +1128,8 @@ class ChatViewModel @JvmOverloads constructor(
                     delay(intervalMs)
                     if (!isActive) break
                     republishCount++
-                    if ((dhtLeafNode as? org.pqchat.dht.dht.leaf.DhtLeafNode)?.getActivePeerCount() ?: 0 < 16) {
-                        (dhtLeafNode as? org.pqchat.dht.dht.leaf.DhtLeafNode)?.rebootstrap(force = true)
+                    if (dhtLeafNode.getActivePeerCount() < 16) {
+                        dhtLeafNode.rebootstrap(force = true)
                     }
                     val tRepubStart = System.currentTimeMillis()
                     val repSeq = DhtClient.DEFAULT_MUTABLE_SEQ + republishCount.toLong()
@@ -1163,7 +1163,7 @@ class ChatViewModel @JvmOverloads constructor(
                     )
                     android.util.Log.i("BobHandshake", "attempt=$republishCount put=$repOk visibleInNetwork=${visible != null}")
 
-                    val isRepubGetLive = (dhtLeafNode as? org.pqchat.dht.dht.leaf.DhtLeafNode)?.isLastOperationOnLiveNetwork == true
+                    val isRepubGetLive = dhtLeafNode.isLastOperationOnLiveNetwork
                     val isRepubShallow = isRepubGetLive &&
                         visible != null &&
                         (visible.lookupHops <= 1 || dhtLeafNode.lastLookupHops <= 1) &&
@@ -1172,7 +1172,7 @@ class ChatViewModel @JvmOverloads constructor(
 
                     if (isRepubShallow) {
                         android.util.Log.w("BobHandshake", "Republish attempt=$republishCount visible only on 1 shallow hop, continuing republish")
-                        (dhtLeafNode as? org.pqchat.dht.dht.leaf.DhtLeafNode)?.rebootstrap(force = true)
+                        dhtLeafNode.rebootstrap(force = true)
                     }
 
                     if (visible != null && !isRepubShallow) {

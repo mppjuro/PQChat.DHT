@@ -293,11 +293,23 @@ fun SettingsScreen(
                     }
 
                     Spacer(modifier = Modifier.height(8.dp))
-                    Slider(
+                    val imageMaxEdgeSliderState = rememberSliderState(
                         value = imageMaxEdge.toFloat(),
-                        onValueChange = { viewModel.setImageMaxEdge(it.toInt()) },
-                        valueRange = 400f..1600f,
                         steps = 11,
+                        trackRange = 400f..1600f
+                    )
+                    LaunchedEffect(imageMaxEdge) {
+                        val target = imageMaxEdge.toFloat()
+                        if (imageMaxEdgeSliderState.value != target) {
+                            imageMaxEdgeSliderState.value = target
+                        }
+                    }
+                    Slider(
+                        state = imageMaxEdgeSliderState,
+                        onValueChange = {
+                            imageMaxEdgeSliderState.value = it
+                            viewModel.setImageMaxEdge(it.toInt())
+                        },
                         colors = SliderDefaults.colors(
                             thumbColor = appColors.primary,
                             activeTrackColor = appColors.primary,
@@ -382,10 +394,22 @@ fun SettingsScreen(
                     }
 
                     Spacer(modifier = Modifier.height(8.dp))
-                    Slider(
+                    val imageColorCountSliderState = rememberSliderState(
                         value = imageColorCount.toFloat(),
-                        onValueChange = { viewModel.setImageColorCount(it.toInt()) },
-                        valueRange = 8f..256f,
+                        trackRange = 8f..256f
+                    )
+                    LaunchedEffect(imageColorCount) {
+                        val target = imageColorCount.toFloat()
+                        if (imageColorCountSliderState.value != target) {
+                            imageColorCountSliderState.value = target
+                        }
+                    }
+                    Slider(
+                        state = imageColorCountSliderState,
+                        onValueChange = {
+                            imageColorCountSliderState.value = it
+                            viewModel.setImageColorCount(it.toInt())
+                        },
                         colors = SliderDefaults.colors(
                             thumbColor = appColors.primary,
                             activeTrackColor = appColors.primary,
