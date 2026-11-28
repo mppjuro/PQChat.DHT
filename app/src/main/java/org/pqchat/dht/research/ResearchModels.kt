@@ -130,7 +130,8 @@ data class TtlSampleEvent(
     val poissonLambda: Double = 0.0,
     val batteryCurrentUa: Long = 0L,
     val batteryLevelPct: Int = 100,
-    val republishMode: RepublishMode = if (republishActive) RepublishMode.OWN_REPUBLISH else RepublishMode.NO_REPUBLISH
+    val republishMode: RepublishMode = if (republishActive) RepublishMode.OWN_REPUBLISH else RepublishMode.NO_REPUBLISH,
+    val transportBackend: String = "MAINLINE_BEP44"
 ) {
     /** Number of live responding replicas k_alive bounded by replicationK. */
     val kAlive: Int
@@ -151,6 +152,7 @@ data class TtlSampleEvent(
         "elapsedHours" to elapsedHours,
         "republishActive" to republishActive,
         "republishMode" to republishMode.name,
+        "transportBackend" to transportBackend,
         "isAlive" to isAlive,
         "nodesQueried" to nodesQueried,
         "nodesResponded" to nodesResponded,
@@ -173,18 +175,18 @@ data class TtlSampleEvent(
         val confirmedStr = confirmedLifespanMinutes?.let { String.format(Locale.US, "%.2f", it) } ?: ""
         val lambdaStr = String.format(Locale.US, "%.6f", poissonLambda)
         val survivalStr = String.format(Locale.US, "%.6f", replicaSurvivalRatio)
-        return "$sampleId,$sessionId,$timestampEpochMs,$isoTimestamp,$targetPrefix,$initialPutEpochMs,$elapsedMinStr,$elapsedHrStr,$republishActive,$isAlive,$nodesQueried,$nodesResponded,$lookupHops,$probeRttMs,$confirmedStr,$networkType,$pollingState,$replicationK,$lambdaStr,$batteryCurrentUa,$batteryLevelPct,${republishMode.name},$kAlive,$survivalStr"
+        return "$sampleId,$sessionId,$timestampEpochMs,$isoTimestamp,$targetPrefix,$initialPutEpochMs,$elapsedMinStr,$elapsedHrStr,$republishActive,$isAlive,$nodesQueried,$nodesResponded,$lookupHops,$probeRttMs,$confirmedStr,$networkType,$pollingState,$replicationK,$lambdaStr,$batteryCurrentUa,$batteryLevelPct,${republishMode.name},$kAlive,$survivalStr,$transportBackend"
     }
 
     fun toMasterCsvRow(): String {
         val elapsedHrStr = String.format(Locale.US, "%.4f", elapsedHours)
         val lambdaStr = String.format(Locale.US, "%.6f", poissonLambda)
-        return "$sampleId,$sessionId,$timestampEpochMs,$isoTimestamp,TTL_PROBE,TTL_PROBE,$targetPrefix,1,900,$probeRttMs,$nodesQueried,$nodesResponded,$lookupHops,$isAlive,0,0,$networkType,$pollingState,$replicationK,$lambdaStr,$batteryCurrentUa,$batteryLevelPct,$republishActive,$isAlive,$elapsedHrStr,\"\",\"mode=${republishMode.name};kAlive=$kAlive\""
+        return "$sampleId,$sessionId,$timestampEpochMs,$isoTimestamp,TTL_PROBE,TTL_PROBE,$targetPrefix,1,900,$probeRttMs,$nodesQueried,$nodesResponded,$lookupHops,$isAlive,0,0,$networkType,$pollingState,$replicationK,$lambdaStr,$batteryCurrentUa,$batteryLevelPct,$republishActive,$isAlive,$elapsedHrStr,\"\",\"mode=${republishMode.name};kAlive=$kAlive;backend=$transportBackend\""
     }
 
     companion object {
         const val CSV_HEADER =
-            "sample_id,session_id,timestamp_epoch_ms,iso_timestamp,target_prefix,initial_put_epoch_ms,elapsed_minutes,elapsed_hours,republish_active,is_alive,nodes_queried,nodes_responded,lookup_hops,probe_rtt_ms,confirmed_lifespan_minutes,network_type,polling_state,replication_k,poisson_lambda,battery_current_ua,battery_level_pct,republish_mode,k_alive,replica_survival_ratio"
+            "sample_id,session_id,timestamp_epoch_ms,iso_timestamp,target_prefix,initial_put_epoch_ms,elapsed_minutes,elapsed_hours,republish_active,is_alive,nodes_queried,nodes_responded,lookup_hops,probe_rtt_ms,confirmed_lifespan_minutes,network_type,polling_state,replication_k,poisson_lambda,battery_current_ua,battery_level_pct,republish_mode,k_alive,replica_survival_ratio,transport_backend"
     }
 }
 
@@ -813,5 +815,263 @@ fun computeSha256(file: java.io.File): String {
 fun computeSha256(text: String): String {
     val digest = java.security.MessageDigest.getInstance("SHA-256")
     return digest.digest(text.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
+}
+
+/**
+ * Per-operation benchmark telemetry event comparing BitTorrent Mainline BEP-44 vs libp2p Kademlia.
+ * Captures RTT, success/failure, categorized error code, failover, race win, AutoNAT & Tor state.
+ */
+data class TransportBenchmarkEvent(
+    val eventId: String = UUID.randomUUID().toString(),
+    val sessionId: String,
+    val timestampEpochMs: Long = System.currentTimeMillis(),
+    val isoTimestamp: String = formatEpochIso(timestampEpochMs),
+    val transportBackend: String,
+    val configuredMode: String,
+    val operation: String,
+    val targetPrefix: String,
+    val seqNum: Long = 1L,
+    val payloadBytes: Int = 900,
+    val rttMs: Long = 0L,
+    val success: Boolean = true,
+    val wasFallback: Boolean = false,
+    val raceWinner: Boolean = false,
+    val nodesQueried: Int = 0,
+    val nodesResponded: Int = 0,
+    val lookupHops: Int = 0,
+    val republishAttempt: Int = 0,
+    val autoNatStatus: String = "UNKNOWN",
+    val usedCircuitRelay: Boolean = false,
+    val torActive: Boolean = false,
+    val networkType: String = "UNKNOWN",
+    val pollingState: String = "UNKNOWN",
+    val replicationK: Int = 8,
+    val errorCode: String? = null
+) {
+    fun toMap(): Map<String, Any?> = mapOf(
+        "eventId" to eventId,
+        "sessionId" to sessionId,
+        "timestampEpochMs" to timestampEpochMs,
+        "isoTimestamp" to isoTimestamp,
+        "transportBackend" to transportBackend,
+        "configuredMode" to configuredMode,
+        "operation" to operation,
+        "targetPrefix" to targetPrefix,
+        "seqNum" to seqNum,
+        "payloadBytes" to payloadBytes,
+        "rttMs" to rttMs,
+        "success" to success,
+        "wasFallback" to wasFallback,
+        "raceWinner" to raceWinner,
+        "nodesQueried" to nodesQueried,
+        "nodesResponded" to nodesResponded,
+        "lookupHops" to lookupHops,
+        "republishAttempt" to republishAttempt,
+        "autoNatStatus" to autoNatStatus,
+        "usedCircuitRelay" to usedCircuitRelay,
+        "torActive" to torActive,
+        "networkType" to networkType,
+        "pollingState" to pollingState,
+        "replicationK" to replicationK,
+        "errorCode" to errorCode
+    )
+
+    fun toCsvRow(): String {
+        val safeErr = (errorCode ?: "").replace("\"", "\"\"")
+        return "$eventId,$sessionId,$timestampEpochMs,$isoTimestamp,$transportBackend,$configuredMode,$operation,$targetPrefix,$seqNum,$payloadBytes,$rttMs,$success,$wasFallback,$raceWinner,$nodesQueried,$nodesResponded,$lookupHops,$republishAttempt,$autoNatStatus,$usedCircuitRelay,$torActive,$networkType,$pollingState,$replicationK,\"$safeErr\""
+    }
+
+    fun toMasterCsvRow(): String {
+        val safeErr = (errorCode ?: "").replace("\"", "\"\"")
+        return "$eventId,$sessionId,$timestampEpochMs,$isoTimestamp,TRANSPORT_BENCHMARK,$operation,$targetPrefix,$seqNum,$payloadBytes,$rttMs,$nodesQueried,$nodesResponded,$lookupHops,$success,$republishAttempt,0,$networkType,$pollingState,$replicationK,0.0,0,100,false,$success,\"\",\"\",\"backend=$transportBackend;mode=$configuredMode;fallback=$wasFallback;raceWin=$raceWinner;relay=$usedCircuitRelay;err=$safeErr\""
+    }
+
+    companion object {
+        const val CSV_HEADER =
+            "event_id,session_id,timestamp_epoch_ms,iso_timestamp,transport_backend,configured_mode,operation,target_prefix,seq_num,payload_bytes,rtt_ms,success,was_fallback,race_winner,nodes_queried,nodes_responded,lookup_hops,republish_attempt,auto_nat_status,used_circuit_relay,tor_active,network_type,polling_state,replication_k,error_code"
+    }
+}
+
+/**
+ * Per-message republish calibration and E2E delivery outcome partitioned by transport backend,
+ * enabling empirical optimization of Tier 1/2/3 republish schedules for Mainline vs libp2p.
+ */
+data class TransportRepublishCalibrationEvent(
+    val targetPrefix: String,
+    val sessionId: String,
+    val transportBackend: String,
+    val republishMode: RepublishMode,
+    val configuredRepublishIntervalMs: Long = 0L,
+    val initialSentEpochMs: Long,
+    val deliveredEpochMs: Long = -1L,
+    val isDelivered: Boolean = false,
+    val totalRepublishes: Int = 0,
+    val e2eDeliveryLatencyMs: Long = 0L,
+    val confirmedLifespanMinutes: Double? = null,
+    val finalKAlive: Int = 0,
+    val replicationK: Int = 8,
+    val finalStatus: String = "PENDING"
+) {
+    fun toMap(): Map<String, Any?> = mapOf(
+        "targetPrefix" to targetPrefix,
+        "sessionId" to sessionId,
+        "transportBackend" to transportBackend,
+        "republishMode" to republishMode.name,
+        "configuredRepublishIntervalMs" to configuredRepublishIntervalMs,
+        "initialSentEpochMs" to initialSentEpochMs,
+        "deliveredEpochMs" to deliveredEpochMs,
+        "isDelivered" to isDelivered,
+        "totalRepublishes" to totalRepublishes,
+        "e2eDeliveryLatencyMs" to e2eDeliveryLatencyMs,
+        "confirmedLifespanMinutes" to confirmedLifespanMinutes,
+        "finalKAlive" to finalKAlive,
+        "replicationK" to replicationK,
+        "finalStatus" to finalStatus
+    )
+
+    fun toCsvRow(): String {
+        val lifespanStr = confirmedLifespanMinutes?.let { String.format(Locale.US, "%.2f", it) } ?: ""
+        return "$targetPrefix,$sessionId,$transportBackend,${republishMode.name},$configuredRepublishIntervalMs,$initialSentEpochMs,$deliveredEpochMs,$isDelivered,$totalRepublishes,$e2eDeliveryLatencyMs,$lifespanStr,$finalKAlive,$replicationK,$finalStatus"
+    }
+
+    companion object {
+        const val CSV_HEADER =
+            "target_prefix,session_id,transport_backend,republish_mode,configured_republish_interval_ms,initial_sent_epoch_ms,delivered_epoch_ms,is_delivered,total_republishes,e2e_delivery_latency_ms,confirmed_lifespan_minutes,final_k_alive,replication_k,final_status"
+    }
+}
+
+/**
+ * Aggregated thesis metrics for a single decentralized transport backend (Mainline BEP-44 or libp2p Kademlia).
+ */
+data class TransportPerNetworkStats(
+    val backend: String,
+    val totalOps: Int,
+    val putOps: Int,
+    val getOps: Int,
+    val republishOps: Int,
+    val successfulOps: Int,
+    val failedOps: Int,
+    val successRatePercent: Double,
+    val errorRatePercent: Double,
+    val putSuccessRatePercent: Double,
+    val getSuccessRatePercent: Double,
+    val putRttMinMs: Long,
+    val putRttAvgMs: Double,
+    val putRttP50Ms: Long,
+    val putRttP90Ms: Long,
+    val putRttP95Ms: Long,
+    val putRttP99Ms: Long,
+    val putRttMaxMs: Long,
+    val getRttMinMs: Long,
+    val getRttAvgMs: Double,
+    val getRttP50Ms: Long,
+    val getRttP90Ms: Long,
+    val getRttP95Ms: Long,
+    val getRttP99Ms: Long,
+    val getRttMaxMs: Long,
+    val e2eDeliveryCount: Int,
+    val e2eDeliverySuccessRatePercent: Double,
+    val e2eDeliveryAvgMs: Double,
+    val e2eDeliveryP50Ms: Long,
+    val e2eDeliveryP95Ms: Long,
+    val errorBreakdown: Map<String, Int>,
+    val fallbackTriggeredCount: Int,
+    val fallbackSuccessCount: Int,
+    val raceWinCount: Int,
+    val circuitRelayUsageCount: Int,
+    val avgNodesQueried: Double,
+    val avgNodesResponded: Double,
+    val avgLookupHops: Double,
+    val ttlSamplesTotal: Int,
+    val ttlAliveCount: Int,
+    val ttlSurvivalRatePercent: Double,
+    val p25RecordLifespanMinutes: Double,
+    val medianRecordLifespanMinutes: Double,
+    val meanReplicaDecayHalfLifeMinutes: Double,
+    val avgRepublishesPerDeliveredMsg: Double,
+    val recommendedOptimalRepublishIntervalMinutes: Double,
+    val survivalByHorizon: List<Map<String, Any>> = emptyList()
+) {
+    fun toMap(): Map<String, Any> = mapOf(
+        "backend" to backend,
+        "totalOps" to totalOps,
+        "putOps" to putOps,
+        "getOps" to getOps,
+        "republishOps" to republishOps,
+        "successfulOps" to successfulOps,
+        "failedOps" to failedOps,
+        "successRatePercent" to successRatePercent,
+        "errorRatePercent" to errorRatePercent,
+        "putSuccessRatePercent" to putSuccessRatePercent,
+        "getSuccessRatePercent" to getSuccessRatePercent,
+        "putRttMinMs" to putRttMinMs,
+        "putRttAvgMs" to putRttAvgMs,
+        "putRttP50Ms" to putRttP50Ms,
+        "putRttP90Ms" to putRttP90Ms,
+        "putRttP95Ms" to putRttP95Ms,
+        "putRttP99Ms" to putRttP99Ms,
+        "putRttMaxMs" to putRttMaxMs,
+        "getRttMinMs" to getRttMinMs,
+        "getRttAvgMs" to getRttAvgMs,
+        "getRttP50Ms" to getRttP50Ms,
+        "getRttP90Ms" to getRttP90Ms,
+        "getRttP95Ms" to getRttP95Ms,
+        "getRttP99Ms" to getRttP99Ms,
+        "getRttMaxMs" to getRttMaxMs,
+        "e2eDeliveryCount" to e2eDeliveryCount,
+        "e2eDeliverySuccessRatePercent" to e2eDeliverySuccessRatePercent,
+        "e2eDeliveryAvgMs" to e2eDeliveryAvgMs,
+        "e2eDeliveryP50Ms" to e2eDeliveryP50Ms,
+        "e2eDeliveryP95Ms" to e2eDeliveryP95Ms,
+        "errorBreakdown" to errorBreakdown,
+        "fallbackTriggeredCount" to fallbackTriggeredCount,
+        "fallbackSuccessCount" to fallbackSuccessCount,
+        "raceWinCount" to raceWinCount,
+        "circuitRelayUsageCount" to circuitRelayUsageCount,
+        "avgNodesQueried" to avgNodesQueried,
+        "avgNodesResponded" to avgNodesResponded,
+        "avgLookupHops" to avgLookupHops,
+        "ttlSamplesTotal" to ttlSamplesTotal,
+        "ttlAliveCount" to ttlAliveCount,
+        "ttlSurvivalRatePercent" to ttlSurvivalRatePercent,
+        "p25RecordLifespanMinutes" to p25RecordLifespanMinutes,
+        "medianRecordLifespanMinutes" to medianRecordLifespanMinutes,
+        "meanReplicaDecayHalfLifeMinutes" to meanReplicaDecayHalfLifeMinutes,
+        "avgRepublishesPerDeliveredMsg" to avgRepublishesPerDeliveredMsg,
+        "recommendedOptimalRepublishIntervalMinutes" to recommendedOptimalRepublishIntervalMinutes,
+        "survivalByHorizon" to survivalByHorizon
+    )
+}
+
+/**
+ * Head-to-head empirical comparison between BitTorrent Mainline BEP-44 and libp2p Kademlia
+ * exported into Master's thesis telemetry bundles and Firestore `metrics.transportComparisonStats`.
+ */
+data class DualStackComparisonSummary(
+    val configuredMode: String,
+    val mainlineBep44: TransportPerNetworkStats,
+    val libp2pKademlia: TransportPerNetworkStats,
+    val totalFailoversToLibp2p: Int,
+    val totalFailoverRecoveries: Int,
+    val raceTotalCount: Int,
+    val mainlineRaceWinRatePercent: Double,
+    val libp2pRaceWinRatePercent: Double,
+    val latencyDeltaP50Ms: Long,
+    val deliverySuccessRateDeltaPercent: Double,
+    val optimalRepublishRecommendation: Map<String, Any>
+) {
+    fun toMap(): Map<String, Any> = mapOf(
+        "configuredMode" to configuredMode,
+        "mainlineBep44" to mainlineBep44.toMap(),
+        "libp2pKademlia" to libp2pKademlia.toMap(),
+        "totalFailoversToLibp2p" to totalFailoversToLibp2p,
+        "totalFailoverRecoveries" to totalFailoverRecoveries,
+        "raceTotalCount" to raceTotalCount,
+        "mainlineRaceWinRatePercent" to mainlineRaceWinRatePercent,
+        "libp2pRaceWinRatePercent" to libp2pRaceWinRatePercent,
+        "latencyDeltaP50Ms" to latencyDeltaP50Ms,
+        "deliverySuccessRateDeltaPercent" to deliverySuccessRateDeltaPercent,
+        "optimalRepublishRecommendation" to optimalRepublishRecommendation
+    )
 }
 

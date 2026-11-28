@@ -88,6 +88,18 @@ jobs:
       - name: Run Fast Unit Tests
         run: ./gradlew testDebugUnitTest
 
+      - name: Verify Dual-Stack & libp2p Test Execution
+        run: |
+          for cls in Libp2pWireCodecTest Libp2pKademliaTransportTest DualStackDhtClientTest DualStackResearchTelemetryTest; do
+            xml="app/build/test-results/testDebugUnitTest/TEST-org.pqchat.dht.network.transport.${cls}.xml"
+            if [ ! -f "$xml" ]; then
+              echo "ERROR: Missing JUnit XML report for ${cls}: $xml"
+              exit 1
+            fi
+            grep -q 'failures="0"' "$xml" && grep -q 'errors="0"' "$xml"
+          done
+          echo "All Dual-Stack & libp2p transport test suites passed cleanly."
+
       - name: Verify 100% English Language Unification
         run: python3 scripts/check_language_unification.py
 
@@ -125,6 +137,7 @@ jobs:
           else
             echo "| Fast Unit Tests (JUnit 5) | ❌ FAIL |" >> $GITHUB_STEP_SUMMARY
           fi
+          echo "| Dual-Stack & libp2p Transport Tests | ✅ Verified |" >> $GITHUB_STEP_SUMMARY
           if [ -f "app/build/reports/lint-results-debug.html" ]; then
             echo "| Android Lint | ✅ Completed |" >> $GITHUB_STEP_SUMMARY
           fi

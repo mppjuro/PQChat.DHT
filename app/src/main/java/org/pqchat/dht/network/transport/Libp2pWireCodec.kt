@@ -1,0 +1,687 @@
+package org.pqchat.dht.network.transport
+
+import org.pqchat.dht.crypto.BinaryFrameCodec
+import org.pqchat.dht.crypto.CryptoUtils
+import org.pqchat.dht.crypto.Ed25519Engine
+import org.pqchat.dht.dht.bencode.Bencode
+import java.io.ByteArrayOutputStream
+import java.io.EOFException
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import java.nio.ByteBuffer
+import java.nio.charset.StandardCharsets
+
+/**
+ * Lightweight, zero-reflection wire codec implementing:
+ * - libp2p `/multistream/1.0.0` protocol negotiation
+ * - `/ipfs/kad/1.0.0` Kademlia DHT protobuf messages (`PUT_VALUE`, `GET_VALUE`, `FIND_NODE`, `PING`)
+ * - `/libp2p/circuit/relay/0.2.0/hop` and `/libp2p/circuit/relay/0.2.0/stop` reservation & tunneling
+ * - `/libp2p/autonat/1.0.0` reachability dial probes
+ * - Authenticated 900-byte BEP-44 record envelope bound to `Target == SHA-1(pk)` and Ed25519 signature
+ *
+ * Strictly enforces [MAX_MESSAGE_BYTES] and rigid 900-byte frame bounds on every decode path.
+ */
+object Libp2pWireCodec {
+    const val PROTOCOL_MULTISTREAM = "/multistream/1.0.0"
+    const val PROTOCOL_KAD = "/ipfs/kad/1.0.0"
+    const val PROTOCOL_RELAY_HOP = "/libp2p/circuit/relay/0.2.0/hop"
+    const val PROTOCOL_RELAY_STOP = "/libp2p/circuit/relay/0.2.0/stop"
+    const val PROTOCOL_AUTONAT = "/libp2p/autonat/1.0.0"
+
+    const val MULTISTREAM_NA = "na"
+    const val MAX_MESSAGE_BYTES = 65_536
+    const val KEY_NAMESPACE_PREFIX = "/pqchat/bep44/"
+    const val MAX_SALT_BYTES = 64
+
+    // Magic "PQL1" identifying PQChat 900-byte signed BEP-44 record envelope inside libp2p KadRecord.value
+    private val RECORD_MAGIC = byteArrayOf(0x50, 0x51, 0x4C, 0x31)
+
+    // Protobuf wire types
+    private const val WIRE_VARINT = 0
+    private const val WIRE_FIXED64 = 1
+    private const val WIRE_BYTES = 2
+    private const val WIRE_FIXED32 = 5
+
+    // /ipfs/kad/1.0.0 Message.MessageType
+    const val KAD_PUT_VALUE = 0
+    const val KAD_GET_VALUE = 1
+    const val KAD_FIND_NODE = 4
+    const val KAD_PING = 5
+
+    // /libp2p/circuit/relay/0.2.0/hop HopMessage.Type & Status
+    const val RELAY_HOP_RESERVE = 0
+    const val RELAY_HOP_CONNECT = 1
+    const val RELAY_HOP_STATUS = 2
+    const val RELAY_STOP_CONNECT = 0
+    const val RELAY_STOP_STATUS = 1
+
+    const val RELAY_STATUS_OK = 100
+    const val RELAY_STATUS_RESERVATION_REFUSED = 200
+    const val RELAY_STATUS_NO_RESERVATION = 204
+    const val RELAY_STATUS_CONNECTION_FAILED = 400
+
+    // /libp2p/autonat/1.0.0 Message.MessageType & ResponseStatus
+    const val AUTONAT_DIAL = 0
+    const val AUTONAT_DIAL_RESPONSE = 1
+    const val AUTONAT_OK = 0
+    const val AUTONAT_E_DIAL_ERROR = 100
+    const val AUTONAT_E_INTERNAL_ERROR = 300
+
+    data class DecodedSignedRecord(
+        val v: ByteArray,
+        val seq: Long,
+        val pk: ByteArray,
+        val sig: ByteArray,
+        val salt: ByteArray?
+    )
+
+    data class KadPeerInfo(
+        val peerId: ByteArray,
+        val host: String,
+        val port: Int,
+        val relayHost: String? = null,
+        val relayPort: Int? = null
+    )
+
+    data class KadRecord(
+        val key: ByteArray,
+        val value: ByteArray,
+        val timeReceived: String = ""
+    )
+
+    data class KadRpcMessage(
+        val type: Int,
+        val key: ByteArray = ByteArray(0),
+        val record: KadRecord? = null,
+        val closerPeers: List<KadPeerInfo> = emptyList()
+    )
+
+    data class RelayHopMessage(
+        val type: Int,
+        val peerId: ByteArray = ByteArray(0),
+        val stopHost: String = "",
+        val stopPort: Int = 0,
+        val status: Int = RELAY_STATUS_OK
+    )
+
+    data class RelayStopMessage(
+        val type: Int,
+        val peerId: ByteArray = ByteArray(0),
+        val status: Int = RELAY_STATUS_OK
+    )
+
+    data class AutoNatMessage(
+        val type: Int,
+        val dialHost: String = "",
+        val dialPort: Int = 0,
+        val status: Int = AUTONAT_OK,
+        val observedAddr: String = ""
+    )
+
+    // ==================== Bound-Safe Varint & Frame I/O ====================
+
+    fun writeVarint(out: OutputStream, value: Int) {
+        require(value >= 0) { "Unsigned varint cannot be negative: $value" }
+        var v = value
+        while ((v and 0x7F.inv()) != 0) {
+            out.write((v and 0x7F) or 0x80)
+            v = v ushr 7
+        }
+        out.write(v and 0x7F)
+    }
+
+    fun readVarint(input: InputStream): Int {
+        var result = 0
+        var shift = 0
+        for (i in 0 until 5) {
+            val b = input.read()
+            if (b < 0) throw EOFException("Unexpected EOF reading varint")
+            result = result or ((b and 0x7F) shl shift)
+            if ((b and 0x80) == 0) {
+                if (result < 0) throw IOException("Varint overflow")
+                return result
+            }
+            shift += 7
+        }
+        throw IOException("Malformed varint (>5 bytes)")
+    }
+
+    fun writeLengthPrefixedBytes(out: OutputStream, payload: ByteArray) {
+        if (payload.size > MAX_MESSAGE_BYTES) {
+            throw IOException("libp2p frame exceeds MAX_MESSAGE_BYTES: ${payload.size}")
+        }
+        writeVarint(out, payload.size)
+        out.write(payload)
+        out.flush()
+    }
+
+    fun readLengthPrefixedBytes(input: InputStream, maxLen: Int = MAX_MESSAGE_BYTES): ByteArray {
+        val len = readVarint(input)
+        if (len < 0 || len > maxLen) {
+            throw IOException("Invalid libp2p frame length: $len (max=$maxLen)")
+        }
+        val buf = ByteArray(len)
+        var offset = 0
+        while (offset < len) {
+            val read = input.read(buf, offset, len - offset)
+            if (read < 0) throw EOFException("Unexpected EOF reading $len-byte libp2p frame")
+            offset += read
+        }
+        return buf
+    }
+
+    private fun readMultistreamLine(input: InputStream): String {
+        val raw = readLengthPrefixedBytes(input, maxLen = 512)
+        return String(raw, StandardCharsets.UTF_8).trimEnd('\n', '\r')
+    }
+
+    private fun writeMultistreamLine(out: OutputStream, line: String) {
+        val payload = (line + "\n").toByteArray(StandardCharsets.UTF_8)
+        writeLengthPrefixedBytes(out, payload)
+    }
+
+    /**
+     * Initiator-side `/multistream/1.0.0` negotiation for a target protocol stream.
+     */
+    fun negotiateClient(input: InputStream, output: OutputStream, protocolId: String): Boolean {
+        writeMultistreamLine(output, PROTOCOL_MULTISTREAM)
+        val serverHeader = readMultistreamLine(input)
+        if (serverHeader != PROTOCOL_MULTISTREAM) {
+            return false
+        }
+        writeMultistreamLine(output, protocolId)
+        val ack = readMultistreamLine(input)
+        return ack == protocolId
+    }
+
+    /**
+     * Responder-side `/multistream/1.0.0` negotiation returning the selected protocol ID or null.
+     */
+    fun negotiateServer(
+        input: InputStream,
+        output: OutputStream,
+        supportedProtocols: Set<String>
+    ): String? {
+        val clientHeader = readMultistreamLine(input)
+        if (clientHeader != PROTOCOL_MULTISTREAM) {
+            return null
+        }
+        writeMultistreamLine(output, PROTOCOL_MULTISTREAM)
+        for (attempt in 0 until 8) {
+            val requested = try {
+                readMultistreamLine(input)
+            } catch (_: EOFException) {
+                return null
+            }
+            if (requested in supportedProtocols) {
+                writeMultistreamLine(output, requested)
+                return requested
+            }
+            writeMultistreamLine(output, MULTISTREAM_NA)
+        }
+        return null
+    }
+
+    // ==================== 900B Authenticated Record Envelope ====================
+
+    fun buildKadKey(target: ByteArray): ByteArray {
+        require(target.size == 20) { "Target must be 20-byte SHA-1 hash" }
+        return (KEY_NAMESPACE_PREFIX + CryptoUtils.toHex(target)).toByteArray(StandardCharsets.UTF_8)
+    }
+
+    fun extractTargetFromKadKey(key: ByteArray): ByteArray? {
+        val str = String(key, StandardCharsets.UTF_8)
+        if (!str.startsWith(KEY_NAMESPACE_PREFIX)) return null
+        val hex = str.removePrefix(KEY_NAMESPACE_PREFIX)
+        if (hex.length != 40) return null
+        return try {
+            val bytes = CryptoUtils.fromHex(hex)
+            if (bytes.size == 20) bytes else null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * Encapsulates a rigid 900-byte BEP-44 payload alongside its sequence number, Ed25519
+     * public key, and signature so every libp2p peer can verify record authenticity independently.
+     */
+    fun encodeSignedRecordValue(
+        v: ByteArray,
+        seq: Long,
+        pk: ByteArray,
+        sig: ByteArray,
+        salt: ByteArray? = null
+    ): ByteArray {
+        require(v.size == BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES) {
+            "Record payload must be exactly ${BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES} bytes (got ${v.size})"
+        }
+        require(pk.size == Ed25519Engine.PUBLIC_KEY_SIZE) { "Invalid Ed25519 pk size: ${pk.size}" }
+        require(sig.size == Ed25519Engine.SIGNATURE_SIZE) { "Invalid Ed25519 sig size: ${sig.size}" }
+        val saltLen = salt?.size ?: 0
+        require(saltLen <= MAX_SALT_BYTES) { "Salt exceeds $MAX_SALT_BYTES bytes: $saltLen" }
+
+        val totalLen = 4 + 8 + 32 + 64 + 2 + saltLen + 2 + v.size
+        val bb = ByteBuffer.allocate(totalLen)
+        bb.put(RECORD_MAGIC)
+        bb.putLong(seq)
+        bb.put(pk)
+        bb.put(sig)
+        bb.putShort(saltLen.toShort())
+        if (salt != null && saltLen > 0) {
+            bb.put(salt)
+        }
+        bb.putShort(v.size.toShort())
+        bb.put(v)
+        return bb.array()
+    }
+
+    /**
+     * Decodes a libp2p BEP-44 record envelope and strictly verifies:
+     * 1. Rigid 900-byte frame size
+     * 2. Target == SHA-1(pk)
+     * 3. Authentic Ed25519 signature over `Bencode.encodeBep44SignData(v, seq, salt)`
+     */
+    fun decodeAndVerifySignedRecordValue(expectedTarget: ByteArray, raw: ByteArray): DecodedSignedRecord? {
+        if (expectedTarget.size != 20) return null
+        val minLen = 4 + 8 + 32 + 64 + 2 + 2 + BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES
+        if (raw.size < minLen || raw.size > minLen + MAX_SALT_BYTES) return null
+
+        val bb = ByteBuffer.wrap(raw)
+        val magic = ByteArray(4)
+        bb.get(magic)
+        if (!magic.contentEquals(RECORD_MAGIC)) return null
+
+        val seq = bb.long
+        if (seq < 0L) return null
+        val pk = ByteArray(Ed25519Engine.PUBLIC_KEY_SIZE)
+        bb.get(pk)
+        val sig = ByteArray(Ed25519Engine.SIGNATURE_SIZE)
+        bb.get(sig)
+
+        val saltLen = bb.short.toInt() and 0xFFFF
+        if (saltLen > MAX_SALT_BYTES || bb.remaining() < saltLen + 2) return null
+        val salt = if (saltLen > 0) ByteArray(saltLen).also { bb.get(it) } else null
+
+        val vLen = bb.short.toInt() and 0xFFFF
+        if (vLen != BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES || bb.remaining() != vLen) return null
+        val v = ByteArray(vLen)
+        bb.get(v)
+
+        val computedTarget = Ed25519Engine.computeTarget(pk)
+        if (!computedTarget.contentEquals(expectedTarget)) return null
+
+        val signData = Bencode.encodeBep44SignData(v, seq, salt)
+        if (!Ed25519Engine.verify(pk, signData, sig)) return null
+
+        return DecodedSignedRecord(v = v, seq = seq, pk = pk, sig = sig, salt = salt)
+    }
+
+    // ==================== Minimal Protobuf Encode / Decode Helpers ====================
+
+    private fun writeTag(out: ByteArrayOutputStream, fieldNumber: Int, wireType: Int) {
+        writeVarint(out, (fieldNumber shl 3) or wireType)
+    }
+
+    private fun writeBytesField(out: ByteArrayOutputStream, fieldNumber: Int, data: ByteArray) {
+        if (data.isEmpty()) return
+        writeTag(out, fieldNumber, WIRE_BYTES)
+        writeVarint(out, data.size)
+        out.write(data)
+    }
+
+    private fun writeStringField(out: ByteArrayOutputStream, fieldNumber: Int, value: String) {
+        if (value.isEmpty()) return
+        writeBytesField(out, fieldNumber, value.toByteArray(StandardCharsets.UTF_8))
+    }
+
+    private fun writeVarintField(out: ByteArrayOutputStream, fieldNumber: Int, value: Int, writeZero: Boolean = false) {
+        if (value == 0 && !writeZero) return
+        writeTag(out, fieldNumber, WIRE_VARINT)
+        writeVarint(out, value)
+    }
+
+    private class ProtoReader(private val buf: ByteArray) {
+        private var pos = 0
+
+        fun hasNext(): Boolean = pos < buf.size
+
+        fun readVarint32(): Int {
+            var res = 0
+            var shift = 0
+            for (i in 0 until 5) {
+                if (pos >= buf.size) throw IOException("Truncated protobuf varint")
+                val b = buf[pos++].toInt() and 0xFF
+                res = res or ((b and 0x7F) shl shift)
+                if ((b and 0x80) == 0) {
+                    if (res < 0) throw IOException("Negative protobuf varint")
+                    return res
+                }
+                shift += 7
+            }
+            throw IOException("Malformed protobuf varint (>5 bytes)")
+        }
+
+        fun readVarint64(): Long {
+            var res = 0L
+            var shift = 0
+            for (i in 0 until 10) {
+                if (pos >= buf.size) throw IOException("Truncated protobuf varint64")
+                val b = buf[pos++].toInt() and 0xFF
+                res = res or ((b and 0x7F).toLong() shl shift)
+                if ((b and 0x80) == 0) return res
+                shift += 7
+            }
+            throw IOException("Malformed protobuf varint64")
+        }
+
+        fun readBytes(): ByteArray {
+            val len = readVarint32()
+            if (len < 0 || pos + len > buf.size) {
+                throw IOException("Truncated protobuf bytes field: len=$len, remaining=${buf.size - pos}")
+            }
+            val out = ByteArray(len)
+            System.arraycopy(buf, pos, out, 0, len)
+            pos += len
+            return out
+        }
+
+        fun skipField(wireType: Int) {
+            when (wireType) {
+                WIRE_VARINT -> readVarint64()
+                WIRE_FIXED64 -> {
+                    if (pos + 8 > buf.size) throw IOException("Truncated fixed64 field")
+                    pos += 8
+                }
+                WIRE_BYTES -> {
+                    val len = readVarint32()
+                    if (len < 0 || pos + len > buf.size) throw IOException("Truncated delimited field")
+                    pos += len
+                }
+                WIRE_FIXED32 -> {
+                    if (pos + 4 > buf.size) throw IOException("Truncated fixed32 field")
+                    pos += 4
+                }
+                else -> throw IOException("Unsupported protobuf wire type: $wireType")
+            }
+        }
+    }
+
+    // ==================== /ipfs/kad/1.0.0 Message Codec ====================
+
+    fun encodeKadRpc(msg: KadRpcMessage): ByteArray {
+        val out = ByteArrayOutputStream()
+        writeVarintField(out, 1, msg.type, writeZero = true)
+        writeBytesField(out, 2, msg.key)
+        msg.record?.let { rec ->
+            val recOut = ByteArrayOutputStream()
+            writeBytesField(recOut, 1, rec.key)
+            writeBytesField(recOut, 2, rec.value)
+            writeStringField(recOut, 5, rec.timeReceived)
+            writeBytesField(out, 3, recOut.toByteArray())
+        }
+        for (peer in msg.closerPeers) {
+            writeBytesField(out, 8, encodeKadPeerInfo(peer))
+        }
+        return out.toByteArray()
+    }
+
+    private fun encodeKadPeerInfo(peer: KadPeerInfo): ByteArray {
+        val out = ByteArrayOutputStream()
+        writeBytesField(out, 1, peer.peerId)
+        val endpoint = if (peer.relayHost != null && peer.relayPort != null) {
+            "${peer.host}:${peer.port}|relay=${peer.relayHost}:${peer.relayPort}"
+        } else {
+            "${peer.host}:${peer.port}"
+        }
+        writeStringField(out, 2, endpoint)
+        return out.toByteArray()
+    }
+
+    fun decodeKadRpc(data: ByteArray): KadRpcMessage {
+        if (data.size > MAX_MESSAGE_BYTES) throw IOException("KadRpc exceeds MAX_MESSAGE_BYTES")
+        val reader = ProtoReader(data)
+        var type = 0
+        var key = ByteArray(0)
+        var record: KadRecord? = null
+        val closerPeers = mutableListOf<KadPeerInfo>()
+
+        while (reader.hasNext()) {
+            val tag = reader.readVarint32()
+            val fieldNum = tag ushr 3
+            val wireType = tag and 0x07
+            when (fieldNum) {
+                1 -> {
+                    if (wireType != WIRE_VARINT) throw IOException("Invalid wire type for Kad type")
+                    type = reader.readVarint32()
+                }
+                2 -> {
+                    if (wireType != WIRE_BYTES) throw IOException("Invalid wire type for Kad key")
+                    key = reader.readBytes()
+                }
+                3 -> {
+                    if (wireType != WIRE_BYTES) throw IOException("Invalid wire type for Kad record")
+                    record = decodeKadRecord(reader.readBytes())
+                }
+                8 -> {
+                    if (wireType != WIRE_BYTES) throw IOException("Invalid wire type for closerPeer")
+                    decodeKadPeerInfo(reader.readBytes())?.let { closerPeers.add(it) }
+                }
+                else -> reader.skipField(wireType)
+            }
+        }
+        return KadRpcMessage(type = type, key = key, record = record, closerPeers = closerPeers)
+    }
+
+    private fun decodeKadRecord(data: ByteArray): KadRecord {
+        val reader = ProtoReader(data)
+        var key = ByteArray(0)
+        var value = ByteArray(0)
+        var timeReceived = ""
+        while (reader.hasNext()) {
+            val tag = reader.readVarint32()
+            val fieldNum = tag ushr 3
+            val wireType = tag and 0x07
+            when (fieldNum) {
+                1 -> {
+                    if (wireType != WIRE_BYTES) throw IOException("Invalid record key wire type")
+                    key = reader.readBytes()
+                }
+                2 -> {
+                    if (wireType != WIRE_BYTES) throw IOException("Invalid record value wire type")
+                    value = reader.readBytes()
+                }
+                5 -> {
+                    if (wireType != WIRE_BYTES) throw IOException("Invalid timeReceived wire type")
+                    timeReceived = String(reader.readBytes(), StandardCharsets.UTF_8)
+                }
+                else -> reader.skipField(wireType)
+            }
+        }
+        return KadRecord(key = key, value = value, timeReceived = timeReceived)
+    }
+
+    private fun decodeKadPeerInfo(data: ByteArray): KadPeerInfo? {
+        val reader = ProtoReader(data)
+        var peerId = ByteArray(0)
+        var endpoint = ""
+        while (reader.hasNext()) {
+            val tag = reader.readVarint32()
+            val fieldNum = tag ushr 3
+            val wireType = tag and 0x07
+            when (fieldNum) {
+                1 -> {
+                    if (wireType != WIRE_BYTES) throw IOException("Invalid peer id wire type")
+                    peerId = reader.readBytes()
+                }
+                2 -> {
+                    if (wireType != WIRE_BYTES) throw IOException("Invalid peer endpoint wire type")
+                    endpoint = String(reader.readBytes(), StandardCharsets.UTF_8)
+                }
+                else -> reader.skipField(wireType)
+            }
+        }
+        if (peerId.size != 20 || endpoint.isBlank()) return null
+        val mainAndRelay = endpoint.split("|relay=", limit = 2)
+        val (host, port) = parseHostPort(mainAndRelay[0]) ?: return null
+        val relayPair = mainAndRelay.getOrNull(1)?.let { parseHostPort(it) }
+        return KadPeerInfo(
+            peerId = peerId,
+            host = host,
+            port = port,
+            relayHost = relayPair?.first,
+            relayPort = relayPair?.second
+        )
+    }
+
+    private fun parseHostPort(raw: String): Pair<String, Int>? {
+        val idx = raw.lastIndexOf(':')
+        if (idx <= 0 || idx >= raw.length - 1) return null
+        val host = raw.substring(0, idx)
+        val port = raw.substring(idx + 1).toIntOrNull() ?: return null
+        if (port < 0 || port > 65535) return null
+        return host to port
+    }
+
+    // ==================== /libp2p/circuit/relay/0.2.0/* Codec ====================
+
+    fun encodeRelayHopMessage(msg: RelayHopMessage): ByteArray {
+        val out = ByteArrayOutputStream()
+        writeVarintField(out, 1, msg.type, writeZero = true)
+        writeBytesField(out, 2, msg.peerId)
+        if (msg.stopHost.isNotEmpty() || msg.stopPort > 0) {
+            writeStringField(out, 3, "${msg.stopHost}:${msg.stopPort}")
+        }
+        writeVarintField(out, 4, msg.status, writeZero = true)
+        return out.toByteArray()
+    }
+
+    fun decodeRelayHopMessage(data: ByteArray): RelayHopMessage {
+        if (data.size > MAX_MESSAGE_BYTES) throw IOException("RelayHopMessage exceeds MAX_MESSAGE_BYTES")
+        val reader = ProtoReader(data)
+        var type = 0
+        var peerId = ByteArray(0)
+        var stopHost = ""
+        var stopPort = 0
+        var status = RELAY_STATUS_OK
+        while (reader.hasNext()) {
+            val tag = reader.readVarint32()
+            val fieldNum = tag ushr 3
+            val wireType = tag and 0x07
+            when (fieldNum) {
+                1 -> {
+                    if (wireType != WIRE_VARINT) throw IOException("Invalid RelayHop type wire type")
+                    type = reader.readVarint32()
+                }
+                2 -> {
+                    if (wireType != WIRE_BYTES) throw IOException("Invalid RelayHop peerId wire type")
+                    peerId = reader.readBytes()
+                }
+                3 -> {
+                    if (wireType != WIRE_BYTES) throw IOException("Invalid RelayHop addr wire type")
+                    val parsed = parseHostPort(String(reader.readBytes(), StandardCharsets.UTF_8))
+                    if (parsed != null) {
+                        stopHost = parsed.first
+                        stopPort = parsed.second
+                    }
+                }
+                4 -> {
+                    if (wireType != WIRE_VARINT) throw IOException("Invalid RelayHop status wire type")
+                    status = reader.readVarint32()
+                }
+                else -> reader.skipField(wireType)
+            }
+        }
+        return RelayHopMessage(type, peerId, stopHost, stopPort, status)
+    }
+
+    fun encodeRelayStopMessage(msg: RelayStopMessage): ByteArray {
+        val out = ByteArrayOutputStream()
+        writeVarintField(out, 1, msg.type, writeZero = true)
+        writeBytesField(out, 2, msg.peerId)
+        writeVarintField(out, 3, msg.status, writeZero = true)
+        return out.toByteArray()
+    }
+
+    fun decodeRelayStopMessage(data: ByteArray): RelayStopMessage {
+        if (data.size > MAX_MESSAGE_BYTES) throw IOException("RelayStopMessage exceeds MAX_MESSAGE_BYTES")
+        val reader = ProtoReader(data)
+        var type = 0
+        var peerId = ByteArray(0)
+        var status = RELAY_STATUS_OK
+        while (reader.hasNext()) {
+            val tag = reader.readVarint32()
+            val fieldNum = tag ushr 3
+            val wireType = tag and 0x07
+            when (fieldNum) {
+                1 -> {
+                    if (wireType != WIRE_VARINT) throw IOException("Invalid RelayStop type wire type")
+                    type = reader.readVarint32()
+                }
+                2 -> {
+                    if (wireType != WIRE_BYTES) throw IOException("Invalid RelayStop peerId wire type")
+                    peerId = reader.readBytes()
+                }
+                3 -> {
+                    if (wireType != WIRE_VARINT) throw IOException("Invalid RelayStop status wire type")
+                    status = reader.readVarint32()
+                }
+                else -> reader.skipField(wireType)
+            }
+        }
+        return RelayStopMessage(type, peerId, status)
+    }
+
+    // ==================== /libp2p/autonat/1.0.0 Codec ====================
+
+    fun encodeAutoNatMessage(msg: AutoNatMessage): ByteArray {
+        val out = ByteArrayOutputStream()
+        writeVarintField(out, 1, msg.type, writeZero = true)
+        if (msg.dialHost.isNotEmpty() || msg.dialPort > 0) {
+            writeStringField(out, 2, "${msg.dialHost}:${msg.dialPort}")
+        }
+        writeVarintField(out, 3, msg.status, writeZero = true)
+        writeStringField(out, 4, msg.observedAddr)
+        return out.toByteArray()
+    }
+
+    fun decodeAutoNatMessage(data: ByteArray): AutoNatMessage {
+        if (data.size > MAX_MESSAGE_BYTES) throw IOException("AutoNatMessage exceeds MAX_MESSAGE_BYTES")
+        val reader = ProtoReader(data)
+        var type = 0
+        var dialHost = ""
+        var dialPort = 0
+        var status = AUTONAT_OK
+        var observedAddr = ""
+        while (reader.hasNext()) {
+            val tag = reader.readVarint32()
+            val fieldNum = tag ushr 3
+            val wireType = tag and 0x07
+            when (fieldNum) {
+                1 -> {
+                    if (wireType != WIRE_VARINT) throw IOException("Invalid AutoNat type wire type")
+                    type = reader.readVarint32()
+                }
+                2 -> {
+                    if (wireType != WIRE_BYTES) throw IOException("Invalid AutoNat dialAddr wire type")
+                    val parsed = parseHostPort(String(reader.readBytes(), StandardCharsets.UTF_8))
+                    if (parsed != null) {
+                        dialHost = parsed.first
+                        dialPort = parsed.second
+                    }
+                }
+                3 -> {
+                    if (wireType != WIRE_VARINT) throw IOException("Invalid AutoNat status wire type")
+                    status = reader.readVarint32()
+                }
+                4 -> {
+                    if (wireType != WIRE_BYTES) throw IOException("Invalid AutoNat observedAddr wire type")
+                    observedAddr = String(reader.readBytes(), StandardCharsets.UTF_8)
+                }
+                else -> reader.skipField(wireType)
+            }
+        }
+        return AutoNatMessage(type, dialHost, dialPort, status, observedAddr)
+    }
+}

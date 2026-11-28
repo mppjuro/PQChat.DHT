@@ -23,6 +23,7 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.atomic.AtomicLong
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
@@ -88,6 +89,28 @@ class ResearchTelemetryManager(
 
     private val _ttlSamplesCount = MutableStateFlow(0)
     val ttlSamplesCount: StateFlow<Int> = _ttlSamplesCount.asStateFlow()
+
+    // Live per-transport comparative metrics for Mainline BEP-44 vs libp2p Kademlia UI/thesis summary
+    private val _mainlineOpsCount = MutableStateFlow(0)
+    val mainlineOpsCount: StateFlow<Int> = _mainlineOpsCount.asStateFlow()
+
+    private val _libp2pOpsCount = MutableStateFlow(0)
+    val libp2pOpsCount: StateFlow<Int> = _libp2pOpsCount.asStateFlow()
+
+    private val _mainlineSuccessRatePct = MutableStateFlow(0.0)
+    val mainlineSuccessRatePct: StateFlow<Double> = _mainlineSuccessRatePct.asStateFlow()
+
+    private val _libp2pSuccessRatePct = MutableStateFlow(0.0)
+    val libp2pSuccessRatePct: StateFlow<Double> = _libp2pSuccessRatePct.asStateFlow()
+
+    private val _mainlineAvgRttMs = MutableStateFlow(0.0)
+    val mainlineAvgRttMs: StateFlow<Double> = _mainlineAvgRttMs.asStateFlow()
+
+    private val _libp2pAvgRttMs = MutableStateFlow(0.0)
+    val libp2pAvgRttMs: StateFlow<Double> = _libp2pAvgRttMs.asStateFlow()
+
+    private val _transportFailoverCount = MutableStateFlow(0)
+    val transportFailoverCount: StateFlow<Int> = _transportFailoverCount.asStateFlow()
 
     val syncStatus: StateFlow<String> = firebaseSync.syncStatus
 
@@ -195,8 +218,44 @@ class ResearchTelemetryManager(
         val initialSentMs: Long,
         val republishAttempts: AtomicInteger = AtomicInteger(0),
         var timeToFirstRepublishMs: Long = 0L,
-        var crowdRelayed: Boolean = false
+        var crowdRelayed: Boolean = false,
+        @Volatile var transportBackend: String = "MAINLINE_BEP44"
     )
+
+    private class PerTransportAccumulator(val backendName: String) {
+        val totalOps = AtomicInteger(0)
+        val putOps = AtomicInteger(0)
+        val getOps = AtomicInteger(0)
+        val republishOps = AtomicInteger(0)
+        val successfulOps = AtomicInteger(0)
+        val failedOps = AtomicInteger(0)
+        val putSuccessOps = AtomicInteger(0)
+        val getSuccessOps = AtomicInteger(0)
+        val fallbackTriggeredCount = AtomicInteger(0)
+        val fallbackSuccessCount = AtomicInteger(0)
+        val raceWinCount = AtomicInteger(0)
+        val raceParticipatedCount = AtomicInteger(0)
+        val circuitRelayUsageCount = AtomicInteger(0)
+        val e2eDeliveryTotal = AtomicInteger(0)
+        val e2eDeliverySuccess = AtomicInteger(0)
+        val putRttSamples = ConcurrentLinkedQueue<Long>()
+        val getRttSamples = ConcurrentLinkedQueue<Long>()
+        val e2eDeliveryLatencySamples = ConcurrentLinkedQueue<Long>()
+        val deliveredRepublishCounts = ConcurrentLinkedQueue<Int>()
+        val nodesQueriedSamples = ConcurrentLinkedQueue<Int>()
+        val nodesRespondedSamples = ConcurrentLinkedQueue<Int>()
+        val lookupHopsSamples = ConcurrentLinkedQueue<Int>()
+        val errorBreakdown = ConcurrentHashMap<String, AtomicInteger>()
+    }
+
+    private val transportAccumulators = ConcurrentHashMap<String, PerTransportAccumulator>().apply {
+        put("MAINLINE_BEP44", PerTransportAccumulator("MAINLINE_BEP44"))
+        put("LIBP2P_KADEMLIA", PerTransportAccumulator("LIBP2P_KADEMLIA"))
+    }
+    private val lastObservedTransportMode = AtomicReference(
+        settingsManager?.transportMode?.value?.name ?: "AUTO_FALLBACK"
+    )
+    private val transportRecoveryCount = AtomicInteger(0)
 
     private val telemetryDir: File by lazy {
         val base = baseDir
@@ -217,6 +276,8 @@ class ResearchTelemetryManager(
     val trafficIntervalsCsvFile: File by lazy { File(telemetryDir, "research_traffic_intervals.csv") }
     val kademliaConvergenceCsvFile: File by lazy { File(telemetryDir, "research_kademlia_convergence.csv") }
     val adversarialEventsCsvFile: File by lazy { File(telemetryDir, "research_adversarial_events.csv") }
+    val transportComparisonCsvFile: File by lazy { File(telemetryDir, "research_transport_comparison.csv") }
+    val transportRepublishCalibrationCsvFile: File by lazy { File(telemetryDir, "research_transport_republish_calibration.csv") }
 
     private val csvLock = Any()
     private val csvRotationSequence = AtomicInteger(0)
@@ -310,6 +371,12 @@ class ResearchTelemetryManager(
             }
             if (!adversarialEventsCsvFile.exists()) {
                 adversarialEventsCsvFile.writeText(AdversarialTelemetryEvent.CSV_HEADER + "\n")
+            }
+            if (!transportComparisonCsvFile.exists()) {
+                transportComparisonCsvFile.writeText(TransportBenchmarkEvent.CSV_HEADER + "\n")
+            }
+            if (!transportRepublishCalibrationCsvFile.exists()) {
+                transportRepublishCalibrationCsvFile.writeText(TransportRepublishCalibrationEvent.CSV_HEADER + "\n")
             }
         }
     }
@@ -650,6 +717,23 @@ class ResearchTelemetryManager(
         )
 
         appendCsvRow(republishSummaryCsvFile, RepublishAnalysisSummary.CSV_HEADER, summary.toCsvRow(), alsoMaster = true, masterRow = summary.toMasterCsvRow())
+        val calEvent = TransportRepublishCalibrationEvent(
+            targetPrefix = prefix,
+            sessionId = sessionId,
+            transportBackend = tracker.transportBackend,
+            republishMode = if (tracker.crowdRelayed) RepublishMode.CROWD_REPUBLISH else RepublishMode.OWN_REPUBLISH,
+            configuredRepublishIntervalMs = settingsManager?.intervalRepublishTier1?.value
+                ?: org.pqchat.dht.data.settings.DefaultRepublishConfig.TIER1_INTERVAL,
+            initialSentEpochMs = tracker.initialSentMs,
+            deliveredEpochMs = deliveredEpochMs,
+            isDelivered = true,
+            totalRepublishes = tracker.republishAttempts.get(),
+            e2eDeliveryLatencyMs = latency,
+            finalKAlive = dhtClient?.lastNodesResponded?.coerceAtLeast(1) ?: 1,
+            replicationK = dhtClient?.replicationK ?: 8,
+            finalStatus = "DELIVERED"
+        )
+        recordTransportDeliveryMetricsInternal(calEvent)
         return true
     }
 
@@ -677,6 +761,232 @@ class ResearchTelemetryManager(
             ttlSamplesHistory.add(enriched)
         }
         appendCsvRow(ttlSamplesCsvFile, TtlSampleEvent.CSV_HEADER, enriched.toCsvRow(), alsoMaster = true, masterRow = enriched.toMasterCsvRow())
+        if (enriched.confirmedLifespanMinutes != null) {
+            val cal = TransportRepublishCalibrationEvent(
+                targetPrefix = enriched.targetPrefix,
+                sessionId = sessionId,
+                transportBackend = enriched.transportBackend,
+                republishMode = enriched.republishMode,
+                configuredRepublishIntervalMs = if (enriched.republishActive) {
+                    settingsManager?.intervalRepublishTier1?.value
+                        ?: org.pqchat.dht.data.settings.DefaultRepublishConfig.TIER1_INTERVAL
+                } else 0L,
+                initialSentEpochMs = enriched.initialPutEpochMs,
+                deliveredEpochMs = -1L,
+                isDelivered = false,
+                totalRepublishes = 0,
+                e2eDeliveryLatencyMs = 0L,
+                confirmedLifespanMinutes = enriched.confirmedLifespanMinutes,
+                finalKAlive = enriched.kAlive,
+                replicationK = enriched.replicationK,
+                finalStatus = if (enriched.isAlive) "ALIVE" else "EXPIRED"
+            )
+            appendCsvRow(
+                transportRepublishCalibrationCsvFile,
+                TransportRepublishCalibrationEvent.CSV_HEADER,
+                cal.toCsvRow()
+            )
+        }
+    }
+
+    /**
+     * Records a comparative transport operation sample (Mainline BEP-44 vs libp2p Kademlia)
+     * strictly gated behind [isEnabled] opt-in.
+     */
+    fun recordTransportOperation(
+        sample: org.pqchat.dht.network.transport.TransportOperationSample
+    ) {
+        if (!isEnabled) return
+        val backendName = sample.backend.wireName
+        lastObservedTransportMode.set(sample.configuredMode.name)
+        val acc = transportAccumulators.computeIfAbsent(backendName) { PerTransportAccumulator(backendName) }
+
+        acc.totalOps.incrementAndGet()
+        val opUpper = sample.operation.uppercase(java.util.Locale.US)
+        when {
+            opUpper.startsWith("GET") -> {
+                acc.getOps.incrementAndGet()
+                if (sample.success) acc.getSuccessOps.incrementAndGet()
+                if (sample.rttMs >= 0L && acc.getRttSamples.size < 5000) acc.getRttSamples.add(sample.rttMs)
+            }
+            opUpper.startsWith("REPUBLISH") || sample.republishAttempt > 0 -> {
+                acc.republishOps.incrementAndGet()
+                acc.putOps.incrementAndGet()
+                if (sample.success) acc.putSuccessOps.incrementAndGet()
+                if (sample.rttMs >= 0L && acc.putRttSamples.size < 5000) acc.putRttSamples.add(sample.rttMs)
+            }
+            else -> {
+                acc.putOps.incrementAndGet()
+                if (sample.success) acc.putSuccessOps.incrementAndGet()
+                if (sample.rttMs >= 0L && acc.putRttSamples.size < 5000) acc.putRttSamples.add(sample.rttMs)
+            }
+        }
+
+        if (sample.success) {
+            acc.successfulOps.incrementAndGet()
+        } else {
+            acc.failedOps.incrementAndGet()
+            val errBucket = classifyTransportError(sample.errorCode)
+            acc.errorBreakdown.computeIfAbsent(errBucket) { AtomicInteger(0) }.incrementAndGet()
+        }
+
+        if (sample.wasFallback) {
+            acc.fallbackTriggeredCount.incrementAndGet()
+            if (sample.success) acc.fallbackSuccessCount.incrementAndGet()
+            if (sample.backend == org.pqchat.dht.network.transport.TransportBackend.LIBP2P_KADEMLIA) {
+                val ds = dhtClient as? org.pqchat.dht.network.transport.DualStackDhtClient
+                _transportFailoverCount.value = maxOf(ds?.failoverCount?.value ?: 0, acc.fallbackTriggeredCount.get())
+            }
+        }
+        if (sample.configuredMode == org.pqchat.dht.network.transport.TransportMode.DUAL_STACK_RACE) {
+            acc.raceParticipatedCount.incrementAndGet()
+            if (sample.raceWinner) acc.raceWinCount.incrementAndGet()
+        }
+        if (sample.usedCircuitRelay) {
+            acc.circuitRelayUsageCount.incrementAndGet()
+        }
+        if (sample.nodesQueried > 0 && acc.nodesQueriedSamples.size < 5000) acc.nodesQueriedSamples.add(sample.nodesQueried)
+        if (acc.nodesRespondedSamples.size < 5000) acc.nodesRespondedSamples.add(sample.nodesResponded.coerceAtLeast(0))
+        if (sample.lookupHops > 0 && acc.lookupHopsSamples.size < 5000) acc.lookupHopsSamples.add(sample.lookupHops)
+
+        if (sample.success && (opUpper == "PUT" || opUpper == "PUT_PRESIGNED")) {
+            inFlightRepublishes[sample.targetPrefix]?.transportBackend = backendName
+        }
+
+        val netType = detectCurrentNetworkType()
+        val pollState = resourceProfiler?.getPollingState() ?: "UNKNOWN"
+        val k = dhtClient?.replicationK ?: 8
+        val event = TransportBenchmarkEvent(
+            sessionId = sessionId,
+            timestampEpochMs = sample.timestampEpochMs,
+            transportBackend = backendName,
+            configuredMode = sample.configuredMode.name,
+            operation = sample.operation,
+            targetPrefix = sample.targetPrefix,
+            seqNum = sample.seqNum,
+            payloadBytes = sample.payloadBytes,
+            rttMs = sample.rttMs,
+            success = sample.success,
+            wasFallback = sample.wasFallback,
+            raceWinner = sample.raceWinner,
+            nodesQueried = sample.nodesQueried,
+            nodesResponded = sample.nodesResponded,
+            lookupHops = sample.lookupHops,
+            republishAttempt = sample.republishAttempt,
+            autoNatStatus = sample.autoNatStatus.name,
+            usedCircuitRelay = sample.usedCircuitRelay,
+            torActive = sample.torActive,
+            networkType = netType,
+            pollingState = pollState,
+            replicationK = k,
+            errorCode = sample.errorCode
+        )
+        appendCsvRow(
+            transportComparisonCsvFile,
+            TransportBenchmarkEvent.CSV_HEADER,
+            event.toCsvRow(),
+            alsoMaster = true,
+            masterRow = event.toMasterCsvRow()
+        )
+        refreshLiveTransportFlows()
+    }
+
+    /**
+     * Records an explicit E2E delivery / expiration outcome for a specific [backend]
+     * to support empirical republish tuning comparisons between Mainline BEP-44 and libp2p.
+     */
+    fun recordTransportDeliveryOutcome(
+        target: ByteArray,
+        backend: org.pqchat.dht.network.transport.TransportBackend,
+        delivered: Boolean,
+        e2eLatencyMs: Long,
+        republishCount: Int,
+        republishMode: RepublishMode = if (republishCount > 0) RepublishMode.OWN_REPUBLISH else RepublishMode.NO_REPUBLISH,
+        configuredIntervalMs: Long = settingsManager?.intervalRepublishTier1?.value
+            ?: org.pqchat.dht.data.settings.DefaultRepublishConfig.TIER1_INTERVAL,
+        confirmedLifespanMinutes: Double? = null,
+        finalKAlive: Int = 0,
+        finalStatus: String = if (delivered) "DELIVERED" else "EXPIRED"
+    ) {
+        if (!isEnabled) return
+        val now = clockProvider()
+        val prefix = CryptoUtils.toHex(target).take(8)
+        val cal = TransportRepublishCalibrationEvent(
+            targetPrefix = prefix,
+            sessionId = sessionId,
+            transportBackend = backend.wireName,
+            republishMode = republishMode,
+            configuredRepublishIntervalMs = configuredIntervalMs,
+            initialSentEpochMs = (now - e2eLatencyMs.coerceAtLeast(0L)).coerceAtLeast(0L),
+            deliveredEpochMs = if (delivered) now else -1L,
+            isDelivered = delivered,
+            totalRepublishes = republishCount,
+            e2eDeliveryLatencyMs = if (delivered) e2eLatencyMs.coerceAtLeast(0L) else 0L,
+            confirmedLifespanMinutes = confirmedLifespanMinutes,
+            finalKAlive = finalKAlive,
+            replicationK = dhtClient?.replicationK ?: 8,
+            finalStatus = finalStatus
+        )
+        recordTransportDeliveryMetricsInternal(cal)
+    }
+
+    fun recordTransportFailoverRecovery() {
+        if (!isEnabled) return
+        transportRecoveryCount.incrementAndGet()
+    }
+
+    private fun recordTransportDeliveryMetricsInternal(cal: TransportRepublishCalibrationEvent) {
+        val acc = transportAccumulators.computeIfAbsent(cal.transportBackend) { PerTransportAccumulator(cal.transportBackend) }
+        acc.e2eDeliveryTotal.incrementAndGet()
+        if (cal.isDelivered) {
+            acc.e2eDeliverySuccess.incrementAndGet()
+            if (cal.e2eDeliveryLatencyMs >= 0L && acc.e2eDeliveryLatencySamples.size < 5000) {
+                acc.e2eDeliveryLatencySamples.add(cal.e2eDeliveryLatencyMs)
+            }
+            if (acc.deliveredRepublishCounts.size < 5000) {
+                acc.deliveredRepublishCounts.add(cal.totalRepublishes)
+            }
+        }
+        appendCsvRow(
+            transportRepublishCalibrationCsvFile,
+            TransportRepublishCalibrationEvent.CSV_HEADER,
+            cal.toCsvRow()
+        )
+    }
+
+    private fun refreshLiveTransportFlows() {
+        transportAccumulators["MAINLINE_BEP44"]?.let { m ->
+            val total = m.totalOps.get()
+            _mainlineOpsCount.value = total
+            _mainlineSuccessRatePct.value = if (total > 0) (m.successfulOps.get().toDouble() / total * 100.0) else 0.0
+            val rtts = m.putRttSamples.toList() + m.getRttSamples.toList()
+            _mainlineAvgRttMs.value = if (rtts.isNotEmpty()) rtts.average() else 0.0
+        }
+        transportAccumulators["LIBP2P_KADEMLIA"]?.let { l ->
+            val total = l.totalOps.get()
+            _libp2pOpsCount.value = total
+            _libp2pSuccessRatePct.value = if (total > 0) (l.successfulOps.get().toDouble() / total * 100.0) else 0.0
+            val rtts = l.putRttSamples.toList() + l.getRttSamples.toList()
+            _libp2pAvgRttMs.value = if (rtts.isNotEmpty()) rtts.average() else 0.0
+            val ds = dhtClient as? org.pqchat.dht.network.transport.DualStackDhtClient
+            _transportFailoverCount.value = maxOf(ds?.failoverCount?.value ?: 0, l.fallbackTriggeredCount.get())
+        }
+    }
+
+    private fun classifyTransportError(rawError: String?): String {
+        if (rawError.isNullOrBlank()) return "UNKNOWN"
+        val lower = rawError.lowercase(java.util.Locale.US)
+        return when {
+            "tor" in lower && "block" in lower -> "TOR_BLOCKED"
+            "timeout" in lower || "timed out" in lower -> "TIMEOUT"
+            "token" in lower -> "NO_TOKENS"
+            "quorum" in lower || "zero ack" in lower -> "QUORUM_FAILED"
+            "relay" in lower -> "RELAY_FAILED"
+            "signature" in lower -> "BAD_SIGNATURE"
+            "no libp2p peers" in lower || "no peers" in lower -> "NO_PEERS"
+            "connect" in lower || "socket" in lower || "io" in lower -> "IO_ERROR"
+            else -> "OTHER"
+        }
     }
 
     private fun recordTtlSampleInternal(sample: TtlSampleEvent) {
@@ -906,7 +1216,9 @@ class ResearchTelemetryManager(
             groupEventsCsvFile,
             trafficIntervalsCsvFile,
             kademliaConvergenceCsvFile,
-            adversarialEventsCsvFile
+            adversarialEventsCsvFile,
+            transportComparisonCsvFile,
+            transportRepublishCalibrationCsvFile
         )
         return (active + getRotatedCsvFiles()).filter { it.exists() && it.length() > 0L }
     }
@@ -1729,6 +2041,201 @@ class ResearchTelemetryManager(
         )
     }
 
+    private fun computePercentileFromSorted(sorted: List<Long>, quantile: Double): Long {
+        if (sorted.isEmpty()) return 0L
+        val idx = ((sorted.size - 1) * quantile).toInt().coerceIn(0, sorted.size - 1)
+        return sorted[idx]
+    }
+
+    private fun computeDoublePercentileFromSorted(sorted: List<Double>, quantile: Double): Double {
+        if (sorted.isEmpty()) return 0.0
+        val idx = ((sorted.size - 1) * quantile).toInt().coerceIn(0, sorted.size - 1)
+        return sorted[idx]
+    }
+
+    private fun buildPerNetworkTransportStats(backendName: String): TransportPerNetworkStats {
+        val acc = transportAccumulators[backendName] ?: PerTransportAccumulator(backendName)
+        val total = acc.totalOps.get()
+        val puts = acc.putOps.get()
+        val gets = acc.getOps.get()
+        val repubs = acc.republishOps.get()
+        val ok = acc.successfulOps.get()
+        val fail = acc.failedOps.get()
+        val putOk = acc.putSuccessOps.get()
+        val getOk = acc.getSuccessOps.get()
+
+        val successPct = if (total > 0) ok.toDouble() / total * 100.0 else 0.0
+        val errPct = if (total > 0) fail.toDouble() / total * 100.0 else 0.0
+        val putPct = if (puts > 0) putOk.toDouble() / puts * 100.0 else 0.0
+        val getPct = if (gets > 0) getOk.toDouble() / gets * 100.0 else 0.0
+
+        val putRtts = acc.putRttSamples.toList().sorted()
+        val getRtts = acc.getRttSamples.toList().sorted()
+        val e2eLatencies = acc.e2eDeliveryLatencySamples.toList().sorted()
+        val e2eTotal = acc.e2eDeliveryTotal.get()
+        val e2eOk = acc.e2eDeliverySuccess.get()
+        val e2ePct = if (e2eTotal > 0) e2eOk.toDouble() / e2eTotal * 100.0 else 0.0
+        val repubCounts = acc.deliveredRepublishCounts.toList()
+        val avgRepub = if (repubCounts.isNotEmpty()) repubCounts.average() else 0.0
+
+        val nQueried = acc.nodesQueriedSamples.toList()
+        val nResp = acc.nodesRespondedSamples.toList()
+        val hops = acc.lookupHopsSamples.toList()
+
+        val backendTtlSamples = ttlSamplesHistory.toList().filter { it.transportBackend == backendName }
+        val ttlTotal = backendTtlSamples.size
+        val ttlAlive = backendTtlSamples.count { it.isAlive }
+        val ttlSurvivalPct = if (ttlTotal > 0) ttlAlive.toDouble() / ttlTotal * 100.0 else 0.0
+
+        val confirmedLifespans = backendTtlSamples
+            .filter { it.confirmedLifespanMinutes != null && it.republishMode == RepublishMode.NO_REPUBLISH }
+            .mapNotNull { it.confirmedLifespanMinutes }
+            .ifEmpty {
+                backendTtlSamples.mapNotNull { it.confirmedLifespanMinutes }
+            }
+            .sorted()
+        val p25LifespanMin = computeDoublePercentileFromSorted(confirmedLifespans, 0.25)
+        val medianLifespanMin = computeDoublePercentileFromSorted(confirmedLifespans, 0.50)
+
+        data class HorizonWindow(val label: String, val hours: Double, val minH: Double, val maxH: Double)
+        val windows = listOf(
+            HorizonWindow("15m", 0.25, 0.0, 0.625),
+            HorizonWindow("1h", 1.0, 0.625, 3.5),
+            HorizonWindow("6h", 6.0, 3.5, 9.0),
+            HorizonWindow("12h", 12.0, 9.0, 18.0),
+            HorizonWindow("24h", 24.0, 18.0, 36.0),
+            HorizonWindow("48h", 48.0, 36.0, 60.0),
+            HorizonWindow("72h", 72.0, 60.0, Double.POSITIVE_INFINITY)
+        )
+        var halfLifeMin = 0.0
+        val survivalByHorizon = mutableListOf<Map<String, Any>>()
+        for (w in windows) {
+            val matching = backendTtlSamples.filter { it.elapsedHours >= w.minH && it.elapsedHours < w.maxH }
+            val count = matching.size
+            val alive = matching.count { it.isAlive }
+            val meanRatio = if (count > 0) matching.map { it.replicaSurvivalRatio }.average() else 0.0
+            val binaryPct = if (count > 0) alive.toDouble() / count * 100.0 else 0.0
+            if (halfLifeMin == 0.0 && count > 0 && meanRatio < 0.5) {
+                halfLifeMin = w.hours * 60.0
+            }
+            survivalByHorizon.add(
+                mapOf(
+                    "horizonLabel" to w.label,
+                    "horizonHours" to w.hours,
+                    "totalSamples" to count,
+                    "aliveSamples" to alive,
+                    "binarySurvivalRatePercent" to binaryPct,
+                    "meanReplicaSurvivalRatio" to meanRatio
+                )
+            )
+        }
+
+        val recommendedIntervalMin = when {
+            p25LifespanMin > 0.0 -> (p25LifespanMin * 0.75).coerceIn(15.0, 720.0)
+            halfLifeMin > 0.0 -> (halfLifeMin * 0.85).coerceIn(15.0, 720.0)
+            else -> 0.0
+        }
+
+        val errMap = acc.errorBreakdown.entries.associate { (k, v) -> k to v.get() }
+        return TransportPerNetworkStats(
+            backend = backendName,
+            totalOps = total,
+            putOps = puts,
+            getOps = gets,
+            republishOps = repubs,
+            successfulOps = ok,
+            failedOps = fail,
+            successRatePercent = successPct,
+            errorRatePercent = errPct,
+            putSuccessRatePercent = putPct,
+            getSuccessRatePercent = getPct,
+            putRttMinMs = putRtts.firstOrNull() ?: 0L,
+            putRttAvgMs = if (putRtts.isNotEmpty()) putRtts.average() else 0.0,
+            putRttP50Ms = computePercentileFromSorted(putRtts, 0.50),
+            putRttP90Ms = computePercentileFromSorted(putRtts, 0.90),
+            putRttP95Ms = computePercentileFromSorted(putRtts, 0.95),
+            putRttP99Ms = computePercentileFromSorted(putRtts, 0.99),
+            putRttMaxMs = putRtts.lastOrNull() ?: 0L,
+            getRttMinMs = getRtts.firstOrNull() ?: 0L,
+            getRttAvgMs = if (getRtts.isNotEmpty()) getRtts.average() else 0.0,
+            getRttP50Ms = computePercentileFromSorted(getRtts, 0.50),
+            getRttP90Ms = computePercentileFromSorted(getRtts, 0.90),
+            getRttP95Ms = computePercentileFromSorted(getRtts, 0.95),
+            getRttP99Ms = computePercentileFromSorted(getRtts, 0.99),
+            getRttMaxMs = getRtts.lastOrNull() ?: 0L,
+            e2eDeliveryCount = e2eTotal,
+            e2eDeliverySuccessRatePercent = e2ePct,
+            e2eDeliveryAvgMs = if (e2eLatencies.isNotEmpty()) e2eLatencies.average() else 0.0,
+            e2eDeliveryP50Ms = computePercentileFromSorted(e2eLatencies, 0.50),
+            e2eDeliveryP95Ms = computePercentileFromSorted(e2eLatencies, 0.95),
+            errorBreakdown = errMap,
+            fallbackTriggeredCount = acc.fallbackTriggeredCount.get(),
+            fallbackSuccessCount = acc.fallbackSuccessCount.get(),
+            raceWinCount = acc.raceWinCount.get(),
+            circuitRelayUsageCount = acc.circuitRelayUsageCount.get(),
+            avgNodesQueried = if (nQueried.isNotEmpty()) nQueried.average() else 0.0,
+            avgNodesResponded = if (nResp.isNotEmpty()) nResp.average() else 0.0,
+            avgLookupHops = if (hops.isNotEmpty()) hops.average() else 0.0,
+            ttlSamplesTotal = ttlTotal,
+            ttlAliveCount = ttlAlive,
+            ttlSurvivalRatePercent = ttlSurvivalPct,
+            p25RecordLifespanMinutes = p25LifespanMin,
+            medianRecordLifespanMinutes = medianLifespanMin,
+            meanReplicaDecayHalfLifeMinutes = halfLifeMin,
+            avgRepublishesPerDeliveredMsg = avgRepub,
+            recommendedOptimalRepublishIntervalMinutes = recommendedIntervalMin,
+            survivalByHorizon = survivalByHorizon
+        )
+    }
+
+    /**
+     * Computes head-to-head comparative statistics between Mainline BEP-44 and libp2p Kademlia,
+     * including RTT percentiles, success/error rates, failover counts, and empirical optimal
+     * republish intervals per network.
+     */
+    fun computeTransportComparisonStats(): DualStackComparisonSummary {
+        val ds = dhtClient as? org.pqchat.dht.network.transport.DualStackDhtClient
+        val configuredMode = ds?.transportMode?.value?.name
+            ?: settingsManager?.transportMode?.value?.name
+            ?: lastObservedTransportMode.get()
+
+        val mainline = buildPerNetworkTransportStats("MAINLINE_BEP44")
+        val libp2p = buildPerNetworkTransportStats("LIBP2P_KADEMLIA")
+
+        val mainRaceCount = transportAccumulators["MAINLINE_BEP44"]?.raceParticipatedCount?.get() ?: 0
+        val libRaceCount = transportAccumulators["LIBP2P_KADEMLIA"]?.raceParticipatedCount?.get() ?: 0
+        val totalRaces = maxOf(mainRaceCount, libRaceCount)
+        val mainWinPct = if (totalRaces > 0) mainline.raceWinCount.toDouble() / totalRaces * 100.0 else 0.0
+        val libWinPct = if (totalRaces > 0) libp2p.raceWinCount.toDouble() / totalRaces * 100.0 else 0.0
+
+        val totalFailovers = maxOf(ds?.failoverCount?.value ?: 0, libp2p.fallbackTriggeredCount)
+        val totalRecoveries = maxOf(ds?.recoveryCount?.value ?: 0, transportRecoveryCount.get())
+
+        val optimalRepublishRecommendation: Map<String, Any> = mapOf(
+            "mainlineOptimalIntervalMinutes" to mainline.recommendedOptimalRepublishIntervalMinutes,
+            "libp2pOptimalIntervalMinutes" to libp2p.recommendedOptimalRepublishIntervalMinutes,
+            "mainlineP25LifespanMinutes" to mainline.p25RecordLifespanMinutes,
+            "libp2pP25LifespanMinutes" to libp2p.p25RecordLifespanMinutes,
+            "mainlineHalfLifeMinutes" to mainline.meanReplicaDecayHalfLifeMinutes,
+            "libp2pHalfLifeMinutes" to libp2p.meanReplicaDecayHalfLifeMinutes,
+            "methodology" to "0.75 * P25(NO_REPUBLISH lifespan), fallback 0.85 * half-life"
+        )
+
+        return DualStackComparisonSummary(
+            configuredMode = configuredMode,
+            mainlineBep44 = mainline,
+            libp2pKademlia = libp2p,
+            totalFailoversToLibp2p = totalFailovers,
+            totalFailoverRecoveries = totalRecoveries,
+            raceTotalCount = totalRaces,
+            mainlineRaceWinRatePercent = mainWinPct,
+            libp2pRaceWinRatePercent = libWinPct,
+            latencyDeltaP50Ms = mainline.putRttP50Ms - libp2p.putRttP50Ms,
+            deliverySuccessRateDeltaPercent = libp2p.e2eDeliverySuccessRatePercent - mainline.e2eDeliverySuccessRatePercent,
+            optimalRepublishRecommendation = optimalRepublishRecommendation
+        )
+    }
+
     /**
      * Prepares Firestore-compliant session payloads for all ZIP bundle chunks (<= 550 KB each),
      * ensuring multi-day sessions are split across sequential documents without ever falling back to
@@ -1772,6 +2279,7 @@ class ResearchTelemetryManager(
             "endToEndDeliveryAndRekeyStats" to computeE2eDeliveryStats().toMap(),
             "adversarialAnomalyStats" to computeAdversarialStats().toMap(),
             "hardwareBatteryStats" to computeHardwareStats().toMap(),
+            "transportComparisonStats" to computeTransportComparisonStats().toMap(),
             "fileChecksums" to manifest.fileChecksums,
             "manifestSha256" to manifest.manifestSha256
         )

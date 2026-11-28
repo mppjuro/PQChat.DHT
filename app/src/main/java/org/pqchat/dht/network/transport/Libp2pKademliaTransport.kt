@@ -1,0 +1,1236 @@
+package org.pqchat.dht.network.transport
+
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import org.pqchat.dht.crypto.BinaryFrameCodec
+import org.pqchat.dht.crypto.CryptoUtils
+import org.pqchat.dht.crypto.Ed25519Engine
+import org.pqchat.dht.dht.bencode.Bencode
+import org.pqchat.dht.dht.leaf.DhtClient
+import org.pqchat.dht.dht.leaf.DhtLeafNode
+import org.pqchat.dht.dht.leaf.DhtOpMetrics
+import org.pqchat.dht.dht.leaf.TorProxyConfig
+import org.pqchat.dht.dht.leaf.TorTransportMode
+import org.pqchat.dht.network.tor.Socks5Client
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.util.LinkedHashMap
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+
+/**
+ * Parallel libp2p Kademlia DHT transport (`/ipfs/kad/1.0.0`) implementing [DhtClient].
+ *
+ * Features:
+ * - Multistream-select 1.0 + protobuf Kademlia RPCs (`PUT_VALUE`, `GET_VALUE`, `FIND_NODE`, `PING`)
+ * - Strict 900-byte Ed25519 BEP-44 record compatibility (`Target = SHA-1(pk)`)
+ * - `/libp2p/autonat/1.0.0` NAT reachability probing
+ * - `/libp2p/circuit/relay/0.2.0/{hop,stop}` Circuit Relay v2 reservations & bidirectional stream splicing
+ * - Fail-closed Tor SOCKS5 TCP tunneling (`ATYP 0x03`, zero DNS/clearnet leaks)
+ */
+class Libp2pKademliaTransport(
+    identitySeed: ByteArray = CryptoUtils.secureRandomBytes(32),
+    private val listenPort: Int = -1,
+    val autoBootstrap: Boolean = false,
+    private val enableRelayHopService: Boolean = false,
+    private val connectTimeoutMs: Int = 2500,
+    private val readTimeoutMs: Int = 3500,
+    private val clockProvider: () -> Long = { System.currentTimeMillis() }
+) : DhtClient {
+
+    companion object {
+        const val MAX_LOCAL_RECORDS = 256
+        const val MAX_ROUTING_PEERS = 256
+        val DEFAULT_LIBP2P_BOOTSTRAP_PEERS: List<Pair<String, Int>> = listOf(
+            "bootstrap.libp2p.io" to 4001,
+            "ipfs.io" to 4001
+        )
+    }
+
+    private val myKeyPair = Ed25519Engine.generateKeyPairFromSeed(
+        if (identitySeed.size == Ed25519Engine.SEED_SIZE) identitySeed.copyOf()
+        else CryptoUtils.sha256(identitySeed).copyOf(Ed25519Engine.SEED_SIZE)
+    )
+    override val myNodeId: ByteArray = Ed25519Engine.computeTarget(myKeyPair.publicKey)
+
+    data class Libp2pPeer(
+        val nodeId: ByteArray,
+        val host: String,
+        val port: Int,
+        val relayHost: String? = null,
+        val relayPort: Int? = null,
+        var lastSeenMs: Long = System.currentTimeMillis()
+    ) {
+        val endpointKey: String
+            get() = "${host}:${port}:${relayHost ?: ""}:${relayPort ?: 0}:${CryptoUtils.toHex(nodeId)}"
+    }
+
+    private data class RelayReservation(
+        val peerId: ByteArray,
+        val stopHost: String,
+        val stopPort: Int,
+        val standbySocket: Socket? = null,
+        val lastRenewedMs: Long = System.currentTimeMillis()
+    )
+
+    private val isRunningFlag = AtomicBoolean(false)
+    private var scope: CoroutineScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private var serverSocket: ServerSocket? = null
+    private var acceptJob: Job? = null
+    private var boundListenPort: Int = if (listenPort > 0) listenPort else -1
+
+    val localPort: Int
+        get() = serverSocket?.localPort ?: boundListenPort
+
+    private val routingPeers = ConcurrentHashMap<String, Libp2pPeer>()
+    private val localStoreLock = Any()
+    private val localRecordStore = object : LinkedHashMap<String, DhtLeafNode.MutableItem>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, DhtLeafNode.MutableItem>?): Boolean {
+            return size > MAX_LOCAL_RECORDS
+        }
+    }
+
+    private val relayReservations = ConcurrentHashMap<String, RelayReservation>()
+    private val activeRelayPeer = AtomicReference<Libp2pPeer?>(null)
+    private val relayStandbySockets = java.util.concurrent.CopyOnWriteArrayList<Socket>()
+
+    @Volatile
+    private var torProxyConfig: TorProxyConfig? = null
+
+    @Volatile
+    private var _torTransportMode: TorTransportMode = TorTransportMode.DIRECT_UDP
+
+    @Volatile
+    private var _torDiagnosticMessage: String? = null
+
+    @Volatile
+    private var _replicationK: Int = DhtLeafNode.DEFAULT_K
+
+    @Volatile
+    var lastOperationUsedRelay: Boolean = false
+        private set
+
+    private val _autoNatStatus = MutableStateFlow(AutoNatStatus.UNKNOWN)
+    val autoNatStatus: StateFlow<AutoNatStatus> = _autoNatStatus.asStateFlow()
+
+    private val _lastOperationMetrics = AtomicReference(DhtOpMetrics())
+    private val _totalGetCalls = AtomicLong(0L)
+    private val _totalPutCalls = AtomicLong(0L)
+    private val _totalBytesSent = AtomicLong(0L)
+    private val _totalBytesReceived = AtomicLong(0L)
+
+    override val lastOperationMetrics: DhtOpMetrics
+        get() = _lastOperationMetrics.get()
+    override val totalGetCalls: Long
+        get() = _totalGetCalls.get()
+    override val totalPutCalls: Long
+        get() = _totalPutCalls.get()
+    override val totalBytesSent: Long
+        get() = _totalBytesSent.get()
+    override val totalBytesReceived: Long
+        get() = _totalBytesReceived.get()
+
+    override var replicationK: Int
+        get() = _replicationK
+        set(value) {
+            _replicationK = value.coerceIn(1, 32)
+        }
+
+    override fun setAdaptiveK(isMobileOrCgnat: Boolean) {
+        _replicationK = if (isMobileOrCgnat) DhtLeafNode.CGNAT_LTE_K else DhtLeafNode.DEFAULT_K
+    }
+
+    override val isTorRoutingActive: Boolean
+        get() = torProxyConfig?.enabled == true && _torTransportMode != TorTransportMode.DIRECT_UDP
+
+    override val torTransportMode: TorTransportMode
+        get() = _torTransportMode
+
+    override val torDiagnosticMessage: String?
+        get() = _torDiagnosticMessage
+
+    override fun setTorProxy(config: TorProxyConfig?) {
+        torProxyConfig = config
+        if (config == null || !config.enabled) {
+            _torTransportMode = TorTransportMode.DIRECT_UDP
+            _torDiagnosticMessage = "Tor disabled: libp2p direct TCP streams active"
+        } else if (config.socksPort <= 0) {
+            _torTransportMode = TorTransportMode.BLOCKED_ERROR
+            _torDiagnosticMessage = "Tor Fail-Closed: waiting for Tor SOCKS5 proxy before libp2p traffic"
+        } else {
+            _torTransportMode = TorTransportMode.SOCKS5_TCP
+            _torDiagnosticMessage = "libp2p SOCKS5 TCP tunneling active via ${config.socksHost}:${config.socksPort}"
+        }
+    }
+
+    override fun start() {
+        if (!isRunningFlag.compareAndSet(false, true)) return
+        if (scope.coroutineContext[Job]?.isActive != true) {
+            scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+        }
+        if (listenPort >= 0) {
+            val ss = ServerSocket(listenPort)
+            serverSocket = ss
+            boundListenPort = ss.localPort
+            acceptJob = scope.launch {
+                while (isActive && !ss.isClosed) {
+                    val client = try {
+                        ss.accept()
+                    } catch (_: Exception) {
+                        break
+                    }
+                    launch { handleIncomingSocket(client) }
+                }
+            }
+        }
+    }
+
+    override fun stop() {
+        isRunningFlag.set(false)
+        try {
+            serverSocket?.close()
+        } catch (_: Exception) {
+        }
+        serverSocket = null
+        relayStandbySockets.forEach { sock ->
+            try { sock.close() } catch (_: Exception) {}
+        }
+        relayStandbySockets.clear()
+        relayReservations.values.forEach { res ->
+            try { res.standbySocket?.close() } catch (_: Exception) {}
+        }
+        relayReservations.clear()
+        acceptJob?.cancel()
+        acceptJob = null
+        scope.cancel()
+    }
+
+    fun addPeer(peer: Libp2pPeer) {
+        val key = CryptoUtils.toHex(peer.nodeId)
+        if (routingPeers.size >= MAX_ROUTING_PEERS && !routingPeers.containsKey(key)) {
+            val oldest = routingPeers.entries.minByOrNull { it.value.lastSeenMs }?.key
+            if (oldest != null) routingPeers.remove(oldest)
+        }
+        routingPeers[key] = peer
+    }
+
+    fun addPeer(nodeId: ByteArray, address: InetSocketAddress, relayAddress: InetSocketAddress? = null) {
+        val host = if (address.isUnresolved) address.hostName else (address.address?.hostAddress ?: address.hostString)
+        val relayHost = relayAddress?.let {
+            if (it.isUnresolved) it.hostName else (it.address?.hostAddress ?: it.hostString)
+        }
+        addPeer(Libp2pPeer(nodeId = nodeId.copyOf(), host = host, port = address.port, relayHost = relayHost, relayPort = relayAddress?.port))
+    }
+
+    fun addRelayPeer(relayNodeId: ByteArray, host: String, port: Int): Libp2pPeer {
+        val relay = Libp2pPeer(nodeId = relayNodeId.copyOf(), host = host, port = port)
+        addPeer(relay)
+        activeRelayPeer.set(relay)
+        return relay
+    }
+
+    fun getPeers(): List<Libp2pPeer> = routingPeers.values.toList()
+
+    override fun getActivePeerCount(): Int = routingPeers.size
+
+    fun storeLocalRecordForTest(
+        target: ByteArray,
+        v: ByteArray,
+        seq: Long,
+        sk: ByteArray,
+        salt: ByteArray? = null
+    ) {
+        val kp = Ed25519Engine.generateKeyPairFromSeed(sk)
+        val signData = Bencode.encodeBep44SignData(v, seq, salt)
+        val sig = Ed25519Engine.sign(sk, signData)
+        synchronized(localStoreLock) {
+            localRecordStore[CryptoUtils.toHex(target)] = DhtLeafNode.MutableItem(
+                v = v.copyOf(),
+                seq = seq,
+                k = kp.publicKey,
+                sig = sig,
+                salt = salt?.copyOf(),
+                token = null,
+                nodesResponded = 1
+            )
+        }
+    }
+
+    override suspend fun rebootstrap(force: Boolean): Boolean {
+        return getActivePeerCount() > 0 || !autoBootstrap
+    }
+
+    override suspend fun preWarmTarget(target: ByteArray): List<DhtLeafNode.DhtPeer> {
+        val closest = selectClosestPeers(target, count = 8)
+        return closest.map { peer ->
+            DhtLeafNode.DhtPeer(
+                nodeId = peer.nodeId,
+                address = InetSocketAddress.createUnresolved(peer.host, peer.port.coerceAtLeast(1))
+            )
+        }
+    }
+
+    override fun preWarmTargetAsync(target: ByteArray): Job = scope.launch {
+        preWarmTarget(target)
+    }
+
+    // ==================== Stream Creation & Fail-Closed Tor ====================
+
+    @Throws(IOException::class)
+    private fun openStream(host: String, port: Int): Socket {
+        if (port <= 0 || host.isBlank()) {
+            throw IOException("Invalid libp2p destination endpoint: $host:$port")
+        }
+        val tor = torProxyConfig
+        if (tor != null && tor.enabled) {
+            if (_torTransportMode == TorTransportMode.BLOCKED_ERROR || tor.socksPort <= 0) {
+                throw IOException("Tor Fail-Closed: libp2p direct stream blocked while Tor is offline")
+            }
+            return try {
+                val socks = Socks5Client(
+                    proxyHost = tor.socksHost,
+                    proxyPort = tor.socksPort,
+                    connectTimeoutMs = connectTimeoutMs,
+                    readTimeoutMs = readTimeoutMs
+                )
+                socks.connectTcp(host, port)
+            } catch (e: Exception) {
+                throw IOException("Tor SOCKS5 TCP connect failed to $host:$port: ${e.message}", e)
+            }
+        }
+
+        val socket = Socket()
+        socket.soTimeout = readTimeoutMs
+        socket.connect(InetSocketAddress(host, port), connectTimeoutMs)
+        return socket
+    }
+
+    @Throws(IOException::class)
+    private fun connectToPeerWithRelayFallback(peer: Libp2pPeer): Pair<Socket, Boolean> {
+        if (peer.port > 0 && peer.host.isNotBlank()) {
+            try {
+                val direct = openStream(peer.host, peer.port)
+                return direct to false
+            } catch (directErr: IOException) {
+                val rHost = peer.relayHost ?: activeRelayPeer.get()?.host
+                val rPort = peer.relayPort ?: activeRelayPeer.get()?.port ?: 0
+                if (rHost.isNullOrBlank() || rPort <= 0) {
+                    throw directErr
+                }
+                return openRelayedStream(rHost, rPort, peer.nodeId) to true
+            }
+        }
+        val rHost = peer.relayHost ?: activeRelayPeer.get()?.host
+        val rPort = peer.relayPort ?: activeRelayPeer.get()?.port ?: 0
+        if (rHost.isNullOrBlank() || rPort <= 0) {
+            throw IOException("No direct port or Circuit Relay v2 endpoint available for peer")
+        }
+        return openRelayedStream(rHost, rPort, peer.nodeId) to true
+    }
+
+    @Throws(IOException::class)
+    fun openRelayedStream(relayHost: String, relayPort: Int, targetNodeId: ByteArray): Socket {
+        val sock = openStream(relayHost, relayPort)
+        try {
+            sock.soTimeout = readTimeoutMs
+            val input = sock.getInputStream()
+            val output = sock.getOutputStream()
+            if (!Libp2pWireCodec.negotiateClient(input, output, Libp2pWireCodec.PROTOCOL_RELAY_HOP)) {
+                throw IOException("Relay peer rejected ${Libp2pWireCodec.PROTOCOL_RELAY_HOP}")
+            }
+            val connectReq = Libp2pWireCodec.encodeRelayHopMessage(
+                Libp2pWireCodec.RelayHopMessage(
+                    type = Libp2pWireCodec.RELAY_HOP_CONNECT,
+                    peerId = targetNodeId
+                )
+            )
+            sendWireFrame(output, connectReq)
+            val respBytes = receiveWireFrame(input)
+            val resp = Libp2pWireCodec.decodeRelayHopMessage(respBytes)
+            if (resp.type != Libp2pWireCodec.RELAY_HOP_STATUS || resp.status != Libp2pWireCodec.RELAY_STATUS_OK) {
+                throw IOException("Circuit Relay v2 CONNECT failed with status=${resp.status}")
+            }
+            lastOperationUsedRelay = true
+            return sock
+        } catch (e: Exception) {
+            try { sock.close() } catch (_: Exception) {}
+            if (e is IOException) throw e
+            throw IOException("Circuit Relay v2 error: ${e.message}", e)
+        }
+    }
+
+    // ==================== AutoNAT & Circuit Relay v2 ====================
+
+    suspend fun probeAutoNat(
+        peer: Libp2pPeer,
+        advertisedHost: String = "127.0.0.1",
+        advertisedPort: Int = localPort.coerceAtLeast(0)
+    ): AutoNatStatus = withContext(Dispatchers.IO) {
+        if (_torTransportMode == TorTransportMode.BLOCKED_ERROR) {
+            return@withContext AutoNatStatus.UNKNOWN
+        }
+        var sock: Socket? = null
+        try {
+            sock = openStream(peer.host, peer.port)
+            sock.soTimeout = readTimeoutMs
+            val input = sock.getInputStream()
+            val output = sock.getOutputStream()
+            if (!Libp2pWireCodec.negotiateClient(input, output, Libp2pWireCodec.PROTOCOL_AUTONAT)) {
+                return@withContext _autoNatStatus.value
+            }
+            val req = Libp2pWireCodec.encodeAutoNatMessage(
+                Libp2pWireCodec.AutoNatMessage(
+                    type = Libp2pWireCodec.AUTONAT_DIAL,
+                    dialHost = advertisedHost,
+                    dialPort = advertisedPort
+                )
+            )
+            sendWireFrame(output, req)
+            val resp = Libp2pWireCodec.decodeAutoNatMessage(receiveWireFrame(input))
+            val status = if (resp.status == Libp2pWireCodec.AUTONAT_OK) {
+                AutoNatStatus.PUBLIC
+            } else {
+                AutoNatStatus.PRIVATE
+            }
+            _autoNatStatus.value = status
+            status
+        } catch (_: Exception) {
+            AutoNatStatus.UNKNOWN
+        } finally {
+            try { sock?.close() } catch (_: Exception) {}
+        }
+    }
+
+    /**
+     * Reserves a Circuit Relay v2 slot on [relay]. Keeps a standby tunnel open when [keepStandbyTunnel]
+     * is true so NAT-blocked peers without an inbound listening port can accept relayed Kademlia RPCs.
+     */
+    suspend fun reserveCircuitRelay(
+        relay: Libp2pPeer,
+        advertisedLocalHost: String = "127.0.0.1",
+        advertisedLocalPort: Int = localPort.coerceAtLeast(0),
+        keepStandbyTunnel: Boolean = true
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (_torTransportMode == TorTransportMode.BLOCKED_ERROR) {
+            return@withContext false
+        }
+        try {
+            val sock = openStream(relay.host, relay.port)
+            sock.soTimeout = readTimeoutMs
+            val input = sock.getInputStream()
+            val output = sock.getOutputStream()
+            if (!Libp2pWireCodec.negotiateClient(input, output, Libp2pWireCodec.PROTOCOL_RELAY_HOP)) {
+                sock.close()
+                return@withContext false
+            }
+            val reserveReq = Libp2pWireCodec.encodeRelayHopMessage(
+                Libp2pWireCodec.RelayHopMessage(
+                    type = Libp2pWireCodec.RELAY_HOP_RESERVE,
+                    peerId = myNodeId,
+                    stopHost = advertisedLocalHost,
+                    stopPort = advertisedLocalPort
+                )
+            )
+            sendWireFrame(output, reserveReq)
+            val resp = Libp2pWireCodec.decodeRelayHopMessage(receiveWireFrame(input))
+            if (resp.type != Libp2pWireCodec.RELAY_HOP_STATUS || resp.status != Libp2pWireCodec.RELAY_STATUS_OK) {
+                sock.close()
+                return@withContext false
+            }
+
+            activeRelayPeer.set(relay)
+            _autoNatStatus.value = AutoNatStatus.RELAYED
+            if (keepStandbyTunnel) {
+                relayStandbySockets.add(sock)
+                sock.soTimeout = 0
+                scope.launch {
+                    handleStandbyRelayTunnel(sock, relay, advertisedLocalHost, advertisedLocalPort)
+                }
+            } else {
+                sock.close()
+            }
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private suspend fun handleStandbyRelayTunnel(
+        sock: Socket,
+        relay: Libp2pPeer,
+        advertisedLocalHost: String,
+        advertisedLocalPort: Int
+    ) {
+        try {
+            val input = sock.getInputStream()
+            val output = sock.getOutputStream()
+            val selected = Libp2pWireCodec.negotiateServer(input, output, setOf(Libp2pWireCodec.PROTOCOL_RELAY_STOP))
+                ?: return
+            if (selected != Libp2pWireCodec.PROTOCOL_RELAY_STOP) return
+            val stopReq = Libp2pWireCodec.decodeRelayStopMessage(receiveWireFrame(input))
+            if (stopReq.type != Libp2pWireCodec.RELAY_STOP_CONNECT) return
+            sendWireFrame(
+                output,
+                Libp2pWireCodec.encodeRelayStopMessage(
+                    Libp2pWireCodec.RelayStopMessage(
+                        type = Libp2pWireCodec.RELAY_STOP_STATUS,
+                        peerId = myNodeId,
+                        status = Libp2pWireCodec.RELAY_STATUS_OK
+                    )
+                )
+            )
+            // Re-establish another standby tunnel immediately so concurrent/subsequent relays stay ready
+            if (isRunningFlag.get()) {
+                scope.launch {
+                    reserveCircuitRelay(relay, advertisedLocalHost, advertisedLocalPort, keepStandbyTunnel = true)
+                }
+            }
+            handleIncomingSocket(sock, alreadyAccepted = true)
+        } catch (_: Exception) {
+            try { sock.close() } catch (_: Exception) {}
+        } finally {
+            relayStandbySockets.remove(sock)
+        }
+    }
+
+    // ==================== Server-Side RPC & Relay Handlers ====================
+
+    private fun handleIncomingSocket(socket: Socket, alreadyAccepted: Boolean = false) {
+        try {
+            socket.soTimeout = readTimeoutMs.coerceAtLeast(3000)
+            val input = socket.getInputStream()
+            val output = socket.getOutputStream()
+            val supported = buildSet {
+                add(Libp2pWireCodec.PROTOCOL_KAD)
+                add(Libp2pWireCodec.PROTOCOL_AUTONAT)
+                add(Libp2pWireCodec.PROTOCOL_RELAY_STOP)
+                if (enableRelayHopService) add(Libp2pWireCodec.PROTOCOL_RELAY_HOP)
+            }
+            val protocol = Libp2pWireCodec.negotiateServer(input, output, supported) ?: run {
+                socket.close()
+                return
+            }
+
+            when (protocol) {
+                Libp2pWireCodec.PROTOCOL_KAD -> {
+                    handleKadStream(socket, input, output)
+                }
+                Libp2pWireCodec.PROTOCOL_AUTONAT -> {
+                    handleAutoNatStream(socket, input, output)
+                }
+                Libp2pWireCodec.PROTOCOL_RELAY_HOP -> {
+                    handleRelayHopStream(socket, input, output)
+                }
+                Libp2pWireCodec.PROTOCOL_RELAY_STOP -> {
+                    handleRelayStopStream(socket, input, output)
+                }
+                else -> if (!alreadyAccepted) socket.close()
+            }
+        } catch (_: Exception) {
+            try { socket.close() } catch (_: Exception) {}
+        }
+    }
+
+    private fun handleKadStream(socket: Socket, input: InputStream, output: OutputStream) {
+        try {
+            while (!socket.isClosed && isRunningFlag.get()) {
+                val frame = try {
+                    receiveWireFrame(input)
+                } catch (_: Exception) {
+                    break
+                }
+                val req = try {
+                    Libp2pWireCodec.decodeKadRpc(frame)
+                } catch (_: Exception) {
+                    break
+                }
+
+                val resp = when (req.type) {
+                    Libp2pWireCodec.KAD_PING -> Libp2pWireCodec.KadRpcMessage(type = Libp2pWireCodec.KAD_PING)
+                    Libp2pWireCodec.KAD_FIND_NODE -> {
+                        val lookupTarget = if (req.key.size == 20) req.key else CryptoUtils.sha1(req.key)
+                        Libp2pWireCodec.KadRpcMessage(
+                            type = Libp2pWireCodec.KAD_FIND_NODE,
+                            key = req.key,
+                            closerPeers = selectClosestPeers(lookupTarget, count = 16).map { it.toWirePeerInfo() }
+                        )
+                    }
+                    Libp2pWireCodec.KAD_PUT_VALUE -> {
+                        val rec = req.record
+                        val target = rec?.key?.let { Libp2pWireCodec.extractTargetFromKadKey(it) }
+                            ?: Libp2pWireCodec.extractTargetFromKadKey(req.key)
+                        val decoded = if (rec != null && target != null) {
+                            Libp2pWireCodec.decodeAndVerifySignedRecordValue(target, rec.value)
+                        } else null
+
+                        if (target != null && decoded != null) {
+                            val hex = CryptoUtils.toHex(target)
+                            synchronized(localStoreLock) {
+                                val existing = localRecordStore[hex]
+                                if (existing == null || decoded.seq >= existing.seq) {
+                                    localRecordStore[hex] = DhtLeafNode.MutableItem(
+                                        v = decoded.v,
+                                        seq = decoded.seq,
+                                        k = decoded.pk,
+                                        sig = decoded.sig,
+                                        salt = decoded.salt,
+                                        token = null
+                                    )
+                                }
+                            }
+                            Libp2pWireCodec.KadRpcMessage(
+                                type = Libp2pWireCodec.KAD_PUT_VALUE,
+                                key = req.key,
+                                record = rec
+                            )
+                        } else {
+                            Libp2pWireCodec.KadRpcMessage(type = Libp2pWireCodec.KAD_PUT_VALUE, key = req.key)
+                        }
+                    }
+                    Libp2pWireCodec.KAD_GET_VALUE -> {
+                        val target = Libp2pWireCodec.extractTargetFromKadKey(req.key)
+                        val stored = target?.let { t ->
+                            synchronized(localStoreLock) { localRecordStore[CryptoUtils.toHex(t)] }
+                        }
+                        val wireRec = stored?.let { item ->
+                            val encodedVal = Libp2pWireCodec.encodeSignedRecordValue(
+                                v = item.v,
+                                seq = item.seq,
+                                pk = item.k,
+                                sig = item.sig,
+                                salt = item.salt
+                            )
+                            Libp2pWireCodec.KadRecord(key = req.key, value = encodedVal)
+                        }
+                        val lookupTarget = target ?: CryptoUtils.sha1(req.key)
+                        Libp2pWireCodec.KadRpcMessage(
+                            type = Libp2pWireCodec.KAD_GET_VALUE,
+                            key = req.key,
+                            record = wireRec,
+                            closerPeers = selectClosestPeers(lookupTarget, count = 16).map { it.toWirePeerInfo() }
+                        )
+                    }
+                    else -> Libp2pWireCodec.KadRpcMessage(type = req.type, key = req.key)
+                }
+                sendWireFrame(output, Libp2pWireCodec.encodeKadRpc(resp))
+            }
+        } finally {
+            try { socket.close() } catch (_: Exception) {}
+        }
+    }
+
+    private fun handleAutoNatStream(socket: Socket, input: InputStream, output: OutputStream) {
+        try {
+            val req = Libp2pWireCodec.decodeAutoNatMessage(receiveWireFrame(input))
+            if (req.type != Libp2pWireCodec.AUTONAT_DIAL) return
+            val dialStatus = if (req.dialHost.isNotBlank() && req.dialPort > 0) {
+                try {
+                    Socket().use { probe ->
+                        probe.soTimeout = 1000
+                        probe.connect(InetSocketAddress(req.dialHost, req.dialPort), 1000)
+                        Libp2pWireCodec.AUTONAT_OK
+                    }
+                } catch (_: Exception) {
+                    Libp2pWireCodec.AUTONAT_E_DIAL_ERROR
+                }
+            } else {
+                Libp2pWireCodec.AUTONAT_E_DIAL_ERROR
+            }
+            val remoteObserved = (socket.remoteSocketAddress as? InetSocketAddress)?.let {
+                "${it.address?.hostAddress ?: it.hostString}:${it.port}"
+            } ?: ""
+            sendWireFrame(
+                output,
+                Libp2pWireCodec.encodeAutoNatMessage(
+                    Libp2pWireCodec.AutoNatMessage(
+                        type = Libp2pWireCodec.AUTONAT_DIAL_RESPONSE,
+                        status = dialStatus,
+                        observedAddr = remoteObserved
+                    )
+                )
+            )
+        } finally {
+            try { socket.close() } catch (_: Exception) {}
+        }
+    }
+
+    private fun handleRelayHopStream(socket: Socket, input: InputStream, output: OutputStream) {
+        var keepOpenForStandby = false
+        try {
+            val req = Libp2pWireCodec.decodeRelayHopMessage(receiveWireFrame(input))
+            when (req.type) {
+                Libp2pWireCodec.RELAY_HOP_RESERVE -> {
+                    if (req.peerId.size != 20) {
+                        sendWireFrame(
+                            output,
+                            Libp2pWireCodec.encodeRelayHopMessage(
+                                Libp2pWireCodec.RelayHopMessage(
+                                    type = Libp2pWireCodec.RELAY_HOP_STATUS,
+                                    status = Libp2pWireCodec.RELAY_STATUS_RESERVATION_REFUSED
+                                )
+                            )
+                        )
+                        return
+                    }
+                    val peerHex = CryptoUtils.toHex(req.peerId)
+                    relayReservations[peerHex] = RelayReservation(
+                        peerId = req.peerId,
+                        stopHost = req.stopHost,
+                        stopPort = req.stopPort,
+                        standbySocket = socket,
+                        lastRenewedMs = clockProvider()
+                    )
+                    sendWireFrame(
+                        output,
+                        Libp2pWireCodec.encodeRelayHopMessage(
+                            Libp2pWireCodec.RelayHopMessage(
+                                type = Libp2pWireCodec.RELAY_HOP_STATUS,
+                                peerId = myNodeId,
+                                status = Libp2pWireCodec.RELAY_STATUS_OK
+                            )
+                        )
+                    )
+                    keepOpenForStandby = true
+                }
+                Libp2pWireCodec.RELAY_HOP_CONNECT -> {
+                    val targetHex = CryptoUtils.toHex(req.peerId)
+                    val res = relayReservations[targetHex]
+                    if (res == null) {
+                        sendWireFrame(
+                            output,
+                            Libp2pWireCodec.encodeRelayHopMessage(
+                                Libp2pWireCodec.RelayHopMessage(
+                                    type = Libp2pWireCodec.RELAY_HOP_STATUS,
+                                    status = Libp2pWireCodec.RELAY_STATUS_NO_RESERVATION
+                                )
+                            )
+                        )
+                        return
+                    }
+
+                    val targetSocket = acquireRelayedTargetSocket(targetHex, res)
+                    if (targetSocket == null) {
+                        sendWireFrame(
+                            output,
+                            Libp2pWireCodec.encodeRelayHopMessage(
+                                Libp2pWireCodec.RelayHopMessage(
+                                    type = Libp2pWireCodec.RELAY_HOP_STATUS,
+                                    status = Libp2pWireCodec.RELAY_STATUS_CONNECTION_FAILED
+                                )
+                            )
+                        )
+                        return
+                    }
+
+                    sendWireFrame(
+                        output,
+                        Libp2pWireCodec.encodeRelayHopMessage(
+                            Libp2pWireCodec.RelayHopMessage(
+                                type = Libp2pWireCodec.RELAY_HOP_STATUS,
+                                peerId = req.peerId,
+                                status = Libp2pWireCodec.RELAY_STATUS_OK
+                            )
+                        )
+                    )
+                    keepOpenForStandby = true
+                    spliceSocketsBidirectionally(socket, targetSocket)
+                }
+            }
+        } finally {
+            if (!keepOpenForStandby) {
+                try { socket.close() } catch (_: Exception) {}
+            }
+        }
+    }
+
+    private fun acquireRelayedTargetSocket(targetHex: String, res: RelayReservation): Socket? {
+        val standby = res.standbySocket
+        if (standby != null && !standby.isClosed) {
+            relayReservations.remove(targetHex, res)
+            try {
+                standby.soTimeout = readTimeoutMs.coerceAtLeast(3000)
+                val tIn = standby.getInputStream()
+                val tOut = standby.getOutputStream()
+                if (Libp2pWireCodec.negotiateClient(tIn, tOut, Libp2pWireCodec.PROTOCOL_RELAY_STOP)) {
+                    sendWireFrame(
+                        tOut,
+                        Libp2pWireCodec.encodeRelayStopMessage(
+                            Libp2pWireCodec.RelayStopMessage(
+                                type = Libp2pWireCodec.RELAY_STOP_CONNECT,
+                                peerId = res.peerId
+                            )
+                        )
+                    )
+                    val ack = Libp2pWireCodec.decodeRelayStopMessage(receiveWireFrame(tIn))
+                    if (ack.type == Libp2pWireCodec.RELAY_STOP_STATUS && ack.status == Libp2pWireCodec.RELAY_STATUS_OK) {
+                        return standby
+                    }
+                }
+                standby.close()
+            } catch (_: Exception) {
+                try { standby.close() } catch (_: Exception) {}
+            }
+        }
+
+        if (res.stopHost.isNotBlank() && res.stopPort > 0) {
+            try {
+                val dialSock = Socket()
+                dialSock.soTimeout = readTimeoutMs.coerceAtLeast(3000)
+                dialSock.connect(InetSocketAddress(res.stopHost, res.stopPort), connectTimeoutMs)
+                val tIn = dialSock.getInputStream()
+                val tOut = dialSock.getOutputStream()
+                if (Libp2pWireCodec.negotiateClient(tIn, tOut, Libp2pWireCodec.PROTOCOL_RELAY_STOP)) {
+                    sendWireFrame(
+                        tOut,
+                        Libp2pWireCodec.encodeRelayStopMessage(
+                            Libp2pWireCodec.RelayStopMessage(
+                                type = Libp2pWireCodec.RELAY_STOP_CONNECT,
+                                peerId = res.peerId
+                            )
+                        )
+                    )
+                    val ack = Libp2pWireCodec.decodeRelayStopMessage(receiveWireFrame(tIn))
+                    if (ack.type == Libp2pWireCodec.RELAY_STOP_STATUS && ack.status == Libp2pWireCodec.RELAY_STATUS_OK) {
+                        return dialSock
+                    }
+                }
+                dialSock.close()
+            } catch (_: Exception) {
+            }
+        }
+        return null
+    }
+
+    private fun handleRelayStopStream(socket: Socket, input: InputStream, output: OutputStream) {
+        val req = Libp2pWireCodec.decodeRelayStopMessage(receiveWireFrame(input))
+        if (req.type != Libp2pWireCodec.RELAY_STOP_CONNECT) {
+            socket.close()
+            return
+        }
+        sendWireFrame(
+            output,
+            Libp2pWireCodec.encodeRelayStopMessage(
+                Libp2pWireCodec.RelayStopMessage(
+                    type = Libp2pWireCodec.RELAY_STOP_STATUS,
+                    peerId = myNodeId,
+                    status = Libp2pWireCodec.RELAY_STATUS_OK
+                )
+            )
+        )
+        handleIncomingSocket(socket, alreadyAccepted = true)
+    }
+
+    private fun spliceSocketsBidirectionally(a: Socket, b: Socket) {
+        val t1 = Thread {
+            copyStreamQuietly(a.getInputStream(), b.getOutputStream())
+            try { b.shutdownOutput() } catch (_: Exception) {}
+        }.apply { isDaemon = true; start() }
+        val t2 = Thread {
+            copyStreamQuietly(b.getInputStream(), a.getOutputStream())
+            try { a.shutdownOutput() } catch (_: Exception) {}
+        }.apply { isDaemon = true; start() }
+        try { t1.join() } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
+        try { t2.join() } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
+        try { a.close() } catch (_: Exception) {}
+        try { b.close() } catch (_: Exception) {}
+    }
+
+    private fun copyStreamQuietly(input: InputStream, output: OutputStream) {
+        val buf = ByteArray(8192)
+        try {
+            while (true) {
+                val read = input.read(buf)
+                if (read <= 0) break
+                output.write(buf, 0, read)
+                output.flush()
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    // ==================== Core Kademlia GET / PUT Operations ====================
+
+    override suspend fun getMutable(
+        target: ByteArray,
+        salt: ByteArray?,
+        skipLocalStore: Boolean,
+        timeoutMs: Long,
+        probeAllReplicas: Boolean,
+        minSeq: Long
+    ): DhtLeafNode.MutableItem? = withContext(Dispatchers.IO) {
+        _totalGetCalls.incrementAndGet()
+        lastOperationUsedRelay = false
+        val targetHex = CryptoUtils.toHex(target)
+
+        if (_torTransportMode == TorTransportMode.BLOCKED_ERROR) {
+            _lastOperationMetrics.set(DhtOpMetrics(dhtError = "Tor blocked", isLiveNetwork = true))
+            return@withContext null
+        }
+
+        if (DhtLeafNode.isTestLoopbackMode && !skipLocalStore) {
+            val localItem = synchronized(localStoreLock) { localRecordStore[targetHex] }
+            if (localItem != null && (minSeq < 0L || localItem.seq > minSeq)) {
+                _lastOperationMetrics.set(DhtOpMetrics(nodesQueried = 1, nodesResponded = 1, lookupHops = 1))
+                return@withContext localItem.copy(nodesQueried = 1, nodesResponded = 1, lookupHops = 1)
+            }
+            if (routingPeers.isEmpty()) {
+                _lastOperationMetrics.set(DhtOpMetrics())
+                return@withContext null
+            }
+        }
+
+        val effectiveTimeout = timeoutMs.coerceAtLeast(connectTimeoutMs.toLong())
+        val peers = selectClosestPeers(target, count = maxOf(8, _replicationK))
+        if (peers.isEmpty()) {
+            _lastOperationMetrics.set(DhtOpMetrics(dhtError = "No libp2p peers available"))
+            return@withContext null
+        }
+
+        val kadKey = Libp2pWireCodec.buildKadKey(target)
+        val reqBytes = Libp2pWireCodec.encodeKadRpc(
+            Libp2pWireCodec.KadRpcMessage(type = Libp2pWireCodec.KAD_GET_VALUE, key = kadKey)
+        )
+
+        val candidatePool = ConcurrentHashMap<String, Libp2pPeer>()
+        peers.forEach { candidatePool[it.endpointKey] = it }
+        val queriedKeys = ConcurrentHashMap.newKeySet<String>()
+        val queriesSent = AtomicInteger(0)
+        val responsesReceived = AtomicInteger(0)
+        val validItemHolders = AtomicInteger(0)
+        val bestItem = AtomicReference<DhtLeafNode.MutableItem?>(null)
+        var lastErr: String? = null
+        var hops = 0
+        val maxHops = 3
+
+        withTimeoutOrNull(effectiveTimeout) {
+            for (hop in 1..maxHops) {
+                val batch = candidatePool.values
+                    .filter { it.endpointKey !in queriedKeys }
+                    .sortedWith { a, b ->
+                        DhtLeafNode.compareBytes(
+                            DhtLeafNode.xorDistance(a.nodeId, target),
+                            DhtLeafNode.xorDistance(b.nodeId, target)
+                        )
+                    }
+                    .take(maxOf(8, _replicationK))
+                if (batch.isEmpty()) break
+                hops = hop
+                batch.forEach { queriedKeys.add(it.endpointKey) }
+
+                coroutineScope {
+                    batch.map { peer ->
+                        launch {
+                            queriesSent.incrementAndGet()
+                            try {
+                                val resp = sendKadRpcToPeer(peer, reqBytes)
+                                responsesReceived.incrementAndGet()
+                                for (wirePeer in resp.closerPeers) {
+                                    val discovered = Libp2pPeer(
+                                        nodeId = wirePeer.peerId,
+                                        host = wirePeer.host,
+                                        port = wirePeer.port,
+                                        relayHost = wirePeer.relayHost,
+                                        relayPort = wirePeer.relayPort
+                                    )
+                                    if (!discovered.nodeId.contentEquals(myNodeId)) {
+                                        addPeer(discovered)
+                                        candidatePool.putIfAbsent(discovered.endpointKey, discovered)
+                                    }
+                                }
+                                val rec = resp.record
+                                if (rec != null) {
+                                    val decoded = Libp2pWireCodec.decodeAndVerifySignedRecordValue(target, rec.value)
+                                    if (decoded != null && (minSeq < 0L || decoded.seq > minSeq)) {
+                                        validItemHolders.incrementAndGet()
+                                        val candidate = DhtLeafNode.MutableItem(
+                                            v = decoded.v,
+                                            seq = decoded.seq,
+                                            k = decoded.pk,
+                                            sig = decoded.sig,
+                                            salt = decoded.salt,
+                                            token = null,
+                                            responder = InetSocketAddress.createUnresolved(peer.host, peer.port.coerceAtLeast(1)),
+                                            nodesQueried = queriesSent.get(),
+                                            nodesResponded = validItemHolders.get(),
+                                            lookupHops = hop
+                                        )
+                                        bestItem.updateAndGet { current ->
+                                            if (current == null || candidate.seq > current.seq) candidate else current
+                                        }
+                                    }
+                                }
+                            } catch (e: Exception) {
+                                if (lastErr == null) lastErr = e.message ?: "libp2p GET failed"
+                            }
+                        }
+                    }.joinAll()
+                }
+                if (!probeAllReplicas && bestItem.get() != null) break
+            }
+        }
+
+        val item = bestItem.get()?.copy(
+            nodesQueried = queriesSent.get(),
+            nodesResponded = if (probeAllReplicas) validItemHolders.get() else responsesReceived.get(),
+            lookupHops = hops
+        )
+        _lastOperationMetrics.set(
+            DhtOpMetrics(
+                nodesQueried = queriesSent.get(),
+                nodesResponded = if (probeAllReplicas) validItemHolders.get() else responsesReceived.get(),
+                lookupHops = hops,
+                dhtError = if (item != null) null else lastErr,
+                isLiveNetwork = peers.any { it.host != "127.0.0.1" && it.host != "localhost" }
+            )
+        )
+        item
+    }
+
+    override suspend fun putMutable(
+        target: ByteArray,
+        v: ByteArray,
+        seq: Long,
+        salt: ByteArray?,
+        sk: ByteArray,
+        skipLocalStore: Boolean
+    ): Boolean {
+        val kp = Ed25519Engine.generateKeyPairFromSeed(sk)
+        val signData = Bencode.encodeBep44SignData(v, seq, salt)
+        val sig = Ed25519Engine.sign(sk, signData)
+        return putMutablePreSigned(target, v, seq, salt, kp.publicKey, sig, skipLocalStore)
+    }
+
+    override suspend fun putMutablePreSigned(
+        target: ByteArray,
+        v: ByteArray,
+        seq: Long,
+        salt: ByteArray?,
+        pk: ByteArray,
+        sig: ByteArray,
+        skipLocalStore: Boolean
+    ): Boolean = withContext(Dispatchers.IO) {
+        _totalPutCalls.incrementAndGet()
+        lastOperationUsedRelay = false
+
+        if (v.size != BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES) {
+            _lastOperationMetrics.set(DhtOpMetrics(dhtError = "Invalid payload size ${v.size}"))
+            return@withContext false
+        }
+        val signData = Bencode.encodeBep44SignData(v, seq, salt)
+        if (!Ed25519Engine.computeTarget(pk).contentEquals(target) || !Ed25519Engine.verify(pk, signData, sig)) {
+            _lastOperationMetrics.set(DhtOpMetrics(dhtError = "Invalid Ed25519 signature"))
+            return@withContext false
+        }
+        if (_torTransportMode == TorTransportMode.BLOCKED_ERROR) {
+            _lastOperationMetrics.set(DhtOpMetrics(dhtError = "Tor blocked", isLiveNetwork = true))
+            return@withContext false
+        }
+
+        val targetHex = CryptoUtils.toHex(target)
+        if (DhtLeafNode.isTestLoopbackMode && !skipLocalStore) {
+            synchronized(localStoreLock) {
+                val existing = localRecordStore[targetHex]
+                if (existing == null || seq >= existing.seq) {
+                    localRecordStore[targetHex] = DhtLeafNode.MutableItem(v.copyOf(), seq, pk.copyOf(), sig.copyOf(), salt?.copyOf(), null)
+                }
+            }
+            if (routingPeers.isEmpty()) {
+                _lastOperationMetrics.set(
+                    DhtOpMetrics(nodesQueried = 1, nodesResponded = 1, lookupHops = 1, putNodesAttempted = 1, putNodesSucceeded = 1)
+                )
+                return@withContext true
+            }
+        }
+
+        val peers = selectClosestPeers(target, count = maxOf(8, _replicationK))
+        if (peers.isEmpty()) {
+            val allowLocal = DhtLeafNode.isTestLoopbackMode && !skipLocalStore
+            _lastOperationMetrics.set(
+                DhtOpMetrics(dhtError = if (allowLocal) null else "No libp2p peers available")
+            )
+            return@withContext allowLocal
+        }
+
+        // Iterative FIND_NODE discovery to expand closest candidate set up to replicationK
+        val candidatePool = ConcurrentHashMap<String, Libp2pPeer>()
+        peers.forEach { candidatePool[it.endpointKey] = it }
+        val discoveredForLookup = selectClosestPeersFromLookup(target, candidatePool, hops = 2)
+        val targets = discoveredForLookup.take(_replicationK)
+
+        val kadKey = Libp2pWireCodec.buildKadKey(target)
+        val encodedValue = Libp2pWireCodec.encodeSignedRecordValue(v, seq, pk, sig, salt)
+        val putReq = Libp2pWireCodec.encodeKadRpc(
+            Libp2pWireCodec.KadRpcMessage(
+                type = Libp2pWireCodec.KAD_PUT_VALUE,
+                key = kadKey,
+                record = Libp2pWireCodec.KadRecord(key = kadKey, value = encodedValue)
+            )
+        )
+
+        val acks = AtomicInteger(0)
+        val errors = AtomicReference<String?>(null)
+        coroutineScope {
+            targets.map { peer ->
+                launch {
+                    try {
+                        val resp = sendKadRpcToPeer(peer, putReq)
+                        if (resp.type == Libp2pWireCodec.KAD_PUT_VALUE && resp.record != null) {
+                            acks.incrementAndGet()
+                        }
+                    } catch (e: Exception) {
+                        errors.compareAndSet(null, e.message ?: "libp2p PUT failed")
+                    }
+                }
+            }.joinAll()
+        }
+
+        val ok = acks.get() >= 1
+        _lastOperationMetrics.set(
+            DhtOpMetrics(
+                nodesQueried = targets.size,
+                nodesResponded = acks.get(),
+                lookupHops = 1,
+                tokensReceived = acks.get(),
+                putNodesAttempted = targets.size,
+                putNodesSucceeded = acks.get(),
+                dhtError = if (ok) null else (errors.get() ?: "libp2p PUT zero ACKs"),
+                isLiveNetwork = targets.any { it.host != "127.0.0.1" && it.host != "localhost" }
+            )
+        )
+        ok
+    }
+
+    override suspend fun sendCoverTrafficDummy(): ByteArray? {
+        val kp = Ed25519Engine.generateEphemeralKeyPair()
+        val target = Ed25519Engine.computeTarget(kp.publicKey)
+        val noise = CryptoUtils.secureRandomBytes(BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES)
+        return try {
+            val ok = putMutable(target = target, v = noise, seq = DhtClient.DEFAULT_MUTABLE_SEQ, salt = null, sk = kp.seed, skipLocalStore = true)
+            if (ok) target else null
+        } finally {
+            kp.seed.fill(0)
+        }
+    }
+
+    override suspend fun sendKeepalivePing(): Boolean = withContext(Dispatchers.IO) {
+        if (_torTransportMode == TorTransportMode.BLOCKED_ERROR) return@withContext false
+        val peer = activeRelayPeer.get() ?: routingPeers.values.firstOrNull() ?: return@withContext false
+        val pingReq = Libp2pWireCodec.encodeKadRpc(Libp2pWireCodec.KadRpcMessage(type = Libp2pWireCodec.KAD_PING))
+        return@withContext try {
+            val resp = sendKadRpcToPeer(peer, pingReq)
+            resp.type == Libp2pWireCodec.KAD_PING
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private suspend fun selectClosestPeersFromLookup(
+        target: ByteArray,
+        candidatePool: ConcurrentHashMap<String, Libp2pPeer>,
+        hops: Int
+    ): List<Libp2pPeer> {
+        val findReq = Libp2pWireCodec.encodeKadRpc(
+            Libp2pWireCodec.KadRpcMessage(type = Libp2pWireCodec.KAD_FIND_NODE, key = target)
+        )
+        val queried = HashSet<String>()
+        for (h in 0 until hops) {
+            val batch = candidatePool.values
+                .filter { it.endpointKey !in queried }
+                .sortedWith { a, b ->
+                    DhtLeafNode.compareBytes(
+                        DhtLeafNode.xorDistance(a.nodeId, target),
+                        DhtLeafNode.xorDistance(b.nodeId, target)
+                    )
+                }
+                .take(4)
+            if (batch.isEmpty()) break
+            batch.forEach { queried.add(it.endpointKey) }
+            coroutineScope {
+                batch.map { peer ->
+                    launch {
+                        try {
+                            val resp = sendKadRpcToPeer(peer, findReq)
+                            for (wirePeer in resp.closerPeers) {
+                                val discovered = Libp2pPeer(
+                                    nodeId = wirePeer.peerId,
+                                    host = wirePeer.host,
+                                    port = wirePeer.port,
+                                    relayHost = wirePeer.relayHost,
+                                    relayPort = wirePeer.relayPort
+                                )
+                                if (!discovered.nodeId.contentEquals(myNodeId)) {
+                                    addPeer(discovered)
+                                    candidatePool.putIfAbsent(discovered.endpointKey, discovered)
+                                }
+                            }
+                        } catch (_: Exception) {
+                        }
+                    }
+                }.joinAll()
+            }
+        }
+        return candidatePool.values.sortedWith { a, b ->
+            DhtLeafNode.compareBytes(
+                DhtLeafNode.xorDistance(a.nodeId, target),
+                DhtLeafNode.xorDistance(b.nodeId, target)
+            )
+        }
+    }
+
+    private fun selectClosestPeers(target: ByteArray, count: Int): List<Libp2pPeer> {
+        return routingPeers.values
+            .sortedWith { a, b ->
+                DhtLeafNode.compareBytes(
+                    DhtLeafNode.xorDistance(a.nodeId, target),
+                    DhtLeafNode.xorDistance(b.nodeId, target)
+                )
+            }
+            .take(count)
+    }
+
+    private fun sendKadRpcToPeer(peer: Libp2pPeer, reqBytes: ByteArray): Libp2pWireCodec.KadRpcMessage {
+        val (sock, usedRelay) = connectToPeerWithRelayFallback(peer)
+        if (usedRelay) lastOperationUsedRelay = true
+        return sock.use { s ->
+            s.soTimeout = readTimeoutMs
+            val input = s.getInputStream()
+            val output = s.getOutputStream()
+            if (!Libp2pWireCodec.negotiateClient(input, output, Libp2pWireCodec.PROTOCOL_KAD)) {
+                throw IOException("Peer rejected ${Libp2pWireCodec.PROTOCOL_KAD}")
+            }
+            sendWireFrame(output, reqBytes)
+            val respBytes = receiveWireFrame(input)
+            Libp2pWireCodec.decodeKadRpc(respBytes)
+        }
+    }
+
+    private fun sendWireFrame(output: OutputStream, payload: ByteArray) {
+        Libp2pWireCodec.writeLengthPrefixedBytes(output, payload)
+        _totalBytesSent.addAndGet(payload.size.toLong())
+    }
+
+    private fun receiveWireFrame(input: InputStream): ByteArray {
+        val payload = Libp2pWireCodec.readLengthPrefixedBytes(input)
+        _totalBytesReceived.addAndGet(payload.size.toLong())
+        return payload
+    }
+
+    private fun Libp2pPeer.toWirePeerInfo(): Libp2pWireCodec.KadPeerInfo {
+        return Libp2pWireCodec.KadPeerInfo(
+            peerId = nodeId,
+            host = host,
+            port = port,
+            relayHost = relayHost,
+            relayPort = relayPort
+        )
+    }
+}

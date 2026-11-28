@@ -23,6 +23,10 @@ class PQChatApplication : Application() {
         private set
     lateinit var dhtLeafNode: DhtLeafNode
         private set
+    lateinit var libp2pTransport: org.pqchat.dht.network.transport.Libp2pKademliaTransport
+        private set
+    lateinit var dualStackClient: org.pqchat.dht.network.transport.DualStackDhtClient
+        private set
     lateinit var repository: ChatRepository
         private set
     lateinit var trafficGenerator: PoissonTrafficGenerator
@@ -53,7 +57,7 @@ class PQChatApplication : Application() {
         // Initialize Notification Channels
         NotificationHelper.createNotificationChannel(this)
 
-        // Initialize Settings Manager first to determine Tor policy synchronously
+        // Initialize Settings Manager first to determine Tor and transport policies synchronously
         settingsManager = AppSettingsManager(this)
         val isTorInitiallyEnabled = settingsManager.isTorEnabled.value
 
@@ -67,10 +71,24 @@ class PQChatApplication : Application() {
         }
 
         dhtLeafNode = DhtLeafNode(port = DhtLeafNode.DEFAULT_DHT_PORT, nodeCacheDao = database.dhtNodeCacheDao())
+        libp2pTransport = org.pqchat.dht.network.transport.Libp2pKademliaTransport(
+            listenPort = -1,
+            autoBootstrap = !DhtLeafNode.isLocalTestbedMode
+        )
+        dualStackClient = org.pqchat.dht.network.transport.DualStackDhtClient(
+            primaryDht = dhtLeafNode,
+            secondaryLibp2p = libp2pTransport,
+            initialMode = settingsManager.transportMode.value,
+            onTransportOperation = { sample ->
+                if (::researchTelemetryManager.isInitialized) {
+                    researchTelemetryManager.recordTransportOperation(sample)
+                }
+            }
+        )
 
-        // 1 & 2: Fail-Closed Tor configuration prior to any network start or worker queues
+        // 1 & 2: Fail-Closed Tor configuration across both stacks prior to any network start or worker queues
         if (isTorInitiallyEnabled) {
-            dhtLeafNode.setTorProxy(
+            dualStackClient.setTorProxy(
                 org.pqchat.dht.dht.leaf.TorProxyConfig(
                     enabled = true,
                     socksHost = "127.0.0.1",
@@ -79,20 +97,20 @@ class PQChatApplication : Application() {
             )
         }
 
-        dhtLeafNode.start()
+        dualStackClient.start()
 
         val pendingAckQueue = org.pqchat.dht.traffic.PendingAckQueue()
         val outboundPoissonQueue = org.pqchat.dht.traffic.OutboundPoissonQueue()
         repository = ChatRepository(
             database = database,
-            dhtLeafNode = dhtLeafNode,
+            dhtLeafNode = dualStackClient,
             pendingAckQueue = pendingAckQueue,
             outboundPoissonQueue = outboundPoissonQueue,
             strictPoissonShapingEnabledProvider = { settingsManager.isStrictPoissonShapingEnabled.value },
             settingsManager = settingsManager
         )
         trafficGenerator = PoissonTrafficGenerator(
-            dhtLeafNode = dhtLeafNode,
+            dhtLeafNode = dualStackClient,
             pendingAckQueue = pendingAckQueue,
             blindRepublishPool = repository.blindRepublishPool,
             outboundPoissonQueue = outboundPoissonQueue,
@@ -101,7 +119,7 @@ class PQChatApplication : Application() {
             safetyCanaryProvider = { repository.pollPendingSafetyCanary() },
             researchTelemetryProvider = { if (::researchTelemetryManager.isInitialized) researchTelemetryManager else null }
         ).apply { start() }
-        pollingScheduler = PollingScheduler(this, repository, dhtLeafNode, settingsManager).apply { start() }
+        pollingScheduler = PollingScheduler(this, repository, dualStackClient, settingsManager).apply { start() }
         embeddedTorManager = org.pqchat.dht.network.tor.EmbeddedTorManager(this).apply {
             onCircuitChanged = { circuitId ->
                 dhtLeafNode.onTorCircuitChanged(circuitId)
@@ -111,9 +129,14 @@ class PQChatApplication : Application() {
 
         val appScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO + kotlinx.coroutines.SupervisorJob())
         appScope.launch {
+            settingsManager.transportMode.collect { mode ->
+                dualStackClient.setTransportMode(mode)
+            }
+        }
+        appScope.launch {
             settingsManager.isTorEnabled.collect { enabled ->
                 if (enabled) {
-                    dhtLeafNode.setTorProxy(
+                    dualStackClient.setTorProxy(
                         org.pqchat.dht.dht.leaf.TorProxyConfig(
                             enabled = true,
                             socksHost = "127.0.0.1",
@@ -123,7 +146,7 @@ class PQChatApplication : Application() {
                     embeddedTorManager.start()
                 } else {
                     embeddedTorManager.stop()
-                    dhtLeafNode.setTorProxy(null)
+                    dualStackClient.setTorProxy(null)
                 }
             }
         }
@@ -131,7 +154,7 @@ class PQChatApplication : Application() {
         appScope.launch {
             embeddedTorManager.state.collect { state ->
                 if (state is org.pqchat.dht.network.tor.TorState.Connected && settingsManager.isTorEnabled.value) {
-                    dhtLeafNode.setTorProxy(
+                    dualStackClient.setTorProxy(
                         org.pqchat.dht.dht.leaf.TorProxyConfig(
                             enabled = true,
                             socksHost = "127.0.0.1",
@@ -140,7 +163,7 @@ class PQChatApplication : Application() {
                     )
                     trafficGenerator.triggerImmediateTick()
                 } else if ((state is org.pqchat.dht.network.tor.TorState.Error || state is org.pqchat.dht.network.tor.TorState.Disconnected) && settingsManager.isTorEnabled.value) {
-                    dhtLeafNode.setTorProxy(
+                    dualStackClient.setTorProxy(
                         org.pqchat.dht.dht.leaf.TorProxyConfig(
                             enabled = true,
                             socksHost = "127.0.0.1",
@@ -157,7 +180,7 @@ class PQChatApplication : Application() {
         // Empirical Android Resource Telemetry Profiler (for research / thesis telemetry)
         resourceProfiler = org.pqchat.dht.debug.AndroidResourceProfiler(
             context = this,
-            dhtClient = dhtLeafNode,
+            dhtClient = dualStackClient,
             lifecycleCoordinator = lifecycleCoordinator,
             trafficGenerator = trafficGenerator
         )
@@ -166,7 +189,7 @@ class PQChatApplication : Application() {
         researchTelemetryManager = org.pqchat.dht.research.ResearchTelemetryManager(
             context = this,
             settingsManager = settingsManager,
-            dhtClient = dhtLeafNode,
+            dhtClient = dualStackClient,
             resourceProfiler = resourceProfiler
         )
     }
@@ -244,7 +267,7 @@ class PQChatApplication : Application() {
         lifecycleCoordinator.stop()
         pollingScheduler.stop()
         trafficGenerator.stop()
-        dhtLeafNode.stop()
+        dualStackClient.stop()
         embeddedTorManager.stop()
     }
 }

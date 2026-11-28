@@ -933,7 +933,9 @@ class ChatRepository(
             // 7. Put to DHT under Target_i
             val tStart = System.currentTimeMillis()
             var success = false
-            val isLiveDht = !org.pqchat.dht.dht.leaf.DhtLeafNode.isLocalTestbedActive() && dhtLeafNode is DhtLeafNode
+            val isLiveDht = !org.pqchat.dht.dht.leaf.DhtLeafNode.isLocalTestbedActive() &&
+                (dhtLeafNode is DhtLeafNode ||
+                    (dhtLeafNode is org.pqchat.dht.network.transport.DualStackDhtClient && dhtLeafNode.primaryDht is DhtLeafNode))
             val maxPutAttempts = if (isFastTestMode || isLiveDht) 3 else 1
             withContext(NonCancellable) {
                 for (attempt in 1..maxPutAttempts) {

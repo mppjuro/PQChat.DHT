@@ -23,6 +23,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import org.pqchat.dht.data.settings.*
 import org.pqchat.dht.network.tor.TorState
+import org.pqchat.dht.network.transport.TransportMode
 import org.pqchat.dht.ui.theme.*
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.ui.text.font.FontFamily
@@ -81,6 +82,9 @@ fun SettingsScreen(
     val isStrictPoissonShapingEnabled by viewModel.isStrictPoissonShapingEnabled.collectAsState()
     val isReadReceiptsEnabled by viewModel.isReadReceiptsEnabled.collectAsState()
     val torState by viewModel.torState.collectAsState()
+    val transportMode by viewModel.transportMode.collectAsState()
+    val activeTransportBackend by viewModel.activeTransportBackend.collectAsState()
+    val autoNatStatus by viewModel.autoNatStatus.collectAsState()
 
     val isAnonymousStatsEnabled by viewModel.isAnonymousStatsEnabled.collectAsState()
     val statsProbeIntervalMs by viewModel.statsProbeIntervalMs.collectAsState()
@@ -91,6 +95,13 @@ fun SettingsScreen(
     val researchPacketsReceivedCount by viewModel.researchPacketsReceivedCount.collectAsState()
     val researchTtlSamplesCount by viewModel.researchTtlSamplesCount.collectAsState()
     val researchSyncStatus by viewModel.researchSyncStatus.collectAsState()
+    val researchMainlineOpsCount by viewModel.researchMainlineOpsCount.collectAsState()
+    val researchLibp2pOpsCount by viewModel.researchLibp2pOpsCount.collectAsState()
+    val researchMainlineSuccessRatePct by viewModel.researchMainlineSuccessRatePct.collectAsState()
+    val researchLibp2pSuccessRatePct by viewModel.researchLibp2pSuccessRatePct.collectAsState()
+    val researchMainlineAvgRttMs by viewModel.researchMainlineAvgRttMs.collectAsState()
+    val researchLibp2pAvgRttMs by viewModel.researchLibp2pAvgRttMs.collectAsState()
+    val researchTransportFailoverCount by viewModel.researchTransportFailoverCount.collectAsState()
 
     @OptIn(ExperimentalComposeUiApi::class)
     Scaffold(
@@ -757,6 +768,79 @@ fun SettingsScreen(
                             checked = isTorEnabled,
                             onCheckedChange = { viewModel.setTorEnabled(it) }
                         )
+                    }
+
+                    HorizontalDivider(
+                        color = appColors.border,
+                        modifier = Modifier.padding(vertical = 12.dp)
+                    )
+
+                    // Dual-Stack Transport Selector (Mainline BEP-44 vs libp2p Kademlia)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("settings_transport_mode_section")
+                    ) {
+                        Text(
+                            text = "DHT Transport Layer (Dual-Stack)",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = appColors.textPrimary,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "Active: ${activeTransportBackend.name} | AutoNAT: ${autoNatStatus.name}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = appColors.primary,
+                            fontFamily = FontFamily.Monospace,
+                            modifier = Modifier
+                                .padding(top = 2.dp, bottom = 8.dp)
+                                .testTag("settings_transport_active_status")
+                        )
+
+                        TransportMode.entries.forEach { mode ->
+                            val isSelected = transportMode == mode
+                            val (label, subtitle) = when (mode) {
+                                TransportMode.AUTO_FALLBACK ->
+                                    "Auto Failover (Recommended)" to "Mainline BEP-44 primary with automatic libp2p Kademlia failover"
+                                TransportMode.DUAL_STACK_RACE ->
+                                    "Dual-Stack Race" to "Parallel writes and first-hit race reads across Mainline BEP-44 & libp2p"
+                                TransportMode.MAINLINE_BEP44_ONLY ->
+                                    "Mainline BEP-44 Only" to "BitTorrent Mainline Kademlia DHT (UDP / Tor TCP relay)"
+                                TransportMode.LIBP2P_ONLY ->
+                                    "libp2p Kademlia Only" to "Streamed /ipfs/kad/1.0.0 with Circuit Relay v2 & AutoNAT"
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(
+                                        if (isSelected) appColors.primary.copy(alpha = 0.12f)
+                                        else Color.Transparent
+                                    )
+                                    .clickable { viewModel.setTransportMode(mode) }
+                                    .padding(horizontal = 8.dp, vertical = 6.dp)
+                                    .testTag("settings_transport_mode_${mode.name}"),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                RadioButton(
+                                    selected = isSelected,
+                                    onClick = { viewModel.setTransportMode(mode) }
+                                )
+                                Column(modifier = Modifier.weight(1f).padding(start = 6.dp)) {
+                                    Text(
+                                        text = label,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = appColors.textPrimary,
+                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
+                                    )
+                                    Text(
+                                        text = subtitle,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = appColors.textSecondary
+                                    )
+                                }
+                            }
+                        }
                     }
 
                     HorizontalDivider(
@@ -1510,6 +1594,75 @@ fun SettingsScreen(
                                     title = "Total events",
                                     count = researchEventsCount,
                                     modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(12.dp))
+
+                        // Comparative Mainline BEP-44 vs libp2p Kademlia Thesis Telemetry Card
+                        val comparisonSummary = remember(
+                            researchMainlineOpsCount,
+                            researchLibp2pOpsCount,
+                            researchTransportFailoverCount,
+                            researchTtlSamplesCount,
+                            transportMode
+                        ) {
+                            viewModel.getTransportComparisonSummary()
+                        }
+                        val mainlineRecMin = comparisonSummary?.mainlineBep44?.recommendedOptimalRepublishIntervalMinutes
+                            ?: 0.0
+                        val libp2pRecMin = comparisonSummary?.libp2pKademlia?.recommendedOptimalRepublishIntervalMinutes
+                            ?: 0.0
+
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = appColors.background,
+                            border = BorderStroke(1.dp, appColors.border),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("settings_research_transport_comparison")
+                        ) {
+                            Column(modifier = Modifier.padding(12.dp)) {
+                                Text(
+                                    text = "Mainline BEP-44 vs libp2p Kademlia",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = appColors.primary,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Text(
+                                    text = String.format(
+                                        Locale.US,
+                                        "Mainline BEP-44: %d ops | %.1f%% ok | avg %d ms | opt republish %.0f min",
+                                        researchMainlineOpsCount,
+                                        researchMainlineSuccessRatePct,
+                                        researchMainlineAvgRttMs,
+                                        mainlineRecMin
+                                    ),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = appColors.textPrimary,
+                                    fontFamily = FontFamily.Monospace
+                                )
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = String.format(
+                                        Locale.US,
+                                        "libp2p Kademlia: %d ops | %.1f%% ok | avg %d ms | opt republish %.0f min",
+                                        researchLibp2pOpsCount,
+                                        researchLibp2pSuccessRatePct,
+                                        researchLibp2pAvgRttMs,
+                                        libp2pRecMin
+                                    ),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = appColors.textPrimary,
+                                    fontFamily = FontFamily.Monospace
+                                )
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = "Auto-failovers triggered: $researchTransportFailoverCount",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = appColors.textSecondary
                                 )
                             }
                         }

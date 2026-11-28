@@ -40,17 +40,18 @@ class ChatViewModel @JvmOverloads constructor(
     private val app = application as? org.pqchat.dht.PQChatApplication
     private val database = app?.database ?: AppDatabase.getInstance(application)
     val dhtLeafNode = customDhtLeafNode ?: app?.dhtLeafNode ?: DhtLeafNode(nodeCacheDao = database.dhtNodeCacheDao())
+    val transportClient: org.pqchat.dht.dht.leaf.DhtClient = customDhtLeafNode ?: app?.dualStackClient ?: dhtLeafNode
     val settingsManager = app?.settingsManager ?: org.pqchat.dht.data.settings.AppSettingsManager(application)
-    val repository = customRepository ?: app?.repository ?: ChatRepository(database, dhtLeafNode, settingsManager = settingsManager)
+    val repository = customRepository ?: app?.repository ?: ChatRepository(database, transportClient, settingsManager = settingsManager)
     val trafficGenerator = app?.trafficGenerator ?: PoissonTrafficGenerator(
-        dhtLeafNode,
+        transportClient,
         blindRepublishPool = repository.blindRepublishPool,
         crowdsourcedRepublishEnabledProvider = { settingsManager.isCrowdsourcedRepublishEnabled.value }
     )
     val pollingScheduler = app?.pollingScheduler ?: org.pqchat.dht.service.PollingScheduler(
         application,
         repository,
-        dhtLeafNode,
+        transportClient,
         settingsManager
     )
     val pollingManager = pollingScheduler.pollingManager
@@ -58,7 +59,7 @@ class ChatViewModel @JvmOverloads constructor(
     val resourceProfiler: org.pqchat.dht.debug.AndroidResourceProfiler =
         app?.resourceProfiler ?: org.pqchat.dht.debug.AndroidResourceProfiler(
             context = application,
-            dhtClient = dhtLeafNode,
+            dhtClient = transportClient,
             pollingManager = pollingManager,
             trafficGenerator = trafficGenerator
         )
@@ -306,6 +307,30 @@ class ChatViewModel @JvmOverloads constructor(
     val researchPacketsReceivedCount: StateFlow<Int> = researchTelemetry?.packetsReceivedCount ?: MutableStateFlow(0)
     val researchTtlSamplesCount: StateFlow<Int> = researchTelemetry?.ttlSamplesCount ?: MutableStateFlow(0)
     val researchSyncStatus: StateFlow<String> = researchTelemetry?.syncStatus ?: MutableStateFlow("Disabled")
+
+    // Dual-Stack Mainline BEP-44 + libp2p Kademlia transport & telemetry state
+    val transportMode: StateFlow<org.pqchat.dht.network.transport.TransportMode> = settingsManager.transportMode
+    val activeTransportBackend: StateFlow<org.pqchat.dht.network.transport.TransportBackend> =
+        (transportClient as? org.pqchat.dht.network.transport.DualStackDhtClient)?.activeBackend
+            ?: MutableStateFlow(org.pqchat.dht.network.transport.TransportBackend.MAINLINE_BEP44)
+    val autoNatStatus: StateFlow<org.pqchat.dht.network.transport.AutoNatStatus> =
+        ((transportClient as? org.pqchat.dht.network.transport.DualStackDhtClient)?.secondaryLibp2p as? org.pqchat.dht.network.transport.Libp2pKademliaTransport)?.autoNatStatus
+            ?: MutableStateFlow(org.pqchat.dht.network.transport.AutoNatStatus.UNKNOWN)
+    val researchMainlineOpsCount: StateFlow<Int> = researchTelemetry?.mainlineOpsCount ?: MutableStateFlow(0)
+    val researchLibp2pOpsCount: StateFlow<Int> = researchTelemetry?.libp2pOpsCount ?: MutableStateFlow(0)
+    val researchMainlineSuccessRatePct: StateFlow<Double> = researchTelemetry?.mainlineSuccessRatePct ?: MutableStateFlow(0.0)
+    val researchLibp2pSuccessRatePct: StateFlow<Double> = researchTelemetry?.libp2pSuccessRatePct ?: MutableStateFlow(0.0)
+    val researchMainlineAvgRttMs: StateFlow<Double> = researchTelemetry?.mainlineAvgRttMs ?: MutableStateFlow(0.0)
+    val researchLibp2pAvgRttMs: StateFlow<Double> = researchTelemetry?.libp2pAvgRttMs ?: MutableStateFlow(0.0)
+    val researchTransportFailoverCount: StateFlow<Int> = researchTelemetry?.transportFailoverCount ?: MutableStateFlow(0)
+
+    fun setTransportMode(mode: org.pqchat.dht.network.transport.TransportMode) {
+        settingsManager.setTransportMode(mode)
+    }
+
+    fun getTransportComparisonSummary(): org.pqchat.dht.research.DualStackComparisonSummary? {
+        return researchTelemetry?.computeTransportComparisonStats()
+    }
 
     fun setAnonymousStatsEnabled(enabled: Boolean) {
         settingsManager.setAnonymousStatsEnabled(enabled)

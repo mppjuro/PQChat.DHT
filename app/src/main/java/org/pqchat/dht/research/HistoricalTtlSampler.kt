@@ -38,21 +38,29 @@ class HistoricalTtlSampler(
         var lastSeenAliveMs: Long = initialPutEpochMs,
         var isExpired: Boolean = false,
         var consecutiveMisses: Int = 0,
-        var republishMode: RepublishMode = if (republishActive) RepublishMode.OWN_REPUBLISH else RepublishMode.NO_REPUBLISH
+        var republishMode: RepublishMode = if (republishActive) RepublishMode.OWN_REPUBLISH else RepublishMode.NO_REPUBLISH,
+        val transportBackend: String = "MAINLINE_BEP44"
     ) {
         override fun equals(other: Any?): Boolean {
             if (this === other) return true
             if (other !is TrackedPacket) return false
-            return target.contentEquals(other.target)
+            return target.contentEquals(other.target) && transportBackend == other.transportBackend
         }
 
-        override fun hashCode(): Int = target.contentHashCode()
+        override fun hashCode(): Int = 31 * target.contentHashCode() + transportBackend.hashCode()
     }
 
     private val trackedPackets = ConcurrentHashMap<String, TrackedPacket>()
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private var samplerJob: Job? = null
     private val isRunning = AtomicBoolean(false)
+
+    private fun trackingKey(prefix: String, backend: String): String = "${backend}_${prefix}"
+
+    private fun resolveClientForBackend(backend: String): DhtClient {
+        val ds = dhtClient as? org.pqchat.dht.network.transport.DualStackDhtClient ?: return dhtClient
+        return if (backend == "LIBP2P_KADEMLIA") ds.secondaryLibp2p else ds.primaryDht
+    }
 
     /**
      * Registers a newly transmitted packet for ongoing historical DHT retention sampling.
@@ -61,7 +69,8 @@ class HistoricalTtlSampler(
         target: ByteArray,
         initialPutEpochMs: Long = System.currentTimeMillis(),
         republishActive: Boolean = true,
-        republishMode: RepublishMode = if (republishActive) RepublishMode.OWN_REPUBLISH else RepublishMode.NO_REPUBLISH
+        republishMode: RepublishMode = if (republishActive) RepublishMode.OWN_REPUBLISH else RepublishMode.NO_REPUBLISH,
+        transportBackend: String = "MAINLINE_BEP44"
     ) {
         val prefix = CryptoUtils.toHex(target).take(8)
         val tracked = TrackedPacket(
@@ -70,18 +79,25 @@ class HistoricalTtlSampler(
             initialPutEpochMs = initialPutEpochMs,
             republishActive = republishMode != RepublishMode.NO_REPUBLISH,
             lastSeenAliveMs = initialPutEpochMs,
-            republishMode = republishMode
+            republishMode = republishMode,
+            transportBackend = transportBackend
         )
-        trackedPackets[prefix] = tracked
+        trackedPackets[trackingKey(prefix, transportBackend)] = tracked
     }
 
     /**
      * Updates the [RepublishMode] for an already tracked target (e.g., when crowd-relayed).
      */
-    fun updateRepublishMode(target: ByteArray, mode: RepublishMode) {
+    fun updateRepublishMode(target: ByteArray, mode: RepublishMode, transportBackend: String? = null) {
         val prefix = CryptoUtils.toHex(target).take(8)
-        trackedPackets[prefix]?.let { existing ->
-            existing.republishMode = mode
+        if (transportBackend != null) {
+            trackedPackets[trackingKey(prefix, transportBackend)]?.let { existing ->
+                existing.republishMode = mode
+            }
+        } else {
+            trackedPackets.values.filter { it.targetPrefix == prefix }.forEach { existing ->
+                existing.republishMode = mode
+            }
         }
     }
 
@@ -93,8 +109,21 @@ class HistoricalTtlSampler(
     suspend fun injectCalibrationProbePair(): Boolean = withContext(Dispatchers.IO) {
         try {
             val now = System.currentTimeMillis()
-            val okDecay = injectCalibrationProbe(now, RepublishMode.NO_REPUBLISH)
-            val okRepub = injectCalibrationProbe(now, RepublishMode.OWN_REPUBLISH)
+            val ds = dhtClient as? org.pqchat.dht.network.transport.DualStackDhtClient
+            if (ds != null) {
+                val mainDecay = injectCalibrationProbe(now, RepublishMode.NO_REPUBLISH, ds.primaryDht, "MAINLINE_BEP44")
+                val mainRepub = injectCalibrationProbe(now, RepublishMode.OWN_REPUBLISH, ds.primaryDht, "MAINLINE_BEP44")
+                var libDecay = false
+                var libRepub = false
+                if (ds.secondaryLibp2p.getActivePeerCount() > 0 || org.pqchat.dht.dht.leaf.DhtLeafNode.isTestLoopbackMode) {
+                    libDecay = injectCalibrationProbe(now, RepublishMode.NO_REPUBLISH, ds.secondaryLibp2p, "LIBP2P_KADEMLIA")
+                    libRepub = injectCalibrationProbe(now, RepublishMode.OWN_REPUBLISH, ds.secondaryLibp2p, "LIBP2P_KADEMLIA")
+                }
+                return@withContext mainDecay || mainRepub || libDecay || libRepub
+            }
+            val backend = if (dhtClient is org.pqchat.dht.network.transport.Libp2pKademliaTransport) "LIBP2P_KADEMLIA" else "MAINLINE_BEP44"
+            val okDecay = injectCalibrationProbe(now, RepublishMode.NO_REPUBLISH, dhtClient, backend)
+            val okRepub = injectCalibrationProbe(now, RepublishMode.OWN_REPUBLISH, dhtClient, backend)
             return@withContext okDecay || okRepub
         } catch (_: Exception) {
             return@withContext false
@@ -108,21 +137,39 @@ class HistoricalTtlSampler(
     suspend fun injectCalibrationProbeTriplet(): Boolean = withContext(Dispatchers.IO) {
         try {
             val now = System.currentTimeMillis()
-            val okDecay = injectCalibrationProbe(now, RepublishMode.NO_REPUBLISH)
-            val okOwn = injectCalibrationProbe(now, RepublishMode.OWN_REPUBLISH)
-            val okCrowd = injectCalibrationProbe(now, RepublishMode.CROWD_REPUBLISH)
+            val ds = dhtClient as? org.pqchat.dht.network.transport.DualStackDhtClient
+            if (ds != null) {
+                val mainOk = injectCalibrationProbe(now, RepublishMode.NO_REPUBLISH, ds.primaryDht, "MAINLINE_BEP44") ||
+                    injectCalibrationProbe(now, RepublishMode.OWN_REPUBLISH, ds.primaryDht, "MAINLINE_BEP44") ||
+                    injectCalibrationProbe(now, RepublishMode.CROWD_REPUBLISH, ds.primaryDht, "MAINLINE_BEP44")
+                val libOk = if (ds.secondaryLibp2p.getActivePeerCount() > 0 || org.pqchat.dht.dht.leaf.DhtLeafNode.isTestLoopbackMode) {
+                    injectCalibrationProbe(now, RepublishMode.NO_REPUBLISH, ds.secondaryLibp2p, "LIBP2P_KADEMLIA") ||
+                        injectCalibrationProbe(now, RepublishMode.OWN_REPUBLISH, ds.secondaryLibp2p, "LIBP2P_KADEMLIA") ||
+                        injectCalibrationProbe(now, RepublishMode.CROWD_REPUBLISH, ds.secondaryLibp2p, "LIBP2P_KADEMLIA")
+                } else false
+                return@withContext mainOk || libOk
+            }
+            val backend = if (dhtClient is org.pqchat.dht.network.transport.Libp2pKademliaTransport) "LIBP2P_KADEMLIA" else "MAINLINE_BEP44"
+            val okDecay = injectCalibrationProbe(now, RepublishMode.NO_REPUBLISH, dhtClient, backend)
+            val okOwn = injectCalibrationProbe(now, RepublishMode.OWN_REPUBLISH, dhtClient, backend)
+            val okCrowd = injectCalibrationProbe(now, RepublishMode.CROWD_REPUBLISH, dhtClient, backend)
             return@withContext okDecay || okOwn || okCrowd
         } catch (_: Exception) {
             return@withContext false
         }
     }
 
-    private suspend fun injectCalibrationProbe(now: Long, mode: RepublishMode): Boolean {
+    private suspend fun injectCalibrationProbe(
+        now: Long,
+        mode: RepublishMode,
+        client: DhtClient = dhtClient,
+        backend: String = "MAINLINE_BEP44"
+    ): Boolean {
         val seed = CryptoUtils.secureRandomBytes(32)
         val keyPair = Ed25519Engine.generateKeyPairFromSeed(seed)
         val target = Ed25519Engine.computeTarget(keyPair.publicKey)
         val payload = CryptoUtils.secureRandomBytes(BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES)
-        val ok = dhtClient.putMutable(
+        val ok = client.putMutable(
             target = target,
             v = payload,
             seq = DhtClient.DEFAULT_MUTABLE_SEQ,
@@ -135,7 +182,8 @@ class HistoricalTtlSampler(
                 target = target,
                 initialPutEpochMs = now,
                 republishActive = mode != RepublishMode.NO_REPUBLISH,
-                republishMode = mode
+                republishMode = mode,
+                transportBackend = backend
             )
         }
         return ok
@@ -160,9 +208,10 @@ class HistoricalTtlSampler(
             }
 
             val tStart = System.currentTimeMillis()
-            // Probe DHT for this item across all replicas (skipLocalStore = true to query external network nodes)
+            val targetClient = resolveClientForBackend(item.transportBackend)
+            // Probe target backend across all replicas (skipLocalStore = true to query external network nodes)
             val retrieved = try {
-                dhtClient.getMutable(
+                targetClient.getMutable(
                     target = item.target,
                     salt = null,
                     skipLocalStore = true,
@@ -178,13 +227,13 @@ class HistoricalTtlSampler(
             val elapsedMinutes = ageMs / (60.0 * 1000.0)
             val elapsedHours = ageMs / (3600.0 * 1000.0)
 
-            val nodesQueried = retrieved?.nodesQueried?.takeIf { it > 0 } ?: dhtClient.lastNodesQueried
+            val nodesQueried = retrieved?.nodesQueried?.takeIf { it > 0 } ?: targetClient.lastNodesQueried
             val nodesResponded = if (isAlive) {
-                (retrieved.nodesResponded.takeIf { it > 0 } ?: dhtClient.lastNodesResponded).coerceAtLeast(1)
+                (retrieved.nodesResponded.takeIf { it > 0 } ?: targetClient.lastNodesResponded).coerceAtLeast(1)
             } else {
                 0
             }
-            val lookupHops = retrieved?.lookupHops?.takeIf { it > 0 } ?: dhtClient.lastLookupHops
+            val lookupHops = retrieved?.lookupHops?.takeIf { it > 0 } ?: targetClient.lastLookupHops
 
             var confirmedLifespanMin: Double? = null
 
@@ -217,11 +266,12 @@ class HistoricalTtlSampler(
                 confirmedLifespanMinutes = confirmedLifespanMin,
                 networkType = networkTypeProvider?.invoke() ?: "UNKNOWN",
                 pollingState = resourceProfiler?.getPollingState() ?: "UNKNOWN",
-                replicationK = dhtClient.replicationK,
+                replicationK = targetClient.replicationK,
                 poissonLambda = resourceProfiler?.getPoissonLambda() ?: (1.0 / 480.0),
                 batteryCurrentUa = resourceProfiler?.queryBatteryCurrentNowUa() ?: 0L,
                 batteryLevelPct = resourceProfiler?.queryBatteryLevelPercent() ?: 100,
-                republishMode = item.republishMode
+                republishMode = item.republishMode,
+                transportBackend = item.transportBackend
             )
 
             onSampleRecorded(sample)

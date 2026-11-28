@@ -9,7 +9,7 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.combine
 import org.pqchat.dht.data.repository.ChatRepository
 import org.pqchat.dht.data.settings.AppSettingsManager
-import org.pqchat.dht.dht.leaf.DhtLeafNode
+import org.pqchat.dht.dht.leaf.DhtClient
 import org.pqchat.dht.traffic.AdaptivePollingManager
 import org.pqchat.dht.traffic.PollingWorker
 import org.pqchat.dht.traffic.RepublishPolicy
@@ -27,7 +27,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 class PollingScheduler(
     private val context: Context? = null,
     val repository: ChatRepository,
-    val dhtLeafNode: DhtLeafNode? = null,
+    val dhtLeafNode: DhtClient? = null,
     val settingsManager: AppSettingsManager
 ) {
     private val schedulerScope = CoroutineScope(Dispatchers.IO + SupervisorJob())

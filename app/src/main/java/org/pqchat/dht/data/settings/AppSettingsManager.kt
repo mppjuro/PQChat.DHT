@@ -6,6 +6,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import org.pqchat.dht.crypto.CryptoUtils
+import org.pqchat.dht.network.transport.TransportMode
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.PBEKeySpec
 
@@ -266,6 +267,11 @@ class AppSettingsManager(
         prefs?.getBoolean(KEY_CANARY_TRIGGERED, false) ?: false
     )
     val isCanaryTriggered: StateFlow<Boolean> = _isCanaryTriggered.asStateFlow()
+
+    private val _transportMode = MutableStateFlow(
+        TransportMode.fromNameOrDefault(prefs?.getString(KEY_TRANSPORT_MODE, null))
+    )
+    val transportMode: StateFlow<TransportMode> = _transportMode.asStateFlow()
 
     fun setThemeMode(mode: ThemeMode) {
         prefs?.edit()?.putString(KEY_THEME_MODE, mode.name)?.apply()
@@ -611,6 +617,11 @@ class AppSettingsManager(
         _isCanaryTriggered.value = triggered
     }
 
+    fun setTransportMode(mode: TransportMode) {
+        prefs?.edit()?.putString(KEY_TRANSPORT_MODE, mode.name)?.apply()
+        _transportMode.value = mode
+    }
+
     fun isDeadManSwitchExpired(): Boolean {
         if (!_isDeadManSwitchEnabled.value || _isCanaryTriggered.value) return false
         val timeoutMs = _deadManSwitchTimeoutHours.value * 3600_000L
@@ -660,6 +671,7 @@ class AppSettingsManager(
         private const val KEY_DEAD_MAN_EMERGENCY_NOTE = "dead_man_emergency_note"
         private const val KEY_DEAD_MAN_LAST_ACTIVITY = "dead_man_last_activity"
         private const val KEY_CANARY_TRIGGERED = "canary_triggered"
+        private const val KEY_TRANSPORT_MODE = "transport_mode"
     }
 }
 
