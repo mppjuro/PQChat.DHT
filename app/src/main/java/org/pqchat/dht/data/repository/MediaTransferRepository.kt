@@ -55,21 +55,31 @@ internal class MediaTransferRepository(
     suspend fun sendVoiceNote(
         contactId: String,
         pcm16Samples: ShortArray,
-        ephemeralTtlSeconds: Long = 0L
+        ephemeralTtlSeconds: Long = 0L,
+        replyToSeqEpoch: Int? = null,
+        replyToSeqNum: Int? = null
     ): Boolean = withContext(Dispatchers.IO) {
         val durationMs = (pcm16Samples.size * 1000L / VoiceCodec.SAMPLE_RATE).toInt()
         val voiceBytes = VoiceCodec.encode(pcm16Samples)
-        sendVoiceNote(contactId, voiceBytes, durationMs, ephemeralTtlSeconds)
+        sendVoiceNote(contactId, voiceBytes, durationMs, ephemeralTtlSeconds, replyToSeqEpoch, replyToSeqNum)
     }
 
     suspend fun sendVoiceNote(
         contactId: String,
         voiceBytes: ByteArray,
         durationMs: Int,
-        ephemeralTtlSeconds: Long = 0L
+        ephemeralTtlSeconds: Long = 0L,
+        replyToSeqEpoch: Int? = null,
+        replyToSeqNum: Int? = null
     ): Boolean = withContext(Dispatchers.IO) {
         if (voiceBytes.isEmpty()) return@withContext false
-        val totalSegments = ((voiceBytes.size + BinaryFrameCodec.T9_MAX_VOICE_SIZE - 1) / BinaryFrameCodec.T9_MAX_VOICE_SIZE).coerceIn(1, 3)
+        val hasReply = replyToSeqEpoch != null && replyToSeqNum != null
+        val maxSegmentSize = if (hasReply) {
+            BinaryFrameCodec.T9_MAX_VOICE_SIZE_WITH_REPLY
+        } else {
+            BinaryFrameCodec.T9_MAX_VOICE_SIZE
+        }
+        val totalSegments = ((voiceBytes.size + maxSegmentSize - 1) / maxSegmentSize).coerceIn(1, 3)
         val voiceClipId = CryptoUtils.secureRandom.nextLong()
 
         ctx.getContactMutex(contactId).withLock {
@@ -98,7 +108,9 @@ internal class MediaTransferRepository(
                     slotTarget = slot0.target,
                     slotEdSeed = slot0.edPrivateKeySeed,
                     ephemeralTtlSeconds = ephemeralTtlSeconds,
-                    expiresAtTimestamp = expiresAt
+                    expiresAtTimestamp = expiresAt,
+                    replyToSeqEpoch = replyToSeqEpoch,
+                    replyToSeqNum = replyToSeqNum
                 )
             )
 
@@ -108,8 +120,8 @@ internal class MediaTransferRepository(
             val segmentDurationMs = (durationMs / totalSegments).coerceAtLeast(1)
 
             for (segIdx in 0 until totalSegments) {
-                val offset = segIdx * BinaryFrameCodec.T9_MAX_VOICE_SIZE
-                val len = (voiceBytes.size - offset).coerceAtMost(BinaryFrameCodec.T9_MAX_VOICE_SIZE)
+                val offset = segIdx * maxSegmentSize
+                val len = (voiceBytes.size - offset).coerceAtMost(maxSegmentSize)
                 val segBytes = voiceBytes.copyOfRange(offset, offset + len)
                 val thisSegDuration = if (segIdx == totalSegments - 1) {
                     durationMs - segmentDurationMs * (totalSegments - 1)
@@ -129,7 +141,9 @@ internal class MediaTransferRepository(
                     codecMode = VoiceCodec.CODEC_MODE_LPC10_COMPACT,
                     ephemeralTtlSeconds = ephemeralTtlSeconds,
                     voiceBytes = segBytes,
-                    obfuscateTimestamp = true
+                    obfuscateTimestamp = true,
+                    replyToSeqEpoch = replyToSeqEpoch,
+                    replyToSeqNum = replyToSeqNum
                 )
                 val frame = BinaryFrameCodec.packAeadFrame(
                     key = slot.msgKey,

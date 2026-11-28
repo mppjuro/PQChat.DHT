@@ -521,6 +521,9 @@ class WorkManagerRepublishScheduleTest {
         override suspend fun updateIncomingStateAndEpoch(id: String, counterIn: Int, chainKeyIn: EncryptedBlob, rekeyEpoch: Long) {}
         override suspend fun updateIncomingStateAndEpochWithBitmap(id: String, counterIn: Int, chainKeyIn: EncryptedBlob, rekeyEpoch: Long, bitmapBase: Int, bitmap: ByteArray) {}
         override suspend fun updateRekeyEpoch(id: String, rekeyEpoch: Long) {}
+        override suspend fun updateResyncRootKeys(id: String, resyncRootKeyOut: EncryptedBlob?, resyncRootKeyIn: EncryptedBlob?) {}
+        override suspend fun updateResyncRootKeyOut(id: String, resyncRootKeyOut: EncryptedBlob?) {}
+        override suspend fun updateResyncRootKeyIn(id: String, resyncRootKeyIn: EncryptedBlob?) {}
         override suspend fun updateVerifiedStatus(id: String, isVerified: Boolean) {}
         override suspend fun updateContactName(id: String, name: EncryptedText) {}
         override suspend fun deleteContact(id: String) {}

@@ -91,6 +91,7 @@ internal class ChatRepositoryContext(
     val voiceSegmentAssembler = VoiceSegmentAssembler()
     val readIncomingSeqsByContact = ConcurrentHashMap<String, MutableSet<Int>>()
     val lastPublishedReadBitmapByContact = ConcurrentHashMap<String, Pair<Int, Long>>()
+    val lastResyncFallbackProbeMs = ConcurrentHashMap<String, Long>()
     val canaryQueue = ConcurrentLinkedQueue<OutboundPoissonFrame>()
     val pendingPreWarmQueue = ConcurrentLinkedDeque<ByteArray>()
 

@@ -30,7 +30,8 @@ object BinaryFrameCodecFuzzTarget {
         BinaryFrameCodec.TYPE_GROUP_POLL,
         BinaryFrameCodec.TYPE_SAFETY_CANARY,
         BinaryFrameCodec.TYPE_COMPRESSED_MICRO_DOC,
-        BinaryFrameCodec.TYPE_SEALED_GROUP_INVITE
+        BinaryFrameCodec.TYPE_SEALED_GROUP_INVITE,
+        BinaryFrameCodec.TYPE_RATCHET_RESYNC
     )
 
     init {

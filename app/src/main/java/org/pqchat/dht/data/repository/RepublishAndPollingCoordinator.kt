@@ -682,7 +682,9 @@ internal class RepublishAndPollingCoordinator(
                                         ackNum = frameMsg.ackNum,
                                         timestamp = frameMsg.timestampUTC,
                                         textContent = textPayload.text,
-                                        status = "DELIVERED"
+                                        status = "DELIVERED",
+                                        replyToSeqEpoch = textPayload.replyToSeqEpoch,
+                                        replyToSeqNum = textPayload.replyToSeqNum
                                     )
                                 )
                                 ctx.onIncomingMessageDelivered?.invoke(contactId, textPayload.text, false)
@@ -768,7 +770,9 @@ internal class RepublishAndPollingCoordinator(
                                             timestamp = frameMsg.timestampUTC,
                                             voiceBytes = assembled.voiceBytes,
                                             voiceDurationMs = assembled.totalDurationMs,
-                                            status = "DELIVERED"
+                                            status = "DELIVERED",
+                                            replyToSeqEpoch = assembled.replyToSeqEpoch,
+                                            replyToSeqNum = assembled.replyToSeqNum
                                         )
                                     )
                                     ctx.onIncomingMessageDelivered?.invoke(contactId, "Voice Note (${assembled.totalDurationMs / 1000}s)", false)

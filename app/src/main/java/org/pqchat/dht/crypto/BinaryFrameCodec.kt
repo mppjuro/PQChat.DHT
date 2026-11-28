@@ -40,6 +40,16 @@ object BinaryFrameCodec {
     const val TYPE_SAFETY_CANARY: Byte = 0x0B
     const val TYPE_COMPRESSED_MICRO_DOC: Byte = 0x0C
     const val TYPE_SEALED_GROUP_INVITE: Byte = 0x0D
+    const val TYPE_RATCHET_RESYNC: Byte = 0x0E
+
+    // Micro-Reply 8-byte embedded header: MAGIC_REPLY (2B) + replyToSeqEpoch (2B) + replyToSeqNum (4B)
+    const val MAGIC_REPLY: Short = 0x5250
+    const val REPLY_HEADER_SIZE = 8
+
+    // Type 0x0E (Ratchet Resync Beacon) constants
+    const val RATCHET_RESYNC_VERSION: Byte = 0x01
+    const val RESYNC_FLAG_HAS_HYBRID_PK: Byte = 0x01
+    const val RATCHET_RESYNC_HEADER_SIZE = 20 // version(1) + flags(1) + epoch(4) + counterOut(4) + timestampUtc(8) + hybridPkLen(2)
 
     // Type 0x0D (Sealed Group Invite) constants: zero third-party member metadata in a single 900B frame
     const val SEALED_GROUP_INVITE_VERSION: Byte = 0x01
@@ -104,6 +114,7 @@ object BinaryFrameCodec {
     // Type 0x09 limits: VoiceClipId (8 B) + SegIdx (1 B) + TotSeg (1 B) + DurMs (2 B) + Mode (1 B) + TTL (4 B) + DataLen (2 B) = 19 B header
     const val T9_HEADER_SIZE = 19
     const val T9_MAX_VOICE_SIZE = INNER_PAYLOAD_SIZE - T9_HEADER_SIZE // 859 - 19 = 840
+    const val T9_MAX_VOICE_SIZE_WITH_REPLY = T9_MAX_VOICE_SIZE - REPLY_HEADER_SIZE // 832
 
     // Type 0x01 limits: Hybrid ct (800 B: 768 B ML-KEM + 32 B X25519) + Salt (24 B) + Tag (32 B) = 856 <= 859
     const val T1_CIPHERTEXT_SIZE = HybridKemEngine.HYBRID_CIPHERTEXT_SIZE // 800
@@ -113,6 +124,7 @@ object BinaryFrameCodec {
 
     // Type 0x02 limits
     const val T2_MAX_TEXT_SIZE = 857 // 859 - 2
+    const val T2_MAX_TEXT_WITH_REPLY_SIZE = T2_MAX_TEXT_SIZE - REPLY_HEADER_SIZE // 849
 
     // Type 0x03 limits: Combined pk (832 B: 800 B ML-KEM + 32 B X25519) + RekeyEpoch (4 B) = 836 <= 859
     const val T3_PUBLIC_KEY_SIZE = HybridKemEngine.HYBRID_PUBLIC_KEY_SIZE // 832
@@ -185,7 +197,9 @@ object BinaryFrameCodec {
 
         data class TextMessage(
             val text: String,
-            val ephemeralTtlSeconds: Long = 0L
+            val ephemeralTtlSeconds: Long = 0L,
+            val replyToSeqEpoch: Int? = null,
+            val replyToSeqNum: Int? = null
         ) : DecodedPayload()
 
         data class RekeyOffer(
@@ -341,7 +355,9 @@ object BinaryFrameCodec {
             val durationMs: Int,
             val codecMode: Byte,
             val voiceData: ByteArray,
-            val ephemeralTtlSeconds: Long = 0L
+            val ephemeralTtlSeconds: Long = 0L,
+            val replyToSeqEpoch: Int? = null,
+            val replyToSeqNum: Int? = null
         ) : DecodedPayload() {
             val voiceBytes: ByteArray get() = voiceData
             override fun equals(other: Any?): Boolean {
@@ -353,7 +369,9 @@ object BinaryFrameCodec {
                         durationMs == other.durationMs &&
                         codecMode == other.codecMode &&
                         voiceData.contentEquals(other.voiceData) &&
-                        ephemeralTtlSeconds == other.ephemeralTtlSeconds
+                        ephemeralTtlSeconds == other.ephemeralTtlSeconds &&
+                        replyToSeqEpoch == other.replyToSeqEpoch &&
+                        replyToSeqNum == other.replyToSeqNum
             }
             override fun hashCode(): Int {
                 var result = voiceClipId.hashCode()
@@ -363,6 +381,8 @@ object BinaryFrameCodec {
                 result = 31 * result + codecMode.toInt()
                 result = 31 * result + voiceData.contentHashCode()
                 result = 31 * result + ephemeralTtlSeconds.hashCode()
+                result = 31 * result + (replyToSeqEpoch ?: 0)
+                result = 31 * result + (replyToSeqNum ?: 0)
                 return result
             }
         }
@@ -556,6 +576,42 @@ object BinaryFrameCodec {
                 return result
             }
         }
+
+        /**
+         * Rendezvous Fallback / Ratchet Desync Recovery beacon (`0x0E`):
+         * carries the sender's current ratchet epoch and outgoing counter so an out-of-sync peer
+         * can deterministically fast-forward its incoming chain (and optionally trigger an immediate
+         * Hybrid KEM rekey).
+         */
+        data class RatchetResync(
+            val version: Byte = RATCHET_RESYNC_VERSION,
+            val flags: Byte,
+            val resyncEpoch: Long,
+            val senderCounterOut: Int,
+            val resyncTimestampUtc: Long,
+            val hybridPublicKey: ByteArray? = null
+        ) : DecodedPayload() {
+            override fun equals(other: Any?): Boolean {
+                if (this === other) return true
+                if (other !is RatchetResync) return false
+                return version == other.version &&
+                    flags == other.flags &&
+                    resyncEpoch == other.resyncEpoch &&
+                    senderCounterOut == other.senderCounterOut &&
+                    resyncTimestampUtc == other.resyncTimestampUtc &&
+                    (hybridPublicKey?.contentEquals(other.hybridPublicKey) ?: (other.hybridPublicKey == null))
+            }
+
+            override fun hashCode(): Int {
+                var result = version.toInt()
+                result = 31 * result + flags.toInt()
+                result = 31 * result + resyncEpoch.hashCode()
+                result = 31 * result + senderCounterOut
+                result = 31 * result + resyncTimestampUtc.hashCode()
+                result = 31 * result + (hybridPublicKey?.contentHashCode() ?: 0)
+                return result
+            }
+        }
     }
 
     data class FrameMessage(
@@ -601,19 +657,39 @@ object BinaryFrameCodec {
         timestampUTC: Long,
         text: String,
         ephemeralTtlSeconds: Long = 0L,
-        obfuscateTimestamp: Boolean = false
+        obfuscateTimestamp: Boolean = false,
+        replyToSeqEpoch: Int? = null,
+        replyToSeqNum: Int? = null
     ): ByteArray {
+        require((replyToSeqEpoch == null) == (replyToSeqNum == null)) {
+            "replyToSeqEpoch and replyToSeqNum must both be set or both null"
+        }
+        val hasReply = replyToSeqEpoch != null && replyToSeqNum != null
+        if (hasReply) {
+            require(replyToSeqEpoch in 0..0xFFFF) {
+                "replyToSeqEpoch out of range: $replyToSeqEpoch"
+            }
+            require(replyToSeqNum >= 0) {
+                "replyToSeqNum must be non-negative: $replyToSeqNum"
+            }
+        }
         val textBytes = text.toByteArray(Charsets.UTF_8)
+        val baseMax = if (hasReply) T2_MAX_TEXT_WITH_REPLY_SIZE else T2_MAX_TEXT_SIZE
         val maxText = if (ephemeralTtlSeconds > 0) {
-            T2_MAX_TEXT_SIZE - EPHEMERAL_HEADER_SIZE
+            baseMax - EPHEMERAL_HEADER_SIZE
         } else {
-            T2_MAX_TEXT_SIZE
+            baseMax
         }
         require(textBytes.size <= maxText) {
             "Text exceeds maximum size of $maxText bytes (was ${textBytes.size})"
         }
 
         val buffer = ByteBuffer.allocate(INNER_PAYLOAD_SIZE).order(ByteOrder.BIG_ENDIAN)
+        if (hasReply) {
+            buffer.putShort(MAGIC_REPLY)
+            buffer.putShort(replyToSeqEpoch.toShort())
+            buffer.putInt(replyToSeqNum)
+        }
         buffer.putShort(textBytes.size.toShort())
         buffer.put(textBytes)
 
@@ -977,18 +1053,46 @@ object BinaryFrameCodec {
         codecMode: Byte,
         voiceBytes: ByteArray,
         ephemeralTtlSeconds: Long = 0L,
-        obfuscateTimestamp: Boolean = false
+        obfuscateTimestamp: Boolean = false,
+        replyToSeqEpoch: Int? = null,
+        replyToSeqNum: Int? = null
     ): ByteArray {
+        require((replyToSeqEpoch == null) == (replyToSeqNum == null)) {
+            "replyToSeqEpoch and replyToSeqNum must both be set or both null"
+        }
+        val hasReply = replyToSeqEpoch != null && replyToSeqNum != null
+        if (hasReply) {
+            require(replyToSeqEpoch in 0..0xFFFF) {
+                "replyToSeqEpoch out of range: $replyToSeqEpoch"
+            }
+            require(replyToSeqNum >= 0) {
+                "replyToSeqNum must be non-negative: $replyToSeqNum"
+            }
+        }
         val voiceData = voiceBytes
+        val maxVoiceBytes = if (hasReply) T9_MAX_VOICE_SIZE_WITH_REPLY else T9_MAX_VOICE_SIZE
         require(segmentIndex in 0..2) { "Segment index must be 0..2, got $segmentIndex" }
         require(totalSegments in 1..3) { "Total segments must be 1..3, got $totalSegments" }
         require(segmentIndex < totalSegments) { "Segment index $segmentIndex >= total segments $totalSegments" }
-        require(voiceData.size <= T9_MAX_VOICE_SIZE) {
-            "Voice data size ${voiceData.size} exceeds maximum $T9_MAX_VOICE_SIZE bytes"
+        require(voiceData.size <= maxVoiceBytes) {
+            "Voice data size ${voiceData.size} exceeds maximum $maxVoiceBytes bytes"
+        }
+
+        // Prevent a random non-reply voiceClipId whose top 16 bits match MAGIC_REPLY (0x5250)
+        // from being misinterpreted as an embedded reply header.
+        val wireClipId = if (!hasReply && (((voiceClipId ushr 48).toInt() and 0xFFFF) == (MAGIC_REPLY.toInt() and 0xFFFF))) {
+            voiceClipId xor (1L shl 63)
+        } else {
+            voiceClipId
         }
 
         val buffer = ByteBuffer.allocate(INNER_PAYLOAD_SIZE).order(ByteOrder.BIG_ENDIAN)
-        buffer.putLong(voiceClipId)
+        if (hasReply) {
+            buffer.putShort(MAGIC_REPLY)
+            buffer.putShort(replyToSeqEpoch.toShort())
+            buffer.putInt(replyToSeqNum)
+        }
+        buffer.putLong(wireClipId)
         buffer.put(segmentIndex.toByte())
         buffer.put(totalSegments.toByte())
         buffer.putShort(durationMs.toShort())
@@ -1469,6 +1573,52 @@ object BinaryFrameCodec {
         return packPlaintext(TYPE_SEALED_GROUP_INVITE, seqNum, ackNum, timestampUTC, buffer.array(), obfuscateTimestamp)
     }
 
+    /**
+     * Encodes a Type `0x0E` (`TYPE_RATCHET_RESYNC`) Rendezvous Fallback beacon into an 872-byte
+     * AEAD plaintext buffer (exact 900 bytes on wire after [packAeadFrame]).
+     */
+    fun encodeRatchetResync(
+        seqNum: Int,
+        ackNum: Int,
+        timestampUTC: Long,
+        resyncEpoch: Long,
+        senderCounterOut: Int,
+        resyncTimestampUtc: Long = timestampUTC,
+        hybridPublicKey: ByteArray? = null,
+        obfuscateTimestamp: Boolean = false
+    ): ByteArray {
+        require(resyncEpoch in 0L..0xFFFFFFFFL) {
+            "resyncEpoch out of uint32 range: $resyncEpoch"
+        }
+        require(senderCounterOut >= 0) {
+            "senderCounterOut must be non-negative: $senderCounterOut"
+        }
+        if (hybridPublicKey != null) {
+            require(hybridPublicKey.size == T3_PUBLIC_KEY_SIZE) {
+                "hybridPublicKey must be $T3_PUBLIC_KEY_SIZE bytes, got ${hybridPublicKey.size}"
+            }
+        }
+
+        val flags: Byte = if (hybridPublicKey != null) RESYNC_FLAG_HAS_HYBRID_PK else 0x00
+        val buffer = ByteBuffer.allocate(INNER_PAYLOAD_SIZE).order(ByteOrder.BIG_ENDIAN)
+        buffer.put(RATCHET_RESYNC_VERSION)
+        buffer.put(flags)
+        buffer.putInt(resyncEpoch.toInt())
+        buffer.putInt(senderCounterOut)
+        buffer.putLong(resyncTimestampUtc)
+        buffer.putShort((hybridPublicKey?.size ?: 0).toShort())
+        if (hybridPublicKey != null) {
+            buffer.put(hybridPublicKey)
+        }
+
+        val paddingNeeded = INNER_PAYLOAD_SIZE - buffer.position()
+        if (paddingNeeded > 0) {
+            buffer.put(CryptoUtils.secureRandomBytes(paddingNeeded))
+        }
+
+        return packPlaintext(TYPE_RATCHET_RESYNC, seqNum, ackNum, timestampUTC, buffer.array(), obfuscateTimestamp)
+    }
+
     internal fun deflateBytes(input: ByteArray): ByteArray {
         val deflater = Deflater(Deflater.BEST_COMPRESSION)
         return try {
@@ -1647,9 +1797,26 @@ object BinaryFrameCodec {
                 }
                 TYPE_TEXT_MESSAGE -> {
                     require(buffer.remaining() >= 2) { "Malformed text message: missing length" }
-                    val len = buffer.short.toInt() and 0xFFFF
-                    require(len in 0..T2_MAX_TEXT_SIZE && len <= buffer.remaining()) {
-                        "Text length $len exceeds bounds (max $T2_MAX_TEXT_SIZE, remaining ${buffer.remaining()})"
+                    val firstShort = buffer.short
+                    var replyToSeqEpoch: Int? = null
+                    var replyToSeqNum: Int? = null
+                    val maxLen: Int
+                    val len: Int
+                    if (firstShort == MAGIC_REPLY) {
+                        require(buffer.remaining() >= (REPLY_HEADER_SIZE - 2) + 2) {
+                            "Malformed text message: truncated micro-reply header"
+                        }
+                        replyToSeqEpoch = buffer.short.toInt() and 0xFFFF
+                        replyToSeqNum = buffer.int
+                        require(replyToSeqNum >= 0) { "Negative replyToSeqNum: $replyToSeqNum" }
+                        len = buffer.short.toInt() and 0xFFFF
+                        maxLen = T2_MAX_TEXT_WITH_REPLY_SIZE
+                    } else {
+                        len = firstShort.toInt() and 0xFFFF
+                        maxLen = T2_MAX_TEXT_SIZE
+                    }
+                    require(len in 0..maxLen && len <= buffer.remaining()) {
+                        "Text length $len exceeds bounds (max $maxLen, remaining ${buffer.remaining()})"
                     }
                     val textBytes = ByteArray(len)
                     buffer.get(textBytes)
@@ -1663,7 +1830,12 @@ object BinaryFrameCodec {
                             buffer.position(mark)
                         }
                     }
-                    DecodedPayload.TextMessage(String(textBytes, Charsets.UTF_8), ttl)
+                    DecodedPayload.TextMessage(
+                        text = String(textBytes, Charsets.UTF_8),
+                        ephemeralTtlSeconds = ttl,
+                        replyToSeqEpoch = replyToSeqEpoch,
+                        replyToSeqNum = replyToSeqNum
+                    )
                 }
                 TYPE_REKEY_OFFER -> {
                     require(buffer.remaining() >= 4 + T3_PUBLIC_KEY_SIZE) { "Malformed rekey offer payload" }
@@ -1811,6 +1983,23 @@ object BinaryFrameCodec {
                     require(buffer.remaining() >= T9_HEADER_SIZE) {
                         "Malformed voice note payload: expected at least $T9_HEADER_SIZE bytes"
                     }
+                    val mark = buffer.position()
+                    val firstShort = buffer.short
+                    var replyToSeqEpoch: Int? = null
+                    var replyToSeqNum: Int? = null
+                    val maxVoiceLen: Int
+                    if (firstShort == MAGIC_REPLY) {
+                        require(buffer.remaining() >= (REPLY_HEADER_SIZE - 2) + T9_HEADER_SIZE) {
+                            "Malformed voice note payload: truncated micro-reply header"
+                        }
+                        replyToSeqEpoch = buffer.short.toInt() and 0xFFFF
+                        replyToSeqNum = buffer.int
+                        require(replyToSeqNum >= 0) { "Negative replyToSeqNum: $replyToSeqNum" }
+                        maxVoiceLen = T9_MAX_VOICE_SIZE_WITH_REPLY
+                    } else {
+                        buffer.position(mark)
+                        maxVoiceLen = T9_MAX_VOICE_SIZE
+                    }
                     val clipId = buffer.long
                     val segIdx = buffer.get().toInt() and 0xFF
                     val totSeg = buffer.get().toInt() and 0xFF
@@ -1818,8 +2007,8 @@ object BinaryFrameCodec {
                     val mode = buffer.get()
                     val ttl = buffer.int.toLong() and 0xFFFFFFFFL
                     val dataLen = buffer.short.toInt() and 0xFFFF
-                    require(dataLen in 0..T9_MAX_VOICE_SIZE && dataLen <= buffer.remaining()) {
-                        "Invalid voice data length: $dataLen (remaining: ${buffer.remaining()})"
+                    require(dataLen in 0..maxVoiceLen && dataLen <= buffer.remaining()) {
+                        "Invalid voice data length: $dataLen (max $maxVoiceLen, remaining: ${buffer.remaining()})"
                     }
                     val voiceBytes = ByteArray(dataLen)
                     buffer.get(voiceBytes)
@@ -1830,7 +2019,9 @@ object BinaryFrameCodec {
                         durationMs = durMs,
                         codecMode = mode,
                         voiceData = voiceBytes,
-                        ephemeralTtlSeconds = ttl
+                        ephemeralTtlSeconds = ttl,
+                        replyToSeqEpoch = replyToSeqEpoch,
+                        replyToSeqNum = replyToSeqNum
                     )
                 }
                 TYPE_GROUP_POLL -> {
@@ -2065,6 +2256,40 @@ object BinaryFrameCodec {
                         sealedGroupKey = sealedKey,
                         groupName = String(nameBytes, Charsets.UTF_8),
                         dhtBootstrapHint = String(hintBytes, Charsets.UTF_8)
+                    )
+                }
+                TYPE_RATCHET_RESYNC -> {
+                    require(buffer.remaining() >= RATCHET_RESYNC_HEADER_SIZE) {
+                        "Malformed Type 0x0E ratchet resync header"
+                    }
+                    val version = buffer.get()
+                    require(version == RATCHET_RESYNC_VERSION) {
+                        "Unsupported Type 0x0E ratchet resync version: $version"
+                    }
+                    val flags = buffer.get()
+                    val resyncEpoch = buffer.int.toLong() and 0xFFFFFFFFL
+                    val senderCounterOut = buffer.int
+                    require(senderCounterOut >= 0) {
+                        "Invalid negative senderCounterOut in Type 0x0E: $senderCounterOut"
+                    }
+                    val resyncTs = buffer.long
+                    val pkLen = buffer.short.toInt() and 0xFFFF
+                    val hasPkFlag = (flags.toInt() and RESYNC_FLAG_HAS_HYBRID_PK.toInt()) != 0
+                    val hybridPk = if (hasPkFlag || pkLen > 0) {
+                        require(hasPkFlag && pkLen == T3_PUBLIC_KEY_SIZE && buffer.remaining() >= pkLen) {
+                            "Invalid Type 0x0E Hybrid KEM public key metadata: hasPkFlag=$hasPkFlag pkLen=$pkLen remaining=${buffer.remaining()}"
+                        }
+                        ByteArray(pkLen).also { buffer.get(it) }
+                    } else {
+                        null
+                    }
+                    DecodedPayload.RatchetResync(
+                        version = version,
+                        flags = flags,
+                        resyncEpoch = resyncEpoch,
+                        senderCounterOut = senderCounterOut,
+                        resyncTimestampUtc = resyncTs,
+                        hybridPublicKey = hybridPk
                     )
                 }
                 else -> throw IllegalArgumentException("Unknown message type: 0x%02X".format(msgType))

@@ -90,7 +90,9 @@ class RowBoundEncryptionAuditTest {
                 "chainKeyOut" to EncryptedBlob::class.java,
                 "chainKeyIn" to EncryptedBlob::class.java,
                 "sas" to EncryptedText::class.java,
-                "fingerprint" to EncryptedText::class.java
+                "fingerprint" to EncryptedText::class.java,
+                "resyncRootKeyOut" to EncryptedBlob::class.java,
+                "resyncRootKeyIn" to EncryptedBlob::class.java
             ),
             MessageEntity::class.java to mapOf(
                 "textContent" to EncryptedText::class.java,
@@ -102,7 +104,9 @@ class RowBoundEncryptionAuditTest {
                 "ephemeralTtlSeconds" to EncryptedLong::class.java,
                 "expiresAtTimestamp" to EncryptedLong::class.java,
                 "reaction" to EncryptedText::class.java,
-                "voiceBytes" to EncryptedBlob::class.java
+                "voiceBytes" to EncryptedBlob::class.java,
+                "replyToSeqEpoch" to EncryptedLong::class.java,
+                "replyToSeqNum" to EncryptedLong::class.java
             ),
             SkippedKeyEntity::class.java to mapOf(
                 "msgKey" to EncryptedBlob::class.java,
@@ -241,7 +245,9 @@ class RowBoundEncryptionAuditTest {
                 counterOut = 1,
                 counterIn = 2,
                 sas = canarySas,
-                fingerprint = canaryFp
+                fingerprint = canaryFp,
+                resyncRootKeyOut = canaryChainOut,
+                resyncRootKeyIn = canaryChainIn
             )
         )
         db.messageDao().insertMessage(
@@ -260,7 +266,9 @@ class RowBoundEncryptionAuditTest {
                 expiresAtTimestamp = sentinelExpires,
                 reaction = canaryReaction,
                 voiceBytes = canaryVoiceBytes,
-                voiceDurationMs = 1500
+                voiceDurationMs = 1500,
+                replyToSeqEpoch = 1,
+                replyToSeqNum = 84729104
             )
         )
         db.skippedKeyDao().insertOrUpdate(
@@ -625,6 +633,8 @@ class RowBoundEncryptionAuditTest {
 
         assertTrue(contact.rawChainKeyOut.all { it == 0.toByte() })
         assertTrue(contact.rawChainKeyIn.all { it == 0.toByte() })
+        assertTrue(contact.rawResyncRootKeyOut!!.all { it == 0.toByte() })
+        assertTrue(contact.rawResyncRootKeyIn!!.all { it == 0.toByte() })
         assertTrue(message.rawImageBytes!!.all { it == 0.toByte() })
         assertTrue(message.rawAckRatchetKey!!.all { it == 0.toByte() })
         assertTrue(message.rawSlotEdSeed!!.all { it == 0.toByte() })
@@ -710,9 +720,9 @@ class RowBoundEncryptionAuditTest {
             helper.writableDatabase.close()
             helper.close()
 
-            // Open with Room v17 and MIGRATION_16_17
+            // Open with Room v18 and MIGRATION_16_17 + MIGRATION_17_18
             val migratedDb = Room.databaseBuilder(context, AppDatabase::class.java, migDbFile.absolutePath)
-                .addMigrations(AppDatabase.MIGRATION_16_17)
+                .addMigrations(AppDatabase.MIGRATION_16_17, AppDatabase.MIGRATION_17_18)
                 .allowMainThreadQueries()
                 .build()
             try {

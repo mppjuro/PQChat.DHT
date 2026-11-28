@@ -933,5 +933,29 @@ class AppDatabaseMigrationTest {
         assertEquals(3L, KeystoreCrypto.decryptLong(voteArgs[3] as String, "poll_votes", voteRowId, "selectedBitmask"))
         assertEquals(1794911223344L, KeystoreCrypto.decryptLong(voteArgs[4] as String, "poll_votes", voteRowId, "voteTimestamp"))
     }
+
+    @Test
+    fun testMigration17To18AddsResyncRootKeysAndReplyColumns() {
+        val executedSql = mutableListOf<String>()
+        val dbProxy = Proxy.newProxyInstance(
+            SupportSQLiteDatabase::class.java.classLoader,
+            arrayOf(SupportSQLiteDatabase::class.java)
+        ) { _, method, args ->
+            when (method.name) {
+                "execSQL" -> {
+                    executedSql.add(args[0] as String)
+                    null
+                }
+                else -> null
+            }
+        } as SupportSQLiteDatabase
+
+        AppDatabase.MIGRATION_17_18.migrate(dbProxy)
+
+        assertTrue(executedSql.any { it == "ALTER TABLE contacts ADD COLUMN resyncRootKeyOut BLOB" })
+        assertTrue(executedSql.any { it == "ALTER TABLE contacts ADD COLUMN resyncRootKeyIn BLOB" })
+        assertTrue(executedSql.any { it == "ALTER TABLE messages ADD COLUMN replyToSeqEpoch TEXT" })
+        assertTrue(executedSql.any { it == "ALTER TABLE messages ADD COLUMN replyToSeqNum TEXT" })
+    }
 }
 

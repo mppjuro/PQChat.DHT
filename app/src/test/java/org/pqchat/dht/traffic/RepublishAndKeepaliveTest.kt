@@ -65,6 +65,15 @@ class RepublishAndKeepaliveTest {
         override suspend fun updateRekeyEpoch(id: String, rekeyEpoch: Long) {
             contacts[id]?.let { contacts[id] = it.copy(rekeyEpoch = rekeyEpoch) }
         }
+        override suspend fun updateResyncRootKeys(id: String, resyncRootKeyOut: EncryptedBlob?, resyncRootKeyIn: EncryptedBlob?) {
+            contacts[id]?.let { contacts[id] = it.copy(resyncRootKeyOut = resyncRootKeyOut, resyncRootKeyIn = resyncRootKeyIn) }
+        }
+        override suspend fun updateResyncRootKeyOut(id: String, resyncRootKeyOut: EncryptedBlob?) {
+            contacts[id]?.let { contacts[id] = it.copy(resyncRootKeyOut = resyncRootKeyOut) }
+        }
+        override suspend fun updateResyncRootKeyIn(id: String, resyncRootKeyIn: EncryptedBlob?) {
+            contacts[id]?.let { contacts[id] = it.copy(resyncRootKeyIn = resyncRootKeyIn) }
+        }
         override suspend fun updateVerifiedStatus(id: String, isVerified: Boolean) {
             contacts[id]?.let { contacts[id] = it.copy(isVerified = isVerified) }
         }

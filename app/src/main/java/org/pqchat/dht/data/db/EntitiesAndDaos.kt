@@ -21,7 +21,9 @@ data class ContactEntity(
     val isInitiator: Boolean = true,
     val sas: EncryptedText = EncryptedText("", "contacts", id, "sas"),
     val fingerprint: EncryptedText = EncryptedText("", "contacts", id, "fingerprint"),
-    val isVerified: Boolean = false
+    val isVerified: Boolean = false,
+    val resyncRootKeyOut: EncryptedBlob? = null,
+    val resyncRootKeyIn: EncryptedBlob? = null
 ) {
     @Ignore
     constructor(
@@ -38,7 +40,9 @@ data class ContactEntity(
         isInitiator: Boolean = true,
         sas: String = "",
         fingerprint: String = "",
-        isVerified: Boolean = false
+        isVerified: Boolean = false,
+        resyncRootKeyOut: ByteArray? = chainKeyOut.copyOf(),
+        resyncRootKeyIn: ByteArray? = chainKeyIn.copyOf()
     ) : this(
         id = id,
         name = EncryptedText(name, "contacts", id, "name"),
@@ -53,7 +57,9 @@ data class ContactEntity(
         isInitiator = isInitiator,
         sas = EncryptedText(sas, "contacts", id, "sas"),
         fingerprint = EncryptedText(fingerprint, "contacts", id, "fingerprint"),
-        isVerified = isVerified
+        isVerified = isVerified,
+        resyncRootKeyOut = resyncRootKeyOut?.let { EncryptedBlob(it, "contacts", id, "resyncRootKeyOut") },
+        resyncRootKeyIn = resyncRootKeyIn?.let { EncryptedBlob(it, "contacts", id, "resyncRootKeyIn") }
     )
 
     @Ignore
@@ -71,7 +77,9 @@ data class ContactEntity(
         isInitiator: Boolean = true,
         sas: String = "",
         fingerprint: String = "",
-        isVerified: Boolean = false
+        isVerified: Boolean = false,
+        resyncRootKeyOut: EncryptedBlob? = null,
+        resyncRootKeyIn: EncryptedBlob? = null
     ) : this(
         id = id,
         name = EncryptedText(name, "contacts", id, "name"),
@@ -90,7 +98,17 @@ data class ContactEntity(
         isInitiator = isInitiator,
         sas = EncryptedText(sas, "contacts", id, "sas"),
         fingerprint = EncryptedText(fingerprint, "contacts", id, "fingerprint"),
-        isVerified = isVerified
+        isVerified = isVerified,
+        resyncRootKeyOut = resyncRootKeyOut?.let {
+            if ((it.boundTable == null && it.boundId == null && it.boundColumn == null) ||
+                (it.boundTable == "contacts" && it.boundId == id && it.boundColumn == null)
+            ) EncryptedBlob(it.raw, "contacts", id, "resyncRootKeyOut") else it
+        } ?: EncryptedBlob(chainKeyOut.raw.copyOf(), "contacts", id, "resyncRootKeyOut"),
+        resyncRootKeyIn = resyncRootKeyIn?.let {
+            if ((it.boundTable == null && it.boundId == null && it.boundColumn == null) ||
+                (it.boundTable == "contacts" && it.boundId == id && it.boundColumn == null)
+            ) EncryptedBlob(it.raw, "contacts", id, "resyncRootKeyIn") else it
+        } ?: EncryptedBlob(chainKeyIn.raw.copyOf(), "contacts", id, "resyncRootKeyIn")
     )
 
     init {
@@ -103,6 +121,8 @@ data class ContactEntity(
         name.validateRowBinding("contacts", id, "name", "name")
         sas.validateRowBinding("contacts", id, "sas", "sas")
         fingerprint.validateRowBinding("contacts", id, "fingerprint", "fingerprint")
+        resyncRootKeyOut?.validateRowBinding("contacts", id, "resyncRootKeyOut", "resyncRootKeyOut")
+        resyncRootKeyIn?.validateRowBinding("contacts", id, "resyncRootKeyIn", "resyncRootKeyIn")
     }
 
     val rawName: String get() = name.raw
@@ -110,6 +130,10 @@ data class ContactEntity(
     val rawFingerprint: String get() = fingerprint.raw
     val rawChainKeyOut: ByteArray get() = chainKeyOut.raw
     val rawChainKeyIn: ByteArray get() = chainKeyIn.raw
+    val rawResyncRootKeyOut: ByteArray? get() = resyncRootKeyOut?.raw
+    val rawResyncRootKeyIn: ByteArray? get() = resyncRootKeyIn?.raw
+    val effectiveResyncRootKeyOut: ByteArray get() = resyncRootKeyOut?.raw ?: chainKeyOut.raw
+    val effectiveResyncRootKeyIn: ByteArray get() = resyncRootKeyIn?.raw ?: chainKeyIn.raw
 
     /**
      * Zeroes all in-memory cryptographic ratchet key buffers held by this contact entity.
@@ -117,6 +141,8 @@ data class ContactEntity(
     fun zeroSensitiveMemory() {
         chainKeyOut.zeroSensitiveMemory()
         chainKeyIn.zeroSensitiveMemory()
+        resyncRootKeyOut?.zeroSensitiveMemory()
+        resyncRootKeyIn?.zeroSensitiveMemory()
     }
 
     val outboundDirection: String
@@ -144,7 +170,9 @@ data class ContactEntity(
                 isInitiator == other.isInitiator &&
                 sas == other.sas &&
                 fingerprint == other.fingerprint &&
-                isVerified == other.isVerified
+                isVerified == other.isVerified &&
+                resyncRootKeyOut == other.resyncRootKeyOut &&
+                resyncRootKeyIn == other.resyncRootKeyIn
     }
 
     override fun hashCode(): Int = id.hashCode()
@@ -183,7 +211,9 @@ data class MessageEntity(
     val reaction: EncryptedText? = null,
     val voiceBytes: EncryptedBlob? = null,
     val voiceDurationMs: Int = 0,
-    val pollId: String? = null
+    val pollId: String? = null,
+    val replyToSeqEpoch: EncryptedLong? = null,
+    val replyToSeqNum: EncryptedLong? = null
 ) {
     companion object {
         fun computeMessageRowId(contactId: String, seqEpoch: Int, seqNum: Int, isOutgoing: Boolean): String =
@@ -218,7 +248,9 @@ data class MessageEntity(
         reaction: String? = null,
         voiceBytes: ByteArray? = null,
         voiceDurationMs: Int = 0,
-        pollId: String? = null
+        pollId: String? = null,
+        replyToSeqEpoch: Int? = null,
+        replyToSeqNum: Int? = null
     ) : this(
         id = id,
         contactId = contactId,
@@ -261,7 +293,13 @@ data class MessageEntity(
             EncryptedBlob(it, "messages", computeMessageRowId(contactId, seqEpoch, seqNum, isOutgoing), "voiceBytes")
         },
         voiceDurationMs = voiceDurationMs,
-        pollId = pollId
+        pollId = pollId,
+        replyToSeqEpoch = replyToSeqEpoch?.let {
+            EncryptedLong(it.toLong(), "messages", computeMessageRowId(contactId, seqEpoch, seqNum, isOutgoing), "replyToSeqEpoch")
+        },
+        replyToSeqNum = replyToSeqNum?.let {
+            EncryptedLong(it.toLong(), "messages", computeMessageRowId(contactId, seqEpoch, seqNum, isOutgoing), "replyToSeqNum")
+        }
     )
 
     @Ignore
@@ -286,7 +324,9 @@ data class MessageEntity(
         ephemeralTtlSeconds: Long = 0L,
         expiresAtTimestamp: Long? = null,
         reaction: String? = null,
-        pollId: String? = null
+        pollId: String? = null,
+        replyToSeqEpoch: Int? = null,
+        replyToSeqNum: Int? = null
     ) : this(
         id = id,
         contactId = contactId,
@@ -311,7 +351,9 @@ data class MessageEntity(
         reaction = reaction,
         voiceBytes = null,
         voiceDurationMs = 0,
-        pollId = pollId
+        pollId = pollId,
+        replyToSeqEpoch = replyToSeqEpoch,
+        replyToSeqNum = replyToSeqNum
     )
 
     @Ignore
@@ -337,7 +379,9 @@ data class MessageEntity(
         ephemeralTtlSeconds: Long = 0L,
         expiresAtTimestamp: Long? = null,
         reaction: String? = null,
-        pollId: String? = null
+        pollId: String? = null,
+        replyToSeqEpoch: Int? = null,
+        replyToSeqNum: Int? = null
     ) : this(
         id = id,
         contactId = contactId,
@@ -362,7 +406,9 @@ data class MessageEntity(
         reaction = reaction,
         voiceBytes = voiceBytes,
         voiceDurationMs = voiceDurationMs,
-        pollId = pollId
+        pollId = pollId,
+        replyToSeqEpoch = replyToSeqEpoch,
+        replyToSeqNum = replyToSeqNum
     )
 
     init {
@@ -394,6 +440,8 @@ data class MessageEntity(
         checkLong(expiresAtTimestamp, "expiresAtTimestamp")
         checkText(reaction, "reaction")
         checkBlob(voiceBytes, "voiceBytes")
+        checkLong(replyToSeqEpoch, "replyToSeqEpoch")
+        checkLong(replyToSeqNum, "replyToSeqNum")
     }
 
     val rawTextContent: String? get() = textContent?.raw
@@ -406,6 +454,8 @@ data class MessageEntity(
     val rawExpiresAtTimestamp: Long? get() = expiresAtTimestamp?.raw
     val rawReaction: String? get() = reaction?.raw
     val rawVoiceBytes: ByteArray? get() = voiceBytes?.raw
+    val rawReplyToSeqEpoch: Int? get() = replyToSeqEpoch?.raw?.toInt()
+    val rawReplyToSeqNum: Int? get() = replyToSeqNum?.raw?.toInt()
 
     /**
      * Zeroes all sensitive binary byte buffers held in RAM for this message entity.
@@ -940,6 +990,37 @@ interface ContactDao {
     @Query("UPDATE contacts SET rekeyEpoch = :rekeyEpoch WHERE id = :id")
     suspend fun updateRekeyEpoch(id: String, rekeyEpoch: Long)
 
+    @Query("UPDATE contacts SET resyncRootKeyOut = :resyncRootKeyOut, resyncRootKeyIn = :resyncRootKeyIn WHERE id = :id")
+    suspend fun updateResyncRootKeys(id: String, resyncRootKeyOut: EncryptedBlob?, resyncRootKeyIn: EncryptedBlob?)
+
+    @Query("UPDATE contacts SET resyncRootKeyOut = :resyncRootKeyOut WHERE id = :id")
+    suspend fun updateResyncRootKeyOut(id: String, resyncRootKeyOut: EncryptedBlob?)
+
+    @Query("UPDATE contacts SET resyncRootKeyIn = :resyncRootKeyIn WHERE id = :id")
+    suspend fun updateResyncRootKeyIn(id: String, resyncRootKeyIn: EncryptedBlob?)
+
+    suspend fun updateResyncRootKeys(id: String, resyncRootKeyOut: ByteArray?, resyncRootKeyIn: ByteArray?) {
+        updateResyncRootKeys(
+            id = id,
+            resyncRootKeyOut = resyncRootKeyOut?.let { EncryptedBlob(it, "contacts", id, "resyncRootKeyOut") },
+            resyncRootKeyIn = resyncRootKeyIn?.let { EncryptedBlob(it, "contacts", id, "resyncRootKeyIn") }
+        )
+    }
+
+    suspend fun updateResyncRootKeyOut(id: String, resyncRootKeyOut: ByteArray?) {
+        updateResyncRootKeyOut(
+            id = id,
+            resyncRootKeyOut = resyncRootKeyOut?.let { EncryptedBlob(it, "contacts", id, "resyncRootKeyOut") }
+        )
+    }
+
+    suspend fun updateResyncRootKeyIn(id: String, resyncRootKeyIn: ByteArray?) {
+        updateResyncRootKeyIn(
+            id = id,
+            resyncRootKeyIn = resyncRootKeyIn?.let { EncryptedBlob(it, "contacts", id, "resyncRootKeyIn") }
+        )
+    }
+
     @Query("UPDATE contacts SET isVerified = :isVerified WHERE id = :id")
     suspend fun updateVerifiedStatus(id: String, isVerified: Boolean)
 
@@ -1016,7 +1097,7 @@ interface MessageDao {
     @Query("SELECT * FROM messages WHERE id = :id LIMIT 1")
     suspend fun getMessageById(id: Long): MessageEntity?
 
-    @Query("UPDATE messages SET status = :status, seqNum = :seqNum, ackNum = :ackNum, timestamp = :timestamp, slotTarget = :slotTarget, slotEdSeed = :slotEdSeed, ackTarget = :ackTarget, ackRatchetKey = :ackRatchetKey, retryCount = :retryCount, textContent = :textContent, imageBytes = :imageBytes WHERE id = :id")
+    @Query("UPDATE messages SET status = :status, seqNum = :seqNum, ackNum = :ackNum, timestamp = :timestamp, slotTarget = :slotTarget, slotEdSeed = :slotEdSeed, ackTarget = :ackTarget, ackRatchetKey = :ackRatchetKey, retryCount = :retryCount, textContent = :textContent, imageBytes = :imageBytes, replyToSeqEpoch = :replyToSeqEpoch, replyToSeqNum = :replyToSeqNum WHERE id = :id")
     suspend fun updateMessageForResend(
         id: Long,
         status: String,
@@ -1029,7 +1110,9 @@ interface MessageDao {
         ackRatchetKey: EncryptedBlob?,
         retryCount: Int,
         textContent: EncryptedText? = null,
-        imageBytes: EncryptedBlob? = null
+        imageBytes: EncryptedBlob? = null,
+        replyToSeqEpoch: EncryptedLong? = null,
+        replyToSeqNum: EncryptedLong? = null
     )
 
     @Query("SELECT * FROM messages WHERE expiresAtTimestamp IS NOT NULL")

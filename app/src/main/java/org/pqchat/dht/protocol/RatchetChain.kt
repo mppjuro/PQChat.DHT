@@ -22,6 +22,34 @@ object RatchetChain {
     const val MSG_KEY_SIZE = 32
     const val ED_SEED_SIZE = 32
     const val TOTAL_ENTROPY_SIZE = 128
+    const val MAX_RESYNC_FAST_FORWARD_STEPS = 512
+
+    data class ResyncSlotParameters(
+        val rekeyEpoch: Long,
+        val msgKey: ByteArray,
+        val edPrivateKeySeed: ByteArray,
+        val edPublicKey: ByteArray,
+        val target: ByteArray
+    ) {
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other !is ResyncSlotParameters) return false
+            return rekeyEpoch == other.rekeyEpoch &&
+                msgKey.contentEquals(other.msgKey) &&
+                edPrivateKeySeed.contentEquals(other.edPrivateKeySeed) &&
+                edPublicKey.contentEquals(other.edPublicKey) &&
+                target.contentEquals(other.target)
+        }
+
+        override fun hashCode(): Int {
+            var result = rekeyEpoch.hashCode()
+            result = 31 * result + msgKey.contentHashCode()
+            result = 31 * result + edPrivateKeySeed.contentHashCode()
+            result = 31 * result + edPublicKey.contentHashCode()
+            result = 31 * result + target.contentHashCode()
+            return result
+        }
+    }
 
     data class SlotParameters(
         val counter: Int,
@@ -128,6 +156,76 @@ object RatchetChain {
         require(ssRekey.size == 32)
 
         return HkdfSha512.extract(currentChainKey, ssRekey)
+    }
+
+    /**
+     * Derives the deterministic Rendezvous Fallback Target slot for `TYPE_RATCHET_RESYNC` (`0x0E`):
+     * `Target_resync(epoch) = SHA-1(Ed25519_PK(HKDF-Expand(ChainKeyRoot, "resync" || epoch)))`
+     * where `ChainKeyRoot` is the epoch's initial chain key (or handshake initial chain key for epoch 0).
+     */
+    fun deriveResyncSlot(chainKeyRoot: ByteArray, rekeyEpoch: Long): ResyncSlotParameters {
+        require(chainKeyRoot.size == CHAIN_KEY_SIZE) {
+            "Invalid ChainKeyRoot size: ${chainKeyRoot.size}, expected $CHAIN_KEY_SIZE"
+        }
+        require(rekeyEpoch >= 0L) { "rekeyEpoch must be non-negative, got $rekeyEpoch" }
+
+        val info = ByteBuffer.allocate(14).order(ByteOrder.BIG_ENDIAN)
+            .put("resync".toByteArray(Charsets.UTF_8))
+            .putLong(rekeyEpoch)
+            .array()
+        val entropy = HkdfSha512.expand(chainKeyRoot, info, 64)
+        var edKeyPair: Ed25519Engine.KeyPair? = null
+        return try {
+            val msgKey = entropy.copyOfRange(0, 32)
+            val edSeed = entropy.copyOfRange(32, 64)
+            edKeyPair = Ed25519Engine.generateKeyPairFromSeed(edSeed)
+            val target = Ed25519Engine.computeTarget(edKeyPair.publicKey)
+            ResyncSlotParameters(
+                rekeyEpoch = rekeyEpoch,
+                msgKey = msgKey,
+                edPrivateKeySeed = edSeed,
+                edPublicKey = edKeyPair.publicKey,
+                target = target
+            )
+        } finally {
+            entropy.fill(0)
+            edKeyPair?.seed?.fill(0)
+        }
+    }
+
+    fun deriveResyncSlot(
+        chainKeyRoot: org.pqchat.dht.data.db.EncryptedBlob,
+        rekeyEpoch: Long
+    ): ResyncSlotParameters = deriveResyncSlot(chainKeyRoot.raw, rekeyEpoch)
+
+    /**
+     * Advances a unidirectional KDF chain forward from [currentCounter] to [targetCounter],
+     * bounded by [maxSteps] (default [MAX_RESYNC_FAST_FORWARD_STEPS]) to prevent DoS CPU exhaustion.
+     */
+    fun fastForwardChain(
+        currentChainKey: ByteArray,
+        currentCounter: Int,
+        targetCounter: Int,
+        maxSteps: Int = MAX_RESYNC_FAST_FORWARD_STEPS
+    ): ByteArray {
+        require(currentChainKey.size == CHAIN_KEY_SIZE) {
+            "Invalid ChainKey size: ${currentChainKey.size}, expected $CHAIN_KEY_SIZE"
+        }
+        require(targetCounter >= currentCounter) {
+            "Cannot fast-forward backwards: targetCounter=$targetCounter < currentCounter=$currentCounter"
+        }
+        val delta = targetCounter - currentCounter
+        require(delta <= maxSteps) {
+            "Fast-forward delta $delta exceeds max allowed steps $maxSteps"
+        }
+        var ck = currentChainKey.copyOf()
+        for (c in currentCounter until targetCounter) {
+            val slot = deriveSlot(ck, c)
+            ck = slot.nextChainKey
+            slot.msgKey.fill(0)
+            slot.edPrivateKeySeed.fill(0)
+        }
+        return ck
     }
 
     /**

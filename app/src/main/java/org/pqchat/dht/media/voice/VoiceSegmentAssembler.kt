@@ -20,7 +20,9 @@ class VoiceSegmentAssembler(
         val totalDurationMs: Int,
         val codecMode: Byte,
         val ephemeralTtlSeconds: Long,
-        val voiceBytes: ByteArray
+        val voiceBytes: ByteArray,
+        val replyToSeqEpoch: Int? = null,
+        val replyToSeqNum: Int? = null
     ) {
         override fun equals(other: Any?): Boolean {
             if (this === other) return true
@@ -30,7 +32,9 @@ class VoiceSegmentAssembler(
                     totalDurationMs == other.totalDurationMs &&
                     codecMode == other.codecMode &&
                     ephemeralTtlSeconds == other.ephemeralTtlSeconds &&
-                    voiceBytes.contentEquals(other.voiceBytes)
+                    voiceBytes.contentEquals(other.voiceBytes) &&
+                    replyToSeqEpoch == other.replyToSeqEpoch &&
+                    replyToSeqNum == other.replyToSeqNum
         }
 
         override fun hashCode(): Int {
@@ -40,6 +44,8 @@ class VoiceSegmentAssembler(
             result = 31 * result + codecMode.toInt()
             result = 31 * result + ephemeralTtlSeconds.hashCode()
             result = 31 * result + voiceBytes.contentHashCode()
+            result = 31 * result + (replyToSeqEpoch ?: 0)
+            result = 31 * result + (replyToSeqNum ?: 0)
             return result
         }
     }
@@ -55,6 +61,8 @@ class VoiceSegmentAssembler(
         val codecMode: Byte,
         val ephemeralTtlSeconds: Long,
         val createdAt: Long = System.currentTimeMillis(),
+        var replyToSeqEpoch: Int? = null,
+        var replyToSeqNum: Int? = null,
         val segments: MutableMap<Int, SegmentEntry> = mutableMapOf()
     )
 
@@ -80,7 +88,9 @@ class VoiceSegmentAssembler(
                 totalDurationMs = voiceNote.durationMs,
                 codecMode = voiceNote.codecMode,
                 ephemeralTtlSeconds = voiceNote.ephemeralTtlSeconds,
-                voiceBytes = voiceNote.voiceBytes
+                voiceBytes = voiceNote.voiceBytes,
+                replyToSeqEpoch = voiceNote.replyToSeqEpoch,
+                replyToSeqNum = voiceNote.replyToSeqNum
             )
         }
 
@@ -91,9 +101,15 @@ class VoiceSegmentAssembler(
                 voiceClipId = voiceNote.voiceClipId,
                 totalSegments = total,
                 codecMode = voiceNote.codecMode,
-                ephemeralTtlSeconds = voiceNote.ephemeralTtlSeconds
+                ephemeralTtlSeconds = voiceNote.ephemeralTtlSeconds,
+                replyToSeqEpoch = voiceNote.replyToSeqEpoch,
+                replyToSeqNum = voiceNote.replyToSeqNum
             )
             synchronized(buf) {
+                if (buf.replyToSeqEpoch == null && voiceNote.replyToSeqEpoch != null) {
+                    buf.replyToSeqEpoch = voiceNote.replyToSeqEpoch
+                    buf.replyToSeqNum = voiceNote.replyToSeqNum
+                }
                 buf.segments[index] = SegmentEntry(voiceNote.durationMs, voiceNote.voiceBytes)
             }
             buf
@@ -116,7 +132,9 @@ class VoiceSegmentAssembler(
                     totalDurationMs = sumDuration,
                     codecMode = buffer.codecMode,
                     ephemeralTtlSeconds = buffer.ephemeralTtlSeconds,
-                    voiceBytes = out.toByteArray()
+                    voiceBytes = out.toByteArray(),
+                    replyToSeqEpoch = buffer.replyToSeqEpoch,
+                    replyToSeqNum = buffer.replyToSeqNum
                 )
             }
         }

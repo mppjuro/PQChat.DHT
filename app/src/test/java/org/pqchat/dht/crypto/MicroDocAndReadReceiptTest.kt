@@ -110,6 +110,9 @@ class MicroDocAndReadReceiptTest {
             map[id]?.let { map[id] = it.copy(counterIn = counterIn, chainKeyIn = chainKeyIn, rekeyEpoch = rekeyEpoch, receivedBitmapBase = bitmapBase, receivedBitmap = bitmap); flow.value = map.values.toList() }
         }
         override suspend fun updateRekeyEpoch(id: String, rekeyEpoch: Long) {}
+        override suspend fun updateResyncRootKeys(id: String, resyncRootKeyOut: EncryptedBlob?, resyncRootKeyIn: EncryptedBlob?) {}
+        override suspend fun updateResyncRootKeyOut(id: String, resyncRootKeyOut: EncryptedBlob?) {}
+        override suspend fun updateResyncRootKeyIn(id: String, resyncRootKeyIn: EncryptedBlob?) {}
         override suspend fun updateVerifiedStatus(id: String, isVerified: Boolean) {}
         override suspend fun updateContactName(id: String, name: EncryptedText) {}
         override suspend fun deleteContact(id: String) { map.remove(id); flow.value = map.values.toList() }

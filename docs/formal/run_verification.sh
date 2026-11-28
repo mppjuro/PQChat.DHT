@@ -147,6 +147,10 @@ Summary of Verified Security Lemmas:
     - Lemma 1.16: Authenticity and AAD Binding of Compressed Micro-Doc (Type 0x0C)
     - Lemma 1.17: Authenticity and AAD Binding of Contact Introducer (Type 0x0C)
     - Lemma 1.18: Integrity and Authenticity of Cover-ACK Read Receipt
+    - Lemma 1.19: Secrecy of Ratchet Resync Counter Payload (Type 0x0E)
+    - Lemma 1.20: Secrecy of Micro-Reply Reference Header (0x5250)
+    - Lemma 1.21: Authenticity and AAD Binding of Ratchet Resync Beacon (Type 0x0E)
+    - Lemma 1.22: Authenticity and AAD Binding of Micro-Reply Header (0x5250)
 (2) pqchat_secrecy.pv (Dedicated Secrecy & Confirmation):
     - Lemma 2.1: Secrecy of ChainKey A -> B
     - Lemma 2.2: Secrecy of ChainKey B -> A
@@ -180,6 +184,8 @@ Summary of Verified Security Lemmas:
     - Lemma 8.8: Resistance of Poll Records to Row/Column Swap Attacks
     - Lemma 8.9: Resistance of Poll Vote Records to Table/Column Swap Attacks
     - Lemma 8.10: Strict MAGIC_ROW_BOUND_V2 Enforcement & V1 Downgrade Rejection
+    - Lemma 8.11: Secrecy of Encrypted Micro-Reply Reference (messages Table)
+    - Lemma 8.12: Resistance of Micro-Reply Reference to Column Swap Attacks
 ------------------------------------------------------------------------------
 
 EOF
@@ -247,7 +253,7 @@ echo "==========================================================================
 OUT_DURESS="$(run_model "pqchat_duress_wipe.pv" 2>&1)"
 echo "${OUT_DURESS}" >> "${REPORT_FILE}"
 
-# Validation of all 44 lemmas
+# Validation of all 50 lemmas
 if command -v python3 >/dev/null 2>&1; then
     python3 "${SCRIPT_DIR}/verify_lemmas.py" "${REPORT_FILE}"
 else

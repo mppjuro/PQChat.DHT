@@ -14,6 +14,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -24,9 +25,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.ExitToApp
+import androidx.compose.material.icons.automirrored.filled.Reply
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.*
-import androidx.compose.material.icons.automirrored.filled.ExitToApp
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -102,6 +104,7 @@ fun ChatScreen(
     var editedContactName by remember { mutableStateOf("") }
     var fullscreenImageBytes by remember { mutableStateOf<ByteArray?>(null) }
     val ephemeralTtlSeconds by viewModel.ephemeralTtlSeconds.collectAsState()
+    val replyingToMessage by viewModel.replyingToMessage.collectAsState()
     var showEphemeralMenu by remember { mutableStateOf(false) }
     var showLocationPinDialog by remember { mutableStateOf(false) }
     var showMicroDocDialog by remember { mutableStateOf(false) }
@@ -465,6 +468,77 @@ fun ChatScreen(
                                         .clickable { viewModel.setEphemeralTtl(0L) }
                                         .padding(horizontal = 4.dp, vertical = 2.dp)
                                  )
+                            }
+                        }
+                    }
+                    replyingToMessage?.let { replyTarget ->
+                        val replyAuthor = when {
+                            replyTarget.isOutgoing -> "You"
+                            !replyTarget.rawSenderName.isNullOrBlank() -> replyTarget.rawSenderName!!
+                            else -> contact?.rawName ?: "Contact"
+                        }
+                        val replyPreviewText = when {
+                            replyTarget.rawVoiceBytes != null -> "Voice Note (${replyTarget.voiceDurationMs / 1000}s)"
+                            replyTarget.rawImageBytes != null -> "Image"
+                            !replyTarget.rawTextContent.isNullOrBlank() -> replyTarget.rawTextContent!!
+                            else -> "Message #${replyTarget.seqNum}"
+                        }
+                        Surface(
+                            color = appColors.surfaceVariant.copy(alpha = 0.9f),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("reply_composer_banner")
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .width(3.dp)
+                                        .height(30.dp)
+                                        .background(appColors.primary, RoundedCornerShape(2.dp))
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.Reply,
+                                    contentDescription = "Replying",
+                                    tint = appColors.primary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Replying to $replyAuthor",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = appColors.primary,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = replyPreviewText,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = appColors.textSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                IconButton(
+                                    onClick = { viewModel.clearReplyingToMessage() },
+                                    modifier = Modifier
+                                        .size(28.dp)
+                                        .testTag("reply_composer_cancel_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Close,
+                                        contentDescription = "Cancel reply",
+                                        tint = appColors.textSecondary,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
                             }
                         }
                     }
@@ -886,6 +960,10 @@ fun ChatScreen(
                 }
             }
 
+            val messagesByEpochSeq = remember(messages) {
+                messages.associateBy { it.seqEpoch to it.seqNum }
+            }
+
             LazyColumn(
                 state = listState,
                 modifier = Modifier
@@ -894,6 +972,13 @@ fun ChatScreen(
                 reverseLayout = false
             ) {
                 items(messages, key = { it.id }) { msg ->
+                    val replyEpoch = msg.rawReplyToSeqEpoch
+                    val replySeq = msg.rawReplyToSeqNum
+                    val repliedToMsg = if (replyEpoch != null && replySeq != null) {
+                        messagesByEpochSeq[replyEpoch to replySeq]
+                    } else {
+                        null
+                    }
                     MessageBubble(
                         message = msg,
                         viewModel = viewModel,
@@ -903,7 +988,9 @@ fun ChatScreen(
                         onReactionClick = { emoji -> viewModel.sendReaction(msg, emoji, targetContactId = contactId) },
                         onPlayVoice = { vmsg -> vmsg.rawVoiceBytes?.let { viewModel.playVoiceNote(vmsg.id, it) } },
                         isPlayingVoice = (playingMessageId == msg.id),
-                        voiceProgress = if (playingMessageId == msg.id) playbackProgress else 0f
+                        voiceProgress = if (playingMessageId == msg.id) playbackProgress else 0f,
+                        repliedToMessage = repliedToMsg,
+                        onReply = { target -> viewModel.setReplyingToMessage(target) }
                     )
                     Spacer(modifier = Modifier.height(8.dp))
                 }
@@ -1262,7 +1349,9 @@ fun MessageBubble(
     onReactionClick: ((String) -> Unit)? = null,
     onPlayVoice: ((MessageEntity) -> Unit)? = null,
     isPlayingVoice: Boolean = false,
-    voiceProgress: Float = 0f
+    voiceProgress: Float = 0f,
+    repliedToMessage: MessageEntity? = null,
+    onReply: ((MessageEntity) -> Unit)? = null
 ) {
     val context = LocalContext.current
     val appColors = LocalAppColors.current
@@ -1287,9 +1376,33 @@ fun MessageBubble(
     val locationPin: LocationPinData? = remember(message.rawTextContent) {
         LocationPinData.parse(message.rawTextContent)
     }
+    var swipeOffsetX by remember(message.id) { mutableStateOf(0f) }
 
     Column(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(
+                if (onReply != null) {
+                    Modifier
+                        .pointerInput(message.id) {
+                            detectHorizontalDragGestures(
+                                onDragEnd = {
+                                    if (kotlin.math.abs(swipeOffsetX) >= 60f) {
+                                        onReply(message)
+                                    }
+                                    swipeOffsetX = 0f
+                                },
+                                onDragCancel = { swipeOffsetX = 0f },
+                                onHorizontalDrag = { _, dragAmount ->
+                                    swipeOffsetX = (swipeOffsetX + dragAmount).coerceIn(-100f, 100f)
+                                }
+                            )
+                        }
+                        .graphicsLayer { translationX = swipeOffsetX }
+                } else {
+                    Modifier
+                }
+            ),
         horizontalAlignment = alignment
     ) {
         Surface(
@@ -1317,6 +1430,63 @@ fun MessageBubble(
                         fontWeight = FontWeight.Bold
                     )
                     Spacer(modifier = Modifier.height(4.dp))
+                }
+
+                // Inline quoted reply preview (8-byte MAGIC_REPLY micro-reply header)
+                val replySeq = message.rawReplyToSeqNum
+                val replyEpoch = message.rawReplyToSeqEpoch
+                if (replyEpoch != null && replySeq != null) {
+                    val quotedTitle = when {
+                        repliedToMessage == null -> "Message #$replySeq"
+                        repliedToMessage.isOutgoing -> "You"
+                        !repliedToMessage.rawSenderName.isNullOrBlank() -> repliedToMessage.rawSenderName!!
+                        else -> "Message #$replySeq"
+                    }
+                    val quotedBody = when {
+                        repliedToMessage == null -> "Original message unavailable"
+                        repliedToMessage.rawVoiceBytes != null -> "Voice Note (${repliedToMessage.voiceDurationMs / 1000}s)"
+                        repliedToMessage.rawImageBytes != null -> "Image"
+                        !repliedToMessage.rawTextContent.isNullOrBlank() -> repliedToMessage.rawTextContent!!
+                        else -> "Message #$replySeq"
+                    }
+                    Surface(
+                        color = appColors.surfaceVariant.copy(alpha = 0.55f),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 6.dp)
+                            .testTag("reply_quote_${message.id}")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .width(3.dp)
+                                    .height(26.dp)
+                                    .background(appColors.primary, RoundedCornerShape(2.dp))
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Column {
+                                Text(
+                                    text = quotedTitle,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = appColors.primary,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = quotedBody,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = appColors.textSecondary,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
                 }
 
                 // Ultra-Low-Bitrate Micro-Voice Note (TYPE_VOICE_NOTE = 0x09)
@@ -1745,6 +1915,22 @@ fun MessageBubble(
                                         }
                                         .padding(4.dp)
                                         .testTag("reaction_emoji_${message.id}_$emoji")
+                                )
+                            }
+                            if (onReply != null) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.Reply,
+                                    contentDescription = "Reply",
+                                    tint = appColors.primary,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable {
+                                            onReply(message)
+                                            showReactionPicker = false
+                                        }
+                                        .padding(4.dp)
+                                        .size(20.dp)
+                                        .testTag("reply_action_${message.id}")
                                 )
                             }
                         }

@@ -22,7 +22,7 @@ enum class PacketClass(val priority: Int, val weight: Int) {
     companion object {
         fun fromType(msgType: Byte, isGroup: Boolean = false): PacketClass {
             return when (msgType) {
-                0x01.toByte(), 0x03.toByte(), 0x04.toByte(), 0x06.toByte(), 0x0B.toByte(), 0x0D.toByte() -> URGENT_CONTROL
+                0x01.toByte(), 0x03.toByte(), 0x04.toByte(), 0x06.toByte(), 0x0B.toByte(), 0x0D.toByte(), 0x0E.toByte() -> URGENT_CONTROL
                 0x05.toByte() -> IMAGE_CHUNK
                 0x0A.toByte() -> GROUP_MESSAGE
                 0x02.toByte(), 0x07.toByte(), 0x08.toByte(), 0x09.toByte() -> if (isGroup) GROUP_MESSAGE else DIRECT_MESSAGE

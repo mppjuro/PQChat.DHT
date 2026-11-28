@@ -1324,6 +1324,24 @@ class TrafficThreatModelStatisticalTest {
             flow.value = contacts.values.toList()
         }
 
+        override suspend fun updateResyncRootKeys(id: String, resyncRootKeyOut: EncryptedBlob?, resyncRootKeyIn: EncryptedBlob?) {
+            val c = contacts[id] ?: return
+            contacts[id] = c.copy(resyncRootKeyOut = resyncRootKeyOut, resyncRootKeyIn = resyncRootKeyIn)
+            flow.value = contacts.values.toList()
+        }
+
+        override suspend fun updateResyncRootKeyOut(id: String, resyncRootKeyOut: EncryptedBlob?) {
+            val c = contacts[id] ?: return
+            contacts[id] = c.copy(resyncRootKeyOut = resyncRootKeyOut)
+            flow.value = contacts.values.toList()
+        }
+
+        override suspend fun updateResyncRootKeyIn(id: String, resyncRootKeyIn: EncryptedBlob?) {
+            val c = contacts[id] ?: return
+            contacts[id] = c.copy(resyncRootKeyIn = resyncRootKeyIn)
+            flow.value = contacts.values.toList()
+        }
+
         override suspend fun updateVerifiedStatus(id: String, isVerified: Boolean) {
             val c = contacts[id] ?: return
             contacts[id] = c.copy(isVerified = isVerified)

@@ -17,6 +17,7 @@ import kotlinx.coroutines.coroutineScope
 import org.pqchat.dht.crypto.BinaryFrameCodec
 import org.pqchat.dht.crypto.CryptoUtils
 import org.pqchat.dht.data.db.EncryptedBlob
+import org.pqchat.dht.data.db.EncryptedLong
 import org.pqchat.dht.data.db.EncryptedText
 import org.pqchat.dht.data.db.MessageEntity
 import org.pqchat.dht.data.db.SkippedKeyEntity
@@ -138,7 +139,9 @@ internal class DirectMessageRepository(
     suspend fun sendTextMessage(
         contactId: String,
         text: String,
-        ephemeralTtlSeconds: Long = 0L
+        ephemeralTtlSeconds: Long = 0L,
+        replyToSeqEpoch: Int? = null,
+        replyToSeqNum: Int? = null
     ): Boolean = withContext(Dispatchers.IO) {
         ctx.getContactMutex(contactId).withLock {
             val isSelf = contactId == ChatRepository.SELF_CONTACT_ID
@@ -163,7 +166,9 @@ internal class DirectMessageRepository(
                         slotTarget = null,
                         slotEdSeed = null,
                         ephemeralTtlSeconds = ephemeralTtlSeconds,
-                        expiresAtTimestamp = expiresAt
+                        expiresAtTimestamp = expiresAt,
+                        replyToSeqEpoch = replyToSeqEpoch,
+                        replyToSeqNum = replyToSeqNum
                     )
                 )
                 if (currentContact != null) {
@@ -197,7 +202,9 @@ internal class DirectMessageRepository(
                             textContent = text,
                             status = "QUEUED",
                             ephemeralTtlSeconds = ephemeralTtlSeconds,
-                            expiresAtTimestamp = expiresAt
+                            expiresAtTimestamp = expiresAt,
+                            replyToSeqEpoch = replyToSeqEpoch,
+                            replyToSeqNum = replyToSeqNum
                         )
                     )
                     return@withLock false
@@ -217,7 +224,9 @@ internal class DirectMessageRepository(
                         textContent = text,
                         status = "QUEUED",
                         ephemeralTtlSeconds = ephemeralTtlSeconds,
-                        expiresAtTimestamp = expiresAt
+                        expiresAtTimestamp = expiresAt,
+                        replyToSeqEpoch = replyToSeqEpoch,
+                        replyToSeqNum = replyToSeqNum
                     )
                 )
                 return@withLock false
@@ -238,7 +247,9 @@ internal class DirectMessageRepository(
                         textContent = text,
                         status = "QUEUED",
                         ephemeralTtlSeconds = ephemeralTtlSeconds,
-                        expiresAtTimestamp = expiresAt
+                        expiresAtTimestamp = expiresAt,
+                        replyToSeqEpoch = replyToSeqEpoch,
+                        replyToSeqNum = replyToSeqNum
                     )
                 )
                 return@withLock false
@@ -254,7 +265,9 @@ internal class DirectMessageRepository(
                 timestampUTC = System.currentTimeMillis(),
                 text = text,
                 ephemeralTtlSeconds = ephemeralTtlSeconds,
-                obfuscateTimestamp = true
+                obfuscateTimestamp = true,
+                replyToSeqEpoch = replyToSeqEpoch,
+                replyToSeqNum = replyToSeqNum
             )
             val frame = BinaryFrameCodec.packAeadFrame(
                 key = slot.msgKey,
@@ -290,7 +303,9 @@ internal class DirectMessageRepository(
                         slotTarget = slot.target,
                         slotEdSeed = slot.edPrivateKeySeed,
                         ephemeralTtlSeconds = ephemeralTtlSeconds,
-                        expiresAtTimestamp = expiresAt
+                        expiresAtTimestamp = expiresAt,
+                        replyToSeqEpoch = replyToSeqEpoch,
+                        replyToSeqNum = replyToSeqNum
                     )
                 )
 
@@ -356,7 +371,9 @@ internal class DirectMessageRepository(
                     slotTarget = slot.target,
                     slotEdSeed = slot.edPrivateKeySeed,
                     ephemeralTtlSeconds = ephemeralTtlSeconds,
-                    expiresAtTimestamp = expiresAt
+                    expiresAtTimestamp = expiresAt,
+                    replyToSeqEpoch = replyToSeqEpoch,
+                    replyToSeqNum = replyToSeqNum
                 )
             )
 
@@ -911,7 +928,9 @@ internal class DirectMessageRepository(
                     timestampUTC = System.currentTimeMillis(),
                     text = msg.textContent.raw,
                     ephemeralTtlSeconds = msg.rawEphemeralTtlSeconds,
-                    obfuscateTimestamp = true
+                    obfuscateTimestamp = true,
+                    replyToSeqEpoch = msg.rawReplyToSeqEpoch,
+                    replyToSeqNum = msg.rawReplyToSeqNum
                 )
                 val frame = BinaryFrameCodec.packAeadFrame(
                     key = slot.msgKey,
@@ -1056,7 +1075,9 @@ internal class DirectMessageRepository(
                                     slotTarget = sk.target,
                                     slotEdSeed = sk.rawEdPrivateKeySeed,
                                     ephemeralTtlSeconds = textPayload.ephemeralTtlSeconds,
-                                    expiresAtTimestamp = null
+                                    expiresAtTimestamp = null,
+                                    replyToSeqEpoch = textPayload.replyToSeqEpoch,
+                                    replyToSeqNum = textPayload.replyToSeqNum
                                 )
                             )
                             ctx.onIncomingMessageDelivered?.invoke(contactId, textPayload.text, false)
@@ -1179,7 +1200,9 @@ internal class DirectMessageRepository(
                                         slotTarget = sk.target,
                                         slotEdSeed = sk.rawEdPrivateKeySeed,
                                         ephemeralTtlSeconds = assembled.ephemeralTtlSeconds,
-                                        expiresAtTimestamp = null
+                                        expiresAtTimestamp = null,
+                                        replyToSeqEpoch = assembled.replyToSeqEpoch,
+                                        replyToSeqNum = assembled.replyToSeqNum
                                     )
                                 )
                                 ctx.onIncomingMessageDelivered?.invoke(contactId, "Voice Note (${assembled.totalDurationMs / 1000}s)", false)
@@ -1491,6 +1514,34 @@ internal class DirectMessageRepository(
             contact = ctx.contactDao.getContactById(contactId) ?: break
         }
 
+        if (!anyProcessed && !isSelf) {
+            val isLocalOrMock = DhtLeafNode.isLocalTestbedActive() ||
+                (ctx.dhtLeafNode !is DhtLeafNode &&
+                    !(ctx.dhtLeafNode is DualStackDhtClient && ctx.dhtLeafNode.primaryDht is DhtLeafNode))
+            val nowMs = System.currentTimeMillis()
+            val lastProbeMs = ctx.lastResyncFallbackProbeMs[contactId] ?: 0L
+            if (isLocalOrMock || (nowMs - lastProbeMs) >= 30_000L) {
+                ctx.lastResyncFallbackProbeMs[contactId] = nowMs
+                if (ctx.handshakeRepo.pollRatchetResyncFallbackInternal(contactId)) {
+                    anyProcessed = true
+                    contact = ctx.contactDao.getContactById(contactId) ?: return true
+                    while (true) {
+                        val alignedSlot = RatchetChain.deriveSlot(contact.chainKeyIn, contact.counterIn)
+                        val alignedHex = CryptoUtils.toHex(alignedSlot.target)
+                        val minSeq = ctx.targetLastSeenSeq[alignedHex] ?: -1L
+                        val alignedItem = ctx.dhtLeafNode.getMutable(alignedSlot.target, skipLocalStore = isSelf, minSeq = minSeq) ?: break
+                        val processed = processIncomingItem(contactId, alignedSlot, alignedItem, isSelf)
+                        if (!processed) {
+                            ctx.pollingCoordinator.harvestUndecryptableItem(alignedSlot.target, alignedItem)
+                            break
+                        }
+                        ctx.targetLastSeenSeq[alignedHex] = maxOf(ctx.targetLastSeenSeq[alignedHex] ?: 0L, alignedItem.seq)
+                        contact = ctx.contactDao.getContactById(contactId) ?: break
+                    }
+                }
+            }
+        }
+
         if (anyProcessed) {
             drainOutboxInternal(contactId, force = true)
             ctx.groupChatRepo.drainDeferredGroupControlsInternal(contactId)
@@ -1534,25 +1585,29 @@ internal class DirectMessageRepository(
                 val item = ctx.dhtLeafNode.getMutable(slot.target, skipLocalStore = isSelf, minSeq = minExpectedSeq) ?: continue
 
                 if (slot.counter > currentContact.counterIn) {
+                    val bitmap = SlidingWindowBitmap(currentContact.receivedBitmapBase, 1024, currentContact.receivedBitmap)
+                    val hasUnreceivedGap = (0 until idx).any { !bitmap.isReceived(lookaheadSlots[it].counter) }
+                    if (hasUnreceivedGap && ctx.skippedKeyDao == null) {
+                        // Never jump over unreceived slots when skipped keys cannot be persisted
+                        break
+                    }
+                    val skippedDao = ctx.skippedKeyDao
                     for (skipIdx in 0 until idx) {
                         val skippedSlot = lookaheadSlots[skipIdx]
-                        val bitmap = SlidingWindowBitmap(currentContact.receivedBitmapBase, 1024, currentContact.receivedBitmap)
-                        if (!bitmap.isReceived(skippedSlot.counter)) {
-                            if (ctx.skippedKeyDao != null) {
-                                val count = ctx.skippedKeyDao.countSkippedKeys(contactId)
-                                if (count >= ChatRepository.MAX_SKIPPED_KEYS_PER_CONTACT) {
-                                    ctx.skippedKeyDao.deleteOldestSkippedKeys(contactId, count - ChatRepository.MAX_SKIPPED_KEYS_PER_CONTACT + 1)
-                                }
-                                ctx.skippedKeyDao.insertOrUpdate(
-                                    SkippedKeyEntity(
-                                        contactId = contactId,
-                                        slotIndex = skippedSlot.counter,
-                                        msgKey = skippedSlot.msgKey,
-                                        target = skippedSlot.target,
-                                        edPrivateKeySeed = skippedSlot.edPrivateKeySeed
-                                    )
-                                )
+                        if (!bitmap.isReceived(skippedSlot.counter) && skippedDao != null) {
+                            val count = skippedDao.countSkippedKeys(contactId)
+                            if (count >= ChatRepository.MAX_SKIPPED_KEYS_PER_CONTACT) {
+                                skippedDao.deleteOldestSkippedKeys(contactId, count - ChatRepository.MAX_SKIPPED_KEYS_PER_CONTACT + 1)
                             }
+                            skippedDao.insertOrUpdate(
+                                SkippedKeyEntity(
+                                    contactId = contactId,
+                                    slotIndex = skippedSlot.counter,
+                                    msgKey = skippedSlot.msgKey,
+                                    target = skippedSlot.target,
+                                    edPrivateKeySeed = skippedSlot.edPrivateKeySeed
+                                )
+                            )
                         }
                     }
                 }
@@ -1656,7 +1711,9 @@ internal class DirectMessageRepository(
                                     slotTarget = slot.target,
                                     slotEdSeed = slot.edPrivateKeySeed,
                                     ephemeralTtlSeconds = textPayload.ephemeralTtlSeconds,
-                                    expiresAtTimestamp = null
+                                    expiresAtTimestamp = null,
+                                    replyToSeqEpoch = textPayload.replyToSeqEpoch,
+                                    replyToSeqNum = textPayload.replyToSeqNum
                                 )
                             )
 
@@ -1861,7 +1918,9 @@ internal class DirectMessageRepository(
                                     slotTarget = slot.target,
                                     slotEdSeed = slot.edPrivateKeySeed,
                                     ephemeralTtlSeconds = assembled.ephemeralTtlSeconds,
-                                    expiresAtTimestamp = null
+                                    expiresAtTimestamp = null,
+                                    replyToSeqEpoch = assembled.replyToSeqEpoch,
+                                    replyToSeqNum = assembled.replyToSeqNum
                                 )
                             )
                             ctx.onIncomingMessageDelivered?.invoke(contactId, "Voice Note (${assembled.totalDurationMs / 1000}s)", false)
@@ -2054,7 +2113,9 @@ internal class DirectMessageRepository(
                     ackNum = contact.counterIn and 0xFFFF,
                     timestampUTC = System.currentTimeMillis(),
                     text = text,
-                    obfuscateTimestamp = true
+                    obfuscateTimestamp = true,
+                    replyToSeqEpoch = msg.rawReplyToSeqEpoch,
+                    replyToSeqNum = msg.rawReplyToSeqNum
                 )
                 BinaryFrameCodec.packAeadFrame(
                     key = slot.msgKey,
@@ -2125,7 +2186,9 @@ internal class DirectMessageRepository(
                                     ackRatchetKey = EncryptedBlob(slot.msgKey, "messages", newRowId, "ackRatchetKey"),
                                     retryCount = msg.retryCount + 1,
                                     textContent = text?.let { EncryptedText(it, "messages", newRowId, "textContent") },
-                                    imageBytes = image?.let { EncryptedBlob(it, "messages", newRowId, "imageBytes") }
+                                    imageBytes = image?.let { EncryptedBlob(it, "messages", newRowId, "imageBytes") },
+                                    replyToSeqEpoch = msg.rawReplyToSeqEpoch?.let { EncryptedLong(it.toLong(), "messages", newRowId, "replyToSeqEpoch") },
+                                    replyToSeqNum = msg.rawReplyToSeqNum?.let { EncryptedLong(it.toLong(), "messages", newRowId, "replyToSeqNum") }
                                 )
                                 if (!isSelf) {
                                     PollingWorker.registerRepublishTask(
@@ -2183,7 +2246,9 @@ internal class DirectMessageRepository(
                     ackRatchetKey = EncryptedBlob(slot.msgKey, "messages", newRowId, "ackRatchetKey"),
                     retryCount = msg.retryCount + 1,
                     textContent = text?.let { EncryptedText(it, "messages", newRowId, "textContent") },
-                    imageBytes = image?.let { EncryptedBlob(it, "messages", newRowId, "imageBytes") }
+                    imageBytes = image?.let { EncryptedBlob(it, "messages", newRowId, "imageBytes") },
+                    replyToSeqEpoch = msg.rawReplyToSeqEpoch?.let { EncryptedLong(it.toLong(), "messages", newRowId, "replyToSeqEpoch") },
+                    replyToSeqNum = msg.rawReplyToSeqNum?.let { EncryptedLong(it.toLong(), "messages", newRowId, "replyToSeqNum") }
                 )
 
                 if (!isSelf) {

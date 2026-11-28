@@ -34,6 +34,7 @@ letfun MAGIC_ROW_BOUND_V2 = tag_v2().
 const tbl_messages: bitstring.
 const row_id_42: bitstring.
 const col_text_content: bitstring.
+const col_reply_ref: bitstring.
 const tbl_polls: bitstring.
 const poll_id_1: bitstring.
 const col_poll_question: bitstring.
@@ -51,6 +52,7 @@ free c_duress: channel [private]. (* Internal UI duress trigger signal *)
 
 (* Secret payloads stored in Room DB *)
 free secret_db_payload: bitstring [private].
+free secret_reply_ref_db: bitstring [private].
 free secret_poll_payload: bitstring [private].
 free secret_vote_bitmask: bitstring [private].
 free secret_v1_plaintext: bitstring [private].
@@ -70,6 +72,7 @@ event LegacyDowngradeAccepted(bitstring).
 
 (* (1) Irreversibility of Duress Wipe: Attacker seizing storage post-wipe cannot recover DB payload *)
 query attacker(secret_db_payload).
+query attacker(secret_reply_ref_db).
 query attacker(secret_poll_payload).
 query attacker(secret_vote_bitmask).
 query attacker(secret_v1_plaintext).
@@ -80,6 +83,7 @@ query inj-event(DecoyModeActivated()) ==> inj-event(MasterKeyDeleted()).
 (* (3) Row/Column Swap Resistance: Ciphertext bound to (Table1, Id1, Col1) cannot be decrypted under (Table2, Id2, Col2) *)
 query attacker(secret_swapped_plaintext).
 query event(SwappedRecordDecrypted(secret_db_payload)).
+query event(SwappedRecordDecrypted(secret_reply_ref_db)).
 query event(SwappedRecordDecrypted(secret_poll_payload)).
 query event(SwappedRecordDecrypted(secret_vote_bitmask)).
 
@@ -111,6 +115,11 @@ let processStorage =
   let ct = aead_enc(master_key, iv, secret_db_payload, aad_v2) in
   let db_record = (MAGIC_ROW_BOUND_V2, tbl_messages, row_id_42, col_text_content, iv, ct) in
 
+  new iv_reply: bitstring;
+  let aad_reply = row_bound_aad(tbl_messages, row_id_42, col_reply_ref) in
+  let ct_reply = aead_enc(master_key, iv_reply, secret_reply_ref_db, aad_reply) in
+  let db_reply_record = (MAGIC_ROW_BOUND_V2, tbl_messages, row_id_42, col_reply_ref, iv_reply, ct_reply) in
+
   (* Encrypt polls and poll_votes sensitive fields with MAGIC_ROW_BOUND_V2 *)
   new iv_poll: bitstring;
   let aad_poll = row_bound_aad(tbl_polls, poll_id_1, col_poll_question) in
@@ -128,11 +137,13 @@ let processStorage =
   let legacy_v1_record = (MAGIC_ROW_BOUND_V1, tbl_polls, poll_id_1, iv_v1, ct_v1) in
   
   (* Attacker observes physical SQLite database file (contains encrypted blobs) *)
-  out(c_public, (db_record, db_poll_record, db_vote_record, legacy_v1_record));
+  out(c_public, (db_record, db_reply_record, db_poll_record, db_vote_record, legacy_v1_record));
   
   (* 3. Legitimate decryption verification *)
   let recovered_pt = aead_dec(master_key, iv, ct, aad_v2) in
   event ValidRecordAccessed(tbl_messages, row_id_42, col_text_content, recovered_pt);
+  let recovered_reply = aead_dec(master_key, iv_reply, ct_reply, aad_reply) in
+  event ValidRecordAccessed(tbl_messages, row_id_42, col_reply_ref, recovered_reply);
   let recovered_poll = aead_dec(master_key, iv_poll, ct_poll, aad_poll) in
   event ValidRecordAccessed(tbl_polls, poll_id_1, col_poll_question, recovered_poll);
   let recovered_vote = aead_dec(master_key, iv_vote, ct_vote, aad_vote) in
@@ -144,6 +155,11 @@ let processStorage =
     (
       let test_swap = aead_dec(master_key, iv, ct, swapped_aad) in
       event SwappedRecordDecrypted(test_swap)
+    )
+    |
+    (
+      let test_reply_swap = aead_dec(master_key, iv_reply, ct_reply, aad_v2) in
+      event SwappedRecordDecrypted(test_reply_swap)
     )
     |
     (

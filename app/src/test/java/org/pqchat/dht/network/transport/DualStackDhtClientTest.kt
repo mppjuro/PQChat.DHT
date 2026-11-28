@@ -206,6 +206,18 @@ class DualStackDhtClientTest {
             contacts.computeIfPresent(id) { _, c -> c.copy(rekeyEpoch = rekeyEpoch) }
             flow.value = contacts.values.toList()
         }
+        override suspend fun updateResyncRootKeys(id: String, resyncRootKeyOut: EncryptedBlob?, resyncRootKeyIn: EncryptedBlob?) {
+            contacts.computeIfPresent(id) { _, c -> c.copy(resyncRootKeyOut = resyncRootKeyOut, resyncRootKeyIn = resyncRootKeyIn) }
+            flow.value = contacts.values.toList()
+        }
+        override suspend fun updateResyncRootKeyOut(id: String, resyncRootKeyOut: EncryptedBlob?) {
+            contacts.computeIfPresent(id) { _, c -> c.copy(resyncRootKeyOut = resyncRootKeyOut) }
+            flow.value = contacts.values.toList()
+        }
+        override suspend fun updateResyncRootKeyIn(id: String, resyncRootKeyIn: EncryptedBlob?) {
+            contacts.computeIfPresent(id) { _, c -> c.copy(resyncRootKeyIn = resyncRootKeyIn) }
+            flow.value = contacts.values.toList()
+        }
         override suspend fun updateVerifiedStatus(id: String, isVerified: Boolean) {
             contacts.computeIfPresent(id) { _, c -> c.copy(isVerified = isVerified) }
             flow.value = contacts.values.toList()

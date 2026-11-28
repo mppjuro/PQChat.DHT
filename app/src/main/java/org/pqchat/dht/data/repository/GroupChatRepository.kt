@@ -1926,7 +1926,9 @@ internal class GroupChatRepository(
     suspend fun sendGroupMessage(
         groupId: String,
         text: String,
-        ephemeralTtlSeconds: Long = 0L
+        ephemeralTtlSeconds: Long = 0L,
+        replyToSeqEpoch: Int? = null,
+        replyToSeqNum: Int? = null
     ): Boolean = withContext(Dispatchers.IO) {
         var immediateReturn: Boolean? = null
         val dispatchPair: Pair<Long, List<ChatRepository.CachedGroupOutboundFrame>>? = ctx.getGroupMutex(groupId).withLock {
@@ -1952,7 +1954,9 @@ internal class GroupChatRepository(
                 timestampUTC = System.currentTimeMillis(),
                 text = text,
                 ephemeralTtlSeconds = ephemeralTtlSeconds,
-                obfuscateTimestamp = true
+                obfuscateTimestamp = true,
+                replyToSeqEpoch = replyToSeqEpoch,
+                replyToSeqNum = replyToSeqNum
             )
 
             val activeMembers = ctx.groupMemberDao?.getMembersForGroup(groupId)?.filter {
@@ -1993,7 +1997,9 @@ internal class GroupChatRepository(
                     senderMemberId = currentGroup.myMemberId,
                     senderName = "You",
                     ephemeralTtlSeconds = ephemeralTtlSeconds,
-                    expiresAtTimestamp = expiresAt
+                    expiresAtTimestamp = expiresAt,
+                    replyToSeqEpoch = replyToSeqEpoch,
+                    replyToSeqNum = replyToSeqNum
                 )
             )
 
@@ -2585,21 +2591,31 @@ internal class GroupChatRepository(
     suspend fun sendGroupVoiceNote(
         groupId: String,
         pcm16Samples: ShortArray,
-        ephemeralTtlSeconds: Long = 0L
+        ephemeralTtlSeconds: Long = 0L,
+        replyToSeqEpoch: Int? = null,
+        replyToSeqNum: Int? = null
     ): Boolean = withContext(Dispatchers.IO) {
         val durationMs = (pcm16Samples.size * 1000L / VoiceCodec.SAMPLE_RATE).toInt()
         val voiceBytes = VoiceCodec.encode(pcm16Samples)
-        sendGroupVoiceNote(groupId, voiceBytes, durationMs, ephemeralTtlSeconds)
+        sendGroupVoiceNote(groupId, voiceBytes, durationMs, ephemeralTtlSeconds, replyToSeqEpoch, replyToSeqNum)
     }
 
     suspend fun sendGroupVoiceNote(
         groupId: String,
         voiceBytes: ByteArray,
         durationMs: Int,
-        ephemeralTtlSeconds: Long = 0L
+        ephemeralTtlSeconds: Long = 0L,
+        replyToSeqEpoch: Int? = null,
+        replyToSeqNum: Int? = null
     ): Boolean = withContext(Dispatchers.IO) {
         if (voiceBytes.isEmpty()) return@withContext false
-        val totalSegments = ((voiceBytes.size + BinaryFrameCodec.T9_MAX_VOICE_SIZE - 1) / BinaryFrameCodec.T9_MAX_VOICE_SIZE).coerceIn(1, 3)
+        val hasReply = replyToSeqEpoch != null && replyToSeqNum != null
+        val maxSegmentSize = if (hasReply) {
+            BinaryFrameCodec.T9_MAX_VOICE_SIZE_WITH_REPLY
+        } else {
+            BinaryFrameCodec.T9_MAX_VOICE_SIZE
+        }
+        val totalSegments = ((voiceBytes.size + maxSegmentSize - 1) / maxSegmentSize).coerceIn(1, 3)
         val voiceClipId = CryptoUtils.secureRandom.nextLong()
 
         ctx.getGroupMutex(groupId).withLock {
@@ -2632,7 +2648,9 @@ internal class GroupChatRepository(
                     senderMemberId = currentGroup.myMemberId,
                     senderName = "Me",
                     ephemeralTtlSeconds = ephemeralTtlSeconds,
-                    expiresAtTimestamp = expiresAt
+                    expiresAtTimestamp = expiresAt,
+                    replyToSeqEpoch = replyToSeqEpoch,
+                    replyToSeqNum = replyToSeqNum
                 )
             )
 
@@ -2654,8 +2672,8 @@ internal class GroupChatRepository(
             val pendingFrames = mutableListOf<Triple<RatchetChain.SlotParameters, ByteArray, Int>>()
 
             for (segIdx in 0 until totalSegments) {
-                val offset = segIdx * BinaryFrameCodec.T9_MAX_VOICE_SIZE
-                val len = (voiceBytes.size - offset).coerceAtMost(BinaryFrameCodec.T9_MAX_VOICE_SIZE)
+                val offset = segIdx * maxSegmentSize
+                val len = (voiceBytes.size - offset).coerceAtMost(maxSegmentSize)
                 val segBytes = voiceBytes.copyOfRange(offset, offset + len)
                 val thisSegDuration = if (segIdx == totalSegments - 1) {
                     durationMs - segmentDurationMs * (totalSegments - 1)
@@ -2690,7 +2708,9 @@ internal class GroupChatRepository(
                     codecMode = VoiceCodec.CODEC_MODE_LPC10_COMPACT,
                     ephemeralTtlSeconds = ephemeralTtlSeconds,
                     voiceBytes = segBytes,
-                    obfuscateTimestamp = true
+                    obfuscateTimestamp = true,
+                    replyToSeqEpoch = replyToSeqEpoch,
+                    replyToSeqNum = replyToSeqNum
                 )
 
                 val frameCounter = currentCounter
@@ -3278,7 +3298,9 @@ internal class GroupChatRepository(
                             senderMemberId = senderMember.memberId,
                             senderName = senderMember.rawMemberName,
                             ephemeralTtlSeconds = textPayload.ephemeralTtlSeconds,
-                            expiresAtTimestamp = null
+                            expiresAtTimestamp = null,
+                            replyToSeqEpoch = textPayload.replyToSeqEpoch,
+                            replyToSeqNum = textPayload.replyToSeqNum
                         )
                     )
                     return Pair(textPayload.text, false)
@@ -3347,7 +3369,9 @@ internal class GroupChatRepository(
                                 senderMemberId = senderMember.memberId,
                                 senderName = senderMember.rawMemberName,
                                 ephemeralTtlSeconds = assembled.ephemeralTtlSeconds,
-                                expiresAtTimestamp = null
+                                expiresAtTimestamp = null,
+                                replyToSeqEpoch = assembled.replyToSeqEpoch,
+                                replyToSeqNum = assembled.replyToSeqNum
                             )
                         )
                         return Pair("Voice Note (${assembled.totalDurationMs / 1000}s)", false)

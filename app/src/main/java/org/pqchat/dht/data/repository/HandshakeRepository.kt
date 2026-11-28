@@ -13,8 +13,10 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.pqchat.dht.crypto.BinaryFrameCodec
 import org.pqchat.dht.crypto.CryptoUtils
+import org.pqchat.dht.crypto.HybridKemEngine
 import org.pqchat.dht.data.db.ContactEntity
 import org.pqchat.dht.data.db.PendingRekeyOfferEntity
+import org.pqchat.dht.data.db.SkippedKeyEntity
 import org.pqchat.dht.debug.MessageDebugLogger
 import org.pqchat.dht.dht.leaf.DhtClient
 import org.pqchat.dht.protocol.RatchetChain
@@ -263,6 +265,7 @@ internal class HandshakeRepository(
                         bitmapBase = bitmap.windowBase,
                         bitmap = bitmap.toByteArray()
                     )
+                    ctx.contactDao.updateResyncRootKeyIn(contactId, rekeyedChainIn)
                     ctx.preWarmNextIncomingTarget(rekeyedChainIn, slot.counter + 1)
 
                     MessageDebugLogger.logOutgoingRekeyResponse(
@@ -323,6 +326,7 @@ internal class HandshakeRepository(
                             bitmapBase = bitmap.windowBase,
                             bitmap = bitmap.toByteArray()
                         )
+                        ctx.contactDao.updateResyncRootKeyIn(contactId, rekeyedChainIn)
                         ctx.preWarmNextIncomingTarget(rekeyedChainIn, slot.counter + 1)
 
                         MessageDebugLogger.logOutgoingRekeyResponse(
@@ -399,6 +403,7 @@ internal class HandshakeRepository(
                         rekeyedChainOut,
                         respPayload.rekeyEpoch
                     )
+                    ctx.contactDao.updateResyncRootKeyOut(contactId, rekeyedChainOut)
                 } finally {
                     ssRekey.fill(0)
                 }
@@ -443,5 +448,370 @@ internal class HandshakeRepository(
             }
         }
         return ctx.pendingRekeyOfferDao.getPendingOffer(contactId) == null
+    }
+
+    /**
+     * Publishes a Type `0x0E` (`TYPE_RATCHET_RESYNC`) beacon to the deterministic Rendezvous
+     * Fallback Target `Target_resync(epoch)` without advancing `counterOut` or `chainKeyOut`.
+     * Optionally embeds a fresh 832-byte Hybrid KEM public key when [includeRekeyOffer] is true.
+     */
+    suspend fun publishRatchetResyncBeacon(
+        contactId: String,
+        includeRekeyOffer: Boolean = false
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (contactId == ChatRepository.SELF_CONTACT_ID) return@withContext false
+        ctx.getContactMutex(contactId).withLock {
+            val contact = ctx.contactDao.getContactById(contactId) ?: return@withLock false
+            val resyncSlot = RatchetChain.deriveResyncSlot(contact.effectiveResyncRootKeyOut, contact.rekeyEpoch)
+            var plaintext: ByteArray? = null
+            try {
+                var hybridPk: ByteArray? = null
+                if (includeRekeyOffer) {
+                    val newEpoch = contact.rekeyEpoch + 1L
+                    val existingOffer = ctx.pendingRekeyOfferDao?.getPendingOffer(contactId)
+                    if (existingOffer != null && existingOffer.epoch == newEpoch) {
+                        hybridPk = existingOffer.pkNew.copyOf()
+                    } else {
+                        val hybridPair = HybridKemEngine.generateKeyPair()
+                        val skNew = ByteArray(1632 + 32)
+                        System.arraycopy(hybridPair.mlKemPrivateKey, 0, skNew, 0, 1632)
+                        System.arraycopy(hybridPair.x25519PrivateKey, 0, skNew, 1632, 32)
+                        val pkNew = hybridPair.combinedPublicKey.copyOf()
+                        hybridPair.wipe()
+                        try {
+                            ctx.pendingRekeyOfferDao?.insertOrUpdate(
+                                PendingRekeyOfferEntity(
+                                    contactId = contactId,
+                                    epoch = newEpoch,
+                                    skNew = skNew,
+                                    pkNew = pkNew,
+                                    offerSeqNum = contact.counterOut
+                                )
+                            )
+                        } finally {
+                            skNew.fill(0)
+                        }
+                        ctx.rekeyInProgressContactsFlow.value = ctx.rekeyInProgressContactsFlow.value + contactId
+                        hybridPk = pkNew
+                    }
+                }
+
+                val now = System.currentTimeMillis()
+                plaintext = BinaryFrameCodec.encodeRatchetResync(
+                    seqNum = contact.counterOut and 0xFFFF,
+                    ackNum = contact.counterIn and 0xFFFF,
+                    timestampUTC = now,
+                    resyncEpoch = contact.rekeyEpoch,
+                    senderCounterOut = contact.counterOut,
+                    resyncTimestampUtc = now,
+                    hybridPublicKey = hybridPk,
+                    obfuscateTimestamp = true
+                )
+                val frame = BinaryFrameCodec.packAeadFrame(
+                    key = resyncSlot.msgKey,
+                    plaintext = plaintext,
+                    target = resyncSlot.target,
+                    direction = contact.outboundDirection
+                )
+                val targetHex = CryptoUtils.toHex(resyncSlot.target)
+                val baseSeq = DhtClient.DEFAULT_MUTABLE_SEQ + contact.counterOut.toLong()
+                val dhtSeq = maxOf(baseSeq, (ctx.targetLastSeenSeq[targetHex] ?: 0L) + 1L)
+
+                if (ctx.isStrictPoissonShaping()) {
+                    ctx.outboundPoissonQueue.enqueue(
+                        OutboundPoissonFrame(
+                            target = resyncSlot.target,
+                            payload = frame,
+                            seq = dhtSeq,
+                            salt = null,
+                            sk = resyncSlot.edPrivateKeySeed.copyOf(),
+                            skipLocalStore = true,
+                            seqNum = contact.counterOut,
+                            contactId = contactId,
+                            packetClass = PacketClass.URGENT_CONTROL,
+                            onSent = { ok ->
+                                if (ok) {
+                                    ctx.targetLastSeenSeq[targetHex] = dhtSeq
+                                    ctx.decoyTargetPool.registerPopulatedTarget(resyncSlot.target)
+                                }
+                            }
+                        )
+                    )
+                    return@withLock true
+                }
+
+                var sent = false
+                val maxAttempts = if (ctx.isFastTestMode) 3 else 1
+                withContext(NonCancellable) {
+                    for (attempt in 1..maxAttempts) {
+                        sent = withTimeoutOrNull(if (ctx.isFastTestMode) 15_000L else 25_000L) {
+                            ctx.dhtLeafNode.putMutable(
+                                target = resyncSlot.target,
+                                v = frame,
+                                seq = dhtSeq,
+                                salt = null,
+                                sk = resyncSlot.edPrivateKeySeed,
+                                skipLocalStore = true
+                            )
+                        } ?: false
+                        if (sent) break
+                        if (attempt < maxAttempts) delay(400L)
+                    }
+                    if (sent) {
+                        ctx.targetLastSeenSeq[targetHex] = dhtSeq
+                        ctx.decoyTargetPool.registerPopulatedTarget(resyncSlot.target)
+                    }
+                }
+                sent
+            } finally {
+                plaintext?.fill(0)
+                resyncSlot.msgKey.fill(0)
+                resyncSlot.edPrivateKeySeed.fill(0)
+            }
+        }
+    }
+
+    /**
+     * Explicitly polls the Rendezvous Fallback Target `Target_resync(epoch)` for [contactId] under
+     * the per-contact mutex.
+     */
+    suspend fun pollRatchetResyncFallback(contactId: String): Boolean = withContext(Dispatchers.IO) {
+        if (contactId == ChatRepository.SELF_CONTACT_ID) return@withContext false
+        ctx.getContactMutex(contactId).withLock {
+            pollRatchetResyncFallbackInternal(contactId)
+        }
+    }
+
+    /**
+     * Checks `Target_resync(epoch)` for an incoming `0x0E` beacon. Must be invoked while holding
+     * `ctx.getContactMutex(contactId)`.
+     */
+    internal suspend fun pollRatchetResyncFallbackInternal(contactId: String): Boolean {
+        if (contactId == ChatRepository.SELF_CONTACT_ID) return false
+        val contact = ctx.contactDao.getContactById(contactId) ?: return false
+        val resyncSlot = RatchetChain.deriveResyncSlot(contact.effectiveResyncRootKeyIn, contact.rekeyEpoch)
+        try {
+            val item = ctx.dhtLeafNode.getMutable(resyncSlot.target, skipLocalStore = false) ?: return false
+            val frameMsg = try {
+                BinaryFrameCodec.unpackAeadFrame(
+                    key = resyncSlot.msgKey,
+                    frame = item.v,
+                    target = resyncSlot.target,
+                    direction = contact.inboundDirection
+                )
+            } catch (_: Exception) {
+                ctx.pollingCoordinator.harvestUndecryptableItem(resyncSlot.target, item)
+                return false
+            }
+
+            if (frameMsg.msgType != BinaryFrameCodec.TYPE_RATCHET_RESYNC) {
+                ctx.pollingCoordinator.harvestUndecryptableItem(resyncSlot.target, item)
+                return false
+            }
+
+            val resyncPayload = frameMsg.payload as BinaryFrameCodec.DecodedPayload.RatchetResync
+            if (resyncPayload.resyncEpoch != contact.rekeyEpoch) {
+                return false
+            }
+
+            val targetCounter = resyncPayload.senderCounterOut
+            val delta = targetCounter - contact.counterIn
+            if (delta < 0 || (delta == 0 && resyncPayload.hybridPublicKey == null)) {
+                return false
+            }
+
+            if (delta > RatchetChain.MAX_RESYNC_FAST_FORWARD_STEPS) {
+                ctx.logW(
+                    "HandshakeRepository",
+                    "Rejected Type 0x0E ratchet resync for $contactId: delta=$delta exceeds max ${RatchetChain.MAX_RESYNC_FAST_FORWARD_STEPS}"
+                )
+                ctx.researchTelemetry?.recordAdversarialEvent(
+                    anomalyType = "RESYNC_FAST_FORWARD_EXCEEDED",
+                    target = resyncSlot.target,
+                    details = "Rejected resync delta=$delta exceeding ${RatchetChain.MAX_RESYNC_FAST_FORWARD_STEPS}",
+                    mitigated = true
+                )
+                return false
+            }
+
+            val bitmap = SlidingWindowBitmap(contact.receivedBitmapBase, 1024, contact.receivedBitmap)
+            val fastForwardedChainIn: ByteArray = if (delta > 0) {
+                val skippedDao = ctx.skippedKeyDao
+                if (skippedDao == null) {
+                    RatchetChain.fastForwardChain(contact.rawChainKeyIn, contact.counterIn, targetCounter)
+                } else {
+                    val startSave = maxOf(
+                        contact.counterIn,
+                        targetCounter - ChatRepository.MAX_SKIPPED_KEYS_PER_CONTACT
+                    )
+                    var ck = if (startSave > contact.counterIn) {
+                        RatchetChain.fastForwardChain(contact.rawChainKeyIn, contact.counterIn, startSave)
+                    } else {
+                        contact.rawChainKeyIn.copyOf()
+                    }
+                    for (c in startSave until targetCounter) {
+                        val stepSlot = RatchetChain.deriveSlot(ck, c)
+                        if (!bitmap.isReceived(c)) {
+                            val existingCount = skippedDao.countSkippedKeys(contactId)
+                            if (existingCount >= ChatRepository.MAX_SKIPPED_KEYS_PER_CONTACT) {
+                                skippedDao.deleteOldestSkippedKeys(
+                                    contactId,
+                                    existingCount - ChatRepository.MAX_SKIPPED_KEYS_PER_CONTACT + 1
+                                )
+                            }
+                            skippedDao.insertOrUpdate(
+                                SkippedKeyEntity(
+                                    contactId = contactId,
+                                    slotIndex = c,
+                                    msgKey = stepSlot.msgKey,
+                                    target = stepSlot.target,
+                                    edPrivateKeySeed = stepSlot.edPrivateKeySeed
+                                )
+                            )
+                        }
+                        ck.fill(0)
+                        ck = stepSlot.nextChainKey
+                        stepSlot.msgKey.fill(0)
+                        stepSlot.edPrivateKeySeed.fill(0)
+                    }
+                    ck
+                }
+            } else {
+                contact.rawChainKeyIn.copyOf()
+            }
+
+            return try {
+                val hybridPk = resyncPayload.hybridPublicKey
+                if (hybridPk == null) {
+                    withContext(NonCancellable) {
+                        ctx.contactDao.updateIncomingStateWithBitmap(
+                            id = contactId,
+                            counterIn = targetCounter,
+                            chainKeyIn = fastForwardedChainIn,
+                            bitmapBase = bitmap.windowBase,
+                            bitmap = bitmap.toByteArray()
+                        )
+                        ctx.preWarmNextIncomingTarget(fastForwardedChainIn, targetCounter)
+                    }
+                    true
+                } else {
+                    val latestContact = ctx.contactDao.getContactById(contactId) ?: contact
+                    val newEpoch = resyncPayload.resyncEpoch + 1L
+                    val syntheticOffer = BinaryFrameCodec.DecodedPayload.RekeyOffer(
+                        rekeyEpoch = newEpoch,
+                        hybridPublicKey = hybridPk
+                    )
+                    val outSlot = RatchetChain.deriveSlot(latestContact.chainKeyOut, latestContact.counterOut)
+                    val (ssRekey, respFrame) = RekeyCoordinator.processOfferAndCreateResponse(
+                        offer = syntheticOffer,
+                        reverseSeqNum = latestContact.counterOut and 0xFFFF,
+                        reverseAckNum = targetCounter and 0xFFFF,
+                        reverseMsgKey = outSlot.msgKey,
+                        reverseTarget = outSlot.target,
+                        direction = latestContact.outboundDirection
+                    )
+                    try {
+                        val rekeyedChainIn = RatchetChain.injectRekeySecret(fastForwardedChainIn, ssRekey)
+                        if (ctx.isStrictPoissonShaping()) {
+                            withContext(NonCancellable) {
+                                ctx.contactDao.updateIncomingStateAndEpochWithBitmap(
+                                    id = contactId,
+                                    counterIn = targetCounter,
+                                    chainKeyIn = rekeyedChainIn,
+                                    rekeyEpoch = newEpoch,
+                                    bitmapBase = bitmap.windowBase,
+                                    bitmap = bitmap.toByteArray()
+                                )
+                                ctx.contactDao.updateResyncRootKeyIn(contactId, rekeyedChainIn)
+                                ctx.preWarmNextIncomingTarget(rekeyedChainIn, targetCounter)
+                                ctx.contactDao.updateOutgoingState(
+                                    id = contactId,
+                                    counterOut = latestContact.counterOut + 1,
+                                    chainKeyOut = outSlot.nextChainKey
+                                )
+                                ctx.outboundPoissonQueue.enqueue(
+                                    OutboundPoissonFrame(
+                                        target = outSlot.target,
+                                        payload = respFrame,
+                                        seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                                        salt = null,
+                                        sk = outSlot.edPrivateKeySeed.copyOf(),
+                                        skipLocalStore = true,
+                                        seqNum = latestContact.counterOut,
+                                        contactId = contactId,
+                                        packetClass = PacketClass.URGENT_CONTROL,
+                                        onSent = { ok ->
+                                            if (ok) {
+                                                ctx.decoyTargetPool.registerPopulatedTarget(outSlot.target)
+                                            }
+                                        }
+                                    )
+                                )
+                            }
+                            rekeyedChainIn.fill(0)
+                            true
+                        } else {
+                            var sent = false
+                            val maxAttempts = if (ctx.isFastTestMode) 3 else 1
+                            withContext(NonCancellable) {
+                                for (attempt in 1..maxAttempts) {
+                                    sent = withTimeoutOrNull(if (ctx.isFastTestMode) 15_000L else 25_000L) {
+                                        ctx.dhtLeafNode.putMutable(
+                                            target = outSlot.target,
+                                            v = respFrame,
+                                            seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                                            salt = null,
+                                            sk = outSlot.edPrivateKeySeed,
+                                            skipLocalStore = true
+                                        )
+                                    } ?: false
+                                    if (sent) break
+                                    if (attempt < maxAttempts) delay(400L)
+                                }
+                                if (sent) {
+                                    ctx.decoyTargetPool.registerPopulatedTarget(outSlot.target)
+                                    ctx.contactDao.updateIncomingStateAndEpochWithBitmap(
+                                        id = contactId,
+                                        counterIn = targetCounter,
+                                        chainKeyIn = rekeyedChainIn,
+                                        rekeyEpoch = newEpoch,
+                                        bitmapBase = bitmap.windowBase,
+                                        bitmap = bitmap.toByteArray()
+                                    )
+                                    ctx.contactDao.updateResyncRootKeyIn(contactId, rekeyedChainIn)
+                                    ctx.preWarmNextIncomingTarget(rekeyedChainIn, targetCounter)
+                                    ctx.contactDao.updateOutgoingState(
+                                        id = contactId,
+                                        counterOut = latestContact.counterOut + 1,
+                                        chainKeyOut = outSlot.nextChainKey
+                                    )
+                                } else if (delta > 0) {
+                                    ctx.contactDao.updateIncomingStateWithBitmap(
+                                        id = contactId,
+                                        counterIn = targetCounter,
+                                        chainKeyIn = fastForwardedChainIn,
+                                        bitmapBase = bitmap.windowBase,
+                                        bitmap = bitmap.toByteArray()
+                                    )
+                                    ctx.preWarmNextIncomingTarget(fastForwardedChainIn, targetCounter)
+                                }
+                            }
+                            rekeyedChainIn.fill(0)
+                            sent || (delta > 0)
+                        }
+                    } finally {
+                        ssRekey.fill(0)
+                        outSlot.msgKey.fill(0)
+                        outSlot.edPrivateKeySeed.fill(0)
+                        outSlot.nextChainKey.fill(0)
+                    }
+                }
+            } finally {
+                fastForwardedChainIn.fill(0)
+            }
+        } finally {
+            resyncSlot.msgKey.fill(0)
+            resyncSlot.edPrivateKeySeed.fill(0)
+        }
     }
 }

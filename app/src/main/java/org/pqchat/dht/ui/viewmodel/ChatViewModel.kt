@@ -96,6 +96,17 @@ class ChatViewModel @JvmOverloads constructor(
     private val _selectedContactId = MutableStateFlow<String?>(null)
     val selectedContactId: StateFlow<String?> = _selectedContactId.asStateFlow()
 
+    private val _replyingToMessage = MutableStateFlow<MessageEntity?>(null)
+    val replyingToMessage: StateFlow<MessageEntity?> = _replyingToMessage.asStateFlow()
+
+    fun setReplyingToMessage(message: MessageEntity?) {
+        _replyingToMessage.value = message
+    }
+
+    fun clearReplyingToMessage() {
+        _replyingToMessage.value = null
+    }
+
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     val messages: StateFlow<List<MessageEntity>> = _selectedContactId
         .flatMapLatest { id ->
@@ -660,6 +671,9 @@ class ChatViewModel @JvmOverloads constructor(
 
     fun selectContact(contactId: String) {
         val isFirstSelection = (lastSelectedGroupBroadcastId != contactId)
+        if (_selectedContactId.value != contactId) {
+            _replyingToMessage.value = null
+        }
         lastSelectedGroupBroadcastId = contactId
         _selectedContactId.value = contactId
         pollingManager.onChatOpened(contactId)
@@ -676,6 +690,7 @@ class ChatViewModel @JvmOverloads constructor(
 
     fun unselectContact() {
         _selectedContactId.value = null
+        _replyingToMessage.value = null
         lastSelectedGroupBroadcastId = null
         pollingManager.onChatClosed()
     }
@@ -765,13 +780,17 @@ class ChatViewModel @JvmOverloads constructor(
         if (text.isBlank()) return
 
         val ttl = _ephemeralTtlSeconds.value
+        val replyTarget = _replyingToMessage.value
+        clearReplyingToMessage()
+        val replyEpoch = replyTarget?.seqEpoch
+        val replySeq = replyTarget?.seqNum
         viewModelScope.launch {
             withContext(NonCancellable) {
                 val group = repository.getGroup(contactId)
                 if (group != null) {
-                    repository.sendGroupMessage(contactId, text, ttl)
+                    repository.sendGroupMessage(contactId, text, ttl, replyEpoch, replySeq)
                 } else {
-                    repository.sendTextMessage(contactId, text, ttl)
+                    repository.sendTextMessage(contactId, text, ttl, replyEpoch, replySeq)
                 }
             }
         }
@@ -1575,18 +1594,27 @@ class ChatViewModel @JvmOverloads constructor(
 
         val contactId = _selectedContactId.value ?: return
         val ttl = _ephemeralTtlSeconds.value
+        val replyTarget = _replyingToMessage.value
+        clearReplyingToMessage()
+        val replyEpoch = replyTarget?.seqEpoch
+        val replySeq = replyTarget?.seqNum
+        val maxSeg = if (replyEpoch != null && replySeq != null) {
+            org.pqchat.dht.crypto.BinaryFrameCodec.T9_MAX_VOICE_SIZE_WITH_REPLY
+        } else {
+            org.pqchat.dht.crypto.BinaryFrameCodec.T9_MAX_VOICE_SIZE
+        }
 
         viewModelScope.launch(Dispatchers.IO) {
             _statusNotification.value = "Compressing voice note (LPC-10 / 1280 bps)..."
             val voiceBytes = org.pqchat.dht.media.voice.VoiceCodec.encode(result.pcm16Samples)
-            val frames = ((voiceBytes.size + org.pqchat.dht.crypto.BinaryFrameCodec.T9_MAX_VOICE_SIZE - 1) / org.pqchat.dht.crypto.BinaryFrameCodec.T9_MAX_VOICE_SIZE).coerceIn(1, 3)
+            val frames = ((voiceBytes.size + maxSeg - 1) / maxSeg).coerceIn(1, 3)
             _statusNotification.value = "Sending PTT voice note (${voiceBytes.size} B • $frames frame${if (frames > 1) "s" else ""}) to DHT..."
 
             val group = repository.getGroup(contactId)
             val success = if (group != null) {
-                repository.sendGroupVoiceNote(contactId, voiceBytes, result.durationMs, ttl)
+                repository.sendGroupVoiceNote(contactId, voiceBytes, result.durationMs, ttl, replyEpoch, replySeq)
             } else {
-                repository.sendVoiceNote(contactId, voiceBytes, result.durationMs, ttl)
+                repository.sendVoiceNote(contactId, voiceBytes, result.durationMs, ttl, replyEpoch, replySeq)
             }
 
             if (success) {

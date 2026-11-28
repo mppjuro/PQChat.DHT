@@ -466,6 +466,14 @@ object MessageDebugLogger {
                 "sealedKeyBytes" to p.sealedGroupKey.size,
                 "description" to "Single-frame zero-metadata sealed group invite (no third-party member list)"
             )
+            is BinaryFrameCodec.DecodedPayload.RatchetResync -> linkedMapOf<String, Any?>(
+                "type" to "RatchetResync (0x0E)",
+                "resyncEpoch" to p.resyncEpoch,
+                "senderCounterOut" to p.senderCounterOut,
+                "resyncTimestampUtc" to p.resyncTimestampUtc,
+                "hasHybridPublicKey" to (p.hybridPublicKey != null),
+                "description" to "Deterministic rendezvous ratchet resync beacon"
+            )
         }
 
         val pqcAnalysis = when (frameMsg.msgType) {
@@ -504,6 +512,7 @@ object MessageDebugLogger {
             BinaryFrameCodec.TYPE_VOICE_NOTE -> "VOICE NOTE"
             BinaryFrameCodec.TYPE_COMPRESSED_MICRO_DOC -> "COMPRESSED MICRO-DOC / INTRODUCER"
             BinaryFrameCodec.TYPE_SEALED_GROUP_INVITE -> "SEALED GROUP INVITE"
+            BinaryFrameCodec.TYPE_RATCHET_RESYNC -> "RATCHET RESYNC"
             else -> "TYPE 0x%02X".format(frameMsg.msgType)
         }
 

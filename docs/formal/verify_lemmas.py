@@ -23,6 +23,8 @@ def main():
         (r"RESULT not attacker\(secret_micro_doc\[\]\) is true\.", "Lemma 1.13: Secrecy of Compressed Micro-Doc Payload (0x0C)"),
         (r"RESULT not attacker\(secret_introducer_card\[\]\) is true\.", "Lemma 1.14: Secrecy of Trusted Contact Introducer Card (0x0C)"),
         (r"RESULT not attacker\(secret_read_bitmap\[\]\) is true\.", "Lemma 1.15: Secrecy of Cover-ACK Zero-Overhead Read Receipt Bitmap"),
+        (r"RESULT not attacker\(secret_resync_counter\[\]\) is true\.", "Lemma 1.19: Secrecy of Ratchet Resync Counter Payload (0x0E)"),
+        (r"RESULT not attacker\(secret_reply_ref\[\]\) is true\.", "Lemma 1.20: Secrecy of Micro-Reply Reference Header (0x5250)"),
         (r"RESULT inj-event\(AliceFinished\(pkA_kem,pkA_x,seed,ckA2B,ckB2A,sas(?:_\d+)?\)\) ==> inj-event\(BobFinished\(pkA_kem,pkA_x,seed,ckA2B,ckB2A,sas(?:_\d+)?\)\) is true\.", "Lemma 1.8: Mutual Authentication & SAS Binding"),
         (r"RESULT inj-event\(BobRecvMsg\(target(?:_\d+)?,seq(?:_\d+)?,msg\)\) ==> inj-event\(AliceSentMsg\(target(?:_\d+)?,seq(?:_\d+)?,msg\)\) is true\.", "Lemma 1.9: Injective Message Delivery A->B"),
         (r"RESULT inj-event\(AliceRecvReply\(target(?:_\d+)?,seq(?:_\d+)?,msg\)\) ==> inj-event\(BobSentReply\(target(?:_\d+)?,seq(?:_\d+)?,msg\)\) is true\.", "Lemma 1.10: Injective Message Delivery B->A"),
@@ -31,6 +33,8 @@ def main():
         (r"RESULT inj-event\(BobRecvMicroDoc\(target(?:_\d+)?,seq(?:_\d+)?,doc\)\) ==> inj-event\(AliceSentMicroDoc\(target(?:_\d+)?,seq(?:_\d+)?,doc\)\) is true\.", "Lemma 1.16: Authenticity and AAD Binding of Compressed Micro-Doc (0x0C)"),
         (r"RESULT inj-event\(AliceRecvIntroducer\(target(?:_\d+)?,seq(?:_\d+)?,card\)\) ==> inj-event\(BobSentIntroducer\(target(?:_\d+)?,seq(?:_\d+)?,card\)\) is true\.", "Lemma 1.17: Authenticity and AAD Binding of Contact Introducer (0x0C)"),
         (r"RESULT inj-event\(AliceRecvReadReceipt\(ackTarget(?:_\d+)?,seq(?:_\d+)?,rbm\)\) ==> inj-event\(BobSentReadReceipt\(ackTarget(?:_\d+)?,seq(?:_\d+)?,rbm\)\) is true\.", "Lemma 1.18: Integrity and Authenticity of Cover-ACK Read Receipt"),
+        (r"RESULT inj-event\(BobRecvResyncBeacon\(rTarget(?:_\d+)?,epoch(?:_\d+)?,cnt\)\) ==> inj-event\(AliceSentResyncBeacon\(rTarget(?:_\d+)?,epoch(?:_\d+)?,cnt\)\) is true\.", "Lemma 1.21: Authenticity and AAD Binding of Ratchet Resync Beacon (0x0E)"),
+        (r"RESULT inj-event\(BobRecvMicroReply\(target(?:_\d+)?,seq(?:_\d+)?,rref,msg\)\) ==> inj-event\(AliceSentMicroReply\(target(?:_\d+)?,seq(?:_\d+)?,rref,msg\)\) is true\.", "Lemma 1.22: Authenticity and AAD Binding of Micro-Reply Header (0x5250)"),
 
         (r"RESULT not attacker\(secret_chain_A2B\[\]\) is true\.", "Lemma 2.1: Secrecy of ChainKey A->B"),
         (r"RESULT not attacker\(secret_chain_B2A\[\]\) is true\.", "Lemma 2.2: Secrecy of ChainKey B->A"),
@@ -63,7 +67,9 @@ def main():
         (r"RESULT not attacker\(secret_v1_plaintext\[\]\) is true\.", "Lemma 8.7: Secrecy of Legacy V1 Record Against Extraction"),
         (r"RESULT not event\(SwappedRecordDecrypted\(secret_poll_payload\[\]\)\) is true\.", "Lemma 8.8: Resistance of Poll Records to Row/Column Swap Attacks"),
         (r"RESULT not event\(SwappedRecordDecrypted\(secret_vote_bitmask\[\]\)\) is true\.", "Lemma 8.9: Resistance of Poll Vote Records to Table/Column Swap Attacks"),
-        (r"RESULT not event\(LegacyDowngradeAccepted\(secret_v1_plaintext\[\]\)\) is true\.", "Lemma 8.10: Strict MAGIC_ROW_BOUND_V2 Enforcement & V1 Downgrade Rejection")
+        (r"RESULT not event\(LegacyDowngradeAccepted\(secret_v1_plaintext\[\]\)\) is true\.", "Lemma 8.10: Strict MAGIC_ROW_BOUND_V2 Enforcement & V1 Downgrade Rejection"),
+        (r"RESULT not attacker\(secret_reply_ref_db\[\]\) is true\.", "Lemma 8.11: Secrecy of Encrypted Micro-Reply Reference (messages Table)"),
+        (r"RESULT not event\(SwappedRecordDecrypted\(secret_reply_ref_db\[\]\)\) is true\.", "Lemma 8.12: Resistance of Micro-Reply Reference to Column Swap Attacks")
     ]
 
     print("\n==============================================================================")

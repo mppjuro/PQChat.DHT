@@ -314,13 +314,28 @@ class ChatRepository(
     suspend fun updateContactName(contactId: String, newName: String) = handshakeRepo.updateContactName(contactId, newName)
     fun isRekeyPendingFlow(contactId: String): Flow<Boolean> = handshakeRepo.isRekeyPendingFlow(contactId)
     suspend fun initiateRekey(contactId: String): Boolean = handshakeRepo.initiateRekey(contactId)
+    suspend fun publishRatchetResyncBeacon(contactId: String, includeRekeyOffer: Boolean = false): Boolean =
+        handshakeRepo.publishRatchetResyncBeacon(contactId, includeRekeyOffer)
+    suspend fun pollRatchetResyncFallback(contactId: String): Boolean =
+        handshakeRepo.pollRatchetResyncFallback(contactId)
 
     // Media & chunk transfer delegates
     suspend fun loadPendingTransfersProgress() = mediaTransferRepo.loadPendingTransfersProgress()
-    suspend fun sendVoiceNote(contactId: String, pcm16Samples: ShortArray, ephemeralTtlSeconds: Long = 0L): Boolean =
-        mediaTransferRepo.sendVoiceNote(contactId, pcm16Samples, ephemeralTtlSeconds)
-    suspend fun sendVoiceNote(contactId: String, voiceBytes: ByteArray, durationMs: Int, ephemeralTtlSeconds: Long = 0L): Boolean =
-        mediaTransferRepo.sendVoiceNote(contactId, voiceBytes, durationMs, ephemeralTtlSeconds)
+    suspend fun sendVoiceNote(
+        contactId: String,
+        pcm16Samples: ShortArray,
+        ephemeralTtlSeconds: Long = 0L,
+        replyToSeqEpoch: Int? = null,
+        replyToSeqNum: Int? = null
+    ): Boolean = mediaTransferRepo.sendVoiceNote(contactId, pcm16Samples, ephemeralTtlSeconds, replyToSeqEpoch, replyToSeqNum)
+    suspend fun sendVoiceNote(
+        contactId: String,
+        voiceBytes: ByteArray,
+        durationMs: Int,
+        ephemeralTtlSeconds: Long = 0L,
+        replyToSeqEpoch: Int? = null,
+        replyToSeqNum: Int? = null
+    ): Boolean = mediaTransferRepo.sendVoiceNote(contactId, voiceBytes, durationMs, ephemeralTtlSeconds, replyToSeqEpoch, replyToSeqNum)
     suspend fun sendImagePayload(contactId: String, rawBytes: ByteArray): Boolean =
         mediaTransferRepo.sendImagePayload(contactId, rawBytes)
     suspend fun resumePendingChunkTransfers(contactId: String): Boolean =
@@ -331,8 +346,13 @@ class ChatRepository(
     suspend fun triggerSafetyCanary(triggerReason: Byte, latitude: Double = 0.0, longitude: Double = 0.0, customNote: String? = null): Int =
         directMessageRepo.triggerSafetyCanary(triggerReason, latitude, longitude, customNote)
     suspend fun checkAndTriggerDeadManSwitch(): Boolean = directMessageRepo.checkAndTriggerDeadManSwitch()
-    suspend fun sendTextMessage(contactId: String, text: String, ephemeralTtlSeconds: Long = 0L): Boolean =
-        directMessageRepo.sendTextMessage(contactId, text, ephemeralTtlSeconds)
+    suspend fun sendTextMessage(
+        contactId: String,
+        text: String,
+        ephemeralTtlSeconds: Long = 0L,
+        replyToSeqEpoch: Int? = null,
+        replyToSeqNum: Int? = null
+    ): Boolean = directMessageRepo.sendTextMessage(contactId, text, ephemeralTtlSeconds, replyToSeqEpoch, replyToSeqNum)
     suspend fun sendReaction(contactId: String, targetMessage: MessageEntity, emoji: String): Boolean =
         directMessageRepo.sendReaction(contactId, targetMessage, emoji)
     suspend fun sendReaction(contactId: String, targetSeqEpoch: Int, targetSeqNum: Int, emoji: String): Boolean =
@@ -417,8 +437,13 @@ class ChatRepository(
         groupChatRepo.relayMissingGroupKeys(groupId, force, currentLockedContactId)
     suspend fun processIncomingGroupControl(contactId: String, control: BinaryFrameCodec.DecodedPayload.GroupControl) =
         groupChatRepo.processIncomingGroupControl(contactId, control)
-    suspend fun sendGroupMessage(groupId: String, text: String, ephemeralTtlSeconds: Long = 0L): Boolean =
-        groupChatRepo.sendGroupMessage(groupId, text, ephemeralTtlSeconds)
+    suspend fun sendGroupMessage(
+        groupId: String,
+        text: String,
+        ephemeralTtlSeconds: Long = 0L,
+        replyToSeqEpoch: Int? = null,
+        replyToSeqNum: Int? = null
+    ): Boolean = groupChatRepo.sendGroupMessage(groupId, text, ephemeralTtlSeconds, replyToSeqEpoch, replyToSeqNum)
     suspend fun sendGroupReaction(groupId: String, targetMessage: MessageEntity, emoji: String): Boolean =
         groupChatRepo.sendGroupReaction(groupId, targetMessage, emoji)
     suspend fun sendGroupReaction(groupId: String, targetSeqEpoch: Int, targetSeqNum: Int, emoji: String): Boolean =
@@ -434,10 +459,21 @@ class ChatRepository(
     ): Boolean = groupChatRepo.sendGroupLocationPin(groupId, latitude, longitude, altitude, accuracy, note, ephemeralTtlSeconds)
     suspend fun sendGroupCompressedMicroDoc(groupId: String, title: String, markdownBody: String, ephemeralTtlSeconds: Long = 0L): Boolean =
         groupChatRepo.sendGroupCompressedMicroDoc(groupId, title, markdownBody, ephemeralTtlSeconds)
-    suspend fun sendGroupVoiceNote(groupId: String, pcm16Samples: ShortArray, ephemeralTtlSeconds: Long = 0L): Boolean =
-        groupChatRepo.sendGroupVoiceNote(groupId, pcm16Samples, ephemeralTtlSeconds)
-    suspend fun sendGroupVoiceNote(groupId: String, voiceBytes: ByteArray, durationMs: Int, ephemeralTtlSeconds: Long = 0L): Boolean =
-        groupChatRepo.sendGroupVoiceNote(groupId, voiceBytes, durationMs, ephemeralTtlSeconds)
+    suspend fun sendGroupVoiceNote(
+        groupId: String,
+        pcm16Samples: ShortArray,
+        ephemeralTtlSeconds: Long = 0L,
+        replyToSeqEpoch: Int? = null,
+        replyToSeqNum: Int? = null
+    ): Boolean = groupChatRepo.sendGroupVoiceNote(groupId, pcm16Samples, ephemeralTtlSeconds, replyToSeqEpoch, replyToSeqNum)
+    suspend fun sendGroupVoiceNote(
+        groupId: String,
+        voiceBytes: ByteArray,
+        durationMs: Int,
+        ephemeralTtlSeconds: Long = 0L,
+        replyToSeqEpoch: Int? = null,
+        replyToSeqNum: Int? = null
+    ): Boolean = groupChatRepo.sendGroupVoiceNote(groupId, voiceBytes, durationMs, ephemeralTtlSeconds, replyToSeqEpoch, replyToSeqNum)
     suspend fun createGroupPoll(groupId: String, question: String, options: List<String>, isMultiChoice: Boolean, durationHours: Int = 24): String? =
         groupChatRepo.createGroupPoll(groupId, question, options, isMultiChoice, durationHours)
     suspend fun voteGroupPoll(groupId: String, pollId: String, selectedBitmask: Int): Boolean =

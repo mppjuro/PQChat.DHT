@@ -120,7 +120,9 @@ open class BaseFakeMessageDao : MessageDao {
         ackRatchetKey: EncryptedBlob?,
         retryCount: Int,
         textContent: EncryptedText?,
-        imageBytes: EncryptedBlob?
+        imageBytes: EncryptedBlob?,
+        replyToSeqEpoch: EncryptedLong?,
+        replyToSeqNum: EncryptedLong?
     ) {
         val idx = messages.indexOfFirst { it.id == id }
         if (idx >= 0) {
@@ -151,6 +153,12 @@ open class BaseFakeMessageDao : MessageDao {
             val updatedReaction = old.rawReaction?.let {
                 EncryptedText(it, "messages", newRowId, "reaction")
             }
+            val updatedReplyEpoch = replyToSeqEpoch ?: old.rawReplyToSeqEpoch?.let {
+                EncryptedLong(it.toLong(), "messages", newRowId, "replyToSeqEpoch")
+            }
+            val updatedReplyNum = replyToSeqNum ?: old.rawReplyToSeqNum?.let {
+                EncryptedLong(it.toLong(), "messages", newRowId, "replyToSeqNum")
+            }
             messages[idx] = old.copy(
                 status = status,
                 seqNum = seqNum,
@@ -167,7 +175,9 @@ open class BaseFakeMessageDao : MessageDao {
                 senderName = updatedSenderName,
                 ephemeralTtlSeconds = updatedEphemeralTtl,
                 expiresAtTimestamp = updatedExpiresAt,
-                reaction = updatedReaction
+                reaction = updatedReaction,
+                replyToSeqEpoch = updatedReplyEpoch,
+                replyToSeqNum = updatedReplyNum
             )
         }
     }
