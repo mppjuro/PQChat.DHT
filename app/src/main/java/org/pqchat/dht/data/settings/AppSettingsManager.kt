@@ -219,6 +219,14 @@ class AppSettingsManager(
     )
     val isAnonymousStatsEnabled: StateFlow<Boolean> = _isAnonymousStatsEnabled.asStateFlow()
 
+    private val _localResearchEnabled = MutableStateFlow(prefs?.getBoolean(KEY_LOCAL_RESEARCH, false) ?: false)
+    val localResearchEnabled: StateFlow<Boolean> = _localResearchEnabled.asStateFlow()
+
+    fun setLocalResearchEnabled(enabled: Boolean) {
+        prefs?.edit()?.putBoolean(KEY_LOCAL_RESEARCH, enabled)?.apply()
+        _localResearchEnabled.value = enabled
+    }
+
     private val _statsProbeIntervalMs = MutableStateFlow(
         prefs?.getLong(KEY_STATS_PROBE_INTERVAL, 15 * 60 * 1000L) ?: (15 * 60 * 1000L)
     )
@@ -756,6 +764,7 @@ class AppSettingsManager(
         private const val KEY_DURESS_PIN_SALT = "duress_pin_salt"
         private const val KEY_IS_DURESS_ACTIVE = "is_duress_active"
         private const val KEY_ANONYMOUS_STATS = "anonymous_stats_enabled"
+        private const val KEY_LOCAL_RESEARCH = "local_research_enabled"
         private const val KEY_STATS_PROBE_INTERVAL = "stats_probe_interval"
         private const val KEY_STRICT_POISSON_SHAPING = "strict_poisson_shaping_enabled"
         private const val KEY_READ_RECEIPTS_ENABLED = "read_receipts_enabled"

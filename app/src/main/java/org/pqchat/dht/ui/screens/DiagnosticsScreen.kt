@@ -18,6 +18,14 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.ExperimentalComposeUiApi
 import android.widget.Toast
+import android.content.Intent
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.res.stringResource
+import org.pqchat.dht.R
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
 import org.pqchat.dht.crypto.BinaryFrameCodec
 import org.pqchat.dht.crypto.CryptoUtils
 import org.pqchat.dht.ui.theme.*
@@ -84,6 +92,10 @@ fun DiagnosticsScreen(
                 .padding(padding)
                 .padding(16.dp)
         ) {
+            item {
+                OpenScienceExport(viewModel)
+                Spacer(modifier = Modifier.height(14.dp))
+            }
             item {
                 SectionCard(title = "Local Leaf Node Identity (BEP 43 / BEP 44)") {
                     Text(
@@ -388,6 +400,68 @@ fun DiagnosticsScreen(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun OpenScienceExport(viewModel: ChatViewModel) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val enabled by viewModel.settingsManager.localResearchEnabled.collectAsState()
+    val writeFailed = viewModel.researchTelemetry?.localWriteFailed?.collectAsState()?.value == true
+    var showConsent by remember { mutableStateOf(false) }
+    var busy by remember { mutableStateOf(false) }
+    SectionCard(stringResource(R.string.open_science_title)) {
+        Text("Record packet and Poisson timing samples on this device and probe the DHT to measure retention. Firebase sharing has a separate consent setting.")
+        Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+            Text("Record local samples", modifier = Modifier.weight(1f))
+            Switch(checked = enabled, onCheckedChange = viewModel.settingsManager::setLocalResearchEnabled)
+        }
+        if (writeFailed) {
+            Text("Some samples could not be saved. Check available device storage.")
+        }
+        OutlinedButton(onClick = { showConsent = true }, enabled = !busy) {
+            Text(if (busy) "Preparing archive…" else "Share encrypted samples")
+        }
+    }
+    if (showConsent) {
+        var password by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showConsent = false },
+            title = { Text("Share local research samples?") },
+            text = {
+                Column {
+                    Text("The ZIP contains network types, packet counts, delays and retention measurements. Choose a recipient in Android and give them the password separately.")
+                    OutlinedTextField(value = password, onValueChange = { password = it },
+                        label = { Text("Archive password (12+ characters)") },
+                        singleLine = true, visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
+                }
+            },
+            dismissButton = { TextButton(onClick = { showConsent = false }) { Text("Cancel") } },
+            confirmButton = {
+                TextButton(enabled = password.length >= 12, onClick = {
+                    val secret = password.toCharArray()
+                    password = ""
+                    showConsent = false
+                    busy = true
+                    scope.launch {
+                        try {
+                            val telemetry = requireNotNull(viewModel.researchTelemetry)
+                            val intent = telemetry.encryptedShareIntent(context, secret)
+                            context.startActivity(Intent.createChooser(intent, "Share encrypted samples"))
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            Toast.makeText(context, "Could not share. Check that local samples have been recorded and storage is available.", Toast.LENGTH_LONG).show()
+                        } finally {
+                            secret.fill('\u0000')
+                            busy = false
+                        }
+                    }
+                }) { Text("Encrypt and choose recipient") }
+            }
+        )
     }
 }
 

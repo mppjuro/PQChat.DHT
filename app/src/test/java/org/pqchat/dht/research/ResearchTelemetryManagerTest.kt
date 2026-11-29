@@ -102,6 +102,47 @@ class ResearchTelemetryManagerTest {
     }
 
     @Test
+    fun `local consent records shareable samples independently of Firebase`(): Unit = runBlocking {
+        val manager = ResearchTelemetryManager(settingsManager = settingsManager, baseDir = tempDir)
+        val store = LocalEncryptedResearchStore(File(tempDir, "local_research"))
+        val password = "local test passphrase".toCharArray()
+        try {
+            fun record() = manager.recordPacketEvent(
+                PacketRole.PACKET_RECEIVED, ByteArray(20) { 42 }, networkType = "private-network",
+                errorCode = "private-error", rttMs = 73
+            )
+            record()
+            assertFalse(File(tempDir, "local_research").exists())
+            settingsManager.setLocalResearchEnabled(true)
+            record()
+            manager.recordTrafficInterval(PacketRole.FIRST_SEND, 1000, 1100, 100, 0.1)
+            settingsManager.setLocalResearchEnabled(false)
+            record()
+            assertFalse(manager.forceFirebaseSync())
+            assertEquals(1, manager.packetEventsCsvFile.readLines().size)
+            val archive = store.export(tempDir, password)
+            net.lingala.zip4j.ZipFile(archive, password).use { zip ->
+                assertEquals(2, zip.fileHeaders.size)
+                assertTrue(zip.fileHeaders.all { it.isEncrypted })
+                val entry = zip.getFileHeader("research_packet_events.csv")
+                val rows = zip.getInputStream(entry).bufferedReader().use { it.readLines() }
+                assertEquals(2, rows.size)
+                assertFalse(rows.first().contains("target"))
+                assertFalse(rows.last().contains("private"))
+                assertTrue(rows.last().contains(",73,"))
+            }
+            net.lingala.zip4j.ZipFile(archive, "incorrect".toCharArray()).use { zip ->
+                assertThrows(java.io.IOException::class.java) {
+                    zip.getInputStream(zip.fileHeaders.first()).use { it.readBytes() }
+                }
+            }
+        } finally {
+            manager.stop()
+            password.fill('\u0000')
+        }
+    }
+
+    @Test
     fun `test default state is disabled and records zero events`() {
         // Must be default FALSE as required by user and AGENTS.md
         assertFalse("Anonymous stats must be disabled by default", settingsManager.isAnonymousStatsEnabled.value)

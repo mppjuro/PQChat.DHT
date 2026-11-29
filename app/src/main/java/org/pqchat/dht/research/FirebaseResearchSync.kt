@@ -40,11 +40,11 @@ class FirebaseResearchSync(
     private val customDocumentWriter: (suspend (docId: String, documentData: Map<String, Any>) -> Boolean)? = null,
     private val wifiChecker: (() -> Boolean)? = null,
     private val clockProvider: () -> Long = { System.currentTimeMillis() }
-) {
+) : ResearchSync {
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
     private val _syncStatus = MutableStateFlow("Local storage active")
-    val syncStatus: StateFlow<String> = _syncStatus.asStateFlow()
+    override val syncStatus: StateFlow<String> = _syncStatus.asStateFlow()
 
     private val isAuthenticating = AtomicBoolean(false)
     @Volatile
@@ -59,7 +59,6 @@ class FirebaseResearchSync(
 
     init {
         loadPersistedState()
-        tryInitializeFirebase()
     }
 
     private fun loadPersistedState() {
@@ -109,7 +108,7 @@ class FirebaseResearchSync(
     private fun tryInitializeFirebase(): Boolean {
         val ctx = context ?: return false
         try {
-            if (FirebaseApp.getApps(ctx).isNotEmpty()) {
+            if (FirebaseApp.getApps(ctx).isNotEmpty() || FirebaseApp.initializeApp(ctx) != null) {
                 return true
             }
         } catch (_: Exception) {}
@@ -135,6 +134,8 @@ class FirebaseResearchSync(
 
         return false
     }
+
+    override fun isConfigured(): Boolean = isFirebaseConfigured()
 
     fun isFirebaseConfigured(): Boolean {
         if (firestoreProvider != null || authProvider != null || customDocumentWriter != null) {
@@ -162,7 +163,7 @@ class FirebaseResearchSync(
         } else null
     }
 
-    suspend fun ensureAuthenticated(): Boolean = withContext(Dispatchers.IO) {
+    override suspend fun ensureAuthenticated(): Boolean = withContext(Dispatchers.IO) {
         if (isAuthenticated) return@withContext true
         val checker = customAuthChecker
         if (checker != null) {
@@ -356,7 +357,7 @@ class FirebaseResearchSync(
      * 1. Never transmit during active radio profiling or loopback benchmarks.
      * 2. Require Wi-Fi connection for automated background batch syncing.
      */
-    fun isSafeToSync(isProfilingActive: Boolean = false): Boolean {
+    override fun isSafeToSync(isProfilingActive: Boolean): Boolean {
         if (isProfilingActive) return false
         return isWifiConnected()
     }
@@ -432,10 +433,10 @@ class FirebaseResearchSync(
      * across sequential `research_sessions` documents so multi-day sessions never hit
      * Firestore's 1 MB document size limit.
      */
-    suspend fun syncResearchSessionChunks(
+    override suspend fun syncResearchSessionChunks(
         sessionId: String,
         payloads: List<Pair<Map<String, Any>, Map<String, Any>>>,
-        isManual: Boolean = false
+        isManual: Boolean
     ): Boolean = withContext(Dispatchers.IO) {
         if (payloads.isEmpty()) return@withContext false
         if (payloads.size == 1) {
@@ -547,7 +548,7 @@ class FirebaseResearchSync(
         }
     }
 
-    fun stop() {
+    override fun stop() {
         scope.cancel()
     }
 }

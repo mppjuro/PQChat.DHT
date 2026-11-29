@@ -323,7 +323,7 @@ class PoissonTrafficGenerator(
                 try {
                     val event = processCoverTrafficTick(delayMs)
                     val telemetry = researchTelemetryProvider?.invoke()
-                    if (telemetry?.isEnabled == true) {
+                    if (telemetry?.isSamplingNetwork == true) {
                         val role = when {
                             event.isFirstSend -> org.pqchat.dht.research.PacketRole.FIRST_SEND
                             event.isAck -> org.pqchat.dht.research.PacketRole.COVER_ACK_SENT

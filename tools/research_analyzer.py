@@ -31,6 +31,7 @@ from __future__ import annotations
 import argparse
 import base64
 import csv
+import getpass
 import hashlib
 import io
 import json
@@ -46,7 +47,7 @@ import urllib.parse
 import urllib.request
 import zipfile
 from collections import defaultdict
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 try:
     import matplotlib
@@ -642,10 +643,25 @@ class FirebaseResearchFetcher:
         return all_docs
 
 
+class LocalArchiveError(ValueError):
+    """An encrypted input could not be authenticated or read."""
+
+
+def read_archive_password(path: str) -> bytes:
+    """Read a ZIP password from the environment or prompt without echoing it."""
+    password = os.environ.get("PQCHAT_ARCHIVE_PASSWORD")
+    if not password:
+        if not sys.stdin.isatty():
+            raise LocalArchiveError("Set PQCHAT_ARCHIVE_PASSWORD for noninteractive use")
+        password = getpass.getpass(f"Password for {os.path.basename(path)}: ")
+    return password.encode("utf-8")
+
+
 class ResearchDataset:
     """In-memory repository of parsed research telemetry tables, manifests, and Firebase bundles."""
 
-    def __init__(self):
+    def __init__(self, password_provider: Optional[Callable[[str], bytes]] = None):
+        self.password_provider = password_provider
         self.packet_events: List[Dict[str, Any]] = []
         self.ttl_samples: List[Dict[str, Any]] = []
         self.group_events: List[Dict[str, Any]] = []
@@ -754,7 +770,21 @@ class ResearchDataset:
 
     def _load_from_zip(self, zip_path: str):
         with zipfile.ZipFile(zip_path, "r") as z:
-            self._ingest_zipfile(z)
+            if not any(entry.flag_bits & 1 for entry in z.infolist()):
+                self._ingest_zipfile(z)
+                return
+        if self.password_provider is None:
+            raise LocalArchiveError("An archive password is required")
+        try:
+            import pyzipper
+        except ImportError as error:
+            raise LocalArchiveError("Install scripts/requirements-research.txt to read AES ZIP files") from error
+        try:
+            with pyzipper.AESZipFile(zip_path) as encrypted:
+                encrypted.setpassword(self.password_provider(zip_path))
+                self._ingest_zipfile(encrypted)
+        except Exception as error:
+            raise LocalArchiveError(f"Could not open encrypted archive {zip_path}. Check its password and integrity.") from error
 
     def _load_from_zip_bytes(self, zip_bytes: bytes):
         with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as z:
@@ -821,6 +851,8 @@ class ResearchDataset:
                         with open(file_path, "r", encoding="utf-8", errors="replace") as f:
                             content = f.read()
                         self._parse_file_content(file, content)
+                except LocalArchiveError:
+                    raise
                 except Exception as e:
                     print(f"Warning: could not read {file_path}: {e}", file=sys.stderr)
 
@@ -936,10 +968,12 @@ class ResearchAnalyzer:
         }
 
         outbound = []
+        role_counts: Dict[str, int] = defaultdict(int)
         configured_lambdas = []
         for p in self.dataset.packet_events:
             role = p.get("role") or p.get("packet_role") or ""
             if role in outbound_roles:
+                role_counts[role] += 1
                 ts = _safe_int(p.get("timestampEpochMs") or p.get("timestamp_epoch_ms"), -1)
                 if ts >= 0:
                     prefix = p.get("targetPrefix") or p.get("target_prefix") or ""
@@ -992,10 +1026,7 @@ class ResearchAnalyzer:
         )
         ad_a2, ad_a2_star, ad_p = compute_anderson_darling_exponential(intervals_sec)
 
-        total_out = len(outbound)
-        role_counts: Dict[str, int] = defaultdict(int)
-        for _, role, _ in outbound:
-            role_counts[role] += 1
+        total_out = sum(role_counts.values())
 
         mix_pct = {
             role: (count / total_out * 100.0) if total_out > 0 else 0.0
@@ -2125,7 +2156,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         action="append",
         dest="inputs",
         default=None,
-        help="Input directory, .zip archive (including chunked parts), .json dump, or .csv file (repeatable)",
+        help="Directory, ZIP, JSON or CSV (repeatable). AES ZIP prompts for a password or uses PQCHAT_ARCHIVE_PASSWORD.",
     )
     parser.add_argument(
         "--output-dir", "-o",
@@ -2146,7 +2177,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--no-plots", action="store_false", dest="plots", help="Skip plot generation")
     args = parser.parse_args(argv)
 
-    dataset = ResearchDataset()
+    dataset = ResearchDataset(password_provider=read_archive_password)
     fetch_summary: Optional[Dict[str, Any]] = None
 
     use_firebase = any([

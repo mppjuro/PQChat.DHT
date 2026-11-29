@@ -229,6 +229,7 @@ dependencies {
 
     // Cryptography: Bouncy Castle (ML-KEM / Kyber-512, Ed25519, AES, HKDF)
     implementation("org.bouncycastle:bcprov-jdk18on:1.87")
+    implementation("net.lingala.zip4j:zip4j:2.11.6")
 
     // Room Database
     val roomVersion = "2.8.5"

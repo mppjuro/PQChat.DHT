@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">PQChat.DHT</string>
+    <string name="sync_button">Synchronizuj</string>
+    <string name="syncing_description">Synchronizacja…</string>
+    <string name="next_poll_description">Kolejne odpytanie DHT</string>
+    <string name="open_science_title">Otwarta Nauka (De-Googled)</string>
+</resources>

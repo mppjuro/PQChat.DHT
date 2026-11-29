@@ -1,7 +1,6 @@
-"""End-to-end verification script for PQChat.DHT Firebase research telemetry.
+"""Verify Firebase research telemetry and password-protected local exports.
 
-This script performs three layers of verification without introducing external
-Python dependencies:
+Install scripts/requirements-research.txt before running these checks.
 1. Credential resolution from environment variables, ``app/google-services.json``,
    or base64-encoded ``GOOGLE_SERVICES_JSON_BASE64``.
 2. Synthetic research bundle construction (CSV files, SHA-256 checksums,
@@ -14,6 +13,7 @@ Python dependencies:
      with HTTP 403 ``PERMISSION_DENIED``, and
    - client ``GET`` reads of ``research_sessions`` fail with HTTP 403
      ``PERMISSION_DENIED``.
+4. Offline AES ZIP ingestion, duplicate sample handling and rejection of an incorrect password.
 """
 
 from __future__ import annotations
@@ -27,6 +27,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import tempfile
 import time
 from typing import Any
 import urllib.error
@@ -637,6 +638,50 @@ def verify_live_firestore_ingestion(
     print("[PASS] Live Firestore blocked client GET read with HTTP 403 PERMISSION_DENIED")
 
 
+def verify_local_archive_reader(payload: dict[str, Any], device_archive: Path | None = None) -> None:
+    """Exercise both analyzer entry points, including AES authentication and deduplication."""
+    import pyzipper
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from tools.research_analyzer import LocalArchiveError, ResearchDataset, read_archive_password
+
+    password = os.urandom(24)
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "open-science.zip"
+        with pyzipper.AESZipFile(path, "w", compression=pyzipper.ZIP_DEFLATED,
+                                 encryption=pyzipper.WZ_AES) as archive:
+            archive.setpassword(password)
+            archive.setencryption(pyzipper.WZ_AES, nbits=256)
+            archive.writestr("research_packet_events.csv",
+                             "event_id,role,payload_bytes,rtt_ms,nodes_queried,nodes_responded,success,network_type\n"
+                             "local-ci,FIRST_SEND,900,42,8,5,true,WIFI\n")
+        dataset = ResearchDataset(lambda _: password)
+        dataset.load_from_firestore_documents([payload])
+        cloud_count = len(dataset.packet_events)
+        assert cloud_count > 0
+        dataset.load_from_directory_or_zip(str(tmp))
+        dataset.load_from_directory_or_zip(str(path))
+        assert len(dataset.packet_events) == cloud_count + 1
+        assert dataset.packet_events[-1]["rtt_ms"] == "42"
+        try:
+            ResearchDataset(lambda _: b"wrong").load_from_directory_or_zip(str(tmp))
+        except LocalArchiveError:
+            pass
+        else:
+            raise AssertionError("An incorrect ZIP password was accepted")
+
+    if device_archive is not None:
+        with pyzipper.AESZipFile(device_archive) as archive:
+            entries = archive.infolist()
+            if not entries or any(not (entry.flag_bits & 1) or entry.wz_aes_strength != 3 for entry in entries):
+                raise ValueError("Every device export entry must use AES-256 ZIP encryption")
+        device = ResearchDataset(read_archive_password)
+        device.load_from_directory_or_zip(str(device_archive))
+        count = len(device.packet_events) + len(device.ttl_samples) + len(device.traffic_intervals)
+        if not count:
+            raise ValueError("Device archive contained no recognized local research samples")
+        print(f"[PASS] Authenticated device archive with {count} local samples.")
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse command-line options for the Firebase telemetry verifier."""
     parser = argparse.ArgumentParser(
@@ -652,6 +697,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Run bundle and schema verification locally without contacting Firebase REST APIs.",
     )
+    parser.add_argument("--local-archive", type=Path,
+                        help="Verify an Android AES ZIP. Set PQCHAT_ARCHIVE_PASSWORD for unattended use.")
     return parser.parse_args(argv)
 
 
@@ -667,6 +714,8 @@ def main(argv: list[str] | None = None) -> int:
 
     payload, zip_bytes, checksums = build_synthetic_research_payload(session_id=session_id)
     run_local_schema_and_bundle_checks(payload, zip_bytes)
+    verify_local_archive_reader(payload, args.local_archive)
+    print("[PASS] Analyzer ingested Firebase and encrypted local samples and rejected an incorrect password.")
     print(
         f"[PASS] Synthetic research bundle verified locally "
         f"({len(zip_bytes)} bytes ZIP, {len(checksums)} CSV files, schemaVersion={payload['schemaVersion']})."

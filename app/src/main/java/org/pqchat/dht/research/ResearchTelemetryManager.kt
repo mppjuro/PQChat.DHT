@@ -8,6 +8,8 @@ import androidx.core.content.FileProvider
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.asStateFlow
 import org.pqchat.dht.BuildConfig
 import org.pqchat.dht.crypto.CryptoUtils
@@ -43,7 +45,7 @@ class ResearchTelemetryManager(
     private val context: Context? = null,
     private val settingsManager: AppSettingsManager? = null,
     private val dhtClient: DhtClient? = null,
-    val firebaseSync: FirebaseResearchSync = FirebaseResearchSync(context),
+    val firebaseSync: ResearchSync = FirebaseResearchSync(context),
     val resourceProfiler: org.pqchat.dht.debug.AndroidResourceProfiler? = null,
     val baseDir: File? = null,
     customTtlSampler: HistoricalTtlSampler? = null,
@@ -299,13 +301,17 @@ class ResearchTelemetryManager(
 
         // Listen to settings toggle changes
         scope.launch {
-            settingsManager?.isAnonymousStatsEnabled?.collect { enabled ->
-                if (enabled) {
-                    ttlSampler?.start { sessionId }
-                    firebaseSync.ensureAuthenticated()
-                } else {
-                    ttlSampler?.stop()
+            settingsManager?.let { settings ->
+                combine(settings.isAnonymousStatsEnabled, settings.localResearchEnabled) { cloud, local ->
+                    cloud || local
+                }.distinctUntilChanged().collect { enabled ->
+                    if (enabled) ttlSampler?.start { sessionId } else ttlSampler?.stop()
                 }
+            }
+        }
+        scope.launch {
+            settingsManager?.isAnonymousStatsEnabled?.collect { cloud ->
+                if (cloud) firebaseSync.ensureAuthenticated()
             }
         }
 
@@ -316,10 +322,10 @@ class ResearchTelemetryManager(
                 val nextDelay = (30 * 60 * 1000L + jitter).coerceAtLeast(10 * 60 * 1000L)
                 delay(nextDelay)
                 val isProfiling = resourceProfiler?.isProfiling?.value == true
-                if (isEnabled && firebaseSync.isSafeToSync(isProfiling) && firebaseSync.isFirebaseConfigured()) {
+                if (isEnabled && firebaseSync.isSafeToSync(isProfiling) && firebaseSync.isConfigured()) {
                     try {
                         val payloads = computeChunkedSessionPayloads()
-                        firebaseSync.syncResearchSessionChunks(sessionId, payloads, isManual = false)
+                        if (isEnabled) firebaseSync.syncResearchSessionChunks(sessionId, payloads, isManual = false)
                     } catch (_: Exception) {}
                 }
             }
@@ -328,6 +334,25 @@ class ResearchTelemetryManager(
 
     val isEnabled: Boolean
         get() = settingsManager?.isAnonymousStatsEnabled?.value == true
+
+    private val localEnabled get() = settingsManager?.localResearchEnabled?.value == true
+    val isSamplingNetwork get() = isEnabled || localEnabled
+
+    private val localStore by lazy {
+        LocalEncryptedResearchStore(File(baseDir ?: requireNotNull(context).noBackupFilesDir, "local_research"))
+    }
+    val localWriteFailed get() = localStore.writeFailed
+
+    suspend fun encryptedShareIntent(context: Context, password: CharArray): Intent = withContext(Dispatchers.IO) {
+        val archive = localStore.export(context.cacheDir, password)
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", archive)
+        Intent(Intent.ACTION_SEND).apply {
+            type = "application/zip"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            clipData = android.content.ClipData.newRawUri("Encrypted research samples", uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+    }
 
     fun detectCurrentNetworkType(): String {
         if (dhtClient?.isTorRoutingActive == true) {
@@ -405,14 +430,10 @@ class ResearchTelemetryManager(
         errorCode: String? = null,
         timestampEpochMs: Long = clockProvider()
     ) {
-        if (!isEnabled) return
+        if (!isSamplingNetwork) return
 
         val targetPrefix = CryptoUtils.toHex(target).take(8)
         val now = timestampEpochMs
-
-        if (rttMs > 0L && rttSamples.size < 2000) {
-            rttSamples.add(rttMs)
-        }
 
         val resolvedNetworkType = networkType ?: detectCurrentNetworkType()
         val resolvedPollingState = pollingState ?: (resourceProfiler?.getPollingState() ?: "UNKNOWN")
@@ -420,6 +441,41 @@ class ResearchTelemetryManager(
         val resolvedPoissonLambda = poissonLambda ?: (resourceProfiler?.getPoissonLambda() ?: (1.0 / 480.0))
         val resolvedBatteryCurrentUa = batteryCurrentUa ?: (resourceProfiler?.queryBatteryCurrentNowUa() ?: 0L)
         val resolvedBatteryLevelPct = batteryLevelPct ?: (resourceProfiler?.queryBatteryLevelPercent() ?: 100)
+
+        val event = PacketTelemetryEvent(
+            sessionId = sessionId,
+            timestampEpochMs = now,
+            role = role,
+            targetPrefix = targetPrefix,
+            seqNum = seqNum,
+            payloadBytes = payloadBytes,
+            rttMs = rttMs,
+            nodesQueried = nodesQueried,
+            nodesResponded = nodesResponded,
+            lookupHops = lookupHops,
+            success = success,
+            republishAttempt = republishAttempt,
+            messageAgeMs = messageAgeMs,
+            networkType = resolvedNetworkType,
+            pollingState = resolvedPollingState,
+            replicationK = resolvedReplicationK,
+            poissonLambda = resolvedPoissonLambda,
+            batteryCurrentUa = resolvedBatteryCurrentUa,
+            batteryLevelPct = resolvedBatteryLevelPct,
+            errorCode = errorCode
+        )
+
+        if (localEnabled) {
+            localStore.record(event)
+            if (!isEnabled && role == PacketRole.FIRST_SEND) {
+                ttlSampler?.trackPacket(target, now)
+            }
+        }
+        if (!isEnabled) return
+
+        if (rttMs > 0L && rttSamples.size < 2000) {
+            rttSamples.add(rttMs)
+        }
 
         if (resolvedPoissonLambda > 0.0 && configuredLambdaSamples.size < 5000) {
             configuredLambdaSamples.add(resolvedPoissonLambda)
@@ -495,29 +551,6 @@ class ResearchTelemetryManager(
                 netList.add(rttMs)
             }
         }
-
-        val event = PacketTelemetryEvent(
-            sessionId = sessionId,
-            timestampEpochMs = now,
-            role = role,
-            targetPrefix = targetPrefix,
-            seqNum = seqNum,
-            payloadBytes = payloadBytes,
-            rttMs = rttMs,
-            nodesQueried = nodesQueried,
-            nodesResponded = nodesResponded,
-            lookupHops = lookupHops,
-            success = success,
-            republishAttempt = republishAttempt,
-            messageAgeMs = messageAgeMs,
-            networkType = resolvedNetworkType,
-            pollingState = resolvedPollingState,
-            replicationK = resolvedReplicationK,
-            poissonLambda = resolvedPoissonLambda,
-            batteryCurrentUa = resolvedBatteryCurrentUa,
-            batteryLevelPct = resolvedBatteryLevelPct,
-            errorCode = errorCode
-        )
 
         // Increment live UI counters
         _eventsCount.value += 1
@@ -738,6 +771,7 @@ class ResearchTelemetryManager(
     }
 
     fun recordTtlSample(sample: TtlSampleEvent) {
+        if (localEnabled) localStore.record(sample)
         if (!isEnabled) return
         val enriched = if (sample.networkType == "UNKNOWN" || sample.pollingState == "UNKNOWN") {
             sample.copy(
@@ -1005,15 +1039,7 @@ class ResearchTelemetryManager(
         pollingState: String = resourceProfiler?.getPollingState() ?: "UNKNOWN",
         isScreenOn: Boolean = true
     ) {
-        if (!isEnabled) return
-        theoreticalDelaysMs.add(scheduledDelayMs)
-        if (actualDelayMs >= 0L && actualTrafficDelaysMs.size < 10_000) {
-            actualTrafficDelaysMs.add(actualDelayMs)
-        }
-        if (poissonLambda > 0.0 && configuredLambdaSamples.size < 5000) {
-            configuredLambdaSamples.add(poissonLambda)
-        }
-        wakeUpJittersMs.add(wakeUpJitterMs)
+        if (!isSamplingNetwork) return
         val event = TrafficIntervalEvent(
             sessionId = sessionId,
             timestampEpochMs = clockProvider(),
@@ -1025,6 +1051,16 @@ class ResearchTelemetryManager(
             pollingState = pollingState,
             isScreenOn = isScreenOn
         )
+        if (localEnabled) localStore.record(event)
+        if (!isEnabled) return
+        theoreticalDelaysMs.add(scheduledDelayMs)
+        if (actualDelayMs >= 0L && actualTrafficDelaysMs.size < 10_000) {
+            actualTrafficDelaysMs.add(actualDelayMs)
+        }
+        if (poissonLambda > 0.0 && configuredLambdaSamples.size < 5000) {
+            configuredLambdaSamples.add(poissonLambda)
+        }
+        wakeUpJittersMs.add(wakeUpJitterMs)
         appendCsvRow(trafficIntervalsCsvFile, TrafficIntervalEvent.CSV_HEADER, event.toCsvRow())
     }
 
@@ -2711,7 +2747,7 @@ class ResearchTelemetryManager(
     suspend fun forceFirebaseSync(): Boolean = withContext(Dispatchers.IO) {
         if (!isEnabled) return@withContext false
         val payloads = computeChunkedSessionPayloads()
-        firebaseSync.syncResearchSessionChunks(sessionId, payloads, isManual = true)
+        isEnabled && firebaseSync.syncResearchSessionChunks(sessionId, payloads, isManual = true)
     }
 
     fun stop() {
