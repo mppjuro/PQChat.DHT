@@ -939,6 +939,12 @@ class Bep44MutableStorage(
         val putNodesAttemptedCount = targetPutNodes.size
         val putAcks = AtomicInteger(0)
         val putCompleted = AtomicInteger(0)
+        val ackedAddresses = ConcurrentHashMap.newKeySet<InetSocketAddress>()
+        val top3LocalAddrs = if (isLocalMode) {
+            targetPutNodes.take(minOf(3, targetPutNodes.size)).map { it.address }.toSet()
+        } else {
+            emptySet()
+        }
 
         coroutineScope {
             var putJobs: List<Job> = emptyList()
@@ -958,6 +964,7 @@ class Bep44MutableStorage(
                         )
                         when (val res = sendQueryWithResultProvider(peer.address, putQuery, if (isLocalMode) 1000L else 3000L)) {
                             is DhtLeafNode.QueryResult.Success -> {
+                                ackedAddresses.add(peer.address)
                                 putAcks.incrementAndGet()
                                 remoteStoredPeers.computeIfAbsent(targetHex) { CopyOnWriteArrayList() }.add(peer.address)
                                 val successfulPeer = DhtLeafNode.DhtPeer(
@@ -988,11 +995,12 @@ class Bep44MutableStorage(
             val startPut = System.currentTimeMillis()
             val maxPutWait = if (isLocalMode) 1000L else 4500L
             val requiredAcks = when {
-                isLocalMode -> minOf(3, targetPutNodes.size)
+                isLocalMode -> minOf(8, targetPutNodes.size)
                 isLiveNetwork -> minOf(12, targetPutNodes.size)
                 else -> minOf(8, targetPutNodes.size)
             }
-            while (putAcks.get() < requiredAcks &&
+            while ((putAcks.get() < requiredAcks ||
+                    (isLocalMode && !top3LocalAddrs.all { it in ackedAddresses })) &&
                 putCompleted.get() < putNodesAttemptedCount &&
                 (System.currentTimeMillis() - startPut) < maxPutWait
             ) {

@@ -24,7 +24,6 @@ import org.pqchat.dht.data.db.SkippedKeyEntity
 import org.pqchat.dht.debug.MessageDebugLogger
 import org.pqchat.dht.dht.leaf.DhtClient
 import org.pqchat.dht.dht.leaf.DhtLeafNode
-import org.pqchat.dht.network.transport.DualStackDhtClient
 import org.pqchat.dht.protocol.ChunkingEngine
 import org.pqchat.dht.protocol.CompressedMicroDocData
 import org.pqchat.dht.protocol.ContactIntroducerData
@@ -393,9 +392,7 @@ internal class DirectMessageRepository(
             // 7. Put to DHT under Target_i
             val tStart = System.currentTimeMillis()
             var success = false
-            val isLiveDht = !DhtLeafNode.isLocalTestbedActive() &&
-                (ctx.dhtLeafNode is DhtLeafNode ||
-                    (ctx.dhtLeafNode is DualStackDhtClient && ctx.dhtLeafNode.primaryDht is DhtLeafNode))
+            val isLiveDht = ctx.isLiveMainlineDht
             val maxPutAttempts = if (ctx.isFastTestMode || isLiveDht) 3 else 1
             withContext(NonCancellable) {
                 for (attempt in 1..maxPutAttempts) {
@@ -1025,10 +1022,10 @@ internal class DirectMessageRepository(
         return sentCount
     }
 
-    suspend fun pollContactIncoming(contactId: String): Boolean = withContext(Dispatchers.IO) {
+    suspend fun pollContactIncoming(contactId: String, skipAckCheck: Boolean = false): Boolean = withContext(Dispatchers.IO) {
         withTimeoutOrNull(if (ctx.isFastLocalTestbedMode) 15_000L else 40_000L) {
             ctx.getContactMutex(contactId).withLock {
-                pollContactIncomingInternal(contactId)
+                pollContactIncomingInternal(contactId, skipAckCheck = skipAckCheck)
             }
         } ?: false
     }
@@ -1395,12 +1392,14 @@ internal class DirectMessageRepository(
         return anyProcessed
     }
 
-    internal suspend fun pollContactIncomingInternal(contactId: String): Boolean {
+    internal suspend fun pollContactIncomingInternal(contactId: String, skipAckCheck: Boolean = false): Boolean {
         var contact = ctx.contactDao.getContactById(contactId) ?: return false
         val isSelf = contactId == ChatRepository.SELF_CONTACT_ID
         var anyProcessed = false
 
-        ctx.pollingCoordinator.checkPendingAcks(contactId)
+        if (!skipAckCheck) {
+            ctx.pollingCoordinator.checkPendingAcks(contactId)
+        }
         ctx.pollingCoordinator.executeDecoyGets(contactId)
 
         if (pollPendingSkippedKeys(contactId)) {
@@ -1515,9 +1514,7 @@ internal class DirectMessageRepository(
         }
 
         if (!anyProcessed && !isSelf) {
-            val isLocalOrMock = DhtLeafNode.isLocalTestbedActive() ||
-                (ctx.dhtLeafNode !is DhtLeafNode &&
-                    !(ctx.dhtLeafNode is DualStackDhtClient && ctx.dhtLeafNode.primaryDht is DhtLeafNode))
+            val isLocalOrMock = DhtLeafNode.isLocalTestbedActive() || !ctx.isLiveMainlineDht
             val nowMs = System.currentTimeMillis()
             val lastProbeMs = ctx.lastResyncFallbackProbeMs[contactId] ?: 0L
             if (isLocalOrMock || (nowMs - lastProbeMs) >= 30_000L) {

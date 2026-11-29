@@ -2312,6 +2312,15 @@ class MultiEmulatorOrchestrator:
             self.log_step("50-Message Auto-Rekey Triggered", "FAIL", f"Alice group epoch remained {current_epoch} after 50+ message burst", sc_epoch2)
             return
 
+        # Wait until Alice's Epoch 2 rotation and trigger message (TX >= 1) settle before sending the verification message
+        if not self.args.dry_run:
+            settle_deadline = time.time() + 6.0
+            while time.time() < settle_deadline:
+                cur_after_rot = self.alice.get_group_epoch_and_tx()
+                if cur_after_rot and cur_after_rot[0] >= 2 and cur_after_rot[1] >= 1:
+                    break
+                self.sleep(0.5)
+
         # Allow GroupKeySync REKEY control frames (0x06) to settle and send an explicit Epoch 2 check message
         self.sleep(2.5 if not self.args.real_dht else 5.0)
         self.alice.click_element(test_tag="chat_sync_chip", capture_on_fail=False, auto_scroll=False)
@@ -2323,6 +2332,10 @@ class MultiEmulatorOrchestrator:
         self.alice.close_keyboard()
         self.alice.click_element(test_tag="chat_sync_chip", capture_on_fail=False, auto_scroll=False)
         self.sleep(2.5 if not self.args.real_dht else 6.0)
+        if not self.args.dry_run:
+            cur_post_send = self.alice.get_group_epoch_and_tx()
+            if cur_post_send:
+                print(f"[Alice] Post-rekey state after sending verification message: Epoch {cur_post_send[0]}, TX: {cur_post_send[1]}", flush=True)
 
         # Verify every participant ingests Epoch 2 REKEY and decrypts Alice's post-rekey message
         rekey_timeout = 80 if not self.args.real_dht else 140

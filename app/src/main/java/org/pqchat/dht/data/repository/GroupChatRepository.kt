@@ -58,6 +58,196 @@ internal class GroupChatRepository(
         FAILED
     }
 
+    private data class IncomingChainResolution(
+        val sameOrOlder: Boolean,
+        val isNewEpochChain: Boolean,
+        val shouldRewindSkippedStart: Boolean
+    )
+
+    private suspend fun putGroupControlFrameWithLiveRetry(
+        target: ByteArray,
+        frame: ByteArray,
+        edPrivateKeySeed: ByteArray,
+        localTimeoutMs: Long = 20_000L
+    ): Boolean {
+        val isLiveDht = ctx.isLiveMainlineDht
+        val maxAttempts = if (ctx.isFastTestMode || isLiveDht) 3 else 1
+        val attemptTimeoutMs = when {
+            ctx.isFastTestMode && !DhtLeafNode.isLocalTestbedActive() -> 25_000L
+            ctx.isFastTestMode -> localTimeoutMs
+            else -> 25_000L
+        }
+        var success = false
+        for (attempt in 1..maxAttempts) {
+            success = withTimeoutOrNull(attemptTimeoutMs) {
+                ctx.dhtLeafNode.putMutable(
+                    target = target,
+                    v = frame,
+                    seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                    salt = null,
+                    sk = edPrivateKeySeed,
+                    skipLocalStore = true
+                )
+            } ?: false
+            if (success) {
+                val putAcks = ctx.dhtLeafNode.lastOperationMetrics.putNodesSucceeded
+                if (isLiveDht && putAcks in 1..2 && attempt < maxAttempts) {
+                    delay(1000L * attempt)
+                    withTimeoutOrNull(25_000L) {
+                        ctx.dhtLeafNode.putMutable(
+                            target = target,
+                            v = frame,
+                            seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                            salt = null,
+                            sk = edPrivateKeySeed,
+                            skipLocalStore = true
+                        )
+                    }
+                }
+                break
+            }
+            if (attempt < maxAttempts) {
+                delay(if (isLiveDht) 1500L * attempt else 500L)
+            }
+        }
+        return success
+    }
+
+    private fun scheduleBackgroundControlRepublishes(
+        controlTaskId: Long,
+        target: ByteArray,
+        frame: ByteArray,
+        edPrivateKeySeed: ByteArray,
+        intervals: List<Long>
+    ) {
+        val targetCopy = target.copyOf()
+        val frameCopy = frame.copyOf()
+        val seedCopy = edPrivateKeySeed.copyOf()
+        ctx.repositoryScope.launch {
+            try {
+                for (intv in intervals) {
+                    val jitter = CryptoUtils.secureRandom.nextInt(600).toLong()
+                    delay(intv + jitter)
+                    if (!ctx.pendingGroupControls.containsKey(controlTaskId)) break
+                    try {
+                        withTimeoutOrNull(20_000L) {
+                            ctx.dhtLeafNode.putMutable(
+                                target = targetCopy,
+                                v = frameCopy,
+                                seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                                salt = null,
+                                sk = seedCopy,
+                                skipLocalStore = true
+                            )
+                        }
+                    } catch (_: Exception) {}
+                }
+            } finally {
+                seedCopy.fill(0)
+            }
+        }
+    }
+
+    private suspend fun retransmitPendingControlTasks(
+        previousTasks: List<ChatRepository.PendingGroupControlRecord>
+    ): Boolean {
+        val isLiveDht = ctx.isLiveMainlineDht
+        val putTimeoutMs = if (isLiveDht) 25_000L else 12_000L
+        var allSuccess = true
+        for (task in previousTasks) {
+            val retransmitSeq = DhtClient.DEFAULT_MUTABLE_SEQ + (task.currentAttempts + 1).toLong()
+            val ok = if (ctx.isStrictPoissonShaping()) {
+                val outboundFrame = OutboundPoissonFrame(
+                    target = task.slotTarget,
+                    payload = task.payload,
+                    seq = retransmitSeq,
+                    salt = null,
+                    sk = task.slotEdSeed.copyOf(),
+                    skipLocalStore = true,
+                    seqNum = task.seqNum,
+                    contactId = task.contactId,
+                    packetClass = PacketClass.URGENT_CONTROL,
+                    onSent = { success ->
+                        if (success) {
+                            ctx.decoyTargetPool.registerPopulatedTarget(task.slotTarget)
+                        }
+                    }
+                )
+                ctx.outboundPoissonQueue.enqueue(outboundFrame)
+                true
+            } else {
+                var success = withTimeoutOrNull(putTimeoutMs) {
+                    ctx.dhtLeafNode.putMutable(
+                        target = task.slotTarget,
+                        v = task.payload,
+                        seq = retransmitSeq,
+                        salt = null,
+                        sk = task.slotEdSeed,
+                        skipLocalStore = true
+                    )
+                } ?: false
+                if (!success && isLiveDht) {
+                    delay(1000L)
+                    success = withTimeoutOrNull(putTimeoutMs) {
+                        ctx.dhtLeafNode.putMutable(
+                            target = task.slotTarget,
+                            v = task.payload,
+                            seq = retransmitSeq,
+                            salt = null,
+                            sk = task.slotEdSeed,
+                            skipLocalStore = true
+                        )
+                    } ?: false
+                }
+                if (success) {
+                    ctx.decoyTargetPool.registerPopulatedTarget(task.slotTarget)
+                }
+                success
+            }
+            if (!ok) allSuccess = false
+        }
+        return allSuccess
+    }
+
+    private fun resolveIncomingMemberChainTransition(
+        existingMember: GroupMemberEntity,
+        incomingGroupEpoch: Long,
+        knownEpoch: Long,
+        incomingChainKey: ByteArray,
+        incomingCounter: Int
+    ): IncomingChainResolution {
+        val hasExistingKey = !existingMember.rawChainKeyIn.all { b -> b == 0.toByte() }
+        val staleEpoch = hasExistingKey && incomingGroupEpoch < knownEpoch
+        val rawSameOrOlder = staleEpoch || isSameOrOlderChainState(
+            existingChainKey = existingMember.rawChainKeyIn,
+            existingCounter = existingMember.counterIn,
+            incomingChainKey = incomingChainKey,
+            incomingCounter = incomingCounter
+        )
+        val bitmap = SlidingWindowBitmap(
+            existingMember.receivedBitmapBase,
+            1024,
+            existingMember.receivedBitmap
+        )
+        val shouldRewindSkippedStart = !staleEpoch &&
+            incomingGroupEpoch == knownEpoch &&
+            incomingCounter in 0 until existingMember.counterIn &&
+            (existingMember.counterIn - incomingCounter) <= 128 &&
+            stepChainForward(incomingChainKey, incomingCounter, existingMember.counterIn)
+                .contentEquals(existingMember.rawChainKeyIn) &&
+            !bitmap.isReceived(incomingCounter)
+        val effectiveSameOrOlder = if (shouldRewindSkippedStart) false else rawSameOrOlder
+        val isNewEpochChain = !effectiveSameOrOlder && !shouldRewindSkippedStart && (
+            incomingGroupEpoch > knownEpoch ||
+                incomingCounter < existingMember.counterIn
+            )
+        return IncomingChainResolution(
+            sameOrOlder = effectiveSameOrOlder,
+            isNewEpochChain = isNewEpochChain,
+            shouldRewindSkippedStart = shouldRewindSkippedStart
+        )
+    }
+
     fun getAllGroupsFlow(): Flow<List<GroupEntity>> =
         (ctx.groupDao?.getAllGroupsFlow() ?: flowOf(emptyList())).catch { emit(emptyList()) }
 
@@ -168,9 +358,12 @@ internal class GroupChatRepository(
             }
             val inviteFrames = Collections.synchronizedList(mutableListOf<OutboundPoissonFrame>())
             coroutineScope {
-                shuffledContactIds.map { contactId ->
+                shuffledContactIds.mapIndexed { idx, contactId ->
                     async {
                         try {
+                            if (idx > 0 && ctx.isLiveMainlineDht) {
+                                delay(idx * 350L)
+                            }
                             val recipientMemberId = memberEntities.firstOrNull { it.contactId == contactId }?.memberId
                             val recipientSummary = membersSummary.firstOrNull {
                                 recipientMemberId != null && it.memberId.contentEquals(ctx.uuidStringToBytes(recipientMemberId))
@@ -406,23 +599,14 @@ internal class GroupChatRepository(
         }
 
         var success = false
-        val isLiveDht = !DhtLeafNode.isLocalTestbedActive() && ctx.dhtLeafNode is DhtLeafNode
-        val maxAttempts = if (ctx.isFastTestMode || isLiveDht) 3 else 1
+        val isLiveDht = ctx.isLiveMainlineDht
         withContext(NonCancellable) {
-            for (attempt in 1..maxAttempts) {
-                success = withTimeoutOrNull(if (ctx.isFastTestMode && !DhtLeafNode.isLocalTestbedActive()) 25_000L else if (ctx.isFastTestMode) 10_000L else 20_000L) {
-                    ctx.dhtLeafNode.putMutable(
-                        target = slot.target,
-                        v = frame,
-                        seq = DhtClient.DEFAULT_MUTABLE_SEQ,
-                        salt = null,
-                        sk = slot.edPrivateKeySeed,
-                        skipLocalStore = true
-                    )
-                } ?: false
-                if (success) break
-                if (attempt < maxAttempts) delay(if (isLiveDht) 1500L * attempt else 500L)
-            }
+            success = putGroupControlFrameWithLiveRetry(
+                target = slot.target,
+                frame = frame,
+                edPrivateKeySeed = slot.edPrivateKeySeed,
+                localTimeoutMs = 10_000L
+            )
 
             ctx.contactDao.updateOutgoingState(
                 id = contactId,
@@ -435,29 +619,20 @@ internal class GroupChatRepository(
         }
 
         if (!isSelf) {
-            ctx.repositoryScope.launch {
-                val intervals = if (ctx.isFastTestMode && isLiveDht) {
-                    listOf(3000L, 7000L, 13000L, 20000L)
-                } else if (ctx.isFastTestMode) {
-                    listOf(1500L, 4000L, 8000L, 14000L)
-                } else {
-                    listOf(3000L, 8000L, 18000L)
-                }
-                for (intv in intervals) {
-                    delay(intv)
-                    if (!ctx.pendingGroupControls.containsKey(controlTaskId)) break
-                    try {
-                        ctx.dhtLeafNode.putMutable(
-                            target = slot.target,
-                            v = frame,
-                            seq = DhtClient.DEFAULT_MUTABLE_SEQ,
-                            salt = null,
-                            sk = slot.edPrivateKeySeed,
-                            skipLocalStore = true
-                        )
-                    } catch (_: Exception) {}
-                }
+            val intervals = if (ctx.isFastTestMode && isLiveDht) {
+                listOf(3000L, 7000L, 13000L, 20000L)
+            } else if (ctx.isFastTestMode) {
+                listOf(1500L, 4000L, 8000L, 14000L)
+            } else {
+                listOf(3000L, 8000L, 18000L)
             }
+            scheduleBackgroundControlRepublishes(
+                controlTaskId = controlTaskId,
+                target = slot.target,
+                frame = frame,
+                edPrivateKeySeed = slot.edPrivateKeySeed,
+                intervals = intervals
+            )
         }
         return success
     }
@@ -841,22 +1016,14 @@ internal class GroupChatRepository(
         }
 
         var success = false
-        val maxAttempts = if (ctx.isFastTestMode) 3 else 1
+        val isLiveDht = ctx.isLiveMainlineDht
         withContext(NonCancellable) {
-            for (attempt in 1..maxAttempts) {
-                success = withTimeoutOrNull(if (ctx.isFastTestMode && !DhtLeafNode.isLocalTestbedActive()) 25_000L else if (ctx.isFastTestMode) 20_000L else 25_000L) {
-                    ctx.dhtLeafNode.putMutable(
-                        target = slot.target,
-                        v = frame,
-                        seq = DhtClient.DEFAULT_MUTABLE_SEQ,
-                        salt = null,
-                        sk = slot.edPrivateKeySeed,
-                        skipLocalStore = true
-                    )
-                } ?: false
-                if (success) break
-                if (attempt < maxAttempts) delay(500L)
-            }
+            success = putGroupControlFrameWithLiveRetry(
+                target = slot.target,
+                frame = frame,
+                edPrivateKeySeed = slot.edPrivateKeySeed,
+                localTimeoutMs = 20_000L
+            )
 
             ctx.contactDao.updateOutgoingState(
                 id = contactId,
@@ -869,18 +1036,19 @@ internal class GroupChatRepository(
             }
         }
 
-        if (success && ctx.isFastTestMode && !isSelf) {
-            ctx.repositoryScope.launch {
-                delay(2500L)
-                ctx.dhtLeafNode.putMutable(
-                    target = slot.target,
-                    v = frame,
-                    seq = DhtClient.DEFAULT_MUTABLE_SEQ,
-                    salt = null,
-                    sk = slot.edPrivateKeySeed.copyOf(),
-                    skipLocalStore = true
-                )
+        if (!isSelf && controlSubType == BinaryFrameCodec.GROUP_SUBTYPE_REKEY) {
+            val intervals = when {
+                isLiveDht -> listOf(2500L, 6000L, 12000L, 20000L)
+                ctx.isFastTestMode -> listOf(1500L, 4000L, 8000L)
+                else -> listOf(2500L, 8000L)
             }
+            scheduleBackgroundControlRepublishes(
+                controlTaskId = controlTaskId,
+                target = slot.target,
+                frame = frame,
+                edPrivateKeySeed = slot.edPrivateKeySeed,
+                intervals = intervals
+            )
         }
         return success
     }
@@ -1017,22 +1185,14 @@ internal class GroupChatRepository(
         }
 
         var success = false
-        val maxAttempts = if (ctx.isFastTestMode) 3 else 1
+        val isLiveDht = ctx.isLiveMainlineDht
         withContext(NonCancellable) {
-            for (attempt in 1..maxAttempts) {
-                success = withTimeoutOrNull(if (ctx.isFastTestMode && !DhtLeafNode.isLocalTestbedActive()) 25_000L else if (ctx.isFastTestMode) 20_000L else 25_000L) {
-                    ctx.dhtLeafNode.putMutable(
-                        target = slot.target,
-                        v = frame,
-                        seq = DhtClient.DEFAULT_MUTABLE_SEQ,
-                        salt = null,
-                        sk = slot.edPrivateKeySeed,
-                        skipLocalStore = true
-                    )
-                } ?: false
-                if (success) break
-                if (attempt < maxAttempts) delay(500L)
-            }
+            success = putGroupControlFrameWithLiveRetry(
+                target = slot.target,
+                frame = frame,
+                edPrivateKeySeed = slot.edPrivateKeySeed,
+                localTimeoutMs = 20_000L
+            )
 
             ctx.contactDao.updateOutgoingState(
                 id = contactId,
@@ -1045,18 +1205,14 @@ internal class GroupChatRepository(
             }
         }
 
-        if (success && ctx.isFastTestMode && !isSelf) {
-            ctx.repositoryScope.launch {
-                delay(2500L)
-                ctx.dhtLeafNode.putMutable(
-                    target = slot.target,
-                    v = frame,
-                    seq = DhtClient.DEFAULT_MUTABLE_SEQ,
-                    salt = null,
-                    sk = slot.edPrivateKeySeed.copyOf(),
-                    skipLocalStore = true
-                )
-            }
+        if (success && (ctx.isFastTestMode || isLiveDht) && !isSelf) {
+            scheduleBackgroundControlRepublishes(
+                controlTaskId = controlTaskId,
+                target = slot.target,
+                frame = frame,
+                edPrivateKeySeed = slot.edPrivateKeySeed,
+                intervals = listOf(2500L)
+            )
         }
         return success
     }
@@ -1066,45 +1222,7 @@ internal class GroupChatRepository(
             it.groupId == groupId && it.contactId == memberContactId && it.controlSubType == BinaryFrameCodec.GROUP_SUBTYPE_INVITE
         }
         if (previousTasks.isNotEmpty()) {
-            var allSuccess = true
-            for (task in previousTasks) {
-                val retransmitSeq = DhtClient.DEFAULT_MUTABLE_SEQ + (task.currentAttempts + 1).toLong()
-                val ok = if (ctx.isStrictPoissonShaping()) {
-                    val outboundFrame = OutboundPoissonFrame(
-                        target = task.slotTarget,
-                        payload = task.payload,
-                        seq = retransmitSeq,
-                        salt = null,
-                        sk = task.slotEdSeed.copyOf(),
-                        skipLocalStore = true,
-                        seqNum = task.seqNum,
-                        contactId = task.contactId,
-                        packetClass = PacketClass.URGENT_CONTROL,
-                        onSent = { success ->
-                            if (success) {
-                                ctx.decoyTargetPool.registerPopulatedTarget(task.slotTarget)
-                            }
-                        }
-                    )
-                    ctx.outboundPoissonQueue.enqueue(outboundFrame)
-                    true
-                } else {
-                    val success = ctx.dhtLeafNode.putMutable(
-                        target = task.slotTarget,
-                        v = task.payload,
-                        seq = retransmitSeq,
-                        salt = null,
-                        sk = task.slotEdSeed,
-                        skipLocalStore = true
-                    )
-                    if (success) {
-                        ctx.decoyTargetPool.registerPopulatedTarget(task.slotTarget)
-                    }
-                    success
-                }
-                if (!ok) allSuccess = false
-            }
-            return allSuccess
+            return retransmitPendingControlTasks(previousTasks)
         }
 
         val group = ctx.groupDao?.getGroupById(groupId) ?: return false
@@ -1135,45 +1253,7 @@ internal class GroupChatRepository(
             it.groupId == groupId && it.contactId == memberContactId && it.controlSubType == BinaryFrameCodec.GROUP_SUBTYPE_REKEY
         }
         if (previousTasks.isNotEmpty()) {
-            var allSuccess = true
-            for (task in previousTasks) {
-                val retransmitSeq = DhtClient.DEFAULT_MUTABLE_SEQ + (task.currentAttempts + 1).toLong()
-                val ok = if (ctx.isStrictPoissonShaping()) {
-                    val outboundFrame = OutboundPoissonFrame(
-                        target = task.slotTarget,
-                        payload = task.payload,
-                        seq = retransmitSeq,
-                        salt = null,
-                        sk = task.slotEdSeed.copyOf(),
-                        skipLocalStore = true,
-                        seqNum = task.seqNum,
-                        contactId = task.contactId,
-                        packetClass = PacketClass.URGENT_CONTROL,
-                        onSent = { success ->
-                            if (success) {
-                                ctx.decoyTargetPool.registerPopulatedTarget(task.slotTarget)
-                            }
-                        }
-                    )
-                    ctx.outboundPoissonQueue.enqueue(outboundFrame)
-                    true
-                } else {
-                    val success = ctx.dhtLeafNode.putMutable(
-                        target = task.slotTarget,
-                        v = task.payload,
-                        seq = retransmitSeq,
-                        salt = null,
-                        sk = task.slotEdSeed,
-                        skipLocalStore = true
-                    )
-                    if (success) {
-                        ctx.decoyTargetPool.registerPopulatedTarget(task.slotTarget)
-                    }
-                    success
-                }
-                if (!ok) allSuccess = false
-            }
-            return allSuccess
+            return retransmitPendingControlTasks(previousTasks)
         }
 
         val group = ctx.groupDao?.getGroupById(groupId) ?: return false
@@ -1197,45 +1277,7 @@ internal class GroupChatRepository(
             it.groupId == groupId && it.contactId == memberContactId && it.controlSubType == BinaryFrameCodec.GROUP_SUBTYPE_KEY_BUNDLE
         }
         if (previousTasks.isNotEmpty()) {
-            var allSuccess = true
-            for (task in previousTasks) {
-                val retransmitSeq = DhtClient.DEFAULT_MUTABLE_SEQ + (task.currentAttempts + 1).toLong()
-                val ok = if (ctx.isStrictPoissonShaping()) {
-                    val outboundFrame = OutboundPoissonFrame(
-                        target = task.slotTarget,
-                        payload = task.payload,
-                        seq = retransmitSeq,
-                        salt = null,
-                        sk = task.slotEdSeed.copyOf(),
-                        skipLocalStore = true,
-                        seqNum = task.seqNum,
-                        contactId = task.contactId,
-                        packetClass = PacketClass.URGENT_CONTROL,
-                        onSent = { success ->
-                            if (success) {
-                                ctx.decoyTargetPool.registerPopulatedTarget(task.slotTarget)
-                            }
-                        }
-                    )
-                    ctx.outboundPoissonQueue.enqueue(outboundFrame)
-                    true
-                } else {
-                    val success = ctx.dhtLeafNode.putMutable(
-                        target = task.slotTarget,
-                        v = task.payload,
-                        seq = retransmitSeq,
-                        salt = null,
-                        sk = task.slotEdSeed,
-                        skipLocalStore = true
-                    )
-                    if (success) {
-                        ctx.decoyTargetPool.registerPopulatedTarget(task.slotTarget)
-                    }
-                    success
-                }
-                if (!ok) allSuccess = false
-            }
-            return allSuccess
+            return retransmitPendingControlTasks(previousTasks)
         }
         return false
     }
@@ -1445,6 +1487,15 @@ internal class GroupChatRepository(
             for (sender in membersWithKeys) {
                 if (sender.memberId == recipient.memberId) continue
                 if (alreadyRelayed.contains(sender.memberId) && !force) continue
+                if (sender.memberId == group.myMemberId && group.myCounterOut > 0) {
+                    val hasPendingSelfRekey = ctx.pendingGroupControls.values.any {
+                        it.groupId == groupId &&
+                            it.contactId == recipientContactId &&
+                            it.controlSubType == BinaryFrameCodec.GROUP_SUBTYPE_REKEY &&
+                            it.groupEpoch == group.groupEpoch
+                    }
+                    if (hasPendingSelfRekey) continue
+                }
 
                 val senderMemberIdBytes = ctx.uuidStringToBytes(sender.memberId)
                 val senderCounter = if (sender.memberId == group.myMemberId) {
@@ -1535,18 +1586,17 @@ internal class GroupChatRepository(
                         if (existingMember != null) {
                             val memberEpochKey = "${groupId}_${mkMemberId}"
                             val knownEpoch = ctx.groupMemberLastRekeyEpoch[memberEpochKey] ?: 0L
-                            val staleEpoch = knownEpoch > 0L && control.groupEpoch < knownEpoch &&
-                                !existingMember.rawChainKeyIn.all { b -> b == 0.toByte() }
-                            val sameOrOlder = staleEpoch || isSameOrOlderChainState(
-                                existingChainKey = existingMember.rawChainKeyIn,
-                                existingCounter = existingMember.counterIn,
+                            val hasExistingKey = !existingMember.rawChainKeyIn.all { b -> b == 0.toByte() }
+                            val staleEpoch = knownEpoch > 0L && control.groupEpoch < knownEpoch && hasExistingKey
+                            val transition = resolveIncomingMemberChainTransition(
+                                existingMember = existingMember,
+                                incomingGroupEpoch = control.groupEpoch,
+                                knownEpoch = knownEpoch,
                                 incomingChainKey = mk.chainKey,
                                 incomingCounter = mk.counter.toInt()
                             )
-                            val isNewEpochChain = !sameOrOlder && (
-                                control.groupEpoch > knownEpoch ||
-                                    mk.counter.toInt() < existingMember.counterIn
-                            )
+                            val sameOrOlder = staleEpoch || transition.sameOrOlder
+                            val isNewEpochChain = transition.isNewEpochChain
                             if (!staleEpoch && control.groupEpoch > 0L) {
                                 ctx.groupMemberLastRekeyEpoch[memberEpochKey] = maxOf(knownEpoch, control.groupEpoch)
                             }
@@ -1833,18 +1883,17 @@ internal class GroupChatRepository(
                     if (existingMember != null) {
                         val memberEpochKey = "${groupId}_${senderMemberId}"
                         val knownEpoch = ctx.groupMemberLastRekeyEpoch[memberEpochKey] ?: 0L
-                        val staleEpoch = !existingMember.rawChainKeyIn.all { b -> b == 0.toByte() } &&
-                            control.groupEpoch < knownEpoch
-                        val sameOrOlder = staleEpoch || isSameOrOlderChainState(
-                            existingChainKey = existingMember.rawChainKeyIn,
-                            existingCounter = existingMember.counterIn,
+                        val hasExistingKey = !existingMember.rawChainKeyIn.all { b -> b == 0.toByte() }
+                        val staleEpoch = hasExistingKey && control.groupEpoch < knownEpoch
+                        val transition = resolveIncomingMemberChainTransition(
+                            existingMember = existingMember,
+                            incomingGroupEpoch = control.groupEpoch,
+                            knownEpoch = knownEpoch,
                             incomingChainKey = control.senderGroupChainKey,
                             incomingCounter = control.currentCounter.toInt()
                         )
-                        val isNewEpochChain = !sameOrOlder && (
-                            control.groupEpoch > knownEpoch ||
-                                control.currentCounter.toInt() < existingMember.counterIn
-                        )
+                        val sameOrOlder = transition.sameOrOlder
+                        val isNewEpochChain = transition.isNewEpochChain
                         if (!staleEpoch) {
                             ctx.groupMemberLastRekeyEpoch[memberEpochKey] = maxOf(knownEpoch, control.groupEpoch)
                         }
@@ -3136,6 +3185,14 @@ internal class GroupChatRepository(
             chainKeyOut = EncryptedBlob(newChainKeyOut, "groups", group.groupId, "myChainKeyOut"),
             lastActive = System.currentTimeMillis()
         )
+        ctx.groupMemberDao?.updateMemberIncomingStateWithBitmap(
+            groupId = group.groupId,
+            memberId = group.myMemberId,
+            counterIn = 0,
+            chainKeyIn = newChainKeyOut,
+            bitmapBase = 0,
+            bitmap = ByteArray(128)
+        )
 
         val members = ctx.groupMemberDao?.getMembersForGroup(group.groupId) ?: emptyList()
         val groupIdBytes = ctx.uuidStringToBytes(group.groupId)
@@ -3149,10 +3206,17 @@ internal class GroupChatRepository(
 
         val rekeyFrames = Collections.synchronizedList(mutableListOf<OutboundPoissonFrame>())
         coroutineScope {
-            eligibleMembers.map { member ->
+            eligibleMembers.mapIndexed { idx, member ->
                 async {
                     val contactId = member.contactId ?: return@async
+                    val relayCacheKey = "${group.groupId}_${newEpoch}_${contactId}"
+                    ctx.relayedGroupMemberKeys.compute(relayCacheKey) { _, existing ->
+                        (existing ?: emptySet()) + group.myMemberId
+                    }
                     try {
+                        if (idx > 0 && ctx.isLiveMainlineDht) {
+                            delay(idx * 250L)
+                        }
                         sendGroupControlRekeyOrInvite(
                             contactId = contactId,
                             controlSubType = BinaryFrameCodec.GROUP_SUBTYPE_REKEY,
@@ -3758,10 +3822,8 @@ internal class GroupChatRepository(
             val initialMissingKeys = initialMembers.any {
                 it.memberId != group.myMemberId && it.isActive && it.rawChainKeyIn.all { b -> b == 0.toByte() }
             }
-            var polledDirectContacts = false
+            pollGroupContactsConcurrently(initialMembers)
             if (initialMissingKeys) {
-                polledDirectContacts = true
-                pollGroupContactsConcurrently(initialMembers)
                 relayMissingGroupKeys(groupId, force = false)
             }
 
@@ -3772,50 +3834,13 @@ internal class GroupChatRepository(
                 ctx.logI("GroupKeySync", "GroupKeySync: All ${allActiveMembers.size} member keys synchronized for group=$groupId")
             }
 
-            var anyReceived = pollGroupMembersSlotsInternal(
+            pollGroupMembersSlotsInternal(
                 groupId = groupId,
                 myMemberId = group.myMemberId,
                 myMemberIdBytes = myMemberIdBytes,
                 groupIdBytes = groupIdBytes,
                 members = members
             )
-
-            if (!polledDirectContacts) {
-                val preContactPollState = members.associate {
-                    it.memberId to Pair(it.rawChainKeyIn.copyOf(), it.counterIn)
-                }
-                pollGroupContactsConcurrently(members)
-
-                val refreshedMembers = ctx.groupMemberDao.getMembersForGroup(groupId)
-                val refreshedActive = refreshedMembers.filter { it.isActive }
-                val refreshedKeysReady = refreshedActive.isNotEmpty() && refreshedActive.all { !it.rawChainKeyIn.all { b -> b == 0.toByte() } }
-                if (refreshedKeysReady) {
-                    ctx.logI("GroupKeySync", "GroupKeySync: All ${refreshedActive.size} member keys synchronized for group=$groupId")
-                }
-
-                val changedMembers = refreshedMembers.filter { m ->
-                    m.memberId != group.myMemberId &&
-                        m.isActive &&
-                        !m.rawChainKeyIn.all { b -> b == 0.toByte() } &&
-                        preContactPollState[m.memberId].let { prev ->
-                            prev == null || !prev.first.contentEquals(m.rawChainKeyIn) || prev.second != m.counterIn
-                        }
-                }
-                if (changedMembers.isNotEmpty()) {
-                    if (pollGroupMembersSlotsInternal(
-                            groupId = groupId,
-                            myMemberId = group.myMemberId,
-                            myMemberIdBytes = myMemberIdBytes,
-                            groupIdBytes = groupIdBytes,
-                            members = changedMembers
-                        )
-                    ) {
-                        anyReceived = true
-                    }
-                }
-            }
-
-            anyReceived
         } ?: false
     }
 

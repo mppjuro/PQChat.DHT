@@ -143,6 +143,12 @@ internal class ChatRepositoryContext(
     val isFastLocalTestbedMode: Boolean
         get() = isFastTestMode && DhtLeafNode.isLocalTestbedActive()
 
+    val isLiveMainlineDht: Boolean
+        get() = !DhtLeafNode.isLocalTestbedActive() &&
+            (dhtLeafNode is DhtLeafNode ||
+                (dhtLeafNode is org.pqchat.dht.network.transport.DualStackDhtClient &&
+                    dhtLeafNode.primaryDht is DhtLeafNode))
+
     val researchTelemetry: ResearchTelemetryManager?
         get() = researchTelemetryProvider?.invoke()
 

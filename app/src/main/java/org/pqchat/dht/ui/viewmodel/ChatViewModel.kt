@@ -733,15 +733,23 @@ class ChatViewModel @JvmOverloads constructor(
                     do {
                         hasPendingSync.set(false)
                         val currentSelectedId = _selectedContactId.value
+                        var retransmitRanInGroup = false
                         if (currentSelectedId != null) {
                             val group = repository.getGroup(currentSelectedId)
                             if (group != null) {
+                                retransmitRanInGroup = true
                                 coroutineScope {
-                                    // Republish recent unconsumed group slots concurrently with inbound polling
-                                    // so recipients retrying via chat_sync_chip see fresh replicas promptly.
+                                    // Republish recent unconsumed group slots and unconfirmed group controls
+                                    // concurrently with inbound polling so recipients retrying via chat_sync_chip see fresh replicas promptly.
                                     val republishJob = async {
                                         try {
                                             repository.republishRecentGroupMessages(group.groupId)
+                                        } catch (_: Exception) {
+                                        }
+                                    }
+                                    val retransmitJob = async {
+                                        try {
+                                            repository.retransmitUnconfirmedGroupControls()
                                         } catch (_: Exception) {
                                         }
                                     }
@@ -752,6 +760,7 @@ class ChatViewModel @JvmOverloads constructor(
                                     }
                                     repository.relayMissingGroupKeys(group.groupId, force = hasMissingKeys)
                                     republishJob.await()
+                                    retransmitJob.await()
                                 }
                             } else {
                                 repository.pollContactIncoming(currentSelectedId)
@@ -762,7 +771,9 @@ class ChatViewModel @JvmOverloads constructor(
                         repository.flushOutboundPoissonQueue()
                         repository.drainAllOutboxes(force = true)
                         repository.republishUnacknowledgedMessages()
-                        repository.retransmitUnconfirmedGroupControls()
+                        if (!retransmitRanInGroup) {
+                            repository.retransmitUnconfirmedGroupControls()
+                        }
                     } while (hasPendingSync.get())
                 } catch (_: Exception) {
                 } finally {

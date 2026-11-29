@@ -1838,4 +1838,222 @@ class ThreeNodeGroupTest {
             dhtNode.stop()
         }
     }
+
+    @Test
+    fun testFourNode50MessageAutoRekeyWithLaggingPeersAndRelayKeys() = runBlocking {
+        val dhtNode = FakeDht()
+        val alice = createRegressionPeer(dhtNode)
+        val bob = createRegressionPeer(dhtNode)
+        val charlie = createRegressionPeer(dhtNode)
+        val dave = createRegressionPeer(dhtNode)
+
+        try {
+            setupRegressionPairwiseChannel(alice, bob, "alice", "Alice", "bob", "Bob")
+            setupRegressionPairwiseChannel(alice, charlie, "alice", "Alice", "charlie", "Charlie")
+            setupRegressionPairwiseChannel(alice, dave, "alice", "Alice", "dave", "Dave")
+
+            val group = alice.repo.createGroup("PQ_MultiNode_Group", listOf("bob", "charlie", "dave"))
+            val groupId = group.groupId
+            assertTrue(bob.repo.pollContactIncoming("alice"))
+            assertTrue(charlie.repo.pollContactIncoming("alice"))
+            assertTrue(dave.repo.pollContactIncoming("alice"))
+
+            // Alice sends 50 Epoch-1 messages while Bob, Charlie, and Dave lag without polling
+            for (idx in 0 until org.pqchat.dht.crypto.BinaryFrameCodec.GROUP_REKEY_MESSAGE_INTERVAL) {
+                assertTrue(alice.repo.sendGroupMessage(groupId, "Epoch1_LagBurst_$idx"))
+            }
+
+            // Msg #51 triggers automatic Epoch 2 rotation (counter 0), Msg #52 is verification (counter 1)
+            assertTrue(alice.repo.sendGroupMessage(groupId, "R65"))
+            assertTrue(alice.repo.sendGroupMessage(groupId, "Epoch2_AutoRekey_Verified_4N"))
+
+            val aliceGroupAfter = alice.groupDao.getGroupById(groupId)!!
+            assertEquals(2L, aliceGroupAfter.groupEpoch)
+            assertEquals(2, aliceGroupAfter.myCounterOut)
+
+            // Calling relayMissingGroupKeys right after auto-rekey must not emit a skipping KEY_BUNDLE
+            alice.repo.relayMissingGroupKeys(groupId, force = false)
+
+            assertTrue("Bob must decrypt Epoch 2 verification on single poll", bob.repo.pollGroupIncoming(groupId))
+            assertTrue("Charlie must decrypt Epoch 2 verification on single poll", charlie.repo.pollGroupIncoming(groupId))
+            assertTrue("Dave must decrypt Epoch 2 verification on single poll", dave.repo.pollGroupIncoming(groupId))
+
+            assertEquals(1, bob.messageDao.messages.count { it.textContent?.raw == "Epoch2_AutoRekey_Verified_4N" && !it.isOutgoing })
+            assertEquals(1, charlie.messageDao.messages.count { it.textContent?.raw == "Epoch2_AutoRekey_Verified_4N" && !it.isOutgoing })
+            assertEquals(1, dave.messageDao.messages.count { it.textContent?.raw == "Epoch2_AutoRekey_Verified_4N" && !it.isOutgoing })
+        } finally {
+            alice.repo.close()
+            bob.repo.close()
+            charlie.repo.close()
+            dave.repo.close()
+            dhtNode.stop()
+        }
+    }
+
+    @Test
+    fun testOutOfOrderKeyBundleThenRekeySelfHealsSkippedEpochStart() = runBlocking {
+        val dhtNode = FakeDht()
+        val alice = createRegressionPeer(dhtNode)
+        val bob = createRegressionPeer(dhtNode)
+
+        try {
+            setupRegressionPairwiseChannel(alice, bob, "alice", "Alice", "bob", "Bob")
+
+            val group = alice.repo.createGroup("Self_Heal_OutOfOrder_Rekey", listOf("bob"))
+            val groupId = group.groupId
+            val groupIdBytes = testUuidStringToBytes(groupId)
+            val aliceMemberId = group.myMemberId
+            val aliceMemberIdBytes = testUuidStringToBytes(aliceMemberId)
+
+            assertTrue(bob.repo.pollContactIncoming("alice"))
+
+            // Alice rotates to Epoch 2 and captures Epoch 2 chainKey(0)
+            assertTrue(alice.repo.rotateGroupSenderKey(groupId))
+            val epoch2GroupAtZero = alice.groupDao.getGroupById(groupId)!!
+            assertEquals(2L, epoch2GroupAtZero.groupEpoch)
+            assertEquals(0, epoch2GroupAtZero.myCounterOut)
+            val epoch2Key0 = epoch2GroupAtZero.rawMyChainKeyOut.copyOf()
+
+            assertTrue(alice.repo.sendGroupMessage(groupId, "R65_Counter0"))
+            assertTrue(alice.repo.sendGroupMessage(groupId, "Epoch2_AutoRekey_Verified_4N"))
+            val epoch2GroupAtTwo = alice.groupDao.getGroupById(groupId)!!
+            assertEquals(2, epoch2GroupAtTwo.myCounterOut)
+            val epoch2Key2 = epoch2GroupAtTwo.rawMyChainKeyOut.copyOf()
+
+            // Deliver out-of-order KEY_BUNDLE(epoch=2, counter=2) BEFORE REKEY(epoch=2, counter=0)
+            bob.repo.processIncomingGroupControl(
+                contactId = "alice",
+                control = org.pqchat.dht.crypto.BinaryFrameCodec.DecodedPayload.GroupControl(
+                    controlSubType = org.pqchat.dht.crypto.BinaryFrameCodec.GROUP_SUBTYPE_KEY_BUNDLE,
+                    groupId = groupIdBytes,
+                    groupEpoch = 2L,
+                    senderMemberId = aliceMemberIdBytes,
+                    senderGroupChainKey = ByteArray(64),
+                    currentCounter = 0L,
+                    groupName = "Self_Heal_OutOfOrder_Rekey",
+                    members = emptyList(),
+                    memberKeys = listOf(
+                        org.pqchat.dht.crypto.BinaryFrameCodec.DecodedPayload.GroupMemberKey(
+                            memberId = aliceMemberIdBytes,
+                            counter = 2L,
+                            chainKey = epoch2Key2
+                        )
+                    )
+                )
+            )
+            assertEquals(2, bob.groupMemberDao.getMember(groupId, aliceMemberId)!!.counterIn)
+
+            // Delayed REKEY(epoch=2, counter=0) arrives and must self-heal counterIn back to 0
+            bob.repo.processIncomingGroupControl(
+                contactId = "alice",
+                control = org.pqchat.dht.crypto.BinaryFrameCodec.DecodedPayload.GroupControl(
+                    controlSubType = org.pqchat.dht.crypto.BinaryFrameCodec.GROUP_SUBTYPE_REKEY,
+                    groupId = groupIdBytes,
+                    groupEpoch = 2L,
+                    senderMemberId = aliceMemberIdBytes,
+                    senderGroupChainKey = epoch2Key0,
+                    currentCounter = 0L,
+                    groupName = "Self_Heal_OutOfOrder_Rekey",
+                    members = emptyList(),
+                    memberKeys = emptyList()
+                )
+            )
+            val bobAliceHealed = bob.groupMemberDao.getMember(groupId, aliceMemberId)!!
+            assertEquals("Out-of-order REKEY(counter=0) must rewind skipped Epoch 2 start", 0, bobAliceHealed.counterIn)
+            assertArrayEquals(epoch2Key0, bobAliceHealed.rawChainKeyIn)
+
+            assertTrue(bob.repo.pollGroupIncoming(groupId))
+            assertEquals(1, bob.messageDao.messages.count { it.textContent?.raw == "R65_Counter0" && !it.isOutgoing })
+            assertEquals(1, bob.messageDao.messages.count { it.textContent?.raw == "Epoch2_AutoRekey_Verified_4N" && !it.isOutgoing })
+        } finally {
+            alice.repo.close()
+            bob.repo.close()
+            dhtNode.stop()
+        }
+    }
+
+    @Test
+    fun testFourNodeGroupInviteUnderDualStackWithBobAfterDirectChat() = runBlocking {
+        val baseDht = FakeDht()
+        val bobInviteDrop = java.util.concurrent.atomic.AtomicBoolean(false)
+        val droppedInviteTargets = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+        var watchedBobSlot1Hex: String? = null
+
+        val primaryInterceptedForAlice = object : org.pqchat.dht.dht.leaf.DhtClient by baseDht {
+            override suspend fun putMutable(
+                target: ByteArray,
+                v: ByteArray,
+                seq: Long,
+                salt: ByteArray?,
+                sk: ByteArray,
+                skipLocalStore: Boolean
+            ): Boolean {
+                val targetHex = CryptoUtils.toHex(target)
+                if (bobInviteDrop.get() && targetHex == watchedBobSlot1Hex) {
+                    droppedInviteTargets.add(targetHex)
+                    return false
+                }
+                return baseDht.putMutable(target, v, seq, salt, sk, skipLocalStore)
+            }
+        }
+        val dualStackForAlice = org.pqchat.dht.network.transport.DualStackDhtClient(
+            primaryDht = primaryInterceptedForAlice,
+            secondaryLibp2p = FakeDht(),
+            initialMode = org.pqchat.dht.network.transport.TransportMode.MAINLINE_BEP44_ONLY
+        )
+
+        val alice = createRegressionPeer(dualStackForAlice)
+        val bob = createRegressionPeer(baseDht)
+        val charlie = createRegressionPeer(baseDht)
+        val dave = createRegressionPeer(baseDht)
+
+        try {
+            setupRegressionPairwiseChannel(alice, bob, "alice", "Alice", "bob", "Bob")
+            setupRegressionPairwiseChannel(alice, charlie, "alice", "Alice", "charlie", "Charlie")
+            setupRegressionPairwiseChannel(alice, dave, "alice", "Alice", "dave", "Dave")
+
+            // Mirror Nightly Phase 2: Alice <-> Bob direct messaging advances Bob to counter=1
+            assertTrue(alice.repo.sendTextMessage("bob", "Hello_Bob_PQ_Direct_Message"))
+            assertTrue(bob.repo.pollContactIncoming("alice"))
+            assertTrue(bob.repo.sendTextMessage("alice", "Hello_Alice_Direct_ACK_PQC"))
+            assertTrue(alice.repo.pollContactIncoming("bob"))
+
+            val aliceBobContact = alice.contactDao.getContactById("bob")!!
+            assertEquals(1, aliceBobContact.counterOut)
+            assertEquals(1, aliceBobContact.counterIn)
+
+            // Predict Bob's next 1-on-1 slot (counter=1) and fail its initial PUT during createGroup
+            watchedBobSlot1Hex = CryptoUtils.toHex(RatchetChain.deriveSlot(aliceBobContact.chainKeyOut, 1).target)
+            bobInviteDrop.set(true)
+
+            val group = alice.repo.createGroup("PQ_MultiNode_Group", listOf("bob", "charlie", "dave"))
+            val groupId = group.groupId
+            assertTrue("Dropped Bob invite PUT must be observed", droppedInviteTargets.contains(watchedBobSlot1Hex))
+
+            // Charlie and Dave receive invite right away; Bob does not yet have it
+            assertTrue(charlie.repo.pollContactIncoming("alice"))
+            assertTrue(dave.repo.pollContactIncoming("alice"))
+            assertFalse(bob.repo.pollContactIncoming("alice"))
+            assertNull(bob.groupDao.getGroupById(groupId))
+
+            // Restore network for Bob's slot and run unconfirmed control retransmission (sync)
+            bobInviteDrop.set(false)
+            val retransmitted = alice.repo.retransmitUnconfirmedGroupControls(
+                currentTimeMs = System.currentTimeMillis() + 60_000L
+            )
+            assertTrue("Expected at least one retransmitted invite control", retransmitted >= 1)
+
+            assertTrue("Bob must receive retransmitted group invite", bob.repo.pollContactIncoming("alice"))
+            assertNotNull("Bob must join PQ_MultiNode_Group", bob.groupDao.getGroupById(groupId))
+            assertNotNull("Charlie must join PQ_MultiNode_Group", charlie.groupDao.getGroupById(groupId))
+            assertNotNull("Dave must join PQ_MultiNode_Group", dave.groupDao.getGroupById(groupId))
+        } finally {
+            alice.repo.close()
+            bob.repo.close()
+            charlie.repo.close()
+            dave.repo.close()
+            dualStackForAlice.stop()
+            baseDht.stop()
+        }
+    }
 }

@@ -1375,17 +1375,11 @@ internal class RepublishAndPollingCoordinator(
                     .filter { it.groupId == focusedGroup.groupId }
                     .map { it.contactId }
                     .toSet()
-                val missingMembers = focusedGroupMembers.filter {
-                    it.isActive && it.memberId != focusedGroup.myMemberId && it.rawChainKeyIn.all { b -> b == 0.toByte() }
-                }
-                if (missingMembers.isEmpty()) {
-                    pendingControlContactIds
-                } else {
-                    val missingDirectIds = missingMembers.mapNotNull { it.contactId }.toSet()
-                    (missingDirectIds.ifEmpty {
-                        focusedGroupMembers.mapNotNull { it.contactId }.toSet()
-                    }) + pendingControlContactIds
-                }
+                val activeMemberContactIds = focusedGroupMembers
+                    .filter { it.isActive }
+                    .mapNotNull { it.contactId }
+                    .toSet()
+                activeMemberContactIds + pendingControlContactIds
             } else {
                 emptySet()
             }
@@ -1436,7 +1430,7 @@ internal class RepublishAndPollingCoordinator(
                                 slot = laSlot,
                                 isSelf = isSelf,
                                 seqNum = laSlot.counter.toLong(),
-                                isFocused = isFocusedContact,
+                                isFocused = (contact.id == focusContactId),
                                 lookaheadDistance = k,
                                 expectedRekeyEpoch = contact.rekeyEpoch
                             )
@@ -1648,7 +1642,7 @@ internal class RepublishAndPollingCoordinator(
         }
         contacts.map { contact ->
             async {
-                ctx.directMessageRepo.pollContactIncoming(contact.id)
+                ctx.directMessageRepo.pollContactIncoming(contact.id, skipAckCheck = true)
             }
         }.awaitAll()
     }
@@ -1657,7 +1651,7 @@ internal class RepublishAndPollingCoordinator(
         contactIds.forEach { checkPendingAcks(it) }
         contactIds.map { contactId ->
             async {
-                ctx.directMessageRepo.pollContactIncoming(contactId)
+                ctx.directMessageRepo.pollContactIncoming(contactId, skipAckCheck = true)
             }
         }.awaitAll()
     }
