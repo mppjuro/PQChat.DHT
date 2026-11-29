@@ -487,10 +487,13 @@ class RatchetResyncAndMicroReplyTest {
         aliceDirectMsgs.forEach { it.validateRowBinding() }
 
         val bobDirectMsgsAfter = bobDb.messageDao().getMessagesForContactFlow("alice").first()
-        assertEquals(rootDirect.seqEpoch, bobDirectMsgsAfter[1].rawReplyToSeqEpoch)
-        assertEquals(rootDirect.seqNum, bobDirectMsgsAfter[1].rawReplyToSeqNum)
-        assertEquals(rootDirect.seqEpoch, bobDirectMsgsAfter[2].rawReplyToSeqEpoch)
-        assertEquals(rootDirect.seqNum, bobDirectMsgsAfter[2].rawReplyToSeqNum)
+        assertEquals(3, bobDirectMsgsAfter.size)
+        val bobTextReply = bobDirectMsgsAfter.first { it.isOutgoing && it.rawTextContent == "Text reply in 1-on-1" }
+        val bobVoiceReply = bobDirectMsgsAfter.first { it.isOutgoing && it.rawVoiceBytes != null }
+        assertEquals(rootDirect.seqEpoch, bobTextReply.rawReplyToSeqEpoch)
+        assertEquals(rootDirect.seqNum, bobTextReply.rawReplyToSeqNum)
+        assertEquals(rootDirect.seqEpoch, bobVoiceReply.rawReplyToSeqEpoch)
+        assertEquals(rootDirect.seqNum, bobVoiceReply.rawReplyToSeqNum)
         bobDirectMsgsAfter.forEach { it.validateRowBinding() }
 
         // Group chat micro-reply round-trip (text + voice)
