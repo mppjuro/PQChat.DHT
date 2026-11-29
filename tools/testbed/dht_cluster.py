@@ -161,6 +161,10 @@ class UdpClusterServerProtocol(asyncio.DatagramProtocol):
 
 async def run_cluster_server(host: str = "0.0.0.0", base_port: int = 30000, num_nodes: int = 50, advertised_ip: str = "10.0.2.2"):
     cluster = DhtCluster(num_nodes=num_nodes, base_port=base_port, host=advertised_ip)
+    # Disable unbounded in-memory query logging in long-running standalone daemon mode
+    cluster.logger = None
+    for node in cluster.nodes:
+        node.logger = None
     loop = asyncio.get_running_loop()
     transports = []
     print(f"[DHT Cluster] Starting UDP cluster with {num_nodes} nodes on {host}:{base_port}..{base_port+num_nodes-1} (advertised: {advertised_ip})", flush=True)

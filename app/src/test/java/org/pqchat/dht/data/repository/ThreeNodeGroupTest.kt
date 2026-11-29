@@ -2135,4 +2135,35 @@ class ThreeNodeGroupTest {
             dhtNode.stop()
         }
     }
+
+    @Test
+    fun testPollGroupIncomingDrainsOver25BurstMessagesInSinglePass() = runBlocking {
+        val dhtNode = FakeDht(minDelayMs = 0L, maxDelayMs = 0L)
+        dhtNode.start()
+        val alice = createRegressionPeer(dhtNode)
+        val bob = createRegressionPeer(dhtNode)
+
+        try {
+            setupRegressionPairwiseChannel(alice, bob, "alice", "Alice", "bob", "Bob")
+
+            val group = alice.repo.createGroup("Single_Pass_Burst_35", listOf("bob"))
+            val groupId = group.groupId
+            val aliceMemberId = group.myMemberId
+
+            assertTrue(bob.repo.pollContactIncoming("alice"))
+
+            for (i in 0 until 35) {
+                assertTrue("Failed to send burst msg $i", alice.repo.sendGroupMessage(groupId, "BurstMsg_$i"))
+            }
+
+            assertTrue("Bob must receive burst messages in a single pollGroupIncoming pass", bob.repo.pollGroupIncoming(groupId))
+            assertEquals(35, bob.groupMemberDao.getMember(groupId, aliceMemberId)!!.counterIn)
+            assertEquals(35, bob.messageDao.messages.count { it.contactId == groupId && !it.isOutgoing })
+            assertEquals(1, bob.messageDao.messages.count { it.textContent?.raw == "BurstMsg_34" && !it.isOutgoing })
+        } finally {
+            alice.repo.close()
+            bob.repo.close()
+            dhtNode.stop()
+        }
+    }
 }

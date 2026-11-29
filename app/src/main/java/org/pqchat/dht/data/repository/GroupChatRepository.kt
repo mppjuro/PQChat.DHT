@@ -3721,7 +3721,7 @@ internal class GroupChatRepository(
         var curMember = member
         var consecutive = 0
         var staleRetries = 0
-        while (consecutive < 25) {
+        while (consecutive < 64) {
             val stateSnapshot = ctx.getGroupMemberStateLock(groupId).withLock {
                 val refreshed = ctx.groupMemberDao?.getMember(groupId, curMember.memberId) ?: return@withLock null
                 if (!refreshed.isActive || refreshed.rawChainKeyIn.all { b -> b == 0.toByte() }) {
@@ -3837,18 +3837,41 @@ internal class GroupChatRepository(
             ctx.targetLastSeenSeq[slotHex] = maxOf(ctx.targetLastSeenSeq[slotHex] ?: 0L, item.seq)
 
             if (isIndividualSlot) {
-                try {
-                    val tombSeq = item.seq + 1
-                    ctx.targetLastSeenSeq[CryptoUtils.toHex(activeSlot.target)] = maxOf(ctx.targetLastSeenSeq[CryptoUtils.toHex(activeSlot.target)] ?: 0L, tombSeq)
-                    ctx.dhtLeafNode.putMutable(
-                        target = activeSlot.target,
-                        v = BinaryFrameCodec.createTombstonePayload(),
-                        seq = tombSeq,
-                        salt = null,
-                        sk = activeSlot.edPrivateKeySeed,
-                        skipLocalStore = true
-                    )
-                } catch (_: Exception) {}
+                val tombSeq = item.seq + 1
+                ctx.targetLastSeenSeq[slotHex] = maxOf(ctx.targetLastSeenSeq[slotHex] ?: 0L, tombSeq)
+                val targetCopy = activeSlot.target.copyOf()
+                val edSeedCopy = activeSlot.edPrivateKeySeed.copyOf()
+                if (ctx.isNetworkBackedDht) {
+                    ctx.repositoryScope.launch {
+                        try {
+                            ctx.dhtLeafNode.putMutable(
+                                target = targetCopy,
+                                v = BinaryFrameCodec.createTombstonePayload(),
+                                seq = tombSeq,
+                                salt = null,
+                                sk = edSeedCopy,
+                                skipLocalStore = true
+                            )
+                        } catch (_: Exception) {
+                        } finally {
+                            edSeedCopy.fill(0)
+                        }
+                    }
+                } else {
+                    try {
+                        ctx.dhtLeafNode.putMutable(
+                            target = targetCopy,
+                            v = BinaryFrameCodec.createTombstonePayload(),
+                            seq = tombSeq,
+                            salt = null,
+                            sk = edSeedCopy,
+                            skipLocalStore = true
+                        )
+                    } catch (_: Exception) {
+                    } finally {
+                        edSeedCopy.fill(0)
+                    }
+                }
             }
 
             consecutive++

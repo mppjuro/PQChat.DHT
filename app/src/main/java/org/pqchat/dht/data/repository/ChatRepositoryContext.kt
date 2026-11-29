@@ -151,6 +151,12 @@ internal class ChatRepositoryContext(
                 (dhtLeafNode is org.pqchat.dht.network.transport.DualStackDhtClient &&
                     dhtLeafNode.primaryDht is DhtLeafNode))
 
+    val isNetworkBackedDht: Boolean
+        get() = !DhtLeafNode.isTestLoopbackMode &&
+            (dhtLeafNode is DhtLeafNode ||
+                (dhtLeafNode is org.pqchat.dht.network.transport.DualStackDhtClient &&
+                    dhtLeafNode.primaryDht is DhtLeafNode))
+
     val researchTelemetry: ResearchTelemetryManager?
         get() = researchTelemetryProvider?.invoke()
 
