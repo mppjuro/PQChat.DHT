@@ -109,8 +109,11 @@ class PQChatApplication : Application() {
             strictPoissonShapingEnabledProvider = { settingsManager.isStrictPoissonShapingEnabled.value },
             settingsManager = settingsManager
         )
+        val chaosTest = BuildConfig.DEBUG && DhtLeafNode.isEmulator() &&
+            java.io.File(filesDir, "network-chaos").isFile
         trafficGenerator = PoissonTrafficGenerator(
             dhtLeafNode = dualStackClient,
+            lambda = if (chaosTest) 1.0 / 5.0 else 1.0 / 480.0,
             pendingAckQueue = pendingAckQueue,
             blindRepublishPool = repository.blindRepublishPool,
             outboundPoissonQueue = outboundPoissonQueue,
@@ -128,6 +131,23 @@ class PQChatApplication : Application() {
         registerNetworkInterfaceMonitor()
 
         val appScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO + kotlinx.coroutines.SupervisorJob())
+        if (chaosTest) {
+            appScope.launch {
+                trafficGenerator.eventFlow.collect { event ->
+                    if (event.intervalSeconds > 0 && event.isFirstSend) {
+                        android.util.Log.i("ChaosProbe", "scheduled-send")
+                    }
+                }
+            }
+            appScope.launch {
+                val polling = pollingScheduler.pollingManager
+                polling.isSyncing.collect { syncing ->
+                    if (syncing && polling.activeChatContactId != null) {
+                        android.util.Log.i("ChaosProbe", "foreground-poll")
+                    }
+                }
+            }
+        }
         appScope.launch {
             settingsManager.transportMode.collect { mode ->
                 dualStackClient.setTransportMode(mode)

@@ -21,6 +21,8 @@ Performs physical screen interactions via ADB:
 """
 
 import argparse
+import csv
+from contextlib import ExitStack
 import datetime
 import json
 import os
@@ -39,6 +41,38 @@ if hasattr(sys.stdout, "reconfigure"):
         sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
         pass
+
+
+# Emulator console speed preset and one-way latency in milliseconds.
+NETWORK_PROFILES = {"3g": ("umts", "150"), "edge": ("edge", "350"),
+                    "wifi": ("full", "0"), "roaming": ("umts", "250")}
+
+
+def tc(*args: str) -> str:
+    """Configure or inspect the dedicated Linux runner's loopback queue."""
+    return subprocess.run(["sudo", "-n", "tc", *args], check=True, capture_output=True,
+                          text=True, timeout=10).stdout
+
+
+def shape_cluster_replies(cleanup: ExitStack, cluster, loss: int):
+    # Add (never replace) a root. Unmatched traffic, including ADB, stays in band 1.
+    tc("qdisc", "add", "dev", "lo", "root", "handle", "7711:", "prio",
+       "bands", "3", "priomap", *(["0"] * 16))
+    cleanup.callback(tc, "qdisc", "del", "dev", "lo", "root", "handle", "7711:")
+    tc("qdisc", "add", "dev", "lo", "parent", "7711:3", "handle", "7712:",
+       "netem", "loss", f"{loss}%")
+    for port in range(cluster.base_port, cluster.base_port + cluster.num_nodes):
+        tc("filter", "add", "dev", "lo", "protocol", "ip", "parent", "7711:",
+           "prio", "1", "flower", "ip_proto", "udp", "src_ip", "127.0.0.1",
+           "src_port", str(port), "classid", "7711:3")
+
+
+def dropped_replies() -> int:
+    stats = tc("-s", "qdisc", "show", "dev", "lo")
+    match = re.search(r"qdisc netem 7712:[^\n]*\n\s*Sent .*?\(dropped (\d+)", stats)
+    if not match:
+        raise RuntimeError("Missing netem packet counters")
+    return int(match[1])
 
 
 class LocalDhtClusterManager:
@@ -187,6 +221,29 @@ class AdbDevice:
 
     def shell(self, cmd: str, timeout: int = 30) -> Tuple[int, str, str]:
         return self.run_cmd(["shell", cmd], timeout=timeout)
+
+    def checked(self, *args: str) -> str:
+        code, out, err = self.run_cmd(list(args))
+        if code or any(line.startswith("KO") for line in (out + err).splitlines()):
+            raise RuntimeError(f"{self.name}: {' '.join(args)} failed: {out} {err}")
+        return out
+
+    def apply_network_profile(self, profile: str, cleanup: ExitStack):
+        speed, delay = NETWORK_PROFILES[profile]
+        wifi = self.checked("shell", "settings get global wifi_on").strip()
+        cleanup.callback(self.checked, "shell", "svc wifi " + ("enable" if wifi == "1" else "disable"))
+        if profile == "roaming":
+            previous = self.checked("shell", "settings get global data_roaming").strip()
+            restore = "delete global data_roaming" if previous == "null" else f"put global data_roaming {int(previous)}"
+            cleanup.callback(self.checked, "shell", f"settings {restore}")
+            self.checked("shell", "settings put global data_roaming 1")
+        self.checked("shell", "svc wifi " + ("enable" if profile == "wifi" else "disable"))
+        for command, value, default in [
+            (("network", "speed"), speed, "full"), (("network", "delay"), delay, "none"),
+            (("gsm", "data"), "roaming" if profile == "roaming" else "home", "home")
+        ]:
+            self.checked("emu", *command, value)
+            cleanup.callback(self.checked, "emu", *command, default)
 
     def _detect_screen_size(self):
         if self.dry_run:
@@ -449,6 +506,22 @@ logcat -c
                 print(f"[{self.name}] XML parse error: {e}", flush=True)
 
         return None
+
+    def import_current_handshake(self, payload: Optional[str]) -> bool:
+        if not payload or not re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", payload):
+            return False
+        self.close_keyboard()
+        if not self.click_element(test_tag="handshake_toggle_manual_paste"):
+            return False
+        if not self.click_element(test_tag="handshake_manual_payload_input"):
+            return False
+        # Pass the public invitation through stdin so command logs contain no QR data.
+        subprocess.run(["adb", "-s", self.serial, "shell", "-T", 'input text "$(cat)"'],
+                       input=payload, text=True, check=True, timeout=60)
+        self.close_keyboard()
+        # Collapse the input before scrolling to the validation status and action button.
+        self.click_element(test_tag="handshake_toggle_manual_paste")
+        return self.wait_for_element(text="Valid Hybrid Handshake", timeout=15)
 
     def extract_alice_qr_b64(self) -> Optional[str]:
         """Extracts Alice's generated QR Base64 payload from logcat."""
@@ -1111,6 +1184,8 @@ class MultiEmulatorOrchestrator:
 
         try:
             self.dht_cluster.start()
+            if getattr(self.args, "network_profile", None):
+                return self.run_network_chaos()
             self._phase_0_init_and_health_check()
             ok_phase1 = self._phase_1_handshakes()
             if not ok_phase1:
@@ -1157,6 +1232,63 @@ class MultiEmulatorOrchestrator:
         finally:
             self.dht_cluster.stop()
 
+    def run_network_chaos(self) -> bool:
+        profile = self.args.network_profile
+        loss = self.args.packet_loss
+        row = dict(profile=profile, configured_loss_pct=loss, handshake_ok=False,
+                   scheduled_sends=0, foreground_polls=0, delivered=False,
+                   dropped_replies=0, elapsed_s=0, passed=False,
+                   handshake_input="current_qr_payload")
+        start = time.monotonic()
+        try:
+            with ExitStack() as cleanup:
+                for device in self.active_devices:
+                    device.apply_network_profile(profile, cleanup)
+                    cleanup.callback(device.checked, "shell", "am force-stop org.pqchat.dht")
+                    cleanup.callback(device.checked, "shell", "run-as org.pqchat.dht rm -f files/network-chaos")
+                self._phase_0_init_and_health_check()
+                shape_cluster_replies(cleanup, self.dht_cluster, loss)
+                try:
+                    row["handshake_ok"] = self._phase_1_handshakes()
+                    if row["handshake_ok"]:
+                        for device, peer in ((self.alice, "Bob"), (self.bob, "Alice")):
+                            if not device.click_element(test_tag=f"contact_item_{peer}", text=peer):
+                                raise RuntimeError(f"Missing chat with {peer}")
+                            device.checked("shell", "logcat -c")
+                        if not self.alice.click_element(test_tag="chat_message_input"):
+                            raise RuntimeError("Missing message input")
+                        probe = "Mobile_network_delivery_probe"
+                        self.alice.type_text(probe)
+                        if not self.alice.click_element(test_tag="chat_send_button"):
+                            raise RuntimeError("Missing send button")
+                        row["delivered"] = self.bob.wait_for_element(text=probe, timeout=240)
+                        # Observe a second autonomous poll even when the first one delivered.
+                        deadline = time.monotonic() + 90
+                        while True:
+                            logs = self.bob.checked("logcat", "-d", "-s", "ChaosProbe:I")
+                            row["foreground_polls"] = logs.count("foreground-poll")
+                            if row["foreground_polls"] >= 2 or time.monotonic() >= deadline:
+                                break
+                            time.sleep(2)
+                        logs = self.alice.checked("logcat", "-d", "-s", "ChaosProbe:I")
+                        row["scheduled_sends"] = logs.count("scheduled-send")
+                finally:
+                    row["dropped_replies"] = dropped_replies()
+            row["passed"] = (row["delivered"] and row["scheduled_sends"] > 0 and
+                             row["foreground_polls"] >= 2 and (loss == 0 or row["dropped_replies"] > 0))
+            return row["passed"]
+        finally:
+            row["elapsed_s"] = round(time.monotonic() - start, 2)
+            path = Path("docs/measurements/network_chaos_results.csv")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("a", newline="", encoding="utf-8") as stream:
+                writer = csv.DictWriter(stream, fieldnames=list(row), lineterminator="\n")
+                if stream.tell() == 0:
+                    writer.writeheader()
+                writer.writerow(row)
+            self.log_step("Network chaos", "PASS" if row["passed"] else "FAIL", str(row))
+            self.generate_report()
+
     def _phase_0_init_and_health_check(self):
         print("\n--- PHASE 0: INIT & HEALTH CHECK ---", flush=True)
         for dev in self.active_devices:
@@ -1168,6 +1300,9 @@ class MultiEmulatorOrchestrator:
                     print(f"[{dev.name}] Installing APK: {apk_path}", flush=True)
                     dev.run_cmd(["install", "-r", "-t", str(apk_path)], timeout=60)
             dev.clear_data()
+            if getattr(self.args, "network_profile", None):
+                dev.checked("shell", "run-as org.pqchat.dht mkdir -p files")
+                dev.checked("shell", "run-as org.pqchat.dht touch files/network-chaos")
             dev.grant_app_permissions()
             dev.start_app()
             self.sleep(2.0 if self.args.real_dht else 1.0)
@@ -1252,19 +1387,21 @@ class MultiEmulatorOrchestrator:
                 self.log_step(f"{initiator.name} QR Generated ({pair_label})", fail_status, f"Failed to generate QR code on {initiator.name} within timeout{retry_note}", qr_sc)
                 return False
 
-            # 2. Push key material to responder
-            # Clean any old images or text files in /sdcard/ and /sdcard/Pictures/ to ensure PhotoPicker only shows the fresh QR
-            responder.shell("rm -f /sdcard/*.png /sdcard/Pictures/*.png /sdcard/Pictures/*.txt")
-            if b64_payload:
-                escaped_b64 = b64_payload.replace('"', '\\"')
-                responder.shell(f'cmd clipboard set-text "{escaped_b64}"')
-                responder.shell(f'echo "{escaped_b64}" > /sdcard/Pictures/{pair_label}_b64.txt')
+            chaos = bool(getattr(self.args, "network_profile", None))
+            if not chaos:
+                # 2. Push key material to responder
+                # Clean any old images or text files in /sdcard/ and /sdcard/Pictures/ to ensure PhotoPicker only shows the fresh QR
+                responder.shell("rm -f /sdcard/*.png /sdcard/Pictures/*.png /sdcard/Pictures/*.txt")
+                if b64_payload:
+                    escaped_b64 = b64_payload.replace('"', '\\"')
+                    responder.shell(f'cmd clipboard set-text "{escaped_b64}"')
+                    responder.shell(f'echo "{escaped_b64}" > /sdcard/Pictures/{pair_label}_b64.txt')
 
-            if qr_sc and qr_sc.exists():
-                remote_qr = f"/sdcard/Pictures/{pair_label}_qr.png"
-                responder.push_file(qr_sc, remote_qr)
-                responder.broadcast_media_scan(remote_qr)
-                self.sleep(1.0)
+                if qr_sc and qr_sc.exists():
+                    remote_qr = f"/sdcard/Pictures/{pair_label}_qr.png"
+                    responder.push_file(qr_sc, remote_qr)
+                    responder.broadcast_media_scan(remote_qr)
+                    self.sleep(1.0)
 
             # 3. Responder: Ensure awake and open Join Chat tab
             responder.wake_and_unlock()
@@ -1294,46 +1431,50 @@ class MultiEmulatorOrchestrator:
             responder.close_keyboard()
 
             # Responder: Prioritize gallery QR scan (fast and 100% reliable on API 34)
-            valid_qr = False
-            print(f"[{responder.name}] Scanning QR code from gallery image...", flush=True)
-            responder.click_element(test_tag="handshake_gallery_button", text="Scan QR")
-            self.sleep(2.0)
-
-            # In PhotoPicker: tap thumbnail or first grid item
-            thumb_bounds = (
-                responder.find_node(resource_id="icon_thumbnail")
-                or responder.find_node(content_desc="Photo")
-                or responder.find_node(resource_id="thumbnail")
-            )
-            if thumb_bounds:
-                cx = (thumb_bounds[0] + thumb_bounds[2]) // 2
-                cy = (thumb_bounds[1] + thumb_bounds[3]) // 2
-                responder.tap(cx, cy)
-                self.sleep(1.5)
+            if chaos:
+                # The photo picker may retain thumbnails from previous runs on the same AVD.
+                valid_qr = responder.import_current_handshake(b64_payload)
             else:
-                if not responder.find_node(test_tag="handshake_bob_name_input"):
-                    responder.back()
-                    self.sleep(1.0)
+                valid_qr = False
+                print(f"[{responder.name}] Scanning QR code from gallery image...", flush=True)
+                responder.click_element(test_tag="handshake_gallery_button", text="Scan QR")
+                self.sleep(2.0)
 
-            valid_qr = responder.wait_for_element(text="Valid Hybrid Handshake", timeout=5)
+                # In PhotoPicker: tap thumbnail or first grid item
+                thumb_bounds = (
+                    responder.find_node(resource_id="icon_thumbnail")
+                    or responder.find_node(content_desc="Photo")
+                    or responder.find_node(resource_id="thumbnail")
+                )
+                if thumb_bounds:
+                    cx = (thumb_bounds[0] + thumb_bounds[2]) // 2
+                    cy = (thumb_bounds[1] + thumb_bounds[3]) // 2
+                    responder.tap(cx, cy)
+                    self.sleep(1.5)
+                else:
+                    if not responder.find_node(test_tag="handshake_bob_name_input"):
+                        responder.back()
+                        self.sleep(1.0)
 
-            # Fallback 1: Clipboard paste if gallery did not validate immediately
-            if not valid_qr:
-                print(f"[{responder.name}] Gallery scan unconfirmed, trying clipboard paste...", flush=True)
-                if responder.click_element(test_tag="handshake_paste_clipboard_button", text="Paste Hybrid Key"):
-                    self.sleep(1.0)
-                    valid_qr = responder.wait_for_element(text="Valid Hybrid Handshake", timeout=3)
-
-            # Fallback 2: Manual paste toggle
-            if not valid_qr and b64_payload:
-                print(f"[{responder.name}] Falling back to manual paste toggle...", flush=True)
-                responder.close_keyboard()
-                responder.scroll_down()
-                responder.click_element(test_tag="handshake_toggle_manual_paste", text="paste Base64")
-                self.sleep(0.5)
-                responder.click_element(test_tag="handshake_paste_clipboard_button")
-                self.sleep(0.5)
                 valid_qr = responder.wait_for_element(text="Valid Hybrid Handshake", timeout=5)
+
+                # Fallback 1: Clipboard paste if gallery did not validate immediately
+                if not valid_qr:
+                    print(f"[{responder.name}] Gallery scan unconfirmed, trying clipboard paste...", flush=True)
+                    if responder.click_element(test_tag="handshake_paste_clipboard_button", text="Paste Hybrid Key"):
+                        self.sleep(1.0)
+                        valid_qr = responder.wait_for_element(text="Valid Hybrid Handshake", timeout=3)
+
+                # Fallback 2: Manual paste toggle
+                if not valid_qr and b64_payload:
+                    print(f"[{responder.name}] Falling back to manual paste toggle...", flush=True)
+                    responder.close_keyboard()
+                    responder.scroll_down()
+                    responder.click_element(test_tag="handshake_toggle_manual_paste", text="paste Base64")
+                    self.sleep(0.5)
+                    responder.click_element(test_tag="handshake_paste_clipboard_button")
+                    self.sleep(0.5)
+                    valid_qr = responder.wait_for_element(text="Valid Hybrid Handshake", timeout=5)
 
             sc_resp_verified = responder.screencap(f"{step_num}_{pair_label}_verified")
             if valid_qr:
@@ -1359,7 +1500,8 @@ class MultiEmulatorOrchestrator:
             self.sleep(2.0)
 
             # 4. Concurrent SAS verification polling on both devices
-            sas_timeout = 150 if self.args.real_dht else 60
+            slow_network = self.args.real_dht or getattr(self.args, "network_profile", None)
+            sas_timeout = 150 if slow_network else 60
             print(f"[Orchestrator] Concurrently polling SAS verification on {initiator.name} and {responder.name} (timeout={sas_timeout}s)...", flush=True)
             start_sas = time.time()
             init_sas = False
@@ -2428,7 +2570,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--real-dht", action="store_true", help="Run against real BitTorrent Mainline DHT network instead of simulated local cluster")
     parser.add_argument("--e2e-fast-mode", action="store_true", default=True, help="Enable deterministic fast traffic & polling mode (default: True)")
     parser.add_argument("--no-fast-mode", action="store_false", dest="e2e_fast_mode", help="Disable fast traffic & polling mode")
-    return parser.parse_args()
+    parser.add_argument("--network-profile", choices=NETWORK_PROFILES,
+                        help="Run the Linux mobile chaos scenario on two disposable emulators")
+    parser.add_argument("--packet-loss", type=int, default=30, help="Percentage of testbed replies to drop")
+    args = parser.parse_args()
+    if args.network_profile:
+        if args.nodes != 2 or args.real_dht or args.dry_run or not 0 <= args.packet_loss <= 100:
+            parser.error("Chaos requires two live emulators, the local testbed and 0..100 percent loss")
+        args.e2e_fast_mode = False
+    return args
 
 
 if __name__ == "__main__":

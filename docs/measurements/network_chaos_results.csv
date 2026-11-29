@@ -1,0 +1,8 @@
+profile,configured_loss_pct,handshake_ok,scheduled_sends,foreground_polls,delivered,dropped_replies,elapsed_s,passed,handshake_input
+3g,30,True,1,2,True,1299,137.09,True,gallery_first
+edge,30,True,1,2,True,1351,126.09,True,gallery_first
+wifi,30,True,1,2,True,2682,234.95,True,gallery_first
+roaming,30,False,0,0,False,2418,257.19,False,gallery_first
+roaming,30,False,0,0,False,4820,451.05,False,gallery_first
+roaming,30,True,1,2,True,1357,134.67,True,current_qr_payload
+3g,30,True,1,2,True,1111,117.08,True,current_qr_payload
