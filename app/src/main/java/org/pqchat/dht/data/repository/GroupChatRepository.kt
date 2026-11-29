@@ -1,5 +1,6 @@
 package org.pqchat.dht.data.repository
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
@@ -41,6 +42,7 @@ import org.pqchat.dht.traffic.PollingWorker
 import org.pqchat.dht.traffic.RepublishPolicy
 import java.util.Collections
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -1557,7 +1559,8 @@ internal class GroupChatRepository(
 
     suspend fun processIncomingGroupControl(
         contactId: String,
-        control: BinaryFrameCodec.DecodedPayload.GroupControl
+        control: BinaryFrameCodec.DecodedPayload.GroupControl,
+        deferCrossContactActions: Boolean = false
     ): Unit = withContext(Dispatchers.IO) {
         val groupId = ctx.bytesToUuidString(control.groupId)
         val senderMemberId = ctx.bytesToUuidString(control.senderMemberId)
@@ -1668,7 +1671,13 @@ internal class GroupChatRepository(
                 confirmPendingGroupInvitesForContact(groupId, contactId)
 
                 if (anyNewKeys) {
-                    relayMissingGroupKeys(groupId, force = false, currentLockedContactId = contactId)
+                    if (deferCrossContactActions) {
+                        ctx.pendingPostUnlockGroupKeyRelays
+                            .computeIfAbsent(contactId) { ConcurrentHashMap.newKeySet() }
+                            .add(groupId)
+                    } else {
+                        relayMissingGroupKeys(groupId, force = false, currentLockedContactId = contactId)
+                    }
                 }
             }
             BinaryFrameCodec.GROUP_SUBTYPE_INVITE -> {
@@ -1861,7 +1870,11 @@ internal class GroupChatRepository(
                     ctx.logI("GroupKeySync", "Replaying ${earlyControls.size} early group controls for newly created group=$groupId")
                     for (early in earlyControls) {
                         try {
-                            processIncomingGroupControl(contactId, early)
+                            processIncomingGroupControl(
+                                contactId = contactId,
+                                control = early,
+                                deferCrossContactActions = deferCrossContactActions
+                            )
                         } catch (e: Exception) {
                             ctx.logW("GroupKeySync", "Failed to replay early group control: ${e.message}")
                         }
@@ -1956,18 +1969,63 @@ internal class GroupChatRepository(
                 }
                 if (!processedRekey) return@withContext
                 confirmPendingGroupInvitesForContact(groupId, contactId)
-                relayMissingGroupKeys(groupId, force = false, currentLockedContactId = contactId)
+                if (deferCrossContactActions) {
+                    ctx.pendingPostUnlockGroupKeyRelays
+                        .computeIfAbsent(contactId) { ConcurrentHashMap.newKeySet() }
+                        .add(groupId)
+                } else {
+                    relayMissingGroupKeys(groupId, force = false, currentLockedContactId = contactId)
+                }
             }
             BinaryFrameCodec.GROUP_SUBTYPE_LEAVE -> {
                 ctx.getGroupMemberStateLock(groupId).withLock {
                     ctx.groupMemberDao?.markMemberInactive(groupId, senderMemberId)
                 }
+                if (deferCrossContactActions) {
+                    ctx.pendingPostUnlockGroupLeaveRotations
+                        .computeIfAbsent(contactId) { ConcurrentHashMap.newKeySet() }
+                        .add(groupId)
+                } else {
+                    ctx.getGroupMutex(groupId).withLock {
+                        val existingGroup = ctx.groupDao?.getGroupById(groupId)
+                        if (existingGroup != null && existingGroup.isActive) {
+                            rotateGroupSenderKeyInternal(existingGroup)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Executes group-wide rotations and key relays queued while holding [contactId]'s mutex,
+     * after the contact mutex has been released to prevent AB-BA contact mutex deadlocks.
+     */
+    internal suspend fun drainPostUnlockGroupActions(contactId: String) = withContext(Dispatchers.IO) {
+        val leaveGroups = ctx.pendingPostUnlockGroupLeaveRotations.remove(contactId)?.toList().orEmpty()
+        for (groupId in leaveGroups) {
+            try {
                 ctx.getGroupMutex(groupId).withLock {
                     val existingGroup = ctx.groupDao?.getGroupById(groupId)
                     if (existingGroup != null && existingGroup.isActive) {
                         rotateGroupSenderKeyInternal(existingGroup)
                     }
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                ctx.logW("GroupKeySync", "Failed post-unlock leave key rotation for group=$groupId: ${e.message}")
+            }
+        }
+
+        val relayGroups = ctx.pendingPostUnlockGroupKeyRelays.remove(contactId)?.toList().orEmpty()
+        for (groupId in relayGroups) {
+            try {
+                relayMissingGroupKeys(groupId, force = false)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                ctx.logW("GroupKeySync", "Failed post-unlock key relay for group=$groupId: ${e.message}")
             }
         }
     }

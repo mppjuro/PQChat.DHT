@@ -5,6 +5,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.bouncycastle.jce.provider.BouncyCastleProvider
 import org.junit.Assert.*
 import org.junit.jupiter.api.AfterEach
@@ -1893,8 +1894,22 @@ class ThreeNodeGroupTest {
     @Test
     fun testOutOfOrderKeyBundleThenRekeySelfHealsSkippedEpochStart() = runBlocking {
         val dhtNode = FakeDht()
+        val blockedBobTargets = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+        val bobDht = object : org.pqchat.dht.dht.leaf.DhtClient by dhtNode {
+            override suspend fun getMutable(
+                target: ByteArray,
+                salt: ByteArray?,
+                skipLocalStore: Boolean,
+                timeoutMs: Long,
+                probeAllReplicas: Boolean,
+                minSeq: Long
+            ): org.pqchat.dht.dht.leaf.DhtLeafNode.MutableItem? {
+                if (CryptoUtils.toHex(target) in blockedBobTargets) return null
+                return dhtNode.getMutable(target, salt, skipLocalStore, timeoutMs, probeAllReplicas, minSeq)
+            }
+        }
         val alice = createRegressionPeer(dhtNode)
-        val bob = createRegressionPeer(dhtNode)
+        val bob = createRegressionPeer(bobDht)
 
         try {
             setupRegressionPairwiseChannel(alice, bob, "alice", "Alice", "bob", "Bob")
@@ -1906,6 +1921,18 @@ class ThreeNodeGroupTest {
             val aliceMemberIdBytes = testUuidStringToBytes(aliceMemberId)
 
             assertTrue(bob.repo.pollContactIncoming("alice"))
+
+            // Withhold Alice's next 1-on-1 slot (Epoch 2 REKEY) so background lookahead polling
+            // cannot ingest REKEY(epoch=2, counter=0) before KEY_BUNDLE(epoch=2, counter=2) arrives.
+            val bobAliceContact = bob.contactDao.getContactById("alice")!!
+            val aliceRekeySlot = RatchetChain.deriveSlot(bobAliceContact.chainKeyIn, bobAliceContact.counterIn)
+            try {
+                blockedBobTargets.add(CryptoUtils.toHex(aliceRekeySlot.target))
+            } finally {
+                aliceRekeySlot.msgKey.fill(0)
+                aliceRekeySlot.edPrivateKeySeed.fill(0)
+                aliceRekeySlot.nextChainKey.fill(0)
+            }
 
             // Alice rotates to Epoch 2 and captures Epoch 2 chainKey(0)
             assertTrue(alice.repo.rotateGroupSenderKey(groupId))
@@ -2054,6 +2081,58 @@ class ThreeNodeGroupTest {
             dave.repo.close()
             dualStackForAlice.stop()
             baseDht.stop()
+        }
+    }
+
+    @Test
+    fun testConcurrentPeerRekeyPollingDoesNotDeadlockContactMutexes() = runBlocking {
+        val dhtNode = FakeDht(minDelayMs = 0L, maxDelayMs = 0L)
+        dhtNode.start()
+        val alice = createRegressionPeer(dhtNode)
+        val bob = createRegressionPeer(dhtNode)
+        val charlie = createRegressionPeer(dhtNode)
+
+        try {
+            setupRegressionPairwiseChannel(alice, bob, "alice", "Alice", "bob", "Bob")
+            setupRegressionPairwiseChannel(alice, charlie, "alice", "Alice", "charlie", "Charlie")
+
+            val group = alice.repo.createGroup("Concurrent_Rekey_No_Deadlock", listOf("bob", "charlie"))
+            val groupId = group.groupId
+
+            // Both peers join and concurrently publish their GROUP_SUBTYPE_REKEY controls to Alice
+            assertTrue(bob.repo.pollContactIncoming("alice"))
+            assertTrue(charlie.repo.pollContactIncoming("alice"))
+
+            // Alice polls Bob and Charlie concurrently inside pollGroupIncoming; previously this deadlocked
+            // for 40s in an AB-BA lock inversion between contactMutex("bob") and contactMutex("charlie").
+            // pollGroupIncoming returns false here because only control REKEY frames (no group data frames) exist yet.
+            withTimeout(5_000L) {
+                alice.repo.pollGroupIncoming(groupId)
+            }
+            val aliceMembersAfterPoll = alice.groupMemberDao.getMembersForGroup(groupId)
+            assertEquals(3, aliceMembersAfterPoll.size)
+            assertTrue(
+                "Alice must synchronize all 3 member keys without deadlock",
+                aliceMembersAfterPoll.all { !it.rawChainKeyIn.all { b -> b == 0.toByte() } }
+            )
+
+            // Both Bob and Charlie receive each other's relayed sender keys cleanly
+            bob.repo.pollContactIncoming("alice")
+            charlie.repo.pollContactIncoming("alice")
+
+            val bobGroup = bob.groupDao.getGroupById(groupId)!!
+            val charlieGroup = charlie.groupDao.getGroupById(groupId)!!
+
+            assertTrue(bob.repo.sendGroupMessage(groupId, "Bob_No_Deadlock"))
+            assertTrue(charlie.repo.pollGroupIncoming(groupId))
+            assertEquals(1, charlie.messageDao.messages.count { it.textContent?.raw == "Bob_No_Deadlock" && !it.isOutgoing })
+            assertNotNull(charlie.groupMemberDao.getMember(groupId, bobGroup.myMemberId))
+            assertNotNull(bob.groupMemberDao.getMember(groupId, charlieGroup.myMemberId))
+        } finally {
+            alice.repo.close()
+            bob.repo.close()
+            charlie.repo.close()
+            dhtNode.stop()
         }
     }
 }

@@ -100,6 +100,8 @@ internal class ChatRepositoryContext(
     val deferredGroupControls = ConcurrentHashMap<String, CopyOnWriteArrayList<DeferredGroupControlAction>>()
     val activeGroupCreations: MutableSet<String> = ConcurrentHashMap.newKeySet()
     val pendingEarlyGroupControls = ConcurrentHashMap<String, CopyOnWriteArrayList<BinaryFrameCodec.DecodedPayload.GroupControl>>()
+    val pendingPostUnlockGroupKeyRelays = ConcurrentHashMap<String, MutableSet<String>>()
+    val pendingPostUnlockGroupLeaveRotations = ConcurrentHashMap<String, MutableSet<String>>()
     val nextControlTaskId = AtomicLong(-1000L)
 
     val isPollingBatch = AtomicBoolean(false)
@@ -284,6 +286,9 @@ internal class ChatRepositoryContext(
         pendingRekeyOfferFrames.values.forEach { it.edSeed.fill(0) }
         pendingRekeyOfferFrames.clear()
         deferredGroupControls.clear()
+        pendingEarlyGroupControls.clear()
+        pendingPostUnlockGroupKeyRelays.clear()
+        pendingPostUnlockGroupLeaveRotations.clear()
         broadcastedGroupSenderKeyEpochs.clear()
         groupMemberLastRekeyEpoch.clear()
         repositoryScope.cancel()

@@ -597,7 +597,7 @@ internal class RepublishAndPollingCoordinator(
 
         override suspend fun execute(item: DhtLeafNode.MutableItem?): Boolean {
             if (item == null) return false
-            return ctx.getContactMutex(contactId).withLock {
+            val result = ctx.getContactMutex(contactId).withLock {
                 val contact = ctx.contactDao.getContactById(contactId) ?: return@withLock false
                 if (contact.rekeyEpoch != expectedRekeyEpoch || slot.counter < contact.counterIn) {
                     return@withLock false
@@ -642,6 +642,8 @@ internal class RepublishAndPollingCoordinator(
                     true
                 }
             }
+            ctx.groupChatRepo.drainPostUnlockGroupActions(contactId)
+            return result
         }
     }
 
@@ -658,7 +660,7 @@ internal class RepublishAndPollingCoordinator(
 
         override suspend fun execute(item: DhtLeafNode.MutableItem?): Boolean {
             if (item == null) return false
-            return ctx.getContactMutex(contactId).withLock {
+            val result = ctx.getContactMutex(contactId).withLock {
                 try {
                     val contact = ctx.contactDao.getContactById(contactId) ?: return@withLock false
                     val frameMsg = BinaryFrameCodec.unpackAeadFrame(
@@ -792,7 +794,11 @@ internal class RepublishAndPollingCoordinator(
                         }
                         BinaryFrameCodec.TYPE_GROUP_CONTROL -> {
                             val controlPayload = frameMsg.payload as BinaryFrameCodec.DecodedPayload.GroupControl
-                            ctx.groupChatRepo.processIncomingGroupControl(contactId, controlPayload)
+                            ctx.groupChatRepo.processIncomingGroupControl(
+                                contactId = contactId,
+                                control = controlPayload,
+                                deferCrossContactActions = true
+                            )
                             bitmap.markReceived(skippedKey.slotIndex)
                             ctx.contactDao.updateIncomingStateWithBitmap(
                                 id = contactId,
@@ -964,6 +970,8 @@ internal class RepublishAndPollingCoordinator(
                     false
                 }
             }
+            ctx.groupChatRepo.drainPostUnlockGroupActions(contactId)
+            return result
         }
     }
 

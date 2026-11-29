@@ -1024,9 +1024,11 @@ internal class DirectMessageRepository(
 
     suspend fun pollContactIncoming(contactId: String, skipAckCheck: Boolean = false): Boolean = withContext(Dispatchers.IO) {
         withTimeoutOrNull(if (ctx.isFastLocalTestbedMode) 15_000L else 40_000L) {
-            ctx.getContactMutex(contactId).withLock {
+            val result = ctx.getContactMutex(contactId).withLock {
                 pollContactIncomingInternal(contactId, skipAckCheck = skipAckCheck)
             }
+            ctx.groupChatRepo.drainPostUnlockGroupActions(contactId)
+            result
         } ?: false
     }
 
@@ -1219,7 +1221,11 @@ internal class DirectMessageRepository(
                     }
                     BinaryFrameCodec.TYPE_GROUP_CONTROL -> {
                         val controlPayload = frameMsg.payload as BinaryFrameCodec.DecodedPayload.GroupControl
-                        ctx.groupChatRepo.processIncomingGroupControl(contactId, controlPayload)
+                        ctx.groupChatRepo.processIncomingGroupControl(
+                            contactId = contactId,
+                            control = controlPayload,
+                            deferCrossContactActions = true
+                        )
                         bitmap.markReceived(sk.slotIndex)
                         ctx.contactDao.updateIncomingStateWithBitmap(
                             id = contactId,
@@ -1560,6 +1566,7 @@ internal class DirectMessageRepository(
         ctx.getContactMutex(contactId).withLock {
             checkLookaheadWindowInternal(contactId)
         }
+        ctx.groupChatRepo.drainPostUnlockGroupActions(contactId)
     }
 
     internal suspend fun checkLookaheadWindowInternal(contactId: String) {
@@ -1761,7 +1768,11 @@ internal class DirectMessageRepository(
                 BinaryFrameCodec.TYPE_GROUP_CONTROL -> {
                     val controlPayload = frameMsg.payload as BinaryFrameCodec.DecodedPayload.GroupControl
                     bitmap.markReceived(slot.counter)
-                    ctx.groupChatRepo.processIncomingGroupControl(contactId, controlPayload)
+                    ctx.groupChatRepo.processIncomingGroupControl(
+                        contactId = contactId,
+                        control = controlPayload,
+                        deferCrossContactActions = true
+                    )
                     ctx.contactDao.updateIncomingStateWithBitmap(
                         id = contactId,
                         counterIn = slot.counter + 1,
