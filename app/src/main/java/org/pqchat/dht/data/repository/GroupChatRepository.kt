@@ -11,7 +11,9 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
@@ -66,6 +68,14 @@ internal class GroupChatRepository(
         val shouldRewindSkippedStart: Boolean
     )
 
+    private data class PendingGroupRekeyBroadcast(
+        val groupId: String,
+        val groupName: String,
+        val myMemberId: String,
+        val newEpoch: Long,
+        val newChainKeyOut: ByteArray
+    )
+
     private suspend fun putGroupControlFrameWithLiveRetry(
         target: ByteArray,
         frame: ByteArray,
@@ -75,6 +85,7 @@ internal class GroupChatRepository(
         val isLiveDht = ctx.isLiveMainlineDht
         val maxAttempts = if (ctx.isFastTestMode || isLiveDht) 3 else 1
         val attemptTimeoutMs = when {
+            ctx.isFastLocalTestbedMode -> minOf(localTimeoutMs, 6_000L)
             ctx.isFastTestMode && !DhtLeafNode.isLocalTestbedActive() -> 25_000L
             ctx.isFastTestMode -> localTimeoutMs
             else -> 25_000L
@@ -2005,11 +2016,16 @@ internal class GroupChatRepository(
         val leaveGroups = ctx.pendingPostUnlockGroupLeaveRotations.remove(contactId)?.toList().orEmpty()
         for (groupId in leaveGroups) {
             try {
-                ctx.getGroupMutex(groupId).withLock {
+                val pendingRekey = ctx.getGroupMutex(groupId).withLock {
                     val existingGroup = ctx.groupDao?.getGroupById(groupId)
                     if (existingGroup != null && existingGroup.isActive) {
-                        rotateGroupSenderKeyInternal(existingGroup)
+                        rotateGroupSenderKeyStateLocked(existingGroup)
+                    } else {
+                        null
                     }
+                }
+                if (pendingRekey != null) {
+                    broadcastGroupRekeyControls(pendingRekey)
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -2038,6 +2054,7 @@ internal class GroupChatRepository(
         replyToSeqNum: Int? = null
     ): Boolean = withContext(Dispatchers.IO) {
         var immediateReturn: Boolean? = null
+        var pendingRekey: PendingGroupRekeyBroadcast? = null
         val dispatchPair: Pair<Long, List<ChatRepository.CachedGroupOutboundFrame>>? = ctx.getGroupMutex(groupId).withLock {
             val group = ctx.groupDao?.getGroupById(groupId)
             if (group == null || !group.isActive) {
@@ -2046,7 +2063,7 @@ internal class GroupChatRepository(
             }
 
             if (group.myCounterOut > 0 && group.myCounterOut % BinaryFrameCodec.GROUP_REKEY_MESSAGE_INTERVAL == 0) {
-                rotateGroupSenderKeyInternal(group)
+                pendingRekey = rotateGroupSenderKeyStateLocked(group)
             }
             val currentGroup = ctx.groupDao.getGroupById(groupId) ?: group
 
@@ -2179,6 +2196,12 @@ internal class GroupChatRepository(
             }
 
             Pair(msgId, cachedFrames)
+        }
+
+        pendingRekey?.let { rekey ->
+            withContext(NonCancellable) {
+                broadcastGroupRekeyControls(rekey)
+            }
         }
 
         val (msgId, cachedFrames) = dispatchPair ?: return@withContext (immediateReturn ?: false)
@@ -3222,14 +3245,20 @@ internal class GroupChatRepository(
     }
 
     suspend fun rotateGroupSenderKey(groupId: String): Boolean = withContext(Dispatchers.IO) {
-        ctx.getGroupMutex(groupId).withLock {
-            val group = ctx.groupDao?.getGroupById(groupId) ?: return@withLock false
-            rotateGroupSenderKeyInternal(group)
-            true
-        }
+        val pendingRekey = ctx.getGroupMutex(groupId).withLock {
+            val group = ctx.groupDao?.getGroupById(groupId) ?: return@withLock null
+            rotateGroupSenderKeyStateLocked(group)
+        } ?: return@withContext false
+        broadcastGroupRekeyControls(pendingRekey)
+        true
     }
 
     private suspend fun rotateGroupSenderKeyInternal(group: GroupEntity) {
+        val pendingRekey = rotateGroupSenderKeyStateLocked(group)
+        broadcastGroupRekeyControls(pendingRekey)
+    }
+
+    private suspend fun rotateGroupSenderKeyStateLocked(group: GroupEntity): PendingGroupRekeyBroadcast {
         val newChainKeyOut = CryptoUtils.secureRandomBytes(64)
         val newEpoch = group.groupEpoch + 1
         val newCounterOut = 0
@@ -3252,46 +3281,60 @@ internal class GroupChatRepository(
             bitmap = ByteArray(128)
         )
 
-        val members = ctx.groupMemberDao?.getMembersForGroup(group.groupId) ?: emptyList()
-        val groupIdBytes = ctx.uuidStringToBytes(group.groupId)
-        val myMemberIdBytes = ctx.uuidStringToBytes(group.myMemberId)
+        return PendingGroupRekeyBroadcast(
+            groupId = group.groupId,
+            groupName = group.rawGroupName,
+            myMemberId = group.myMemberId,
+            newEpoch = newEpoch,
+            newChainKeyOut = newChainKeyOut.copyOf()
+        )
+    }
 
-        val eligibleMembers = members.filter {
-            it.isActive && it.memberId != group.myMemberId && it.contactId != null
-        }.let {
-            if (it.size > 1) it.shuffled(CryptoUtils.secureRandom) else it
-        }
+    private suspend fun broadcastGroupRekeyControls(rekey: PendingGroupRekeyBroadcast) {
+        try {
+            val members = ctx.groupMemberDao?.getMembersForGroup(rekey.groupId) ?: emptyList()
+            val groupIdBytes = ctx.uuidStringToBytes(rekey.groupId)
+            val myMemberIdBytes = ctx.uuidStringToBytes(rekey.myMemberId)
 
-        val rekeyFrames = Collections.synchronizedList(mutableListOf<OutboundPoissonFrame>())
-        coroutineScope {
-            eligibleMembers.mapIndexed { idx, member ->
-                async {
-                    val contactId = member.contactId ?: return@async
-                    val relayCacheKey = "${group.groupId}_${newEpoch}_${contactId}"
-                    ctx.relayedGroupMemberKeys.compute(relayCacheKey) { _, existing ->
-                        (existing ?: emptySet()) + group.myMemberId
-                    }
-                    try {
-                        if (idx > 0 && ctx.isLiveMainlineDht) {
-                            delay(idx * 250L)
+            val eligibleMembers = members.filter {
+                it.isActive && it.memberId != rekey.myMemberId && it.contactId != null
+            }.let {
+                if (it.size > 1) it.shuffled(CryptoUtils.secureRandom) else it
+            }
+
+            val rekeyFrames = Collections.synchronizedList(mutableListOf<OutboundPoissonFrame>())
+            coroutineScope {
+                eligibleMembers.mapIndexed { idx, member ->
+                    async {
+                        val contactId = member.contactId ?: return@async
+                        val relayCacheKey = "${rekey.groupId}_${rekey.newEpoch}_${contactId}"
+                        ctx.relayedGroupMemberKeys.compute(relayCacheKey) { _, existing ->
+                            (existing ?: emptySet()) + rekey.myMemberId
                         }
-                        sendGroupControlRekeyOrInvite(
-                            contactId = contactId,
-                            controlSubType = BinaryFrameCodec.GROUP_SUBTYPE_REKEY,
-                            groupIdBytes = groupIdBytes,
-                            groupEpoch = newEpoch,
-                            myMemberIdBytes = myMemberIdBytes,
-                            myChainKeyOut = newChainKeyOut,
-                            currentCounter = 0L,
-                            groupName = group.rawGroupName,
-                            outboundCollector = if (ctx.isStrictPoissonShaping()) rekeyFrames else null
-                        )
-                    } catch (_: Exception) {}
-                }
-            }.awaitAll()
-        }
-        if (rekeyFrames.isNotEmpty()) {
-            ctx.outboundPoissonQueue.enqueueInterleaved(rekeyFrames)
+                        try {
+                            if (idx > 0 && ctx.isLiveMainlineDht) {
+                                delay(idx * 250L)
+                            }
+                            sendGroupControlRekeyOrInvite(
+                                contactId = contactId,
+                                controlSubType = BinaryFrameCodec.GROUP_SUBTYPE_REKEY,
+                                groupIdBytes = groupIdBytes,
+                                groupEpoch = rekey.newEpoch,
+                                myMemberIdBytes = myMemberIdBytes,
+                                myChainKeyOut = rekey.newChainKeyOut,
+                                currentCounter = 0L,
+                                groupName = rekey.groupName,
+                                outboundCollector = if (ctx.isStrictPoissonShaping()) rekeyFrames else null
+                            )
+                        } catch (_: Exception) {}
+                    }
+                }.awaitAll()
+            }
+            if (rekeyFrames.isNotEmpty()) {
+                ctx.outboundPoissonQueue.enqueueInterleaved(rekeyFrames)
+            }
+        } finally {
+            rekey.newChainKeyOut.fill(0)
         }
     }
 
@@ -3607,15 +3650,20 @@ internal class GroupChatRepository(
         return null
     }
 
-    suspend fun republishRecentGroupMessages(groupId: String, force: Boolean = false): Int = withContext(Dispatchers.IO) {
+    suspend fun republishRecentGroupMessages(
+        groupId: String,
+        force: Boolean = false,
+        currentTimeMs: Long = System.currentTimeMillis()
+    ): Int = withContext(Dispatchers.IO) {
         val list = ctx.recentGroupOutboundFrames[groupId] ?: return@withContext 0
-        val now = System.currentTimeMillis()
+        val now = currentTimeMs
         val framesToRepublish = synchronized(list) {
             list.removeAll { item ->
                 (now - item.timestamp) > 180_000L ||
                     (ctx.targetLastSeenSeq[CryptoUtils.toHex(item.target)] ?: 0L) > DhtClient.DEFAULT_MUTABLE_SEQ
             }
-            list.filter { item -> force || (now - item.lastRepublishAt) >= 10_000L }
+            val eligible = list.filter { item -> force || (now - item.lastRepublishAt) >= 10_000L }
+            if (force) eligible else eligible.takeLast(12)
         }
         if (framesToRepublish.isEmpty()) return@withContext 0
 
@@ -3651,33 +3699,41 @@ internal class GroupChatRepository(
         }
 
         val republishCount = AtomicInteger(0)
+        val concurrencyLimit = Semaphore(3)
         coroutineScope {
             framesToRepublish.map { item ->
                 async {
-                    val slotHex = CryptoUtils.toHex(item.target)
-                    val remoteExisting = try {
-                        ctx.dhtLeafNode.getMutable(item.target, skipLocalStore = true, minSeq = 0L)
-                    } catch (_: Exception) {
-                        null
-                    }
-                    if (remoteExisting != null &&
-                        remoteExisting.seq > DhtClient.DEFAULT_MUTABLE_SEQ &&
-                        !remoteExisting.v.contentEquals(item.frame)
-                    ) {
-                        ctx.targetLastSeenSeq[slotHex] = maxOf(ctx.targetLastSeenSeq[slotHex] ?: 0L, remoteExisting.seq)
-                        synchronized(list) {
-                            list.remove(item)
+                    concurrencyLimit.withPermit {
+                        val slotHex = CryptoUtils.toHex(item.target)
+                        val remoteExisting = try {
+                            ctx.dhtLeafNode.getMutable(item.target, skipLocalStore = true, minSeq = 0L)
+                        } catch (_: Exception) {
+                            null
                         }
-                        return@async
-                    }
-                    val ok = ctx.pollingCoordinator.putGroupFrameWithRetries(
-                        target = item.target,
-                        frame = item.frame,
-                        signingKey = item.signingKey
-                    )
-                    if (ok) {
-                        item.lastRepublishAt = System.currentTimeMillis()
-                        republishCount.incrementAndGet()
+                        if (remoteExisting != null &&
+                            remoteExisting.seq > DhtClient.DEFAULT_MUTABLE_SEQ &&
+                            !remoteExisting.v.contentEquals(item.frame)
+                        ) {
+                            ctx.targetLastSeenSeq[slotHex] = maxOf(ctx.targetLastSeenSeq[slotHex] ?: 0L, remoteExisting.seq)
+                            synchronized(list) {
+                                list.remove(item)
+                            }
+                            return@withPermit
+                        }
+                        val hasSufficientReplicas = !ctx.isLiveMainlineDht || remoteExisting?.nodesResponded?.let { it >= 4 } == true
+                        if (!force && remoteExisting != null && remoteExisting.v.contentEquals(item.frame) && hasSufficientReplicas) {
+                            item.lastRepublishAt = now
+                            return@withPermit
+                        }
+                        val ok = ctx.pollingCoordinator.putGroupFrameWithRetries(
+                            target = item.target,
+                            frame = item.frame,
+                            signingKey = item.signingKey
+                        )
+                        if (ok) {
+                            item.lastRepublishAt = now
+                            republishCount.incrementAndGet()
+                        }
                     }
                 }
             }.awaitAll()

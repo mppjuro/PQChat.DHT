@@ -2166,4 +2166,67 @@ class ThreeNodeGroupTest {
             dhtNode.stop()
         }
     }
+
+    @Test
+    fun testRepublishRecentGroupMessagesSkipsIntactSlotsWhenNotForced() = runBlocking {
+        val dhtNode = FakeDht(minDelayMs = 0L, maxDelayMs = 0L)
+        dhtNode.start()
+        var countedPutCalls = 0
+        val countingAliceDht = object : org.pqchat.dht.dht.leaf.DhtClient by dhtNode {
+            override suspend fun putMutable(
+                target: ByteArray,
+                v: ByteArray,
+                seq: Long,
+                salt: ByteArray?,
+                sk: ByteArray,
+                skipLocalStore: Boolean
+            ): Boolean {
+                countedPutCalls++
+                return dhtNode.putMutable(target, v, seq, salt, sk, skipLocalStore)
+            }
+        }
+        val alice = createRegressionPeer(countingAliceDht)
+        val bob = createRegressionPeer(dhtNode)
+        val charlie = createRegressionPeer(dhtNode)
+
+        try {
+            setupRegressionPairwiseChannel(alice, bob, "alice", "Alice", "bob", "Bob")
+            setupRegressionPairwiseChannel(alice, charlie, "alice", "Alice", "charlie", "Charlie")
+
+            val group = alice.repo.createGroup("Intact_Skip_Group", listOf("bob", "charlie"))
+            val groupId = group.groupId
+            assertTrue(bob.repo.pollContactIncoming("alice"))
+            assertTrue(charlie.repo.pollContactIncoming("alice"))
+
+            val keysBeforeSend = dhtNode.storage.keys.toSet()
+            assertTrue(alice.repo.sendGroupMessage(groupId, "Intact_Vs_Evicted"))
+            val newSlots = (dhtNode.storage.keys - keysBeforeSend).toList()
+            assertEquals("Must create 2 per-recipient DHT slots", 2, newSlots.size)
+
+            // Evict only the second slot (first remains intact on DHT); unforced republish must skip the intact slot
+            val intactKey = newSlots[0]
+            val evictedKey = newSlots[1]
+            dhtNode.storage.remove(evictedKey)
+
+            countedPutCalls = 0
+            val republished = alice.repo.republishRecentGroupMessages(
+                groupId = groupId,
+                force = false,
+                currentTimeMs = System.currentTimeMillis() + 15_000L
+            )
+            assertEquals("Unforced republish must skip intact slot and only republish evicted slot", 1, republished)
+            assertEquals("Only evicted slot should trigger putMutable", 1, countedPutCalls)
+            assertNotNull("Intact slot must remain stored", dhtNode.storage[intactKey])
+            assertNotNull("Evicted slot must be restored on DHT", dhtNode.storage[evictedKey])
+
+            // Forced republish should still republish when explicitly requested
+            val forced = alice.repo.republishRecentGroupMessages(groupId, force = true)
+            assertEquals("Forced republish must still process recent slots", 2, forced)
+        } finally {
+            alice.repo.close()
+            bob.repo.close()
+            charlie.repo.close()
+            dhtNode.stop()
+        }
+    }
 }

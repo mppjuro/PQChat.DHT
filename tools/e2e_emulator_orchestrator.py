@@ -2324,18 +2324,38 @@ class MultiEmulatorOrchestrator:
         # Allow GroupKeySync REKEY control frames (0x06) to settle and send an explicit Epoch 2 check message
         self.sleep(2.5 if not self.args.real_dht else 5.0)
         self.alice.click_element(test_tag="chat_sync_chip", capture_on_fail=False, auto_scroll=False)
+        pre_send_tx = 0
+        if not self.args.dry_run:
+            cur_pre_send = self.alice.get_group_epoch_and_tx()
+            if cur_pre_send:
+                pre_send_tx = cur_pre_send[1]
         post_rekey_msg = f"Epoch2_AutoRekey_Verified_{len(participants) + 1}N"
         self.alice.click_element(test_tag="chat_message_input", auto_scroll=False)
         self.alice.type_text(post_rekey_msg)
         self.sleep(0.4)
         self.alice.click_element(test_tag="chat_send_button", content_desc="Send", auto_scroll=False)
         self.alice.close_keyboard()
-        self.alice.click_element(test_tag="chat_sync_chip", capture_on_fail=False, auto_scroll=False)
-        self.sleep(2.5 if not self.args.real_dht else 6.0)
         if not self.args.dry_run:
-            cur_post_send = self.alice.get_group_epoch_and_tx()
+            post_tx_deadline = time.time() + 15.0
+            retapped_send = False
+            cur_post_send = None
+            while time.time() < post_tx_deadline:
+                cur_post_send = self.alice.get_group_epoch_and_tx()
+                if cur_post_send and cur_post_send[0] >= 2 and cur_post_send[1] > pre_send_tx:
+                    break
+                if not retapped_send and time.time() + 9.0 >= post_tx_deadline:
+                    pass
+                elif not retapped_send:
+                    retapped_send = True
+                    sb = self.alice.find_node(test_tag="chat_send_button", content_desc="Send")
+                    if sb:
+                        self.alice.click_element(test_tag="chat_send_button", content_desc="Send", capture_on_fail=False, auto_scroll=False)
+                        self.alice.close_keyboard()
+                self.sleep(1.0)
             if cur_post_send:
                 print(f"[Alice] Post-rekey state after sending verification message: Epoch {cur_post_send[0]}, TX: {cur_post_send[1]}", flush=True)
+        self.alice.click_element(test_tag="chat_sync_chip", capture_on_fail=False, auto_scroll=False)
+        self.sleep(2.5 if not self.args.real_dht else 6.0)
 
         # Verify every participant ingests Epoch 2 REKEY and decrypts Alice's post-rekey message
         rekey_timeout = 80 if not self.args.real_dht else 140

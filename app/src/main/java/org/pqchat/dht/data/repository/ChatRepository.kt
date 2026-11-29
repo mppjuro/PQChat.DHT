@@ -482,8 +482,12 @@ class ChatRepository(
         groupChatRepo.closeGroupPoll(groupId, pollId)
     suspend fun rotateGroupSenderKey(groupId: String): Boolean = groupChatRepo.rotateGroupSenderKey(groupId)
     suspend fun leaveGroup(groupId: String): Boolean = groupChatRepo.leaveGroup(groupId)
-    suspend fun republishRecentGroupMessages(groupId: String, force: Boolean = false): Int =
-        groupChatRepo.republishRecentGroupMessages(groupId, force)
+    suspend fun republishRecentGroupMessages(
+        groupId: String,
+        force: Boolean = false,
+        currentTimeMs: Long = System.currentTimeMillis()
+    ): Int =
+        groupChatRepo.republishRecentGroupMessages(groupId, force, currentTimeMs)
     suspend fun pollGroupIncoming(groupId: String): Boolean = groupChatRepo.pollGroupIncoming(groupId)
     suspend fun pollAllGroupsIncoming(): List<Boolean> = groupChatRepo.pollAllGroupsIncoming()
     suspend fun broadcastMyGroupSenderKey(groupId: String) = groupChatRepo.broadcastMyGroupSenderKey(groupId)
