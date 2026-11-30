@@ -1,5 +1,8 @@
 package org.pqchat.dht.traffic
 
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import org.pqchat.dht.dht.leaf.DhtClient
 import java.util.ArrayDeque
 import java.util.concurrent.ConcurrentLinkedDeque
@@ -95,6 +98,9 @@ data class OutboundPoissonFrame(
  * Poisson departures on UDP output.
  */
 class OutboundPoissonQueue {
+    private val _enqueueCount = MutableStateFlow(0L)
+    internal val enqueueCount = _enqueueCount.asStateFlow()
+
     @Volatile
     var isFastMode: Boolean = false
 
@@ -151,6 +157,7 @@ class OutboundPoissonQueue {
         synchronized(this) {
             classQueues[frame.packetClass]!!.addLast(frame)
         }
+        _enqueueCount.update { it + 1 }
     }
 
     /**
@@ -169,7 +176,7 @@ class OutboundPoissonQueue {
             val targetQueue = classQueues[targetClass]!!
             if (frames.size == 1 && effectiveDummyFactory == null) {
                 targetQueue.addLast(frames[0].copy(packetClass = targetClass))
-                return
+                return@synchronized
             }
 
             val existing = ArrayList<OutboundPoissonFrame>(targetQueue.size)
@@ -230,6 +237,7 @@ class OutboundPoissonQueue {
                 targetQueue.addLast(f)
             }
         }
+        _enqueueCount.update { it + 1 }
     }
 
     /**
@@ -239,6 +247,7 @@ class OutboundPoissonQueue {
         synchronized(this) {
             classQueues[frame.packetClass]!!.addFirst(frame)
         }
+        _enqueueCount.update { it + 1 }
     }
 
     fun poll(): OutboundPoissonFrame? = poll(null)

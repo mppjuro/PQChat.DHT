@@ -308,6 +308,42 @@ class CoverTrafficAckTest {
     }
 
     @Test
+    fun testDisabledShapingSkipsIdleCoverAndKeepsStandaloneAcks() = runBlocking {
+        val queue = PendingAckQueue()
+        val outboundQueue = OutboundPoissonQueue()
+        val generator = PoissonTrafficGenerator(
+            dhtLeafNode = fakeDht,
+            pendingAckQueue = queue,
+            outboundPoissonQueue = outboundQueue,
+            blindRepublishPool = BlindRepublishPool(),
+            strictShapingEnabled = { false }
+        )
+        val queuedDummy = OutboundPoissonQueue.createDummyFrame()
+        try {
+            outboundQueue.enqueue(queuedDummy)
+            assertEquals(0, generator.processCoverTrafficTick().payloadSize)
+            assertTrue(generator.eventFlow.replayCache.isEmpty())
+            assertEquals(1, outboundQueue.size)
+            assertEquals(0, fakeDht.coverTrafficCalls.get())
+            assertEquals(0, fakeDht.putCalls.get())
+
+            val ratchetKey = CryptoUtils.secureRandomBytes(32)
+            val target = CoverAckProtocol.computeAckTarget(ratchetKey, "100")
+            queue.enqueue(PendingAck("alice", "100", ratchetKey, 100))
+            ratchetKey.fill(0)
+            val ack = generator.processCoverTrafficTick()
+            assertTrue(ack.isAck)
+            assertEquals(900, ack.payloadSize)
+            assertNotNull(fakeDht.getMutable(target))
+            assertEquals(0, fakeDht.coverTrafficCalls.get())
+            assertEquals(1, fakeDht.putCalls.get())
+        } finally {
+            queuedDummy.zeroSensitiveMemory()
+            generator.close()
+        }
+    }
+
+    @Test
     fun testPoissonTrafficGenerator_BlindRepublishingSubstitutesDummy() = runBlocking {
         val pool = BlindRepublishPool(maxCapacity = 10)
         val generator = PoissonTrafficGenerator(

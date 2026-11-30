@@ -36,7 +36,8 @@ class PoissonTrafficGenerator(
             null
         }
     },
-    var random: java.util.Random = CryptoUtils.secureRandom
+    var random: java.util.Random = CryptoUtils.secureRandom,
+    private val strictShapingEnabled: () -> Boolean = { true }
 ) : java.io.Closeable {
     data class CoverEvent(
         val timestamp: Long,
@@ -85,17 +86,7 @@ class PoissonTrafficGenerator(
      */
     suspend fun processCoverTrafficTick(delayMs: Long = 0L): CoverEvent {
         if (dhtLeafNode.torTransportMode == org.pqchat.dht.dht.leaf.TorTransportMode.BLOCKED_ERROR) {
-            val event = CoverEvent(
-                timestamp = System.currentTimeMillis(),
-                targetHex = "",
-                intervalSeconds = delayMs / 1000.0,
-                isAck = false,
-                isBlindRepublish = false,
-                isFirstSend = false,
-                payloadSize = 0
-            )
-            _eventFlow.emit(event)
-            return event
+            return CoverEvent(System.currentTimeMillis(), "", delayMs / 1000.0, payloadSize = 0)
         }
 
         val coverProvider: () -> OutboundPoissonFrame? = cover@{
@@ -151,7 +142,8 @@ class PoissonTrafficGenerator(
             null
         }
 
-        val outboundFrame = outboundPoissonQueue.poll(coverProvider) ?: coverProvider()
+        val queuedFrame = if (strictShapingEnabled()) outboundPoissonQueue.poll(coverProvider) else null
+        val outboundFrame = queuedFrame ?: coverProvider()
         val event = if (outboundFrame != null) {
             val tStart = System.currentTimeMillis()
             val ok = try {
@@ -220,7 +212,7 @@ class PoissonTrafficGenerator(
         } else {
             emitDummyCover(delayMs)
         }
-        _eventFlow.emit(event)
+        if (event.payloadSize > 0) _eventFlow.emit(event)
         return event
     }
 
@@ -270,16 +262,8 @@ class PoissonTrafficGenerator(
             )
         }
 
-        if (isFastMode) {
-            return CoverEvent(
-                timestamp = System.currentTimeMillis(),
-                targetHex = "",
-                intervalSeconds = delayMs / 1000.0,
-                isAck = false,
-                isBlindRepublish = false,
-                isFirstSend = false,
-                payloadSize = 0
-            )
+        if (isFastMode || !strictShapingEnabled()) {
+            return CoverEvent(System.currentTimeMillis(), "", delayMs / 1000.0, payloadSize = 0)
         }
 
         val publishedTarget = dhtLeafNode.sendCoverTrafficDummy()
@@ -322,6 +306,7 @@ class PoissonTrafficGenerator(
 
                 try {
                     val event = processCoverTrafficTick(delayMs)
+                    if (event.payloadSize == 0) continue
                     val telemetry = researchTelemetryProvider?.invoke()
                     if (telemetry?.isSamplingNetwork == true) {
                         val role = when {

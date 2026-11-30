@@ -1,8 +1,13 @@
 package org.pqchat.dht.traffic
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.bouncycastle.jce.provider.BouncyCastleProvider
 import org.junit.After
 import org.junit.Assert.*
@@ -15,9 +20,12 @@ import org.pqchat.dht.data.db.*
 import org.pqchat.dht.data.repository.ChatRepository
 import org.pqchat.dht.dht.FakeDht
 import org.pqchat.dht.dht.leaf.DhtClient
+import org.pqchat.dht.dht.leaf.TorTransportMode
+import org.pqchat.dht.protocol.ChunkingEngine
 import java.security.Security
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.sqrt
@@ -360,6 +368,127 @@ class StrictPoissonTrafficShapingTest {
 
         // Republish task is registered
         assertTrue(PollingWorker.isRepublishTaskRegistered(msg.id))
+    }
+
+    @Test
+    fun testDisablingShapingReleasesQueuedImageAndPublishesNewImageDirectly() = runBlocking {
+        val settings = MutableStateFlow(true)
+        val mode = AtomicReference(TorTransportMode.DIRECT_UDP)
+        val transport = object : DhtClient by fakeDht {
+            override val torTransportMode: TorTransportMode get() = mode.get()
+        }
+        val messageDao = FakeMessageDao()
+        val repo = ChatRepository(
+            contactDao = FakeContactDao(),
+            messageDao = messageDao,
+            chunkDao = FakeChunkDao(),
+            pendingRekeyOfferDao = null,
+            dhtLeafNode = transport,
+            strictPoissonShapingEnabledProvider = { settings.value }
+        ).apply {
+            delayedPutMaxMs = 0
+            decoyPutSlotsCount = 0
+        }
+        val contactId = "bob"
+        repo.addContact(
+            ContactEntity(
+                id = contactId,
+                name = "Bob",
+                chainKeyOut = CryptoUtils.secureRandomBytes(64),
+                chainKeyIn = CryptoUtils.secureRandomBytes(64),
+                counterOut = 0,
+                counterIn = 0
+            )
+        )
+
+        val image = kotlin.random.Random(42).nextBytes(50 * 1024)
+        ChunkingEngine.PNG_MAGIC.copyInto(image)
+        val chunkCount = (image.size + ChunkingEngine.CHUNK_SIZE - 1) / ChunkingEngine.CHUNK_SIZE
+        assertTrue(repo.sendImagePayload(contactId, image))
+        assertEquals(chunkCount, repo.outboundPoissonQueue.size)
+        assertEquals(0, repo.flushOutboundPoissonQueue())
+        assertEquals(0, fakeDht.putCalls.get())
+
+        val dummy = OutboundPoissonQueue.createDummyFrame()
+        repo.outboundPoissonQueue.enqueue(dummy)
+        mode.set(TorTransportMode.BLOCKED_ERROR)
+        settings.value = false
+        assertEquals(0, repo.flushOutboundPoissonQueue())
+        assertEquals(chunkCount + 1, repo.outboundPoissonQueue.size)
+        assertEquals(0, fakeDht.putCalls.get())
+
+        mode.set(TorTransportMode.DIRECT_UDP)
+        assertEquals(chunkCount, repo.flushOutboundPoissonQueue())
+        assertTrue(repo.outboundPoissonQueue.isEmpty())
+        assertTrue(dummy.sk.all { it == 0.toByte() })
+        assertEquals(chunkCount, fakeDht.putCalls.get())
+        assertEquals("PENDING_DELIVERY", messageDao.messages.single().status)
+
+        assertTrue(repo.sendImagePayload(contactId, image))
+        assertTrue(repo.outboundPoissonQueue.isEmpty())
+        assertEquals(chunkCount * 2, fakeDht.putCalls.get())
+        assertTrue(fakeDht.storage.values.all { it.item.v.size == BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES })
+
+        // A send that started before the toggle can enqueue frames after the first drain.
+        val observer = launch { repo.flushOutboundPoissonQueueOnChanges(settings) }
+        try {
+            val sent = CompletableDeferred<Boolean>()
+            val lateFrame = OutboundPoissonQueue.createDummyFrame().copy(
+                isDummyCover = false,
+                packetClass = PacketClass.GROUP_MESSAGE,
+                onSent = { sent.complete(it) }
+            )
+            repo.outboundPoissonQueue.enqueueInterleaved(listOf(lateFrame))
+            assertTrue(withTimeout(5_000) { sent.await() })
+            assertTrue(repo.outboundPoissonQueue.isEmpty())
+            assertTrue(lateFrame.sk.all { it == 0.toByte() })
+        } finally {
+            observer.cancelAndJoin()
+        }
+    }
+
+    @Test
+    fun testCanceledFlushRetainsFrameForRetry() = runBlocking {
+        val started = CompletableDeferred<Unit>()
+        val pauseFirstPut = AtomicBoolean(true)
+        val transport = object : DhtClient by fakeDht {
+            override suspend fun putMutable(
+                target: ByteArray,
+                v: ByteArray,
+                seq: Long,
+                salt: ByteArray?,
+                sk: ByteArray,
+                skipLocalStore: Boolean
+            ): Boolean {
+                if (pauseFirstPut.getAndSet(false)) {
+                    started.complete(Unit)
+                    awaitCancellation()
+                }
+                return fakeDht.putMutable(target, v, seq, salt, sk, skipLocalStore)
+            }
+        }
+        val repo = ChatRepository(
+            contactDao = FakeContactDao(),
+            messageDao = FakeMessageDao(),
+            chunkDao = FakeChunkDao(),
+            pendingRekeyOfferDao = null,
+            dhtLeafNode = transport
+        )
+        val frame = OutboundPoissonQueue.createDummyFrame().copy(
+            isDummyCover = false,
+            packetClass = PacketClass.DIRECT_MESSAGE
+        )
+        repo.outboundPoissonQueue.enqueue(frame)
+        val flushing = launch { repo.flushOutboundPoissonQueue() }
+        try {
+            withTimeout(5_000) { started.await() }
+        } finally {
+            flushing.cancelAndJoin()
+        }
+        assertSame(frame, repo.outboundPoissonQueue.peek())
+        assertEquals(1, repo.flushOutboundPoissonQueue())
+        assertNotNull(fakeDht.getMutable(frame.target))
+        assertTrue(frame.sk.all { it == 0.toByte() })
     }
 
     @Test
@@ -779,7 +908,9 @@ class StrictPoissonTrafficShapingTest {
         val groupMemberDao = FakeGroupMemberDao()
         val pollDao = FakePollDao()
         val outboundQueue = OutboundPoissonQueue()
-        val settingsManager = org.pqchat.dht.data.settings.AppSettingsManager()
+        val settingsManager = org.pqchat.dht.data.settings.AppSettingsManager().apply {
+            setStrictPoissonShapingEnabled(true)
+        }
 
         val repo = ChatRepository(
             contactDao = contactDao,
@@ -854,7 +985,7 @@ class StrictPoissonTrafficShapingTest {
         assertTrue(repubFrames.any { !it.isDummyCover })
         assertTrue(repubFrames.any { it.isDummyCover })
 
-        // Verify isFastTestMode disables strict Poisson shaping even when AppSettingsManager defaults to true
+        // Verify fast test mode suppresses an explicit strict-shaping opt-in.
         assertTrue(settingsManager.isStrictPoissonShapingEnabled.value)
         assertTrue(repo.isStrictPoissonShaping())
         repo.isFastTestMode = true

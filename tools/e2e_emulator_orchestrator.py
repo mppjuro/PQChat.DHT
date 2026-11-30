@@ -1251,6 +1251,7 @@ class MultiEmulatorOrchestrator:
                 try:
                     row["handshake_ok"] = self._phase_1_handshakes()
                     if row["handshake_ok"]:
+                        self._enable_strict_poisson_for_probe()
                         for device, peer in ((self.alice, "Bob"), (self.bob, "Alice")):
                             if not device.click_element(test_tag=f"contact_item_{peer}", text=peer):
                                 raise RuntimeError(f"Missing chat with {peer}")
@@ -1288,6 +1289,20 @@ class MultiEmulatorOrchestrator:
                 writer.writerow(row)
             self.log_step("Network chaos", "PASS" if row["passed"] else "FAIL", str(row))
             self.generate_report()
+
+    def _enable_strict_poisson_for_probe(self):
+        if not self.alice.click_element(test_tag="contact_list_settings_button", auto_scroll=False):
+            raise RuntimeError("Missing Settings button for the scheduled-send probe")
+        for _ in range(12):
+            if self.alice.find_node(test_tag="settings_strict_poisson_switch"):
+                break
+            self.alice.scroll_down()
+        if not self.alice.click_element(test_tag="settings_strict_poisson_switch"):
+            raise RuntimeError("Missing Strict Poisson switch for the scheduled-send probe")
+        if not self.alice.click_element(test_tag="settings_back_button", auto_scroll=False):
+            raise RuntimeError("Could not return from Settings")
+        if not self.alice.wait_for_element(text="Poisson Cover: Active", timeout=10):
+            raise RuntimeError("Strict Poisson shaping did not activate")
 
     def _phase_0_init_and_health_check(self):
         print("\n--- PHASE 0: INIT & HEALTH CHECK ---", flush=True)

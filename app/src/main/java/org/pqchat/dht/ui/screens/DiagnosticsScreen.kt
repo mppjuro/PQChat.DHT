@@ -45,6 +45,7 @@ fun DiagnosticsScreen(
     val dhtPeers by viewModel.dhtPeerCount.collectAsState()
     val pollingState by viewModel.pollingState.collectAsState()
     val contacts by viewModel.contacts.collectAsState()
+    val isStrictPoissonShapingEnabled by viewModel.isStrictPoissonShapingEnabled.collectAsState()
 
     val isProfiling by viewModel.isProfiling.collectAsState()
     val sampleCount by viewModel.profileSampleCount.collectAsState()
@@ -56,9 +57,10 @@ fun DiagnosticsScreen(
 
     LaunchedEffect(Unit) {
         viewModel.trafficGenerator.eventFlow.collect { event ->
+            if (event.payloadSize == 0) return@collect
             val sdf = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
             val time = sdf.format(Date(event.timestamp))
-            val entry = "[$time] Target: ${event.targetHex.take(12)}... Δt=${String.format(Locale.US, "%.1f", event.intervalSeconds)}s (${BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES}B)"
+            val entry = "[$time] Target: ${event.targetHex.take(12)}... Δt=${String.format(Locale.US, "%.1f", event.intervalSeconds)}s (${event.payloadSize}B)"
             coverEvents = (listOf(entry) + coverEvents).take(20)
         }
     }
@@ -204,15 +206,19 @@ fun DiagnosticsScreen(
             }
 
             item {
-                SectionCard(title = "Poisson Cover Traffic (Chaffing Stream)") {
+                SectionCard(title = "Poisson Traffic") {
                     Text(
-                        text = "λ = 1/480 s⁻¹ (Exponential Distribution, Constant ${BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES}B)",
+                        text = if (isStrictPoissonShapingEnabled) {
+                            "λ = 1/480 s⁻¹ (Exponential Distribution, Constant ${BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES}B)"
+                        } else {
+                            "Strict Poisson shaping is off"
+                        },
                         style = MaterialTheme.typography.labelSmall,
-                        color = CryptoPurple
+                        color = if (isStrictPoissonShapingEnabled) CryptoPurple else appColors.textSecondary
                     )
                     Spacer(modifier = Modifier.height(8.dp))
                     if (coverEvents.isEmpty()) {
-                        Text("Waiting for next Poisson event...", style = MaterialTheme.typography.bodyMedium, color = appColors.textSecondary)
+                        Text("No recent transmissions", style = MaterialTheme.typography.bodyMedium, color = appColors.textSecondary)
                     } else {
                         for (ev in coverEvents) {
                             Text(

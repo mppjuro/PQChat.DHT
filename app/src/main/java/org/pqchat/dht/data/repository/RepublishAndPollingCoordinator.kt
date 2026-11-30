@@ -1,5 +1,6 @@
 package org.pqchat.dht.data.repository
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -10,6 +11,7 @@ import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -22,6 +24,7 @@ import org.pqchat.dht.data.db.SkippedKeyEntity
 import org.pqchat.dht.debug.MessageDebugLogger
 import org.pqchat.dht.dht.leaf.DhtClient
 import org.pqchat.dht.dht.leaf.DhtLeafNode
+import org.pqchat.dht.dht.leaf.TorTransportMode
 import org.pqchat.dht.protocol.CompressedMicroDocData
 import org.pqchat.dht.protocol.ContactIntroducerData
 import org.pqchat.dht.protocol.CoverAckProtocol
@@ -39,6 +42,8 @@ import org.pqchat.dht.traffic.RepublishPolicy
 internal class RepublishAndPollingCoordinator(
     private val ctx: ChatRepositoryContext
 ) {
+    private val poissonFlushMutex = Mutex()
+
     suspend fun markMessageExpiredOffline(messageId: Long) = withContext(Dispatchers.IO) {
         ctx.messageDao.updateStatus(messageId, "EXPIRED_OFFLINE")
         PollingWorker.unregisterRepublishTask(messageId)
@@ -529,30 +534,53 @@ internal class RepublishAndPollingCoordinator(
     }
 
     suspend fun flushOutboundPoissonQueue(): Int = withContext(Dispatchers.IO) {
-        var count = 0
-        while (true) {
-            val frame = ctx.outboundPoissonQueue.poll() ?: break
-            val ok = try {
-                ctx.dhtLeafNode.putMutable(
-                    target = frame.target,
-                    v = frame.payload,
-                    seq = frame.seq,
-                    salt = frame.salt,
-                    sk = frame.sk,
-                    skipLocalStore = frame.skipLocalStore
-                )
-            } finally {
-                frame.sk.fill(0)
+        poissonFlushMutex.withLock {
+            var count = 0
+            while (!ctx.isStrictPoissonShaping() && ctx.dhtLeafNode.torTransportMode != TorTransportMode.BLOCKED_ERROR) {
+                val frame = ctx.outboundPoissonQueue.poll() ?: break
+                if (frame.isDummyCover) {
+                    frame.zeroSensitiveMemory()
+                    continue
+                }
+
+                var requeued = false
+                val ok = try {
+                    val sent = try {
+                        ctx.dhtLeafNode.putMutable(
+                            target = frame.target,
+                            v = frame.payload,
+                            seq = frame.seq,
+                            salt = frame.salt,
+                            sk = frame.sk,
+                            skipLocalStore = frame.skipLocalStore
+                        )
+                    } catch (e: CancellationException) {
+                        ctx.outboundPoissonQueue.pushFront(frame)
+                        requeued = true
+                        throw e
+                    } catch (_: Exception) {
+                        false
+                    }
+                    if (!sent && ctx.dhtLeafNode.torTransportMode == TorTransportMode.BLOCKED_ERROR) {
+                        ctx.outboundPoissonQueue.pushFront(frame)
+                        requeued = true
+                    }
+                    sent
+                } finally {
+                    if (!requeued) frame.sk.fill(0)
+                }
+                if (requeued) break
+
+                count++
+                if (ok) {
+                    ctx.decoyTargetPool.registerPopulatedTarget(frame.target)
+                }
+                try {
+                    frame.onSent?.invoke(ok)
+                } catch (_: Throwable) {}
             }
-            count++
-            if (ok) {
-                ctx.decoyTargetPool.registerPopulatedTarget(frame.target)
-            }
-            try {
-                frame.onSent?.invoke(ok)
-            } catch (_: Throwable) {}
+            count
         }
-        count
     }
 
     private sealed interface PollTask {

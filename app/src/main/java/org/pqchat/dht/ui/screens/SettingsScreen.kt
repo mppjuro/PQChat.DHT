@@ -1186,9 +1186,9 @@ fun SettingsScreen(
                             )
                             Text(
                                 text = if (isStrictPoissonShapingEnabled) {
-                                    "Enabled — messages, rekeying, and images queue in 900 B frames and emit strictly at Poisson intervals (replacing Delayed PUT), providing full secrecy of communication timing."
+                                    "Messages, rekeying, and image chunks wait for scheduled Poisson sends to obscure their timing."
                                 } else {
-                                    "Disabled — messages are transmitted immediately with random jitter (Delayed PUT) and parallel decoy slots."
+                                    "Messages and image chunks can send without waiting for a Poisson interval."
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = if (isStrictPoissonShapingEnabled) appColors.primary else appColors.textSecondary,
@@ -1197,7 +1197,8 @@ fun SettingsScreen(
                         }
                         Switch(
                             checked = isStrictPoissonShapingEnabled,
-                            onCheckedChange = { viewModel.setStrictPoissonShapingEnabled(it) }
+                            onCheckedChange = viewModel::setStrictPoissonShapingEnabled,
+                            modifier = Modifier.testTag("settings_strict_poisson_switch")
                         )
                     }
 

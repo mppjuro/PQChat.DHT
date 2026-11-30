@@ -55,6 +55,7 @@ fun ContactListScreen(
     val pollingState by viewModel.pollingState.collectAsState()
     val notification by viewModel.statusNotification.collectAsState()
     val nextPollInMs by viewModel.nextPollInMs.collectAsState()
+    val isStrictPoissonShapingEnabled by viewModel.isStrictPoissonShapingEnabled.collectAsState()
 
     val isSyncing by viewModel.isSyncing.collectAsState()
 
@@ -284,17 +285,18 @@ fun ContactListScreen(
                     }
 
                     Row(verticalAlignment = Alignment.CenterVertically) {
+                        val poissonStatusColor = if (isStrictPoissonShapingEnabled) CryptoPurple else appColors.textSecondary
                         Icon(
                             imageVector = Icons.Default.NoiseAware,
                             contentDescription = null,
-                            tint = CryptoPurple,
+                            tint = poissonStatusColor,
                             modifier = Modifier.size(16.dp)
                         )
                         Spacer(modifier = Modifier.width(4.dp))
                         Text(
-                            text = "Poisson Cover: Active",
+                            text = if (isStrictPoissonShapingEnabled) "Poisson Cover: Active" else "Poisson Cover: Off",
                             style = MaterialTheme.typography.labelSmall,
-                            color = CryptoPurple
+                            color = poissonStatusColor
                         )
                     }
 

@@ -37,8 +37,16 @@ class AppSettingsManagerTest {
     }
 
     @Test
-    fun `default value of isStrictPoissonShapingEnabled is true`() {
+    fun `strict Poisson shaping defaults to off and persists explicit changes`() {
+        assertFalse(settingsManager.isStrictPoissonShapingEnabled.value)
+
+        settingsManager.setStrictPoissonShapingEnabled(true)
         assertTrue(settingsManager.isStrictPoissonShapingEnabled.value)
+        assertTrue(AppSettingsManager(sharedPreferences = fakePrefs).isStrictPoissonShapingEnabled.value)
+
+        settingsManager.setStrictPoissonShapingEnabled(false)
+        assertFalse(settingsManager.isStrictPoissonShapingEnabled.value)
+        assertFalse(AppSettingsManager(sharedPreferences = fakePrefs).isStrictPoissonShapingEnabled.value)
     }
 
     @Test

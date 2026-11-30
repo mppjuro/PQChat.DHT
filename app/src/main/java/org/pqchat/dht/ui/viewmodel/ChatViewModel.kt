@@ -45,8 +45,12 @@ class ChatViewModel @JvmOverloads constructor(
     val repository = customRepository ?: app?.repository ?: ChatRepository(database, transportClient, settingsManager = settingsManager)
     val trafficGenerator = app?.trafficGenerator ?: PoissonTrafficGenerator(
         transportClient,
+        pendingAckQueue = repository.pendingAckQueue,
         blindRepublishPool = repository.blindRepublishPool,
-        crowdsourcedRepublishEnabledProvider = { settingsManager.isCrowdsourcedRepublishEnabled.value }
+        outboundPoissonQueue = repository.outboundPoissonQueue,
+        crowdsourcedRepublishEnabledProvider = { settingsManager.isCrowdsourcedRepublishEnabled.value },
+        readReceiptsEnabledProvider = { settingsManager.isReadReceiptsEnabled.value },
+        strictShapingEnabled = repository::isStrictPoissonShaping
     )
     val pollingScheduler = app?.pollingScheduler ?: org.pqchat.dht.service.PollingScheduler(
         application,
@@ -561,6 +565,11 @@ class ChatViewModel @JvmOverloads constructor(
         if (app == null && customDhtLeafNode == null) {
             dhtLeafNode.start()
             trafficGenerator.start()
+        }
+        if (app == null) {
+            viewModelScope.launch {
+                repository.flushOutboundPoissonQueueOnChanges(settingsManager.isStrictPoissonShapingEnabled)
+            }
         }
         pollingScheduler.start()
         pollingScheduler.onAppForegrounded()

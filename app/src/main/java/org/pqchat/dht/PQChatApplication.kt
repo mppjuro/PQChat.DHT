@@ -9,6 +9,10 @@ import org.pqchat.dht.dht.leaf.DhtLeafNode
 import org.pqchat.dht.service.PollingScheduler
 import org.pqchat.dht.traffic.PoissonTrafficGenerator
 import org.pqchat.dht.ui.util.NotificationHelper
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import java.security.Security
 
@@ -45,6 +49,7 @@ class PQChatApplication : Application() {
         private set
 
     private var networkCallback: android.net.ConnectivityManager.NetworkCallback? = null
+    private val appScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
     override fun onCreate() {
         super.onCreate()
@@ -120,7 +125,8 @@ class PQChatApplication : Application() {
             crowdsourcedRepublishEnabledProvider = { settingsManager.isCrowdsourcedRepublishEnabled.value },
             readReceiptsEnabledProvider = { settingsManager.isReadReceiptsEnabled.value },
             safetyCanaryProvider = { repository.pollPendingSafetyCanary() },
-            researchTelemetryProvider = { if (::researchTelemetryManager.isInitialized) researchTelemetryManager else null }
+            researchTelemetryProvider = { if (::researchTelemetryManager.isInitialized) researchTelemetryManager else null },
+            strictShapingEnabled = repository::isStrictPoissonShaping
         ).apply { start() }
         pollingScheduler = PollingScheduler(this, repository, dualStackClient, settingsManager).apply { start() }
         embeddedTorManager = org.pqchat.dht.network.tor.EmbeddedTorManager(this).apply {
@@ -130,7 +136,9 @@ class PQChatApplication : Application() {
         }
         registerNetworkInterfaceMonitor()
 
-        val appScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO + kotlinx.coroutines.SupervisorJob())
+        appScope.launch {
+            repository.flushOutboundPoissonQueueOnChanges(settingsManager.isStrictPoissonShapingEnabled)
+        }
         if (chaosTest) {
             appScope.launch {
                 trafficGenerator.eventFlow.collect { event ->
@@ -167,6 +175,7 @@ class PQChatApplication : Application() {
                 } else {
                     embeddedTorManager.stop()
                     dualStackClient.setTorProxy(null)
+                    appScope.launch { repository.flushOutboundPoissonQueue() }
                 }
             }
         }
@@ -182,6 +191,7 @@ class PQChatApplication : Application() {
                         )
                     )
                     trafficGenerator.triggerImmediateTick()
+                    appScope.launch { repository.flushOutboundPoissonQueue() }
                 } else if ((state is org.pqchat.dht.network.tor.TorState.Error || state is org.pqchat.dht.network.tor.TorState.Disconnected) && settingsManager.isTorEnabled.value) {
                     dualStackClient.setTorProxy(
                         org.pqchat.dht.dht.leaf.TorProxyConfig(
@@ -276,6 +286,7 @@ class PQChatApplication : Application() {
 
     override fun onTerminate() {
         super.onTerminate()
+        appScope.cancel()
         networkCallback?.let { cb ->
             try {
                 getSystemService(android.net.ConnectivityManager::class.java)?.unregisterNetworkCallback(cb)

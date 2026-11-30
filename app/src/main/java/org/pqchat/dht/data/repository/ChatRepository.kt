@@ -3,6 +3,7 @@ package org.pqchat.dht.data.repository
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import org.pqchat.dht.crypto.BinaryFrameCodec
@@ -523,6 +524,13 @@ class ChatRepository(
     suspend fun preWarmAllContactsNextTargets() = pollingCoordinator.preWarmAllContactsNextTargets()
     suspend fun preWarmContactNextTarget(contactId: String) = pollingCoordinator.preWarmContactNextTarget(contactId)
     suspend fun flushOutboundPoissonQueue(): Int = pollingCoordinator.flushOutboundPoissonQueue()
+
+    internal suspend fun flushOutboundPoissonQueueOnChanges(strictShapingEnabled: StateFlow<Boolean>) {
+        combine(strictShapingEnabled, outboundPoissonQueue.enqueueCount) { enabled, _ -> enabled }
+            .collect { enabled ->
+                if (!enabled) flushOutboundPoissonQueue()
+            }
+    }
     suspend fun pollConstantBatch(
         focusContactId: String? = null,
         batchSize: Int = pollBatchSize,
