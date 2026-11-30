@@ -198,6 +198,16 @@ open class BaseFakeMessageDao : MessageDao {
     override suspend fun getMessageByContactAndSeq(contactId: String, seqEpoch: Int, seqNum: Int): MessageEntity? =
         messages.firstOrNull { it.contactId == contactId && it.seqEpoch == seqEpoch && it.seqNum == seqNum }
 
+    override suspend fun findReactionTargets(
+        contactId: String,
+        seqNum: Int,
+        seqEpoch: Int?,
+        isOutgoing: Boolean?
+    ): List<MessageEntity> = messages.asSequence().filter {
+        it.contactId == contactId && it.seqNum == seqNum &&
+            (seqEpoch == null || it.seqEpoch == seqEpoch) && (isOutgoing == null || it.isOutgoing == isOutgoing)
+    }.take(2).toList()
+
     override suspend fun getExpiredMessages(now: Long): List<MessageEntity> =
         messages.filter { it.expiresAtTimestamp != null && (it.rawExpiresAtTimestamp ?: Long.MAX_VALUE) <= now }
 

@@ -109,6 +109,7 @@ object BinaryFrameCodec {
     const val CANARY_MAX_NOTE_SIZE = 300
 
     const val T7_MAX_EMOJI_SIZE = 64
+    private const val DIRECT_REACTION_SENDER_TARGET = Int.MIN_VALUE
     const val T8_MAX_NOTE_SIZE = 829 // 859 - 30 (lat:8, lon:8, alt:8, acc:4, len:2)
 
     // Type 0x09 limits: VoiceClipId (8 B) + SegIdx (1 B) + TotSeg (1 B) + DurMs (2 B) + Mode (1 B) + TTL (4 B) + DataLen (2 B) = 19 B header
@@ -337,7 +338,13 @@ object BinaryFrameCodec {
             val targetSeqEpoch: Int,
             val targetSeqNum: Int,
             val emoji: String
-        ) : DecodedPayload()
+        ) : DecodedPayload() {
+            val directTargetAuthoredBySender: Boolean
+                get() = targetSeqEpoch and DIRECT_REACTION_SENDER_TARGET != 0
+
+            val directTargetSeqEpoch: Int
+                get() = targetSeqEpoch and Int.MAX_VALUE
+        }
 
         data class LocationPin(
             val latitude: Double,
@@ -978,7 +985,8 @@ object BinaryFrameCodec {
         targetSeqEpoch: Int,
         targetSeqNum: Int,
         emoji: String,
-        obfuscateTimestamp: Boolean = false
+        obfuscateTimestamp: Boolean = false,
+        directTargetAuthoredBySender: Boolean = false
     ): ByteArray {
         val emojiBytes = emoji.toByteArray(Charsets.UTF_8)
         require(emojiBytes.size <= T7_MAX_EMOJI_SIZE) {
@@ -986,7 +994,12 @@ object BinaryFrameCodec {
         }
 
         val buffer = ByteBuffer.allocate(INNER_PAYLOAD_SIZE).order(ByteOrder.BIG_ENDIAN)
-        buffer.putInt(targetSeqEpoch)
+        val wireTargetEpoch = if (directTargetAuthoredBySender) {
+            targetSeqEpoch or DIRECT_REACTION_SENDER_TARGET
+        } else {
+            targetSeqEpoch
+        }
+        buffer.putInt(wireTargetEpoch)
         buffer.putShort((targetSeqNum and 0xFFFF).toShort())
         buffer.put((emojiBytes.size and 0xFF).toByte())
         buffer.put(emojiBytes)

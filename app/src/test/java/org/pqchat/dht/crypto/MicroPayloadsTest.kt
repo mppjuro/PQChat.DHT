@@ -66,6 +66,32 @@ class MicroPayloadsTest {
         assertEquals(targetEpoch, reactionPayload.targetSeqEpoch)
         assertEquals(targetSeqNum, reactionPayload.targetSeqNum)
         assertEquals(emoji, reactionPayload.emoji)
+        assertFalse(reactionPayload.directTargetAuthoredBySender)
+    }
+
+    @Test
+    fun testDirectReactionToOwnMessageUsesEpochAuthorBit() {
+        val key = CryptoUtils.secureRandomBytes(32)
+        val target = CryptoUtils.secureRandomBytes(20)
+        val direction = "AliceToBob"
+        val plaintext = BinaryFrameCodec.encodeReaction(
+            seqNum = 5,
+            ackNum = 4,
+            timestampUTC = 1771700000000L,
+            targetSeqEpoch = 1,
+            targetSeqNum = 65539,
+            emoji = "🔥",
+            directTargetAuthoredBySender = true
+        )
+
+        val frame = BinaryFrameCodec.packAeadFrame(key, plaintext, target, direction)
+        assertEquals(900, frame.size)
+        val decoded = BinaryFrameCodec.unpackAeadFrame(key, frame, target, direction)
+        val reaction = decoded.payload as BinaryFrameCodec.DecodedPayload.Reaction
+        assertTrue(reaction.directTargetAuthoredBySender)
+        assertEquals(1, reaction.directTargetSeqEpoch)
+        assertEquals(3, reaction.targetSeqNum)
+        assertEquals("🔥", reaction.emoji)
     }
 
     @Test

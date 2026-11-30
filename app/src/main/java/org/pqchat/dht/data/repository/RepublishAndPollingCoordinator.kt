@@ -705,8 +705,7 @@ internal class RepublishAndPollingCoordinator(
                         }
                         BinaryFrameCodec.TYPE_REACTION -> {
                             val reactionPayload = frameMsg.payload as BinaryFrameCodec.DecodedPayload.Reaction
-                            ctx.messageDao.updateMessageReaction(contactId, reactionPayload.targetSeqEpoch, reactionPayload.targetSeqNum, true, reactionPayload.emoji)
-                            ctx.messageDao.updateMessageReactionAnyDirection(contactId, reactionPayload.targetSeqEpoch, reactionPayload.targetSeqNum, reactionPayload.emoji)
+                            ctx.directMessageRepo.applyIncomingReaction(contactId, reactionPayload)
                             bitmap.markReceived(skippedKey.slotIndex)
                             ctx.contactDao.updateIncomingStateWithBitmap(
                                 id = contactId,

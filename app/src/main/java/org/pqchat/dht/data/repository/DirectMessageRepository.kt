@@ -489,7 +489,13 @@ internal class DirectMessageRepository(
         contactId: String,
         targetMessage: MessageEntity,
         emoji: String
-    ): Boolean = sendReaction(contactId, targetMessage.seqEpoch, targetMessage.seqNum, emoji)
+    ): Boolean = withContext(Dispatchers.IO) {
+        ctx.getContactMutex(contactId).withLock {
+            val currentTarget = ctx.messageDao.getMessageById(targetMessage.id) ?: return@withLock false
+            if (currentTarget.contactId != contactId) return@withLock false
+            sendReactionInternal(currentTarget, emoji)
+        }
+    }
 
     suspend fun sendReaction(
         contactId: String,
@@ -498,30 +504,41 @@ internal class DirectMessageRepository(
         emoji: String
     ): Boolean = withContext(Dispatchers.IO) {
         ctx.getContactMutex(contactId).withLock {
-            val isSelf = (contactId == ChatRepository.SELF_CONTACT_ID)
-            ctx.messageDao.updateMessageReactionAnyDirection(contactId, targetSeqEpoch, targetSeqNum, emoji)
-            if (isSelf) {
-                return@withLock true
+            val target = ctx.messageDao.findReactionTargets(contactId, targetSeqNum, seqEpoch = targetSeqEpoch)
+                .singleOrNull() ?: return@withLock false
+            sendReactionInternal(target, emoji)
+        }
+    }
+
+    private suspend fun sendReactionInternal(targetMessage: MessageEntity, emoji: String): Boolean {
+        val contactId = targetMessage.contactId
+        ctx.messageDao.updateMessageReactionById(targetMessage.id, emoji)
+        if (contactId == ChatRepository.SELF_CONTACT_ID) return true
+
+        val contact = ctx.contactDao.getContactById(contactId) ?: return false
+        val plaintext = BinaryFrameCodec.encodeReaction(
+            seqNum = contact.counterOut and 0xFFFF,
+            ackNum = contact.counterIn and 0xFFFF,
+            timestampUTC = System.currentTimeMillis(),
+            targetSeqEpoch = targetMessage.seqNum ushr 16,
+            targetSeqNum = targetMessage.seqNum,
+            emoji = emoji,
+            obfuscateTimestamp = true,
+            directTargetAuthoredBySender = targetMessage.isOutgoing
+        )
+        val slot = RatchetChain.deriveSlot(contact.chainKeyOut, contact.counterOut)
+        try {
+            val frame = try {
+                BinaryFrameCodec.packAeadFrame(
+                    key = slot.msgKey,
+                    plaintext = plaintext,
+                    target = slot.target,
+                    direction = contact.outboundDirection
+                )
+            } finally {
+                plaintext.fill(0)
+                slot.msgKey.fill(0)
             }
-
-            val contact = ctx.contactDao.getContactById(contactId) ?: return@withLock false
-            val slot = RatchetChain.deriveSlot(contact.chainKeyOut, contact.counterOut)
-
-            val plaintext = BinaryFrameCodec.encodeReaction(
-                seqNum = contact.counterOut and 0xFFFF,
-                ackNum = contact.counterIn and 0xFFFF,
-                timestampUTC = System.currentTimeMillis(),
-                targetSeqEpoch = targetSeqEpoch,
-                targetSeqNum = targetSeqNum,
-                emoji = emoji,
-                obfuscateTimestamp = true
-            )
-            val frame = BinaryFrameCodec.packAeadFrame(
-                key = slot.msgKey,
-                plaintext = plaintext,
-                target = slot.target,
-                direction = contact.outboundDirection
-            )
 
             ctx.contactDao.updateOutgoingState(
                 id = contactId,
@@ -548,22 +565,37 @@ internal class DirectMessageRepository(
                         }
                     )
                 )
-                true
-            } else {
-                val success = ctx.dhtLeafNode.putMutable(
-                    target = slot.target,
-                    v = frame,
-                    seq = DhtClient.DEFAULT_MUTABLE_SEQ,
-                    salt = null,
-                    sk = slot.edPrivateKeySeed,
-                    skipLocalStore = true
-                )
-                if (success) {
-                    ctx.decoyTargetPool.registerPopulatedTarget(slot.target)
-                }
-                success
+                return true
             }
+
+            val success = ctx.dhtLeafNode.putMutable(
+                target = slot.target,
+                v = frame,
+                seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                salt = null,
+                sk = slot.edPrivateKeySeed,
+                skipLocalStore = true
+            )
+            if (success) {
+                ctx.decoyTargetPool.registerPopulatedTarget(slot.target)
+            }
+            return success
+        } finally {
+            slot.edPrivateKeySeed.fill(0)
         }
+    }
+
+    internal suspend fun applyIncomingReaction(contactId: String, reaction: BinaryFrameCodec.DecodedPayload.Reaction) {
+        val targetEpoch = reaction.directTargetSeqEpoch
+        if (targetEpoch > (Int.MAX_VALUE ushr 16)) return
+
+        val targetSeqNum = (targetEpoch shl 16) or reaction.targetSeqNum
+        val target = ctx.messageDao.findReactionTargets(
+            contactId,
+            targetSeqNum,
+            isOutgoing = !reaction.directTargetAuthoredBySender
+        ).singleOrNull() ?: return
+        ctx.messageDao.updateMessageReactionById(target.id, reaction.emoji)
     }
 
     suspend fun sendLocationPin(
@@ -1118,8 +1150,7 @@ internal class DirectMessageRepository(
                     }
                     BinaryFrameCodec.TYPE_REACTION -> {
                         val reactionPayload = frameMsg.payload as BinaryFrameCodec.DecodedPayload.Reaction
-                        ctx.messageDao.updateMessageReaction(contactId, reactionPayload.targetSeqEpoch, reactionPayload.targetSeqNum, true, reactionPayload.emoji)
-                        ctx.messageDao.updateMessageReactionAnyDirection(contactId, reactionPayload.targetSeqEpoch, reactionPayload.targetSeqNum, reactionPayload.emoji)
+                        applyIncomingReaction(contactId, reactionPayload)
                         bitmap.markReceived(sk.slotIndex)
                         ctx.contactDao.updateIncomingStateWithBitmap(
                             id = contactId,
@@ -1822,8 +1853,7 @@ internal class DirectMessageRepository(
                 BinaryFrameCodec.TYPE_REACTION -> {
                     val reactionPayload = frameMsg.payload as BinaryFrameCodec.DecodedPayload.Reaction
                     bitmap.markReceived(slot.counter)
-                    ctx.messageDao.updateMessageReaction(contactId, reactionPayload.targetSeqEpoch, reactionPayload.targetSeqNum, true, reactionPayload.emoji)
-                    ctx.messageDao.updateMessageReactionAnyDirection(contactId, reactionPayload.targetSeqEpoch, reactionPayload.targetSeqNum, reactionPayload.emoji)
+                    applyIncomingReaction(contactId, reactionPayload)
                     ctx.contactDao.updateIncomingStateWithBitmap(
                         id = contactId,
                         counterIn = slot.counter + 1,

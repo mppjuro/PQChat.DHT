@@ -1172,6 +1172,19 @@ interface MessageDao {
     @Query("SELECT * FROM messages WHERE contactId = :contactId AND seqEpoch = :seqEpoch AND seqNum = :seqNum LIMIT 1")
     suspend fun getMessageByContactAndSeq(contactId: String, seqEpoch: Int, seqNum: Int): MessageEntity?
 
+    @Query("""
+        SELECT * FROM messages WHERE contactId = :contactId AND seqNum = :seqNum
+        AND (:seqEpoch IS NULL OR seqEpoch = :seqEpoch)
+        AND (:isOutgoing IS NULL OR isOutgoing = :isOutgoing)
+        LIMIT 2
+    """)
+    suspend fun findReactionTargets(
+        contactId: String,
+        seqNum: Int,
+        seqEpoch: Int? = null,
+        isOutgoing: Boolean? = null
+    ): List<MessageEntity>
+
     suspend fun updateMessageReactionAnyDirection(contactId: String, seqEpoch: Int, seqNum: Int, reaction: String?) {
         val msg = getMessageByContactAndSeq(contactId, seqEpoch, seqNum) ?: return
         val rowId = MessageEntity.computeMessageRowId(contactId, seqEpoch, seqNum, msg.isOutgoing)

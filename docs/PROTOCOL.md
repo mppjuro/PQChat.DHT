@@ -373,11 +373,13 @@ Total available space after the 13-byte header is $872 - 13 = 859\text{ bytes}$.
 |   4 bytes BE   |  2 bytes BE  | 1 byte (E)  | E bytes (<= 64)  | 852 - E bytes|
 +────────────────┴──────────────┴─────────────┴──────────────────┴──────────────+
 ```
-* `TargetSeqEpoch` (4 B, UInt32 Big-Endian): Ratchet epoch of the message being reacted to.
-* `TargetSeqNum` (2 B, UInt16 Big-Endian): Monotonic sequence counter $SeqNum$ of target message.
+* `TargetSeqEpoch` (4 B, UInt32 Big-Endian): Sequence epoch of the target message. In a direct chat, the most significant bit is set when the sender of the reaction also authored the target message. A clear bit identifies a message authored by the recipient of the reaction. Group reactions keep the original epoch encoding.
+* `TargetSeqNum` (2 B, UInt16 Big-Endian): Low 16 bits of the target message's sequence counter. Direct-chat recipients combine these bits with the sequence epoch to recover the full counter, then use the author bit to select the corresponding direction.
 * `EmojiLength` ($E$, 1 B, UInt8): Length of UTF-8 emoji string ($1 \le E \le 64$).
 * `Emoji UTF-8` ($E$ B): UTF-8 emoji characters (e.g. 👍, ❤️, 🔥).
 * `CSPRNG Noise Padding` ($852 - E$ B): Random noise padding up to 859 bytes.
+
+Legacy direct-chat reactions carry a clear author bit. Updated recipients interpret them as reactions to their own messages. Older recipients can process a reaction with the bit set but have no matching epoch for its target.
 
 #### Type 0x08: Location Pin / Offline Safety Status (`TYPE_LOCATION_PIN`)
 ```
