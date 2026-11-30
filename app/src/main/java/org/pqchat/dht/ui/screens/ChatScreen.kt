@@ -22,6 +22,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -39,6 +41,15 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isAltPressed
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isMetaPressed
+import androidx.compose.ui.input.key.isShiftPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -49,6 +60,7 @@ import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -96,8 +108,16 @@ fun ChatScreen(
     val nextPollInMs by viewModel.nextPollInMs.collectAsState()
     val isRekeyInProgress by viewModel.isRekeyInProgress.collectAsState()
     val downloadingTransfers by viewModel.currentContactDownloadProgress.collectAsState()
+    val isSendOnEnterEnabled by viewModel.isSendOnEnterEnabled.collectAsState()
 
     var textInput by remember { mutableStateOf("") }
+    fun submitMessage() {
+        if (textInput.isBlank()) return
+        viewModel.sendMessage(textInput, targetContactId = contactId)
+        textInput = ""
+        focusManager.clearFocus()
+    }
+
     var showSasDialog by remember { mutableStateOf(false) }
     var showEditContactNameDialog by remember { mutableStateOf(false) }
     var showGroupMembersDialog by remember { mutableStateOf(false) }
@@ -806,7 +826,24 @@ fun ChatScreen(
                                 modifier = Modifier
                                     .weight(1f)
                                     .padding(end = 4.dp)
+                                    .onPreviewKeyEvent { event ->
+                                        val isEnter = event.key == Key.Enter || event.key == Key.NumPadEnter
+                                        val hasModifier = event.isAltPressed || event.isCtrlPressed ||
+                                            event.isMetaPressed || event.isShiftPressed
+                                        if (isSendOnEnterEnabled && isEnter && !hasModifier) {
+                                            if (event.type == KeyEventType.KeyUp) submitMessage()
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    }
                                     .testTag("chat_message_input"),
+                                keyboardOptions = KeyboardOptions(
+                                    imeAction = if (isSendOnEnterEnabled) ImeAction.Send else ImeAction.Default
+                                ),
+                                keyboardActions = KeyboardActions(onSend = {
+                                    if (isSendOnEnterEnabled) submitMessage()
+                                }),
                                 colors = OutlinedTextFieldDefaults.colors(
                                     focusedBorderColor = appColors.primary,
                                     unfocusedBorderColor = appColors.border,
@@ -847,13 +884,7 @@ fun ChatScreen(
                             if (textInput.isNotBlank()) {
                                 Spacer(modifier = Modifier.width(4.dp))
                                 IconButton(
-                                    onClick = {
-                                        if (textInput.isNotBlank()) {
-                                            viewModel.sendMessage(textInput, targetContactId = contactId)
-                                            textInput = ""
-                                            focusManager.clearFocus()
-                                        }
-                                    },
+                                    onClick = ::submitMessage,
                                     modifier = Modifier
                                         .size(44.dp)
                                         .testTag("chat_send_button"),

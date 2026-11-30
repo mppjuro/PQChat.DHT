@@ -3,11 +3,15 @@ package org.pqchat.dht
 import android.os.Build
 import android.view.WindowManager
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.input.ImeAction
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.rule.GrantPermissionRule
@@ -973,6 +977,60 @@ class PqChatUiAutomatorTest {
             composeTestRule.onAllNodesWithText("PQChat.DHT").fetchSemanticsNodes().isNotEmpty()
         }
         composeTestRule.onNodeWithText("PQChat.DHT").assertIsDisplayed()
+    }
+
+    @Test
+    @OptIn(ExperimentalTestApi::class)
+    fun testChatComposerAvoidsSystemInsetsAndRespectsSendWithEnter() {
+        fun openChatFromSettings() {
+            clickTagByPixelCoordinates("settings_self_notes_button")
+            composeTestRule.onNodeWithTag("chat_message_input").assertIsDisplayed()
+        }
+
+        fun bottomLimit(type: Int): Int = composeTestRule.runOnUiThread {
+            val decor = composeTestRule.activity.window.decorView
+            val inset = ViewCompat.getRootWindowInsets(decor)?.getInsets(type)?.bottom ?: 0
+            if (inset > 0) decor.height - inset else 0
+        }
+
+        clickTagByPixelCoordinates("contact_list_settings_button")
+        val sendOnEnter = composeTestRule.onNodeWithTag("settings_send_on_enter_switch")
+        sendOnEnter.assertIsOn()
+        openChatFromSettings()
+
+        val composer = composeTestRule.onNodeWithTag("chat_message_input")
+        val navigationLimit = bottomLimit(WindowInsetsCompat.Type.navigationBars())
+        assertTrue(navigationLimit > 0)
+        assertTrue(composer.fetchSemanticsNode().boundsInWindow.bottom <= navigationLimit)
+        composer.performTouchInput { click() }
+        composeTestRule.waitUntil(timeoutMillis = 10_000) {
+            bottomLimit(WindowInsetsCompat.Type.ime()) > 0
+        }
+        val imeLimit = bottomLimit(WindowInsetsCompat.Type.ime())
+        assertTrue(imeLimit < navigationLimit)
+        assertTrue(composer.fetchSemanticsNode().boundsInWindow.bottom <= imeLimit)
+
+        composer.assert(hasImeAction(ImeAction.Send))
+            .performTextInput("Sent using the keyboard")
+        composer.performImeAction()
+        composeTestRule.waitUntil(timeoutMillis = 10_000) {
+            composeTestRule.onAllNodesWithText("Sent using the keyboard").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeTestRule.onNodeWithTag("chat_send_button").assertDoesNotExist()
+
+        clickTagByPixelCoordinates("chat_back_button")
+        clickTagByPixelCoordinates("contact_list_settings_button")
+        clickTagByPixelCoordinates("settings_send_on_enter_switch")
+        sendOnEnter.assertIsOff()
+        openChatFromSettings()
+
+        composer.performTextInput("First line")
+        composer.performKeyInput { pressKey(Key.Enter) }
+        composer.performTextInput("Second line")
+        val draft = composer.fetchSemanticsNode().config[SemanticsProperties.EditableText].text
+        assertEquals("First line\nSecond line", draft)
+        clickTagByPixelCoordinates("chat_send_button")
+        composeTestRule.onNodeWithTag("chat_send_button").assertDoesNotExist()
     }
 
     // =========================================================================

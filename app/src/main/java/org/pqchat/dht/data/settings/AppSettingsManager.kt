@@ -127,6 +127,9 @@ class AppSettingsManager(
     )
     val themeMode: StateFlow<ThemeMode> = _themeMode.asStateFlow()
 
+    private val _isSendOnEnterEnabled = MutableStateFlow(prefs?.getBoolean(KEY_SEND_ON_ENTER, true) ?: true)
+    val isSendOnEnterEnabled: StateFlow<Boolean> = _isSendOnEnterEnabled.asStateFlow()
+
     private val _intervalForegroundChat = MutableStateFlow(
         prefs?.getLong(KEY_INTERVAL_FOREGROUND, DefaultIntervals.FOREGROUND_CHAT) ?: DefaultIntervals.FOREGROUND_CHAT
     )
@@ -374,6 +377,11 @@ class AppSettingsManager(
     fun setThemeMode(mode: ThemeMode) {
         prefs?.edit()?.putString(KEY_THEME_MODE, mode.name)?.apply()
         _themeMode.value = mode
+    }
+
+    fun setSendOnEnterEnabled(enabled: Boolean) {
+        prefs?.edit()?.putBoolean(KEY_SEND_ON_ENTER, enabled)?.apply()
+        _isSendOnEnterEnabled.value = enabled
     }
 
     fun setIntervalForegroundChat(millis: Long) {
@@ -744,6 +752,7 @@ class AppSettingsManager(
         const val PBKDF2_ITERATIONS = 120_000
         const val PBKDF2_KEY_LENGTH_BITS = 256
         private const val KEY_THEME_MODE = "theme_mode"
+        private const val KEY_SEND_ON_ENTER = "send_on_enter"
         private const val KEY_INTERVAL_FOREGROUND = "interval_foreground"
         private const val KEY_INTERVAL_APP_ACTIVE = "interval_app_active"
         private const val KEY_INTERVAL_BG_IDLE = "interval_bg_idle"

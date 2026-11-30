@@ -24,6 +24,19 @@ class AppSettingsManagerTest {
     }
 
     @Test
+    fun `send on Enter is enabled by default and stores changes`() {
+        assertTrue(settingsManager.isSendOnEnterEnabled.value)
+
+        settingsManager.setSendOnEnterEnabled(false)
+        assertFalse(settingsManager.isSendOnEnterEnabled.value)
+        assertFalse(AppSettingsManager(sharedPreferences = fakePrefs).isSendOnEnterEnabled.value)
+
+        settingsManager.setSendOnEnterEnabled(true)
+        assertTrue(settingsManager.isSendOnEnterEnabled.value)
+        assertTrue(AppSettingsManager(sharedPreferences = fakePrefs).isSendOnEnterEnabled.value)
+    }
+
+    @Test
     fun `default value of isStrictPoissonShapingEnabled is true`() {
         assertTrue(settingsManager.isStrictPoissonShapingEnabled.value)
     }

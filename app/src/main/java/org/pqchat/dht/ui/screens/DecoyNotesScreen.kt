@@ -81,7 +81,7 @@ fun DecoyNotesScreen(
         bottomBar = {
             Surface(
                 color = appColors.surface,
-                modifier = Modifier.fillMaxWidth().imePadding()
+                modifier = Modifier.fillMaxWidth()
             ) {
                 Row(
                     modifier = Modifier

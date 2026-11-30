@@ -182,6 +182,7 @@ class ChatViewModel @JvmOverloads constructor(
     val statusNotification: StateFlow<String?> = _statusNotification.asStateFlow()
 
     val themeMode: StateFlow<org.pqchat.dht.data.settings.ThemeMode> = settingsManager.themeMode
+    val isSendOnEnterEnabled: StateFlow<Boolean> = settingsManager.isSendOnEnterEnabled
     val intervalForegroundChat: StateFlow<Long> = settingsManager.intervalForegroundChat
     val intervalAppActive: StateFlow<Long> = settingsManager.intervalAppActive
     val intervalBackgroundIdle: StateFlow<Long> = settingsManager.intervalBackgroundIdle
@@ -591,6 +592,10 @@ class ChatViewModel @JvmOverloads constructor(
 
     fun setThemeMode(mode: org.pqchat.dht.data.settings.ThemeMode) {
         settingsManager.setThemeMode(mode)
+    }
+
+    fun setSendOnEnterEnabled(enabled: Boolean) {
+        settingsManager.setSendOnEnterEnabled(enabled)
     }
 
     fun setIntervalForegroundChat(ms: Long) {

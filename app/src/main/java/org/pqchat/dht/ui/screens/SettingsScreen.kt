@@ -59,6 +59,7 @@ fun SettingsScreen(
     val appColors = LocalAppColors.current
 
     val themeMode by viewModel.themeMode.collectAsState()
+    val isSendOnEnterEnabled by viewModel.isSendOnEnterEnabled.collectAsState()
     val intervalForeground by viewModel.intervalForegroundChat.collectAsState()
     val intervalAppActive by viewModel.intervalAppActive.collectAsState()
     val intervalBgIdle by viewModel.intervalBackgroundIdle.collectAsState()
@@ -221,6 +222,34 @@ fun SettingsScreen(
                                 .testTag("theme_light_card")
                         )
                     }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(24.dp))
+
+            SettingsSectionHeader(title = "Chat", icon = Icons.AutoMirrored.Filled.Chat)
+            Surface(
+                color = appColors.surface,
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(1.dp, appColors.border, RoundedCornerShape(16.dp))
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Send with Enter",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = appColors.textPrimary,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Switch(
+                        checked = isSendOnEnterEnabled,
+                        onCheckedChange = viewModel::setSendOnEnterEnabled,
+                        modifier = Modifier.testTag("settings_send_on_enter_switch")
+                    )
                 }
             }
 

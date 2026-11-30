@@ -4,9 +4,9 @@ import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
-import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.runtime.*
@@ -17,7 +17,9 @@ import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.testTagsAsResourceId
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.material3.Surface
 import androidx.core.content.ContextCompat
 import org.pqchat.dht.data.repository.ChatRepository
@@ -118,6 +120,7 @@ class MainActivity : FragmentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
 
         // Initialize Notification Channels
         NotificationHelper.createNotificationChannel(this)
@@ -156,34 +159,36 @@ class MainActivity : FragmentActivity() {
                             testTagsAsResourceId = true
                         }
                 ) {
-                    if (isDuressActive) {
-                        DecoyNotesScreen()
-                    } else if (!isUnlocked && requiresLock) {
-                        BiometricLockScreen(
-                            onUnlockRequested = {
-                                BiometricAuthHelper.authenticate(
-                                    activity = this@MainActivity,
-                                    onSuccess = { isUnlocked = true }
-                                )
-                            },
-                            onPinSubmitted = { pin ->
-                                viewModel.verifyPin(pin)
-                            },
-                            onUnlockSuccess = {
-                                isUnlocked = true
-                            },
-                            onDuressTriggered = {
-                                viewModel.triggerDuressMode()
-                            },
-                            isPinConfigured = isPinConfigured || isDuressConfigured,
-                            isBiometricAvailable = isBiometricEnabled
-                        )
-                    } else {
-                        MainAppNavigation(
-                            viewModel = viewModel,
-                            requiresLock = requiresLock,
-                            onLockRequested = { isUnlocked = false }
-                        )
+                    Box(Modifier.fillMaxSize().safeDrawingPadding()) {
+                        if (isDuressActive) {
+                            DecoyNotesScreen()
+                        } else if (!isUnlocked && requiresLock) {
+                            BiometricLockScreen(
+                                onUnlockRequested = {
+                                    BiometricAuthHelper.authenticate(
+                                        activity = this@MainActivity,
+                                        onSuccess = { isUnlocked = true }
+                                    )
+                                },
+                                onPinSubmitted = { pin ->
+                                    viewModel.verifyPin(pin)
+                                },
+                                onUnlockSuccess = {
+                                    isUnlocked = true
+                                },
+                                onDuressTriggered = {
+                                    viewModel.triggerDuressMode()
+                                },
+                                isPinConfigured = isPinConfigured || isDuressConfigured,
+                                isBiometricAvailable = isBiometricEnabled
+                            )
+                        } else {
+                            MainAppNavigation(
+                                viewModel = viewModel,
+                                requiresLock = requiresLock,
+                                onLockRequested = { isUnlocked = false }
+                            )
+                        }
                     }
                 }
             }
