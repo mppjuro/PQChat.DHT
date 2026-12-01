@@ -70,12 +70,13 @@ class RatchetResyncAndMicroReplyTest {
     }
 
     @After
-    fun tearDown() {
-        aliceRepo.close()
-        bobRepo.close()
-        aliceDb.close()
-        bobDb.close()
-        sharedDht.stop()
+    fun tearDown() = runBlocking {
+        if (::aliceRepo.isInitialized) aliceRepo.closeAndJoin()
+        if (::bobRepo.isInitialized) bobRepo.closeAndJoin()
+        if (::aliceDb.isInitialized) aliceDb.close()
+        if (::bobDb.isInitialized) bobDb.close()
+        if (::sharedDht.isInitialized) sharedDht.stop()
+        KeystoreCrypto.resetForTesting()
     }
 
     private suspend fun setupPairedContacts(

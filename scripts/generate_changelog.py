@@ -366,6 +366,9 @@ def main(argv=None):
         since_last_tag=args.since_last_tag,
         exclude_tag=args.exclude_tag,
     )
+    if args.since and rev_range is None:
+        print(f"Cannot resolve a changelog range from {args.since!r} to HEAD.", file=sys.stderr)
+        return 1
     commits = get_git_commits(rev_range=rev_range)
     content, unique_count, duplicates_removed = generate_changelog(
         commits,

@@ -512,8 +512,10 @@ class TwoDevicesE2EIntegrationTest {
 
         println("[E2E Test] Two Devices Full Lifecycle Test Completed Successfully!")
         } finally {
-            aliceRepo.close()
-            bobRepo.close()
+            withContext(NonCancellable) {
+                aliceRepo.closeAndJoin()
+                bobRepo.closeAndJoin()
+            }
         }
     }
 }

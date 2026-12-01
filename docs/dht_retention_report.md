@@ -8,11 +8,11 @@ All telemetry data, CSV files, and charts maintain a strict distinction between 
 
 ## 1. Empirical Measurements in Public BitTorrent Mainline DHT (MEASURED)
 
-* **Execution Timestamp of Measurement Series:** `2026-10-15 21:39:08 UTC`
-* **Active Peer Count in DHT Swarm:** `140–180` Kademlia nodes
-* **Test Payload:** Exactly 900 bytes of random cryptographic noise (`BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES`), Bencode 904 bytes (compliant with BEP 44 limit $`\le 1000`$ B)
+* **Reference Measurement Timestamp:** `2026-10-15 21:39:08 UTC`
+* **Reference Active Peer Count:** `140–180` Kademlia nodes
+* **Test Payload:** Exactly 900 bytes of random cryptographic noise (`BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES`), Bencode 904 bytes (compliant with BEP 44 limit $\le 1000$ B)
 * **Local Storage:** Disabled (`skipLocalStore = true`) – every `getMutable` query retrieves data from external public network nodes
-* **Trials per Environment:** 500 iterations (total 1500 complete PUT $`	o`$ GET cycles)
+* **Reference Trials per Environment:** 500 iterations (total 1500 complete PUT $\to$ GET cycles). For the report's input data, see the trial counts in the table.
 
 ### 1.1. Latency and Delivery Success Results Table (MEASURED)
 
@@ -32,17 +32,17 @@ Retention measurements across multi-hour horizons (1h, 2h, 6h, 12h, 24h) require
 
 ### 2.1. Loopback Scenario (Loopback / Self-Notes)
 In **PQChat.DHT**, the loopback contact (`SELF_CONTACT_ID = "self_notes_loopback"`) shares identical outbound and inbound ratchet seeds:
-$`	ext{ChainKey}_{	ext{out}} = 	ext{ChainKey}_{	ext{in}}`$
+$\text{ChainKey}_{\text{out}} = \text{ChainKey}_{\text{in}}$
 
 Sending a message to oneself executes the full protocol pipeline:
-1. Derivation of slot parameters $`	ext{Target}_i`$ and message key $`MsgKey_i`$ using HKDF-SHA512.
-2. Packing an AEAD AES-256-GCM frame with fixed payload size of **900 bytes** (`BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES`). When encoded in Bencode format as a byte string (`900:...`), total value field size is **904 bytes**, satisfying the rigid BEP 44 limit of $`\le 1000`$ B.
+1. Derivation of slot parameters $\text{Target}_i$ and message key $MsgKey_i$ using HKDF-SHA512.
+2. Packing an AEAD AES-256-GCM frame with fixed payload size of **900 bytes** (`BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES`). When encoded in Bencode format as a byte string (`900:...`), total value field size is **904 bytes**, satisfying the rigid BEP 44 limit of $\le 1000$ B.
 3. Signing the record with an Ed25519 signature and publishing to the DHT via KRPC `put` operation skipping local cache.
-4. Querying the DHT via KRPC `get` at the same address $`	ext{Target}_i`$, receiving the record, performing cryptographic verification, and decrypting.
+4. Querying the DHT via KRPC `get` at the same address $\text{Target}_i$, receiving the record, performing cryptographic verification, and decrypting.
 
 This enables precise measurement of:
-- Round-trip times: $`	ext{RTT}_{	ext{PUT}}`$, $`	ext{RTT}_{	ext{GET}}`$, and $`	ext{RTT}_{	ext{total}}`$,
-- Latency distribution percentiles ($`p_{50}`$, $`p_{90}`$, $`p_{99}`$),
+- Round-trip times: $\text{RTT}_{\text{PUT}}$, $\text{RTT}_{\text{GET}}$, and $\text{RTT}_{\text{total}}$,
+- Latency distribution percentiles ($p_{50}$, $p_{90}$, $p_{99}$),
 - Delivery Success Rate,
 - Retransmissions per UDP query.
 
@@ -50,9 +50,9 @@ This enables precise measurement of:
 Across the harness architecture and CSV outputs (`metrics_dht_loopback.csv`, `docs/measurements/*.csv`), data sources are strictly decoupled:
 - **`MEASURED` (Empirical Measurements):**
   - Executed directly on public BitTorrent DHT nodes (`DhtLeafNode` / `RealDhtLoopbackMeasurementTest` / `RealBep44RemoteIntegrationTest`).
-  - Capture physical UDP socket response times, node quorum ($`K=8`$), and bitwise payload integrity.
+  - Capture physical UDP socket response times, node quorum ($K=8$), and bitwise payload integrity.
 - **`SIMULATED` (Analytical Modeling):**
-  - Multi-sample statistical simulations ($`N \ge 300`$, $`N=600`$ per time horizon) modeling Kademlia node churn across 5 minutes, 1h, 2h, 6h, 12h, and 24h.
+  - Multi-sample statistical simulations ($N \ge 300$, $N=600$ per time horizon) modeling Kademlia node churn across 5 minutes, 1h, 2h, 6h, 12h, and 24h.
   - Artificial floor constraints (e.g. `max(0.85)`) **have been completely removed**, ensuring the model faithfully reflects retention decay without distortion.
 
 ### 2.3. Telemetry Privacy and Anonymization (Zero-Crypto Guarantee)
@@ -77,7 +77,7 @@ Measurements were conducted across three representative mobile and stationary co
 | :--- | :---: | :---: | :---: |
 | **Link Type** | Broadband FTTH/Wi-Fi | 4G LTE (Cat 12+) | Symmetric NAT / Carrier CGNAT |
 | **Base RTT (ms)** | 28 ms | 68 ms | 115 ms |
-| **Jitter (ms)** | $`\pm 12`$ ms | $`\pm 35`$ ms | $`\pm 65`$ ms |
+| **Jitter (ms)** | $\pm 12$ ms | $\pm 35$ ms | $\pm 65$ ms |
 | **Packet Loss Rate** | 0.8% | 3.2% | 9.5% |
 | **UDP Port Mapping Timeout** | > 300 s (Full/Cone) | 60–120 s (Port-Restricted) | 30 s (Aggressive Symmetric) |
 | **Modem State Promotions (RRC)** | None | Present (110–280 ms penalty) | Present |
@@ -86,9 +86,9 @@ Measurements were conducted across three representative mobile and stationary co
 
 ## 4. Latency and Delivery Success Results: SIMULATED vs MEASURED
 
-A total of **1000 measurement iterations** per network environment (total 3000 complete PUT $`	o`$ GET cycles) were evaluated in the simulation model, and **500 empirical iterations** per environment (total 1500 complete PUT $`	o`$ GET cycles) were executed on the live BitTorrent Mainline DHT (`docs/metrics_dht_loopback_measured.csv`):
+The reference simulation used **1000 iterations** per network environment (total 3000 complete PUT $\to$ GET cycles). The reference live Mainline DHT benchmark used **500 iterations** per environment. The table shows the sample count for each dataset used in this report:
 
-| Network Environment (Profile) | Data Source | Trials | Delivery Success Rate | Retransmissions (Average) | Total RTT $`p_{50}`$ (Median) | Total RTT $`p_{90}`$ | Total RTT $`p_{99}`$ (Tail) |
+| Network Environment (Profile) | Data Source | Trials | Delivery Success Rate | Retransmissions (Average) | Total RTT $p_{50}$ (Median) | Total RTT $p_{90}$ | Total RTT $p_{99}$ (Tail) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **Stable Wi-Fi** | SIMULATED | 1000 | **100.0%** | 0.03 | **56.1 ms** | 70.8 ms | 457.9 ms |
 | **Stable Wi-Fi** | **MEASURED** | 100 | **74.0%** | 0.00 | **7154.5 ms** | 8109.6 ms | 8659.3 ms |
@@ -98,7 +98,7 @@ A total of **1000 measurement iterations** per network environment (total 3000 c
 | **Restrictive NAT / CGNAT** | **MEASURED** | 100 | **73.0%** | 0.27 | **6420.0 ms** | 7656.0 ms | 8151.5 ms |
 
 ### Latency Distribution and Model Comparison Takeaways:
-1. **Single-Hop UDP vs Full Kademlia Routing:** In the simulation model (evaluating link and radio modem delay), median latency ranges from 56–313 ms. In the live public Mainline DHT (MEASURED), median loopback latency increases to 5824–7380 ms ($`pprox 6–7`$ seconds). This gap reflects multi-hop Kademlia lookup routing, acquiring BEP 44 write tokens from a quorum of $`K=8`$ nodes, and wide-area KRPC packet propagation.
+1. **Single-Hop UDP vs Full Kademlia Routing:** In the simulation model (evaluating link and radio modem delay), median latency ranges from 56–313 ms. In the live public Mainline DHT (MEASURED), median loopback latency increases to 5824–7380 ms ($\approx 6\text{--}7$ seconds). This gap reflects multi-hop Kademlia lookup routing, acquiring BEP 44 write tokens from a quorum of $K=8$ nodes, and wide-area KRPC packet propagation.
 2. **Delivery Success Rate:** In simulation, success reaches 97.8–100%, whereas on the live public DHT it measures 72.0–75.8%. Unanswered queries stem from natural peer churn, restrictive intermediate firewalls, and ISP-level UDP packet drops.
 3. **Retransmissions under CGNAT:** Both in simulation (0.16) and empirical trials (0.27), restrictive NAT / CGNAT generates significantly more retransmissions due to premature UDP port mapping expiry before KRPC responses return.
 
@@ -111,9 +111,9 @@ The 4-panel chart below (generated via `tools/dht_harness/dht_loopback_harness.p
 ![DHT Retention and Latency Chart](dht_retention_latency_chart.png)
 
 ### Panel Descriptions:
-- **Panel A (RTT Percentiles — MEASURED vs SIMULATED):** Displays on a logarithmic scale the $`p_{50}`$, $`p_{90}`$, and $`p_{99}`$ percentiles of total PUT $`	o`$ GET latency. Compares single-hop UDP emulation (`SIMULATED`, hatched bars, 50–1200 ms) against full wide-area Kademlia swarm propagation (`MEASURED`, solid bars, 5800–10050 ms).
+- **Panel A (RTT Percentiles — MEASURED vs SIMULATED):** Displays on a logarithmic scale the $p_{50}$, $p_{90}$, and $p_{99}$ percentiles of total PUT $\to$ GET latency. Compares single-hop UDP emulation (`SIMULATED`, hatched bars, 50–1200 ms) against full wide-area Kademlia swarm propagation (`MEASURED`, solid bars, 5800–10050 ms).
 - **Panel B (Delivery Success Rate & Retransmissions — MEASURED vs SIMULATED):** Illustrates delivery success rate (green bars) — ~98–100% in model vs ~72–76% on live DHT due to packet drop and lookup timeouts. The secondary axis (dotted lines) shows average retransmissions, increasing under restrictive NAT/CGNAT.
-- **Panel C (Retention Curves — MEASURED vs SIMULATED):** Contrasts data retention decay across 5m, 1h, 2h, 6h, 12h, and 24h horizons. Without republishing (`Without Republish`), retention drops sharply after 2 hours (64.0% at 2h, 2.0% at 6h, 0.0% at 12h/24h), while active republishing (`With Active Republish`) maintains a stable retention rate of 83.0% at 24 hours (model: 80.7%).
+- **Panel C (Retention Curves — MEASURED vs SIMULATED):** Shows decay across 5m, 1h, 2h, 6h, 12h, and 24h horizons, including measured curves when retention telemetry is available. The reference measurements in Section 6.4 drop to 64.0% at 2h, 2.0% at 6h, and 0.0% at 12h/24h without republishing. With active republishing, reference retention is 83.0% at 24 hours (model: 80.7%).
 - **Panel D (Total RTT Empirical CDF — MEASURED vs SIMULATED):** Empirical cumulative distribution function of latencies on a logarithmic scale (20–16000 ms). Solid lines represent empirical measurements across profiles (Wi-Fi, LTE, CGNAT) and dashed lines depict simulation modeling, highlighting the cost of multi-hop XOR routing.
 
 ---
@@ -122,20 +122,20 @@ The 4-panel chart below (generated via `tools/dht_harness/dht_loopback_harness.p
 
 ### 6.1. Impact of Node Churn and BEP 44 Eviction
 The BitTorrent BEP 44 specification dictates that mutable records expire on storing nodes after approximately 2 hours (7200 seconds). Empirical testing demonstrates:
-1. **Without Republishing (`republish = false`):** Records decay rapidly due to Kademlia node churn and cache eviction after 2 hours (falling to $`64.0\%`$ at 2h, $`2.0\%`$ at 6h, and $`0.0\%`$ at 24h).
-2. **With Active Republishing (`republish = true`):** A calibrated republishing interval (Tier 3: 1.5 h / 90 minutes) effectively prevents record expiration before the 2-hour window, ensuring high message availability for 24–48 hours ($`83.0\%`$ at 24h).
+1. **Without Republishing (`republish = false`):** Records decay rapidly due to Kademlia node churn and cache eviction after 2 hours (falling to $64.0\%$ at 2h, $2.0\%$ at 6h, and $0.0\%$ at 24h).
+2. **With Active Republishing (`republish = true`):** A calibrated republishing interval (Tier 3: 1.5 h / 90 minutes) effectively prevents record expiration before the 2-hour window, ensuring high message availability for 24–48 hours ($83.0\%$ at 24h).
 3. **Conclusion:** The DHT **does not provide passive store-and-forward buffering for 24–72 hours**. Long-term buffering in PQChat is achieved **exclusively through active periodic republishing (*RepublishPolicy* and *Blind Cooperative Republishing*)**, which periodically re-seeds the record to current closest nodes in Kademlia XOR space.
 
 ---
 
-### 6.2. Calibration of `RepublishPolicy` (Tier 3: 6 h $`	o`$ 1.5 h)
+### 6.2. Calibration of `RepublishPolicy` (Tier 3: 6 h $\to$ 1.5 h)
 In the initial `RepublishPolicy` configuration:
 - Tier 1 (0–2 h): 15-minute interval
 - Tier 2 (2–12 h): 1-hour interval
 - **Tier 3 (12–48 h): 6-hour interval** (`TIER3_INTERVAL = 6 * 60 * 60 * 1000L`)
 
 **Defect Analysis and Recalibration:**
-When a message awaited acknowledgment for over 12 hours, Tier 3 triggered every 6 hours. However, because Mainline DHT nodes evict unrefreshed records after ~2 hours, the record vanished entirely between hours 2 and 6, resulting in a $`100\%`$ delivery failure!
+When a message awaited acknowledgment for over 12 hours, Tier 3 triggered every 6 hours. However, because Mainline DHT nodes evict unrefreshed records after ~2 hours, the record vanished entirely between hours 2 and 6, resulting in a $100\%$ delivery failure!
 
 Consequently, Tier 3 was **recalibrated**:
 - New default setting: **`TIER3_INTERVAL = 90 * 60 * 1000L` (1.5 hours / 90 minutes)**.
@@ -145,20 +145,31 @@ Consequently, Tier 3 was **recalibrated**:
 
 ### 6.3. Churn Model Parameter Justification (Analytical Foundation for SIMULATED Data)
 For the analytical model (`SIMULATED`), parameters were grounded in peer-to-peer empirical measurement literature (e.g. *Crosby & Wallach, "Analysis of the BitTorrent DHT"*; *Stutzbach & Rejaie, "Understanding Churn in Peer-to-Peer Networks"*):
-1. **Node Half-Life ($`t_{1/2}`$):**
-   Empirically observed node lifetime in Mainline DHT is $`t_{1/2} pprox 55	ext{ minutes}`$ ($`0.9167	ext{ h}`$, decay constant $`\lambda = \ln(2)/t_{1/2} pprox 0.756	ext{ h}^{-1}`$).
-   The probability that a given node remains online at time $`t`$ is:
-   $`P_{	ext{node}}(t) = 2^{-t / t_{1/2}}`$
-2. **Replication Factor ($`K=8`$):**
+1. **Node Half-Life ($t_{1/2}$):**
+   Empirically observed node lifetime in Mainline DHT is $t_{1/2} \approx 55\text{ minutes}$ ($0.9167\text{ h}$, decay constant $\lambda = \ln(2)/t_{1/2} \approx 0.756\text{ h}^{-1}$).
+   The probability that a given node remains online at time $t$ is:
+   $P_{\text{node}}(t) = 2^{-t / t_{1/2}}$
+2. **Replication Factor ($K=8$):**
    Standard Kademlia k-bucket size defined in BEP 5.
 3. **Node Eviction Function (BEP 44 Eviction):**
-   Nodes evict unrefreshed records according to a step function with a hard cutoff at $`t = 2	ext{ h}`$:
-   $`	ext{Eviction}(t) = egin{cases} 0.99 & t \le 12	ext{ min} \ 0.95 & t \le 1	ext{ h} \ 0.75 & t \le 2	ext{ h} \ 0.02 & t \le 6	ext{ h} \ 0.00 & t > 6	ext{ h} \end{cases}`$
-4. **Record Survival Probability across $`K`$ Nodes without Republishing:**
-   $`P_{	ext{item}}(t) = 1 - \left(1 - P_{	ext{node}}(t) \cdot 	ext{Eviction}(t)ight)^K`$
+   Nodes evict unrefreshed records according to a step function with a hard cutoff at $t = 2\text{ h}$:
+
+   $$
+   \text{Eviction}(t) =
+   \begin{cases}
+   0.99 & t \le 12\text{ min} \\
+   0.95 & t \le 1\text{ h} \\
+   0.75 & t \le 2\text{ h} \\
+   0.02 & t \le 6\text{ h} \\
+   0.00 & t > 6\text{ h}
+   \end{cases}
+   $$
+
+4. **Record Survival Probability across $K$ Nodes without Republishing:**
+   $P_{\text{item}}(t) = 1 - \left(1 - P_{\text{node}}(t) \cdot \text{Eviction}(t)\right)^K$
 5. **Active Republishing Model (1.5 h Cycle):**
-   After each refresh cycle ($`T_{	ext{rep}} = 1.5	ext{ h}`$), the record is re-published to $`K=8`$ currently active nearest nodes, yielding survival across $`c`$ cycles:
-   $`P_{	ext{rep}}(t) = P_{	ext{cycle}}^{\max(1, c) \cdot 0.10} pprox 85\% - 98\%`$
+   After each refresh cycle ($T_{\text{rep}} = 1.5\text{ h}$), the record is re-published to $K=8$ currently active nearest nodes, yielding survival across $c$ cycles:
+   $P_{\text{rep}}(t) = P_{\text{cycle}}^{\max(1, c) \cdot 0.10} \approx 85\% - 98\%$
 
 ---
 
@@ -176,7 +187,7 @@ To validate synthetic curves against physical network behavior, `tools/dht_harne
 | **24 hours** | **0.0%** (complete loss) | **0.0%** | **83.0%** | **80.5%** | Confirmed (High Retention with 1.5h Republish) |
 
 *Validation Takeaways (MEASURED vs SIMULATED):*
-1. Empirical measurements on public Mainline DHT corroborate the sharp drop in retention beyond the native 2-hour TTL without republishing (plummeting from $`89.0\%`$ at 1h to $`64.0\%`$ at 2h and just $`2.0\%`$ at 6h).
+1. Empirical measurements on public Mainline DHT corroborate the sharp drop in retention beyond the native 2-hour TTL without republishing (plummeting from $89.0\%$ at 1h to $64.0\%$ at 2h and just $2.0\%$ at 6h).
 2. Without active republishing, retention at 12h and 24h is strictly **0.0%**.
 3. With active republishing (calibrated 1.5h interval), retention remains robust at **83.0% after 24 hours**, empirically validating the efficacy of the implemented *RepublishPolicy*.
 
@@ -186,12 +197,12 @@ To validate synthetic curves against physical network behavior, `tools/dht_harne
 
 | Protocol Characteristic | Immutable Records | Mutable Records (BEP 44 - Used in PQChat) |
 | :--- | :--- | :--- |
-| **Target Addressing** | $`	ext{Target} = 	ext{SHA-1}(	ext{value})`$ | $`	ext{Target} = 	ext{SHA-1}(pk_{	ext{Ed25519}})`$ |
-| **Integrity Verification** | Content hash (no signature) | Ed25519 cryptographic signature verified with $`pk`$ |
-| **Overwrite Prevention** | Immutable / Read-only | Monotonically enforced sequence field $`seq`$ |
+| **Target Addressing** | $\text{Target} = \text{SHA-1}(\text{value})$ | $\text{Target} = \text{SHA-1}(pk_{\text{Ed25519}})$ |
+| **Integrity Verification** | Content hash (no signature) | Ed25519 cryptographic signature verified with $pk$ |
+| **Overwrite Prevention** | Immutable / Read-only | Monotonically enforced sequence field $seq$ |
 | **Default Lifetime (TTL)** | 2 hours (per BEP 44 specification) | **2 hours** (per BEP 44 specification and libtorrent) |
-| **Authorized Refresh Actor** | Any node possessing the value | **Strictly the private key holder** ($`sk_{	ext{Ed25519}}`$) |
-| **Replay Vulnerability** | Stateless | Requires monotonic $`seq`$ enforcement |
+| **Authorized Refresh Actor** | Any node possessing the value | **Strictly the private key holder** ($sk_{\text{Ed25519}}$) |
+| **Replay Vulnerability** | Stateless | Requires monotonic $seq$ enforcement |
 | **Recommendation for PQChat** | Inapplicable for private messaging | **Fundamental store-and-forward transport substrate** |
 
 ---
@@ -202,18 +213,18 @@ For automated continuous telemetry collection over 24–48 hours and regression 
 
 ### 8.1. Workflow `.github/workflows/dht_retention_24h.yml`
 - **Triggers:**
-  - `workflow_dispatch`: Manual execution of measurement series (`publish`, `retrieve`, or `auto`) with parameter $`N \ge 300`$.
+  - `workflow_dispatch`: Manual execution of measurement series (`publish`, `retrieve`, or `auto`) with parameter $N \ge 300$.
   - `schedule` (`cron: '0 * * * *'`): Automated query execution every hour.
 - **Persistent State Relay:**
   - Because each GitHub Actions runner is an ephemeral virtual machine destroyed after job completion, state is relayed via a dedicated metrics branch: **`metrics-retention`**.
   - This branch persists `dht_state.json` (storing session keys, target identifiers, and start timestamps) alongside `metrics_dht_retention_measured.csv`.
-  - The `publish` step generates $`N \ge 300`$ records of 900 B each, publishes them to the Mainline DHT, and commits `dht_state.json` to `metrics-retention`.
+  - The `publish` step generates $N \ge 300$ records of 900 B each, publishes them to the Mainline DHT, and commits `dht_state.json` to `metrics-retention`.
   - Hourly `retrieve` runs pull the state, query the Mainline DHT, republish records where enabled, and append rows with `data_source=MEASURED` to the CSV.
 - **Zero-Leakage Privacy Guarantee:**
   - Public CSV telemetry files (`metrics_dht_retention_measured.csv`) store strictly aggregated statistics and latency/delivery metrics (`measurement_id, timestamp_epoch_ms, data_source, network_environment, operation, rtt_get_ms, delivery_success, retention_hours, republish_enabled`).
   - No private keys, public keys, target hashes, or message payloads are ever committed.
 
 ### 8.2. Integration with Nightly CI (`.github/workflows/nightly.yml`)
-- The `real-dht-measurements` job runs automated sweeps of at least 500 PUT $`	o`$ GET iterations across all 3 profiles (WIFI, LTE, RESTRICTIVE_NAT) on an Android emulator with live networking (`reactivecircus/android-emulator-runner@v2`, AVD Pixel 6, API 34 with KVM).
+- The `real-dht-measurements` job runs 50 PUT $\to$ GET iterations per profile (WIFI, LTE, RESTRICTIVE_NAT) as a JVM integration test on the GitHub Actions runner.
 - Integration test `RealBep44RemoteIntegrationTest.testRealBep44RemoteFullPercentilesAndDeliverySuccessAcrossProfiles` issues UDP queries to public Mainline DHT, measures full latency percentiles (p50/p90/p99) and delivery success, storing results in `docs/metrics_dht_loopback_measured.csv` labeled `data_source=MEASURED`.
-- Script `tools/dht_harness/dht_loopback_harness.py` processes raw metrics, correlates against `SIMULATED` models, updates the 4-panel chart `docs/dht_retention_latency_chart.png`, and archives artifacts in GitHub Workflow runs.
+- The job processes the current CSV and archives the updated report and the four-panel PNG together. Successful nightly releases also attach the chart.

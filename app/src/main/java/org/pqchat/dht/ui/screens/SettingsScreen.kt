@@ -6,6 +6,9 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.foundation.text.input.TextObfuscationMode
+import androidx.compose.foundation.text.input.clearText
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -42,7 +45,6 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.ExperimentalComposeUiApi
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.launch
 import org.pqchat.dht.media.StegoIdentityBackup
@@ -2319,8 +2321,8 @@ fun SettingsScreen(
     }
 
     if (showStegoBackupExportDialog) {
-        var backupPassphrase by remember { mutableStateOf("") }
-        var backupPassphraseConfirm by remember { mutableStateOf("") }
+        val backupPassphrase = remember { TextFieldState() }
+        val backupPassphraseConfirm = remember { TextFieldState() }
         var includeMasterSeed by remember { mutableStateOf(true) }
         var includeLocalCfg by remember { mutableStateOf(true) }
         val nonSelfContacts = remember(contacts) {
@@ -2355,8 +2357,8 @@ fun SettingsScreen(
         @OptIn(ExperimentalComposeUiApi::class)
         AlertDialog(
             onDismissRequest = {
-                backupPassphrase = ""
-                backupPassphraseConfirm = ""
+                backupPassphrase.clearText()
+                backupPassphraseConfirm.clearText()
                 generatedPngBytes = null
                 showStegoBackupExportDialog = false
             },
@@ -2455,22 +2457,18 @@ fun SettingsScreen(
                             }
                         }
                     }
-                    OutlinedTextField(
-                        value = backupPassphrase,
-                        onValueChange = { backupPassphrase = it },
+                    OutlinedSecureTextField(
+                        state = backupPassphrase,
                         label = { Text("Backup Passphrase (min ${StegoIdentityBackup.MIN_PASSPHRASE_LENGTH} chars)") },
-                        visualTransformation = PasswordVisualTransformation(),
-                        singleLine = true,
+                        textObfuscationMode = TextObfuscationMode.Hidden,
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("stego_backup_export_passphrase_input")
                     )
-                    OutlinedTextField(
-                        value = backupPassphraseConfirm,
-                        onValueChange = { backupPassphraseConfirm = it },
+                    OutlinedSecureTextField(
+                        state = backupPassphraseConfirm,
                         label = { Text("Confirm Passphrase") },
-                        visualTransformation = PasswordVisualTransformation(),
-                        singleLine = true,
+                        textObfuscationMode = TextObfuscationMode.Hidden,
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("stego_backup_export_confirm_passphrase_input")
@@ -2528,17 +2526,18 @@ fun SettingsScreen(
                 Button(
                     enabled = !isExporting,
                     onClick = {
-                        if (backupPassphrase.length < StegoIdentityBackup.MIN_PASSPHRASE_LENGTH) {
+                        val passphrase = backupPassphrase.text
+                        if (passphrase.length < StegoIdentityBackup.MIN_PASSPHRASE_LENGTH) {
                             exportStatus = "Passphrase must be at least ${StegoIdentityBackup.MIN_PASSPHRASE_LENGTH} characters"
                             return@Button
                         }
-                        if (backupPassphrase != backupPassphraseConfirm) {
+                        if (!passphrase.contentEquals(backupPassphraseConfirm.text)) {
                             exportStatus = "Passphrases do not match"
                             return@Button
                         }
                         isExporting = true
                         exportStatus = null
-                        val passCopy = backupPassphrase
+                        val passCopy = passphrase.toString()
                         coroutineScope.launch {
                             val res = viewModel.exportStegoBackupPng(
                                 passphrase = passCopy,
@@ -2566,8 +2565,8 @@ fun SettingsScreen(
             dismissButton = {
                 TextButton(
                     onClick = {
-                        backupPassphrase = ""
-                        backupPassphraseConfirm = ""
+                        backupPassphrase.clearText()
+                        backupPassphraseConfirm.clearText()
                         generatedPngBytes = null
                         showStegoBackupExportDialog = false
                     }
@@ -2581,7 +2580,7 @@ fun SettingsScreen(
     if (showStegoBackupImportDialog) {
         var selectedPngBytes by remember { mutableStateOf<ByteArray?>(null) }
         var inspectionResult by remember { mutableStateOf<StegoIdentityBackup.BackupInspectionResult?>(null) }
-        var importPassphrase by remember { mutableStateOf("") }
+        val importPassphrase = remember { TextFieldState() }
         var isImporting by remember { mutableStateOf(false) }
         var importStatus by remember { mutableStateOf<String?>(null) }
 
@@ -2623,7 +2622,7 @@ fun SettingsScreen(
         @OptIn(ExperimentalComposeUiApi::class)
         AlertDialog(
             onDismissRequest = {
-                importPassphrase = ""
+                importPassphrase.clearText()
                 selectedPngBytes = null
                 showStegoBackupImportDialog = false
             },
@@ -2652,12 +2651,10 @@ fun SettingsScreen(
                             fontSize = 12.sp
                         )
                     }
-                    OutlinedTextField(
-                        value = importPassphrase,
-                        onValueChange = { importPassphrase = it },
+                    OutlinedSecureTextField(
+                        state = importPassphrase,
                         label = { Text("Backup Passphrase") },
-                        visualTransformation = PasswordVisualTransformation(),
-                        singleLine = true,
+                        textObfuscationMode = TextObfuscationMode.Hidden,
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("stego_backup_import_passphrase_input")
@@ -2677,12 +2674,13 @@ fun SettingsScreen(
                     enabled = !isImporting && selectedPngBytes != null && inspectionResult?.isValidContainer == true,
                     onClick = {
                         val bytes = selectedPngBytes ?: return@Button
-                        if (importPassphrase.length < StegoIdentityBackup.MIN_PASSPHRASE_LENGTH) {
+                        val passphrase = importPassphrase.text
+                        if (passphrase.length < StegoIdentityBackup.MIN_PASSPHRASE_LENGTH) {
                             importStatus = "Passphrase must be at least ${StegoIdentityBackup.MIN_PASSPHRASE_LENGTH} characters"
                             return@Button
                         }
                         isImporting = true
-                        val passCopy = importPassphrase
+                        val passCopy = passphrase.toString()
                         coroutineScope.launch {
                             val res = viewModel.importStegoBackupPng(bytes, passCopy)
                             isImporting = false
@@ -2704,7 +2702,7 @@ fun SettingsScreen(
             dismissButton = {
                 TextButton(
                     onClick = {
-                        importPassphrase = ""
+                        importPassphrase.clearText()
                         selectedPngBytes = null
                         showStegoBackupImportDialog = false
                     }

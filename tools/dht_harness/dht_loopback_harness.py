@@ -15,8 +15,8 @@ Evaluates:
 7. Visualizations & summary report generation comparing MEASURED vs SIMULATED data.
 """
 
+import argparse
 import os
-import sys
 import csv
 import time
 import math
@@ -288,11 +288,11 @@ def load_measured_records(
     measured_csv_path: str
 ) -> List[TelemetryRecord]:
     """
-    Loads empirical records strictly from docs/metrics_dht_loopback_measured.csv.
+    Loads empirical loopback records from the supplied CSV.
     Does not synthetically generate or fabricate records. Missing file or empty data returns an empty list.
     """
     records: List[TelemetryRecord] = []
-    if os.path.exists(measured_csv_path) and os.path.getsize(measured_csv_path) > 100:
+    if os.path.isfile(measured_csv_path):
         with open(measured_csv_path, mode='r', encoding='utf-8') as f:
             reader = csv.DictReader(f)
             for row in reader:
@@ -350,16 +350,22 @@ def compute_env_stats(records_env: List[TelemetryRecord], profile: NetworkProfil
     }
 
 
-def run_full_harness():
+def run_full_harness(
+    measured_csv_path: Optional[str] = None,
+    retention_csv_path: Optional[str] = None,
+    output_dir: Optional[str] = None,
+) -> None:
     print("=" * 86)
     print("PQChat.DHT - Automated Loopback & Retention Telemetry: MEASURED vs SIMULATED")
     print("=" * 86)
 
     base_dir = os.path.dirname(os.path.abspath(__file__))
-    tools_sim_csv = os.path.join(base_dir, "metrics_dht_loopback.csv")
-    docs_sim_csv = os.path.abspath(os.path.join(base_dir, "..", "..", "docs", "metrics_dht_loopback.csv"))
-    docs_meas_csv = os.path.abspath(os.path.join(base_dir, "..", "..", "docs", "metrics_dht_loopback_measured.csv"))
-    tools_meas_csv = os.path.join(base_dir, "metrics_dht_loopback_measured.csv")
+    docs_dir = os.path.abspath(os.path.join(base_dir, "..", "..", "docs"))
+    measured_csv_path = measured_csv_path or os.path.join(docs_dir, "metrics_dht_loopback_measured.csv")
+    retention_csv_path = retention_csv_path or os.path.join(docs_dir, "metrics_dht_retention_measured.csv")
+    output_dirs = [base_dir, docs_dir] if output_dir is None else [output_dir]
+    for path in output_dirs:
+        os.makedirs(path, exist_ok=True)
 
     all_sim_records: List[TelemetryRecord] = []
     measurement_id = 1
@@ -384,9 +390,10 @@ def run_full_harness():
               f"Retrans: {stats['avg_retrans']:4.2f}")
 
     # 2. MEASURED Phase: Read exclusively from real measurements CSV
-    print(f"\n[Phase 2] Loading MEASURED empirical telemetry from {docs_meas_csv}...")
-    meas_records = load_measured_records(docs_meas_csv)
-    if meas_records:
+    print(f"\n[Phase 2] Loading MEASURED empirical telemetry from {measured_csv_path}...")
+    meas_records = load_measured_records(measured_csv_path)
+    tools_meas_csv = os.path.join(base_dir, "metrics_dht_loopback_measured.csv")
+    if meas_records and output_dir is None and os.path.abspath(measured_csv_path) != tools_meas_csv:
         export_csv(meas_records, tools_meas_csv)
 
     meas_results: Dict[str, Dict] = {}
@@ -399,7 +406,7 @@ def run_full_harness():
                   f"RTT Total: p50={stats['tot_p50']:5.1f}ms, p90={stats['tot_p90']:5.1f}ms, p99={stats['tot_p99']:5.1f}ms | "
                   f"Retrans: {stats['avg_retrans']:4.2f}")
         else:
-            print(f" -> [MEASURED]  {profile.display_name:22s} | Brak danych (MEASURED pending)")
+            print(f" -> [MEASURED]  {profile.display_name:22s} | No loopback samples")
 
     # 3. Print Side-by-Side Comparison
     print("\n" + "=" * 86)
@@ -409,9 +416,10 @@ def run_full_harness():
     print("-" * 86)
     for env_key, profile in PROFILES.items():
         s = sim_results[env_key]
-        m = meas_results[env_key]
+        m = meas_results.get(env_key)
         print(f"{profile.display_name:<22s} | {'SIMULATED':<10s} | {s['trials']:<6d} | {s['success_rate']:6.1f}%  | {s['tot_p50']:7.1f} ms | {s['tot_p90']:7.1f} ms | {s['tot_p99']:7.1f} ms | {s['avg_retrans']:5.2f}")
-        print(f"{'':<22s} | {'MEASURED':<10s} | {m['trials']:<6d} | {m['success_rate']:6.1f}%  | {m['tot_p50']:7.1f} ms | {m['tot_p90']:7.1f} ms | {m['tot_p99']:7.1f} ms | {m['avg_retrans']:5.2f}")
+        if m is not None:
+            print(f"{'':<22s} | {'MEASURED':<10s} | {m['trials']:<6d} | {m['success_rate']:6.1f}%  | {m['tot_p50']:7.1f} ms | {m['tot_p90']:7.1f} ms | {m['tot_p99']:7.1f} ms | {m['avg_retrans']:5.2f}")
         print("-" * 86)
 
     # 4. Retention Evaluation across horizons (5m, 1h, 2h, 6h, 12h, 24h)
@@ -444,16 +452,14 @@ def run_full_harness():
             print(f" -> Horizon: {h_str:>4s} | Mode: {mode_str} | Survival Rate: {survival_rate:5.1f}%")
 
     # Export simulated records
-    export_csv(all_sim_records, tools_sim_csv)
-    export_csv(all_sim_records, docs_sim_csv)
-    print(f"\n[Export] CSV metrics successfully saved to:")
-    print(f" -> SIMULATED: {docs_sim_csv}")
-    print(f" -> MEASURED:  {docs_meas_csv}")
+    print("\n[Export] CSV metrics:")
+    for path in output_dirs:
+        simulated_csv = os.path.join(path, "metrics_dht_loopback.csv")
+        export_csv(all_sim_records, simulated_csv)
+        print(f" -> SIMULATED: {simulated_csv}")
+    print(f" -> MEASURED input: {measured_csv_path}")
 
     # 5. Generate Updated 4-Panel Visualization (MEASURED vs SIMULATED)
-    fig_path_tools = os.path.join(base_dir, "dht_retention_latency_chart.png")
-    fig_path_docs = os.path.abspath(os.path.join(base_dir, "..", "..", "docs", "dht_retention_latency_chart.png"))
-
     fig, axs = plt.subplots(2, 2, figsize=(16, 12), dpi=300)
     ((ax_lat, ax_succ), (ax_ret, ax_cdf)) = axs
 
@@ -470,18 +476,20 @@ def run_full_harness():
     sim_p90 = [sim_results[k]["tot_p90"] for k in env_keys]
     sim_p99 = [sim_results[k]["tot_p99"] for k in env_keys]
 
-    # MEASURED bars (solid, darker colors)
-    meas_p50 = [meas_results[k]["tot_p50"] for k in env_keys]
-    meas_p90 = [meas_results[k]["tot_p90"] for k in env_keys]
-    meas_p99 = [meas_results[k]["tot_p99"] for k in env_keys]
-
     ax_lat.bar(x - 2.5 * bar_w, sim_p50, bar_w, label='SIM Median p50', color='#42a5f5', hatch='//', alpha=0.9)
     ax_lat.bar(x - 1.5 * bar_w, sim_p90, bar_w, label='SIM Tail p90', color='#ffa726', hatch='//', alpha=0.9)
     ax_lat.bar(x - 0.5 * bar_w, sim_p99, bar_w, label='SIM Worst 1% p99', color='#ef5350', hatch='//', alpha=0.9)
 
-    ax_lat.bar(x + 0.5 * bar_w, meas_p50, bar_w, label='MEAS Median p50', color='#1565c0', alpha=0.95)
-    ax_lat.bar(x + 1.5 * bar_w, meas_p90, bar_w, label='MEAS Tail p90', color='#e65100', alpha=0.95)
-    ax_lat.bar(x + 2.5 * bar_w, meas_p99, bar_w, label='MEAS Worst 1% p99', color='#c62828', alpha=0.95)
+    # RTT percentiles require at least one successful measured trial in a profile.
+    meas_rtt_keys = [key for key, stats in meas_results.items() if stats["tot_rtts"]]
+    if meas_rtt_keys:
+        x_rtt = np.array([env_keys.index(key) for key in meas_rtt_keys])
+        meas_p50 = [meas_results[key]["tot_p50"] for key in meas_rtt_keys]
+        meas_p90 = [meas_results[key]["tot_p90"] for key in meas_rtt_keys]
+        meas_p99 = [meas_results[key]["tot_p99"] for key in meas_rtt_keys]
+        ax_lat.bar(x_rtt + 0.5 * bar_w, meas_p50, bar_w, label='MEAS Median p50', color='#1565c0', alpha=0.95)
+        ax_lat.bar(x_rtt + 1.5 * bar_w, meas_p90, bar_w, label='MEAS Tail p90', color='#e65100', alpha=0.95)
+        ax_lat.bar(x_rtt + 2.5 * bar_w, meas_p99, bar_w, label='MEAS Worst 1% p99', color='#c62828', alpha=0.95)
 
     ax_lat.set_yscale('log')
     ax_lat.set_ylim(10, 30000)
@@ -504,16 +512,19 @@ def run_full_harness():
     # =========================================================================
     bar_w_b = 0.28
     sim_succ = [sim_results[k]["success_rate"] for k in env_keys]
-    meas_succ = [meas_results[k]["success_rate"] for k in env_keys]
     sim_retrans = [sim_results[k]["avg_retrans"] for k in env_keys]
-    meas_retrans = [meas_results[k]["avg_retrans"] for k in env_keys]
 
     b_sim = ax_succ.bar(x - bar_w_b / 2, sim_succ, bar_w_b, label='Success Rate [SIMULATED]', color='#81c784', hatch='//', alpha=0.9)
-    b_meas = ax_succ.bar(x + bar_w_b / 2, meas_succ, bar_w_b, label='Success Rate [MEASURED]', color='#2e7d32', alpha=0.95)
-
     ax_succ_twin = ax_succ.twinx()
     l1 = ax_succ_twin.plot(x - bar_w_b / 2, sim_retrans, marker='s', markersize=8, linewidth=2.2, linestyle='--', color='#ec407a', label='Retransmissions [SIMULATED]')
-    l2 = ax_succ_twin.plot(x + bar_w_b / 2, meas_retrans, marker='D', markersize=8, linewidth=2.5, color='#880e4f', label='Retransmissions [MEASURED]')
+    handles_b = [b_sim, l1[0]]
+    if meas_results:
+        x_meas = np.array([env_keys.index(key) for key in meas_results])
+        meas_succ = [stats["success_rate"] for stats in meas_results.values()]
+        meas_retrans = [stats["avg_retrans"] for stats in meas_results.values()]
+        b_meas = ax_succ.bar(x_meas + bar_w_b / 2, meas_succ, bar_w_b, label='Success Rate [MEASURED]', color='#2e7d32', alpha=0.95)
+        l2 = ax_succ_twin.plot(x_meas + bar_w_b / 2, meas_retrans, marker='D', markersize=8, linewidth=2.5, color='#880e4f', label='Retransmissions [MEASURED]')
+        handles_b = [b_sim, b_meas, l1[0], l2[0]]
 
     ax_succ.set_xticks(x)
     ax_succ.set_xticklabels(labels, fontsize=9.5, fontweight='bold')
@@ -525,7 +536,6 @@ def run_full_harness():
     ax_succ.grid(True, linestyle='--', alpha=0.4)
 
     # Combine legends for Panel B
-    handles_b = [b_sim, b_meas, l1[0], l2[0]]
     labels_b = [h.get_label() for h in handles_b]
     ax_succ.legend(handles_b, labels_b, loc='upper right', fontsize=8, framealpha=0.95)
 
@@ -536,11 +546,9 @@ def run_full_harness():
     sim_no_rep = [r["survival_rate"] for r in retention_results if not r["republish"]]
     sim_with_rep = [r["survival_rate"] for r in retention_results if r["republish"]]
 
-    # Read retention strictly from docs/metrics_dht_retention_measured.csv
-    docs_retention_csv = os.path.abspath(os.path.join(base_dir, "..", "..", "docs", "metrics_dht_retention_measured.csv"))
     meas_retention_points: Dict[Tuple[float, bool], List[float]] = {}
-    if os.path.exists(docs_retention_csv):
-        with open(docs_retention_csv, mode="r", encoding="utf-8") as f:
+    if os.path.isfile(retention_csv_path):
+        with open(retention_csv_path, mode="r", encoding="utf-8") as f:
             rdr = csv.DictReader(f)
             for row in rdr:
                 if row.get("data_source") == "MEASURED" and row.get("network_environment") != "MOCK_CLUSTER":
@@ -571,10 +579,10 @@ def run_full_harness():
         if meas_h_norep:
             ax_ret.plot(meas_h_norep, meas_rate_norep, marker='o', markersize=7, linewidth=2.8, color='#c62828', label='Without refresh [MEASURED]')
     else:
-        # Empty panel with annotation for missing empirical measurements
+        # Explain why the chart shows only the model for retention.
         ax_ret.text(
             0.5, 0.5,
-            "Brak zmierzonych danych retencji (MEASURED)\nOczekiwanie na rzeczywiste pomiary publicznego DHT (1–24h)\n(.github/workflows/dht_retention_24h.yml)",
+            "No measured retention data\nPublic DHT retention is collected over 1–24h\n(.github/workflows/dht_retention_24h.yml)",
             ha='center', va='center', transform=ax_ret.transAxes,
             fontsize=9.5, fontweight='bold', color='#b71c1c',
             bbox=dict(boxstyle='round,pad=0.8', facecolor='#ffebee', edgecolor='#c62828', alpha=0.92)
@@ -598,16 +606,15 @@ def run_full_harness():
     sim_colors = {'WIFI': '#64b5f6', 'LTE': '#ffb74d', 'RESTRICTIVE_NAT': '#e57373'}
 
     # Plot MEASURED CDF curves (solid lines)
-    for env_key in env_keys:
-        if env_key in meas_results and len(meas_results[env_key]["tot_rtts"]) > 0:
-            sorted_m = np.sort(meas_results[env_key]["tot_rtts"])
-            yvals_m = np.arange(len(sorted_m)) / float(len(sorted_m) - 1)
-            ax_cdf.plot(sorted_m, yvals_m * 100, linewidth=2.6, color=meas_colors[env_key], label=f'{PROFILES[env_key].display_name} [MEASURED]')
+    for env_key in meas_rtt_keys:
+        sorted_m = np.sort(meas_results[env_key]["tot_rtts"])
+        yvals_m = np.arange(1, len(sorted_m) + 1) / len(sorted_m)
+        ax_cdf.plot(sorted_m, yvals_m * 100, marker='o' if len(sorted_m) == 1 else None, linewidth=2.6, color=meas_colors[env_key], label=f'{PROFILES[env_key].display_name} [MEASURED]')
 
     # Plot SIMULATED CDF curves (dashed lines)
     for env_key in env_keys:
         sorted_s = np.sort(sim_results[env_key]["tot_rtts"])
-        yvals_s = np.arange(len(sorted_s)) / float(len(sorted_s) - 1)
+        yvals_s = np.arange(1, len(sorted_s) + 1) / len(sorted_s)
         ax_cdf.plot(sorted_s, yvals_s * 100, linewidth=1.8, linestyle='--', color=sim_colors[env_key], label=f'{PROFILES[env_key].display_name} [SIMULATED]')
 
     ax_cdf.set_xlabel('Total Latency (ms, log scale)', fontsize=10, fontweight='bold')
@@ -619,15 +626,19 @@ def run_full_harness():
     ax_cdf.grid(True, which="both", linestyle='--', alpha=0.4)
 
     plt.tight_layout()
-    plt.savefig(fig_path_tools, dpi=300)
-    plt.savefig(fig_path_docs, dpi=300)
-    plt.close()
-
-    print(f"\n[Visualization] Generated updated 4-panel chart distinguishing MEASURED vs SIMULATED:")
-    print(f" -> {fig_path_tools}")
-    print(f" -> {fig_path_docs}")
+    print("\n[Visualization] Generated updated 4-panel chart distinguishing MEASURED vs SIMULATED:")
+    for path in output_dirs:
+        chart_path = os.path.join(path, "dht_retention_latency_chart.png")
+        fig.savefig(chart_path, dpi=300)
+        print(f" -> {chart_path}")
+    plt.close(fig)
     print("\nHarness execution finished successfully.")
 
 
 if __name__ == "__main__":
-    run_full_harness()
+    parser = argparse.ArgumentParser(description="Generate the DHT retention and latency comparison chart.")
+    parser.add_argument("--measured-csv", help="Path to the measured loopback CSV")
+    parser.add_argument("--retention-csv", help="Path to the measured retention CSV")
+    parser.add_argument("--output-dir", help="Write the chart and simulated CSV to this directory")
+    args = parser.parse_args()
+    run_full_harness(args.measured_csv, args.retention_csv, args.output_dir)

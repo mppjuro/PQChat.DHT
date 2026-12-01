@@ -1,10 +1,10 @@
 package org.pqchat.dht.service
 
+import android.app.Application
 import android.content.Intent
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
-import androidx.room.Room
 import org.bouncycastle.jce.provider.BouncyCastleProvider
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -14,9 +14,11 @@ import org.junit.Before
 import org.junit.BeforeClass
 import org.junit.Test
 import org.junit.runner.RunWith
-import org.pqchat.dht.data.db.AppDatabase
 import org.pqchat.dht.data.repository.ChatRepository
 import org.pqchat.dht.data.settings.AppSettingsManager
+import org.pqchat.dht.test.BaseFakeChunkDao
+import org.pqchat.dht.test.BaseFakeContactDao
+import org.pqchat.dht.test.BaseFakeMessageDao
 import org.pqchat.dht.traffic.AdaptivePollingManager.PollingState
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
@@ -24,7 +26,7 @@ import org.robolectric.annotation.Config
 import java.security.Security
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [34])
+@Config(sdk = [34], application = Application::class)
 class PollingLifecycleCoordinatorTest {
 
     companion object {
@@ -44,7 +46,7 @@ class PollingLifecycleCoordinatorTest {
         override val lifecycle: Lifecycle get() = registry
     }
 
-    private var db: AppDatabase? = null
+    private var repository: ChatRepository? = null
     private var dhtLeafNode: org.pqchat.dht.dht.leaf.DhtLeafNode? = null
     private var scheduler: PollingScheduler? = null
     private var coordinator: PollingLifecycleCoordinator? = null
@@ -52,21 +54,19 @@ class PollingLifecycleCoordinatorTest {
     @Before
     fun setUp() {
         val context = RuntimeEnvironment.getApplication()
-        db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java)
-            .allowMainThreadQueries()
-            .build()
-        dhtLeafNode = org.pqchat.dht.dht.leaf.DhtLeafNode()
-        val repo = ChatRepository(db!!, dhtLeafNode!!)
+        val dht = org.pqchat.dht.dht.leaf.DhtLeafNode().also { dhtLeafNode = it }
+        val repo = ChatRepository(BaseFakeContactDao(), BaseFakeMessageDao(), BaseFakeChunkDao(), dht)
+            .also { repository = it }
         val settings = AppSettingsManager(context)
-        scheduler = PollingScheduler(context, repo, dhtLeafNode, settings)
+        scheduler = PollingScheduler(context, repo, dht, settings)
     }
 
     @After
     fun tearDown() {
         coordinator?.stop()
         scheduler?.stop()
+        repository?.close()
         dhtLeafNode?.stop()
-        db?.close()
     }
 
     @Test

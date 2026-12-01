@@ -19,9 +19,9 @@ import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.ExperimentalComposeUiApi
 import android.widget.Toast
 import android.content.Intent
-import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.foundation.text.input.TextObfuscationMode
+import androidx.compose.foundation.text.input.clearText
 import androidx.compose.ui.res.stringResource
 import org.pqchat.dht.R
 import kotlinx.coroutines.CancellationException
@@ -431,24 +431,26 @@ private fun OpenScienceExport(viewModel: ChatViewModel) {
         }
     }
     if (showConsent) {
-        var password by remember { mutableStateOf("") }
+        val password = remember { TextFieldState() }
         AlertDialog(
             onDismissRequest = { showConsent = false },
             title = { Text("Share local research samples?") },
             text = {
                 Column {
                     Text("The ZIP contains network types, packet counts, delays and retention measurements. Choose a recipient in Android and give them the password separately.")
-                    OutlinedTextField(value = password, onValueChange = { password = it },
+                    OutlinedSecureTextField(
+                        state = password,
                         label = { Text("Archive password (12+ characters)") },
-                        singleLine = true, visualTransformation = PasswordVisualTransformation(),
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
+                        textObfuscationMode = TextObfuscationMode.Hidden
+                    )
                 }
             },
             dismissButton = { TextButton(onClick = { showConsent = false }) { Text("Cancel") } },
             confirmButton = {
-                TextButton(enabled = password.length >= 12, onClick = {
-                    val secret = password.toCharArray()
-                    password = ""
+                TextButton(enabled = password.text.length >= 12, onClick = {
+                    val passwordText = password.text
+                    val secret = CharArray(passwordText.length) { passwordText[it] }
+                    password.clearText()
                     showConsent = false
                     busy = true
                     scope.launch {

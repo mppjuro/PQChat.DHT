@@ -9,9 +9,10 @@ and injects validated mathematical summary tables into:
 - docs/dht_retention_report.md
 - docs/threat_model.md
 
-Complies strictly with AGENTS.md mathematical markup rule ($`...`$).
+Uses the repository's inline math markup ($...$).
 """
 
+import argparse
 import os
 import sys
 import csv
@@ -43,10 +44,14 @@ def compute_ci95(values: List[float]) -> Tuple[float, float]:
     return mean_v, half_ci
 
 
-def generate_dht_retention_tables(repo_root: str, update_file: bool = True) -> str:
-    csv_path = os.path.join(repo_root, "docs", "measurements", "loopback_all.csv")
-    if not os.path.isfile(csv_path):
-        csv_path = os.path.join(repo_root, "docs", "metrics_dht_loopback_measured.csv")
+def generate_dht_retention_tables(
+    repo_root: str, update_file: bool = True, measured_csv_path: Optional[str] = None
+) -> str:
+    csv_path = measured_csv_path
+    if csv_path is None:
+        csv_path = os.path.join(repo_root, "docs", "measurements", "loopback_all.csv")
+        if not os.path.isfile(csv_path):
+            csv_path = os.path.join(repo_root, "docs", "metrics_dht_loopback_measured.csv")
     md_path = os.path.join(repo_root, "docs", "dht_retention_report.md")
 
     if not os.path.isfile(csv_path):
@@ -68,6 +73,10 @@ def generate_dht_retention_tables(repo_root: str, update_file: bool = True) -> s
                 if env in env_data:
                     env_data[env].append(row)
 
+    if not any(env_data.values()):
+        print(f"[WARN] No measured loopback records found in {csv_path}")
+        return ""
+
     env_labels = {
         "WIFI": "**Wi-Fi (Stable)**",
         "LTE": "**Mobile LTE**",
@@ -82,7 +91,7 @@ def generate_dht_retention_tables(repo_root: str, update_file: bool = True) -> s
 
     # Build Section 1.1 Table
     rows_sec1 = []
-    rows_sec4 = []
+    rows_sec4 = {}
 
     for env_key in ["WIFI", "LTE", "RESTRICTIVE_NAT"]:
         records = env_data[env_key]
@@ -111,17 +120,14 @@ def generate_dht_retention_tables(repo_root: str, update_file: bool = True) -> s
             f"**{p50_tot:.1f} ms** | {p90_tot:.1f} ms | {p99_tot:.1f} ms | {avg_retrans:.2f} |"
         )
 
-        label_sec4 = env_labels_sec4[env_key]
-        rows_sec4.append({
-            "env_key": env_key,
-            "label": label_sec4,
+        rows_sec4[env_key] = {
             "n_total": n_total,
             "succ_rate": succ_rate,
             "avg_retrans": avg_retrans,
             "p50_tot": p50_tot,
             "p90_tot": p90_tot,
             "p99_tot": p99_tot
-        })
+        }
 
     sec1_table_text = (
         "| Network Environment | Source | Trials | Success Rate | PUT p50 | PUT p90 | PUT p99 | GET p50 | GET p90 | GET p99 | TOTAL p50 | TOTAL p90 | TOTAL p99 | Avg. Retransmissions |\n"
@@ -131,7 +137,7 @@ def generate_dht_retention_tables(repo_root: str, update_file: bool = True) -> s
 
     # Build Section 4 Interleaved Table
     sec4_lines = [
-        "| Network Environment (Profile) | Data Source | Trials | Delivery Success Rate | Retransmissions (Average) | Total RTT $`p_{50}`$ (Median) | Total RTT $`p_{90}`$ | Total RTT $`p_{99}`$ (Tail) |",
+        "| Network Environment (Profile) | Data Source | Trials | Delivery Success Rate | Retransmissions (Average) | Total RTT $p_{50}$ (Median) | Total RTT $p_{90}$ | Total RTT $p_{99}$ (Tail) |",
         "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |"
     ]
 
@@ -141,12 +147,14 @@ def generate_dht_retention_tables(repo_root: str, update_file: bool = True) -> s
         "RESTRICTIVE_NAT": ("1000", "**97.8%**", "0.16", "**313.1 ms**", "766.9 ms", "1200.0 ms")
     }
 
-    for item in rows_sec4:
-        k = item["env_key"]
-        sim_n, sim_succ, sim_ret, sim_p50, sim_p90, sim_p99 = simulated_baselines[k]
-        sec4_lines.append(f"| {item['label']} | SIMULATED | {sim_n} | {sim_succ} | {sim_ret} | {sim_p50} | {sim_p90} | {sim_p99} |")
+    for env_key, (sim_n, sim_succ, sim_ret, sim_p50, sim_p90, sim_p99) in simulated_baselines.items():
+        label = env_labels_sec4[env_key]
+        sec4_lines.append(f"| {label} | SIMULATED | {sim_n} | {sim_succ} | {sim_ret} | {sim_p50} | {sim_p90} | {sim_p99} |")
+        item = rows_sec4.get(env_key)
+        if item is None:
+            continue
         sec4_lines.append(
-            f"| {item['label']} | **MEASURED** | {item['n_total']} | **{item['succ_rate']:.1f}%** | "
+            f"| {label} | **MEASURED** | {item['n_total']} | **{item['succ_rate']:.1f}%** | "
             f"{item['avg_retrans']:.2f} | **{item['p50_tot']:.1f} ms** | {item['p90_tot']:.1f} ms | {item['p99_tot']:.1f} ms |"
         )
 
@@ -161,14 +169,14 @@ def generate_dht_retention_tables(repo_root: str, update_file: bool = True) -> s
             r"(### 1\.1\. Latency and Delivery Success Results Table \(MEASURED\)\s*\n\n)(?:\|.*?\n)+",
             re.MULTILINE
         )
-        content = sec1_pattern.sub(r"\g<1>" + sec1_table_text + "\n", content)
+        content = sec1_pattern.sub(lambda match: match[1] + sec1_table_text + "\n", content)
 
         # Replace Section 4 Table
         sec4_pattern = re.compile(
-            r"(## 4\. Latency and Delivery Success Measurement Results: SIMULATED vs MEASURED\s*\n\n.*?\n\n)(?:\|.*?\n)+",
+            r"(^## 4\. Latency and Delivery Success (?:Measurement )?Results: SIMULATED vs MEASURED\s*\n\n[^\n]+\n\n)(?:\|.*?\n)+",
             re.MULTILINE
         )
-        content = sec4_pattern.sub(r"\g<1>" + sec4_table_text + "\n", content)
+        content = sec4_pattern.sub(lambda match: match[1] + sec4_table_text + "\n", content)
 
         with open(md_path, "w", encoding="utf-8") as f:
             f.write(content)
@@ -262,7 +270,7 @@ def generate_threat_model_tables(repo_root: str, update_file: bool = True) -> st
             r"(#### B\. Results Comparison: Probabilistic Simulator vs Real Traffic Testbed\s*\n\n)(?:\|.*?\n)+",
             re.MULTILINE
         )
-        content = table_pattern.sub(r"\g<1>" + table_text + "\n", content)
+        content = table_pattern.sub(lambda match: match[1] + table_text + "\n", content)
 
         with open(md_path, "w", encoding="utf-8") as f:
             f.write(content)
@@ -272,13 +280,19 @@ def generate_threat_model_tables(repo_root: str, update_file: bool = True) -> st
 
 
 def main():
+    parser = argparse.ArgumentParser(description="Refresh documentation tables from measured CSV telemetry.")
+    parser.add_argument("--measured-csv", help="Refresh only the retention report using this loopback CSV")
+    args = parser.parse_args()
     repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
     print(f"Generating docs tables from real CSV measurements in: {repo_root}")
 
-    generate_dht_retention_tables(repo_root, update_file=True)
+    retention_table = generate_dht_retention_tables(repo_root, measured_csv_path=args.measured_csv)
+    if args.measured_csv:
+        return 0 if retention_table else 1
     generate_threat_model_tables(repo_root, update_file=True)
     print("[SUCCESS] All documentation tables synchronized with authentic CSV telemetry.")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

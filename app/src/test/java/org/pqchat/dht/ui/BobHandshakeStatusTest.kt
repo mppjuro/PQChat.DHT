@@ -1,12 +1,16 @@
 package org.pqchat.dht.ui
 
+import android.app.Application
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.bouncycastle.jce.provider.BouncyCastleProvider
-import androidx.room.Room
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Before
@@ -18,12 +22,13 @@ import org.pqchat.dht.crypto.BinaryFrameCodec
 import org.pqchat.dht.crypto.CryptoUtils
 import org.pqchat.dht.crypto.Ed25519Engine
 import org.pqchat.dht.crypto.KeystoreCrypto
-import org.pqchat.dht.data.db.AppDatabase
 import org.pqchat.dht.data.repository.ChatRepository
-import org.pqchat.dht.data.settings.AppSettingsManager
 import org.pqchat.dht.dht.bencode.Bencode
 import org.pqchat.dht.dht.leaf.DhtLeafNode
 import org.pqchat.dht.protocol.HandshakeManager
+import org.pqchat.dht.test.BaseFakeChunkDao
+import org.pqchat.dht.test.BaseFakeContactDao
+import org.pqchat.dht.test.BaseFakeMessageDao
 import org.pqchat.dht.ui.viewmodel.BobHandshakeStatus
 import org.pqchat.dht.ui.viewmodel.ChatViewModel
 import org.robolectric.RobolectricTestRunner
@@ -35,7 +40,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import javax.crypto.spec.SecretKeySpec
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [34])
+@Config(sdk = [34], application = Application::class)
 @Tag("slow")
 class BobHandshakeStatusTest {
 
@@ -49,21 +54,18 @@ class BobHandshakeStatusTest {
     }
 
     private val testMasterKey = SecretKeySpec(ByteArray(32) { (it * 13 + 5).toByte() }, "AES")
-    private var testDb: AppDatabase? = null
+    private val viewModelStore = ViewModelStore()
+    private var repository: ChatRepository? = null
 
     @Before
     fun setUp() {
         KeystoreCrypto.setTestSecretKey(testMasterKey)
-        val context = RuntimeEnvironment.getApplication()
-        testDb = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java)
-            .allowMainThreadQueries()
-            .build()
     }
 
     @After
     fun tearDown() {
-        testDb?.close()
-        testDb = null
+        viewModelStore.clear()
+        repository?.close()
         KeystoreCrypto.resetForTesting()
     }
 
@@ -119,18 +121,20 @@ class BobHandshakeStatusTest {
         }
     }
 
-    private fun createTestViewModel(fakeDht: FakeDhtLeafNode): Pair<ChatViewModel, ChatRepository> {
+    private fun createTestViewModel(fakeDht: FakeDhtLeafNode): ChatViewModel {
         val app = RuntimeEnvironment.getApplication()
-        val settings = AppSettingsManager(app)
-        val repo = ChatRepository(testDb!!, fakeDht, settingsManager = settings)
-        val viewModel = ChatViewModel(app, customDhtLeafNode = fakeDht, customRepository = repo)
-        return Pair(viewModel, repo)
+        val repo = ChatRepository(BaseFakeContactDao(), BaseFakeMessageDao(), BaseFakeChunkDao(), fakeDht)
+            .also { repository = it }
+        val factory = viewModelFactory {
+            initializer { ChatViewModel(app, customDhtLeafNode = fakeDht, customRepository = repo) }
+        }
+        return ViewModelProvider.create(viewModelStore, factory)[ChatViewModel::class]
     }
 
     @Test
     fun testSuccessfulBobHandshakeFlowTransitions() = runBlocking {
         val fakeDht = FakeDhtLeafNode(dropProbability = 0.0)
-        val (viewModel, _) = createTestViewModel(fakeDht)
+        val viewModel = createTestViewModel(fakeDht)
 
         val recordedStatuses = CopyOnWriteArrayList<BobHandshakeStatus>()
         recordedStatuses.add(viewModel.bobHandshakeStatus.value)
@@ -176,7 +180,7 @@ class BobHandshakeStatusTest {
     @Test
     fun testFirstPutFailsThenRepublishSucceeds() = runBlocking {
         val fakeDht = FakeDhtLeafNode(dropProbability = 1.0)
-        val (viewModel, _) = createTestViewModel(fakeDht)
+        val viewModel = createTestViewModel(fakeDht)
 
         val recordedStatuses = CopyOnWriteArrayList<BobHandshakeStatus>()
         recordedStatuses.add(viewModel.bobHandshakeStatus.value)
@@ -212,7 +216,7 @@ class BobHandshakeStatusTest {
     @Test
     fun testPutAlwaysFailsReachesTimeout() = runBlocking {
         val fakeDht = FakeDhtLeafNode(dropProbability = 1.0)
-        val (viewModel, _) = createTestViewModel(fakeDht)
+        val viewModel = createTestViewModel(fakeDht)
 
         val aliceInit = HandshakeManager.aliceCreateHandshake()
         // Fast interval to complete 40 iterations quickly in test
@@ -231,7 +235,7 @@ class BobHandshakeStatusTest {
     @Test
     fun testCryptographicFailureTransitionsToFailed() = runBlocking {
         val fakeDht = FakeDhtLeafNode(dropProbability = 0.0)
-        val (viewModel, _) = createTestViewModel(fakeDht)
+        val viewModel = createTestViewModel(fakeDht)
 
         // Corrupted payload of invalid length (100 bytes != 864 bytes)
         val invalidPayload = ByteArray(100) { 0x55.toByte() }
@@ -245,7 +249,7 @@ class BobHandshakeStatusTest {
     @Test
     fun testHandshakeCompletedRemainsNullBeforePlacedInDht() = runBlocking {
         val fakeDht = FakeDhtLeafNode(dropProbability = 1.0)
-        val (viewModel, _) = createTestViewModel(fakeDht)
+        val viewModel = createTestViewModel(fakeDht)
 
         val observedCompletedBeforePlaced = CopyOnWriteArrayList<ChatViewModel.HandshakeCompletedState?>()
         observedCompletedBeforePlaced.add(viewModel.handshakeCompleted.value)

@@ -4,6 +4,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import org.pqchat.dht.crypto.BinaryFrameCodec
@@ -542,6 +543,11 @@ class ChatRepository(
 
     override fun close() {
         ctx.close()
+    }
+
+    internal suspend fun closeAndJoin() {
+        close()
+        ctx.repositoryScope.coroutineContext.job.join()
     }
 
     companion object {
