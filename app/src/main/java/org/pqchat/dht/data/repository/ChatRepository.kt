@@ -31,6 +31,7 @@ import org.pqchat.dht.dht.leaf.DhtClient
 import org.pqchat.dht.dht.leaf.DhtLeafNode
 import org.pqchat.dht.media.StegoIdentityBackup.ContactBackupRecord
 import org.pqchat.dht.media.voice.VoiceSegmentAssembler
+import org.pqchat.dht.protocol.KeyRevocationManager
 import org.pqchat.dht.protocol.RatchetChain
 import org.pqchat.dht.research.ResearchTelemetryManager
 import org.pqchat.dht.traffic.BlindRepublishPool
@@ -204,7 +205,10 @@ class ChatRepository(
 
     var settingsManager: AppSettingsManager?
         get() = ctx.settingsManager
-        set(value) { ctx.settingsManager = value }
+        set(value) {
+            ctx.settingsManager = value
+            ctx.loadPersistedRevocations()
+        }
 
     var pollBatchRandom: Random
         get() = ctx.pollBatchRandom
@@ -265,6 +269,60 @@ class ChatRepository(
 
     val rekeyInProgressContacts: StateFlow<Set<String>>
         get() = ctx.rekeyInProgressContacts
+
+    val verifiedRevocationAlerts: StateFlow<Map<String, KeyRevocationManager.VerifiedRevocationAlert>>
+        get() = ctx.verifiedRevocationAlerts
+
+    fun isIdentifierRevoked(identifier: String): Boolean = ctx.isIdentifierRevoked(identifier)
+
+    fun getRevocationAlert(identifier: String): KeyRevocationManager.VerifiedRevocationAlert? =
+        ctx.getRevocationAlert(identifier)
+
+    fun registerContactOfflineMasterKey(identifier: String, publicKey: ByteArray) {
+        ctx.keyRevocationManager.registerPinnedOfflineMasterKey(identifier, publicKey)
+        ctx.settingsManager?.setPeerOfflineMasterKeyHex(identifier, CryptoUtils.toHex(publicKey))
+    }
+
+    suspend fun sendKeyRevocationFrame(
+        contactId: String,
+        revokedIdentifier: String = contactId,
+        reasonCode: Byte = BinaryFrameCodec.REVOCATION_REASON_DEVICE_COMPROMISED,
+        offlineMasterSeed: ByteArray,
+        compromisedIdentityHash: ByteArray = CryptoUtils.sha256(revokedIdentifier.toByteArray(Charsets.UTF_8)),
+        groupId: String? = null,
+        note: String = ""
+    ): Boolean = directMessageRepo.sendKeyRevocationFrame(
+        contactId = contactId,
+        revokedIdentifier = revokedIdentifier,
+        reasonCode = reasonCode,
+        offlineMasterSeed = offlineMasterSeed,
+        compromisedIdentityHash = compromisedIdentityHash,
+        groupId = groupId,
+        note = note
+    )
+
+    suspend fun broadcastGroupKeyRevocation(
+        groupId: String,
+        revokedMemberId: String,
+        revokedContactId: String? = null,
+        reasonCode: Byte = BinaryFrameCodec.REVOCATION_REASON_GROUP_MEMBER_REJECTED,
+        offlineMasterSeed: ByteArray,
+        compromisedIdentityHash: ByteArray = CryptoUtils.sha256(revokedMemberId.toByteArray(Charsets.UTF_8)),
+        note: String = ""
+    ): Boolean = groupChatRepo.broadcastGroupKeyRevocation(
+        groupId = groupId,
+        revokedMemberId = revokedMemberId,
+        revokedContactId = revokedContactId,
+        reasonCode = reasonCode,
+        offlineMasterSeed = offlineMasterSeed,
+        compromisedIdentityHash = compromisedIdentityHash,
+        note = note
+    )
+
+    fun clearRevocationAfterQrRehandshake(contactId: String) {
+        ctx.clearRevocationForContact(contactId)
+        ctx.keyRevocationManager.clearVerifiedRevokedEpoch(contactId)
+    }
 
     val voiceSegmentAssembler: VoiceSegmentAssembler
         get() = ctx.voiceSegmentAssembler
@@ -389,6 +447,13 @@ class ChatRepository(
     ): Boolean = directMessageRepo.sendLocationPin(contactId, latitude, longitude, altitude, accuracy, note, ephemeralTtlSeconds)
     suspend fun sendCompressedMicroDoc(contactId: String, title: String, markdownBody: String, ephemeralTtlSeconds: Long = 0L): Boolean =
         directMessageRepo.sendCompressedMicroDoc(contactId, title, markdownBody, ephemeralTtlSeconds)
+    suspend fun sendVectorSketch(
+        contactId: String,
+        sketch: org.pqchat.dht.media.VectorSketchCodec.VectorSketch,
+        ephemeralTtlSeconds: Long = 0L,
+        replyToSeqEpoch: Int? = null,
+        replyToSeqNum: Int? = null
+    ): Boolean = directMessageRepo.sendVectorSketch(contactId, sketch, ephemeralTtlSeconds, replyToSeqEpoch, replyToSeqNum)
     suspend fun sendContactIntroducer(contactId: String, introducedName: String, qrPayload: ByteArray): Boolean =
         directMessageRepo.sendContactIntroducer(contactId, introducedName, qrPayload)
     suspend fun drainOutbox(contactId: String, force: Boolean = false): Int = directMessageRepo.drainOutbox(contactId, force)
@@ -480,6 +545,13 @@ class ChatRepository(
     ): Boolean = groupChatRepo.sendGroupLocationPin(groupId, latitude, longitude, altitude, accuracy, note, ephemeralTtlSeconds)
     suspend fun sendGroupCompressedMicroDoc(groupId: String, title: String, markdownBody: String, ephemeralTtlSeconds: Long = 0L): Boolean =
         groupChatRepo.sendGroupCompressedMicroDoc(groupId, title, markdownBody, ephemeralTtlSeconds)
+    suspend fun sendGroupVectorSketch(
+        groupId: String,
+        sketch: org.pqchat.dht.media.VectorSketchCodec.VectorSketch,
+        ephemeralTtlSeconds: Long = 0L,
+        replyToSeqEpoch: Int? = null,
+        replyToSeqNum: Int? = null
+    ): Boolean = groupChatRepo.sendGroupVectorSketch(groupId, sketch, ephemeralTtlSeconds, replyToSeqEpoch, replyToSeqNum)
     suspend fun sendGroupVoiceNote(
         groupId: String,
         pcm16Samples: ShortArray,

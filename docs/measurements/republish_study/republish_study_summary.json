@@ -1,0 +1,344 @@
+{
+  "campaign_id": "republish_rct_2026",
+  "data_source": "TESTBED_RANDOMIZED_CAMPAIGN",
+  "control_profile": "CONTROL_NO_REPUBLISH",
+  "total_trials": 480,
+  "offline_buckets_hours": [
+    0.5,
+    2.0,
+    6.0,
+    12.0,
+    24.0,
+    48.0
+  ],
+  "profiles": {
+    "CONTROL_NO_REPUBLISH": {
+      "total_trials": 120,
+      "put_valid_count": 118,
+      "put_valid_rate": 0.9833333333333333,
+      "signed_record_found_count": 28,
+      "signed_record_found_rate_resolved": 0.25,
+      "phone_delivered_count": 19,
+      "phone_delivered_rate_resolved": 0.18446601941747573,
+      "ack_received_count": 19,
+      "ack_rate_given_delivered": 1.0,
+      "ambiguous_timeout_count": 8,
+      "censored_count": 9,
+      "latency_p50_ms": 489.8,
+      "latency_p95_ms": 840.23,
+      "latency_p99_ms": 840.23,
+      "total_energy_uah": 1857.8,
+      "total_network_bytes": 1005248,
+      "cost_uah_per_delivered_msg": 97.77894736842104,
+      "cost_bytes_per_delivered_msg": 52907.78947368421,
+      "p_delivery_given_offline": {
+        "0.5h": {
+          "offline_hours": 0.5,
+          "km_p_delivery": 0.9322033898305084,
+          "km_ci95_low": 0.8868440819132726,
+          "km_ci95_high": 0.9775626977477443,
+          "empirical_resolved_p_delivery": 0.5789473684210527,
+          "resolved_count": 19,
+          "ambiguous_timeout_count": 1,
+          "censored_count": 0
+        },
+        "2h": {
+          "offline_hours": 2.0,
+          "km_p_delivery": 0.8537020517395182,
+          "km_ci95_low": 0.7871028527727834,
+          "km_ci95_high": 0.920301250706253,
+          "empirical_resolved_p_delivery": 0.5,
+          "resolved_count": 16,
+          "ambiguous_timeout_count": 1,
+          "censored_count": 3
+        },
+        "6h": {
+          "offline_hours": 6.0,
+          "km_p_delivery": 0.6457489878542509,
+          "km_ci95_low": 0.5500867567655577,
+          "km_ci95_high": 0.7414112189429442,
+          "empirical_resolved_p_delivery": 0.0,
+          "resolved_count": 19,
+          "ambiguous_timeout_count": 1,
+          "censored_count": 1
+        },
+        "12h": {
+          "offline_hours": 12.0,
+          "km_p_delivery": 0.4644861140706016,
+          "km_ci95_low": 0.3624618569925588,
+          "km_ci95_high": 0.5665103711486444,
+          "empirical_resolved_p_delivery": 0.0,
+          "resolved_count": 16,
+          "ambiguous_timeout_count": 2,
+          "censored_count": 1
+        },
+        "24h": {
+          "offline_hours": 24.0,
+          "km_p_delivery": 0.2689130134092957,
+          "km_ci95_low": 0.17507556590156165,
+          "km_ci95_high": 0.3627504609170297,
+          "empirical_resolved_p_delivery": 0.0,
+          "resolved_count": 16,
+          "ambiguous_timeout_count": 2,
+          "censored_count": 2
+        },
+        "48h": {
+          "offline_hours": 48.0,
+          "km_p_delivery": 0.01493961185607199,
+          "km_ci95_low": 0.0,
+          "km_ci95_high": 0.04386931773903735,
+          "empirical_resolved_p_delivery": 0.0,
+          "resolved_count": 17,
+          "ambiguous_timeout_count": 1,
+          "censored_count": 2
+        }
+      }
+    },
+    "OWN_REPUBLISH_90M": {
+      "total_trials": 120,
+      "put_valid_count": 118,
+      "put_valid_rate": 0.9833333333333333,
+      "signed_record_found_count": 67,
+      "signed_record_found_rate_resolved": 0.5929203539823009,
+      "phone_delivered_count": 64,
+      "phone_delivered_rate_resolved": 0.5925925925925926,
+      "ack_received_count": 59,
+      "ack_rate_given_delivered": 0.921875,
+      "ambiguous_timeout_count": 7,
+      "censored_count": 8,
+      "latency_p50_ms": 606.53,
+      "latency_p95_ms": 1118.95,
+      "latency_p99_ms": 1213.18,
+      "total_energy_uah": 18978.75,
+      "total_network_bytes": 9710048,
+      "cost_uah_per_delivered_msg": 296.54296875,
+      "cost_bytes_per_delivered_msg": 151719.5,
+      "p_delivery_given_offline": {
+        "0.5h": {
+          "offline_hours": 0.5,
+          "km_p_delivery": 0.9915254237288136,
+          "km_ci95_low": 0.9749860898504399,
+          "km_ci95_high": 1.0,
+          "empirical_resolved_p_delivery": 0.9473684210526315,
+          "resolved_count": 19,
+          "ambiguous_timeout_count": 1,
+          "censored_count": 0
+        },
+        "2h": {
+          "offline_hours": 2.0,
+          "km_p_delivery": 0.9813035121439805,
+          "km_ci95_low": 0.9555123353085471,
+          "km_ci95_high": 1.0,
+          "empirical_resolved_p_delivery": 0.9444444444444444,
+          "resolved_count": 18,
+          "ambiguous_timeout_count": 2,
+          "censored_count": 1
+        },
+        "6h": {
+          "offline_hours": 6.0,
+          "km_p_delivery": 0.9275334566840363,
+          "km_ci95_low": 0.870799288871211,
+          "km_ci95_high": 0.9842676244968616,
+          "empirical_resolved_p_delivery": 0.7142857142857143,
+          "resolved_count": 14,
+          "ambiguous_timeout_count": 3,
+          "censored_count": 5
+        },
+        "12h": {
+          "offline_hours": 12.0,
+          "km_p_delivery": 0.786045302274607,
+          "km_ci95_low": 0.6883064203908685,
+          "km_ci95_high": 0.8837841841583455,
+          "empirical_resolved_p_delivery": 0.55,
+          "resolved_count": 20,
+          "ambiguous_timeout_count": 0,
+          "censored_count": 0
+        },
+        "24h": {
+          "offline_hours": 24.0,
+          "km_p_delivery": 0.4964496645944886,
+          "km_ci95_low": 0.36100819220181435,
+          "km_ci95_high": 0.6318911369871628,
+          "empirical_resolved_p_delivery": 0.3,
+          "resolved_count": 20,
+          "ambiguous_timeout_count": 0,
+          "censored_count": 0
+        },
+        "48h": {
+          "offline_hours": 48.0,
+          "km_p_delivery": 0.058405842893469256,
+          "km_ci95_low": 0.0,
+          "km_ci95_high": 0.13609202747028842,
+          "empirical_resolved_p_delivery": 0.11764705882352941,
+          "resolved_count": 17,
+          "ambiguous_timeout_count": 1,
+          "censored_count": 2
+        }
+      }
+    },
+    "CROWD_REPUBLISH_COOP": {
+      "total_trials": 120,
+      "put_valid_count": 117,
+      "put_valid_rate": 0.975,
+      "signed_record_found_count": 78,
+      "signed_record_found_rate_resolved": 0.7090909090909091,
+      "phone_delivered_count": 68,
+      "phone_delivered_rate_resolved": 0.68,
+      "ack_received_count": 61,
+      "ack_rate_given_delivered": 0.8970588235294118,
+      "ambiguous_timeout_count": 10,
+      "censored_count": 14,
+      "latency_p50_ms": 650.28,
+      "latency_p95_ms": 1337.6,
+      "latency_p99_ms": 1818.25,
+      "total_energy_uah": 13860.15,
+      "total_network_bytes": 7165420,
+      "cost_uah_per_delivered_msg": 203.82573529411764,
+      "cost_bytes_per_delivered_msg": 105373.82352941176,
+      "p_delivery_given_offline": {
+        "0.5h": {
+          "offline_hours": 0.5,
+          "km_p_delivery": 0.991304347826087,
+          "km_ci95_low": 0.9743354451197649,
+          "km_ci95_high": 1.0,
+          "empirical_resolved_p_delivery": 0.9333333333333333,
+          "resolved_count": 15,
+          "ambiguous_timeout_count": 1,
+          "censored_count": 2
+        },
+        "2h": {
+          "offline_hours": 2.0,
+          "km_p_delivery": 0.9808695652173913,
+          "km_ci95_low": 0.9544917954349915,
+          "km_ci95_high": 1.0,
+          "empirical_resolved_p_delivery": 0.9333333333333333,
+          "resolved_count": 15,
+          "ambiguous_timeout_count": 3,
+          "censored_count": 4
+        },
+        "6h": {
+          "offline_hours": 6.0,
+          "km_p_delivery": 0.9684534947716016,
+          "km_ci95_low": 0.9329150374727561,
+          "km_ci95_high": 1.0,
+          "empirical_resolved_p_delivery": 0.9473684210526315,
+          "resolved_count": 19,
+          "ambiguous_timeout_count": 0,
+          "censored_count": 1
+        },
+        "12h": {
+          "offline_hours": 12.0,
+          "km_p_delivery": 0.9004918460156998,
+          "km_ci95_low": 0.8282673258191274,
+          "km_ci95_high": 0.9727163662122721,
+          "empirical_resolved_p_delivery": 0.75,
+          "resolved_count": 16,
+          "ambiguous_timeout_count": 3,
+          "censored_count": 3
+        },
+        "24h": {
+          "offline_hours": 24.0,
+          "km_p_delivery": 0.6234174318570229,
+          "km_ci95_low": 0.4837242701867376,
+          "km_ci95_high": 0.7631105935273083,
+          "empirical_resolved_p_delivery": 0.3684210526315789,
+          "resolved_count": 19,
+          "ambiguous_timeout_count": 0,
+          "censored_count": 1
+        },
+        "48h": {
+          "offline_hours": 48.0,
+          "km_p_delivery": 0.14668645455459367,
+          "km_ci95_low": 0.016754477532399004,
+          "km_ci95_high": 0.27661843157678834,
+          "empirical_resolved_p_delivery": 0.1875,
+          "resolved_count": 16,
+          "ambiguous_timeout_count": 3,
+          "censored_count": 3
+        }
+      }
+    },
+    "ADAPTIVE_HYBRID": {
+      "total_trials": 120,
+      "put_valid_count": 116,
+      "put_valid_rate": 0.9666666666666667,
+      "signed_record_found_count": 83,
+      "signed_record_found_rate_resolved": 0.8217821782178217,
+      "phone_delivered_count": 76,
+      "phone_delivered_rate_resolved": 0.8260869565217391,
+      "ack_received_count": 66,
+      "ack_rate_given_delivered": 0.868421052631579,
+      "ambiguous_timeout_count": 19,
+      "censored_count": 12,
+      "latency_p50_ms": 627.79,
+      "latency_p95_ms": 1519.7,
+      "latency_p99_ms": 2100.62,
+      "total_energy_uah": 15801.32,
+      "total_network_bytes": 8154242,
+      "cost_uah_per_delivered_msg": 207.91210526315788,
+      "cost_bytes_per_delivered_msg": 107292.65789473684,
+      "p_delivery_given_offline": {
+        "0.5h": {
+          "offline_hours": 0.5,
+          "km_p_delivery": 1.0,
+          "km_ci95_low": 1.0,
+          "km_ci95_high": 1.0,
+          "empirical_resolved_p_delivery": 1.0,
+          "resolved_count": 13,
+          "ambiguous_timeout_count": 3,
+          "censored_count": 3
+        },
+        "2h": {
+          "offline_hours": 2.0,
+          "km_p_delivery": 1.0,
+          "km_ci95_low": 1.0,
+          "km_ci95_high": 1.0,
+          "empirical_resolved_p_delivery": 1.0,
+          "resolved_count": 15,
+          "ambiguous_timeout_count": 5,
+          "censored_count": 1
+        },
+        "6h": {
+          "offline_hours": 6.0,
+          "km_p_delivery": 0.9736842105263158,
+          "km_ci95_low": 0.9376961399319471,
+          "km_ci95_high": 1.0,
+          "empirical_resolved_p_delivery": 0.8823529411764706,
+          "resolved_count": 17,
+          "ambiguous_timeout_count": 2,
+          "censored_count": 1
+        },
+        "12h": {
+          "offline_hours": 12.0,
+          "km_p_delivery": 0.9362348178137653,
+          "km_ci95_low": 0.8746916139606152,
+          "km_ci95_high": 0.9977780216669153,
+          "empirical_resolved_p_delivery": 0.8461538461538461,
+          "resolved_count": 13,
+          "ambiguous_timeout_count": 5,
+          "censored_count": 5
+        },
+        "24h": {
+          "offline_hours": 24.0,
+          "km_p_delivery": 0.8322087269455691,
+          "km_ci95_low": 0.7216174170474974,
+          "km_ci95_high": 0.9428000368436409,
+          "empirical_resolved_p_delivery": 0.7647058823529411,
+          "resolved_count": 17,
+          "ambiguous_timeout_count": 3,
+          "censored_count": 2
+        },
+        "48h": {
+          "offline_hours": 48.0,
+          "km_p_delivery": 0.4623381816364273,
+          "km_ci95_low": 0.2616647860429782,
+          "km_ci95_high": 0.6630115772298764,
+          "empirical_resolved_p_delivery": 0.5294117647058824,
+          "resolved_count": 17,
+          "ambiguous_timeout_count": 1,
+          "censored_count": 0
+        }
+      }
+    }
+  }
+}

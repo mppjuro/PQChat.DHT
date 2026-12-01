@@ -1,0 +1,341 @@
+package org.pqchat.dht.network.transport
+
+import kotlinx.coroutines.runBlocking
+import org.bouncycastle.jce.provider.BouncyCastleProvider
+import org.junit.jupiter.api.AfterAll
+import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.Assertions.*
+import org.junit.jupiter.api.BeforeAll
+import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.Timeout
+import org.pqchat.dht.crypto.BinaryFrameCodec
+import org.pqchat.dht.crypto.CryptoUtils
+import org.pqchat.dht.crypto.Ed25519Engine
+import org.pqchat.dht.dht.leaf.DhtClient
+import org.pqchat.dht.dht.leaf.DhtLeafNode
+import org.pqchat.dht.dht.leaf.TorProxyConfig
+import org.pqchat.dht.dht.leaf.TorTransportMode
+import java.io.File
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.security.Security
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+
+/**
+ * Verifies Android transport conformance and cross-implementation interoperability,
+ * reporting LOCAL_CONFORMANCE and CROSS_IMPL_INTEROP strictly separately:
+ *
+ * LOCAL_CONFORMANCE:
+ *  - Custom `/pqchat/bep44/` record namespace and PUT/GET both without salt and with salt
+ *  - Continued PUT/GET operation after losing bootstrap peer #1
+ *  - Successful Tor SOCKS5 TCP delivery + zero direct clearnet DHT packets after Tor proxy failure
+ *
+ * CROSS_IMPL_INTEROP:
+ *  - Live interoperability against independent go-libp2p peers in private CI network
+ *    (when LIBP2P_INTEROP_PEER1 / LIBP2P_INTEROP_PEER2 env vars are provided)
+ */
+class Libp2pInteropAndTorTransportTest {
+
+    companion object {
+        private val localConformanceRows = ConcurrentLinkedQueue<String>()
+        private val crossImplInteropRows = ConcurrentLinkedQueue<String>()
+
+        @BeforeAll
+        @JvmStatic
+        fun setupProvider() {
+            if (Security.getProvider(BouncyCastleProvider.PROVIDER_NAME) == null) {
+                Security.insertProviderAt(BouncyCastleProvider(), 1)
+            }
+        }
+
+        @AfterAll
+        @JvmStatic
+        fun writeSeparateReports() {
+            val reportFile = File("build/reports/transport_interop_report.md")
+            reportFile.parentFile?.mkdirs()
+            val sb = StringBuilder()
+            sb.append("### 1. Local Conformance (`LOCAL_CONFORMANCE` — Android-to-Android)\n\n")
+            sb.append("| Check | Status | Details |\n| :--- | :---: | :--- |\n")
+            for (r in localConformanceRows) sb.append(r).append("\n")
+            sb.append("\n### 2. Cross-Implementation Interoperability (`CROSS_IMPL_INTEROP` — Android <-> go-libp2p)\n\n")
+            sb.append("| Check | Status | Details |\n| :--- | :---: | :--- |\n")
+            if (crossImplInteropRows.isEmpty()) {
+                sb.append("| go-libp2p CI Interop | SKIPPED | External go-libp2p peers not configured in local JVM run |\n")
+            } else {
+                for (r in crossImplInteropRows) sb.append(r).append("\n")
+            }
+            reportFile.writeText(sb.toString(), Charsets.UTF_8)
+        }
+    }
+
+    private var savedLoopbackMode: Boolean = false
+    private val activeTransports = mutableListOf<Libp2pKademliaTransport>()
+
+    @BeforeEach
+    fun saveState() {
+        savedLoopbackMode = DhtLeafNode.isTestLoopbackMode
+        DhtLeafNode.isTestLoopbackMode = false
+    }
+
+    @AfterEach
+    fun tearDown() {
+        activeTransports.forEach { runCatching { it.stop() } }
+        activeTransports.clear()
+        DhtLeafNode.isTestLoopbackMode = savedLoopbackMode
+    }
+
+    private fun startNode(listenPort: Int = 0): Libp2pKademliaTransport {
+        return Libp2pKademliaTransport(
+            listenPort = listenPort,
+            autoBootstrap = false,
+            connectTimeoutMs = 2000,
+            readTimeoutMs = 3000
+        ).also {
+            it.start()
+            activeTransports.add(it)
+        }
+    }
+
+    private class LocalSocks5TcpProxy {
+        private val server = ServerSocket(0)
+        private val running = AtomicBoolean(true)
+        val forwardedConnections = AtomicInteger(0)
+        val port: Int get() = server.localPort
+
+        private val thread = Thread {
+            while (running.get()) {
+                val client = try { server.accept() } catch (_: Exception) { break }
+                Thread { handleClient(client) }.start()
+            }
+        }.apply { isDaemon = true; start() }
+
+        private fun handleClient(client: Socket) {
+            try {
+                client.use { c ->
+                    val inp = c.getInputStream()
+                    val out = c.getOutputStream()
+                    val ver = inp.read()
+                    val nMethods = inp.read()
+                    if (ver != 0x05 || nMethods <= 0) return
+                    repeat(nMethods) { inp.read() }
+                    out.write(byteArrayOf(0x05, 0x00))
+                    out.flush()
+
+                    val reqVer = inp.read()
+                    val cmd = inp.read()
+                    inp.read() // rsv
+                    val atyp = inp.read()
+                    if (reqVer != 0x05 || cmd != 0x01) return
+                    val host = when (atyp) {
+                        0x01 -> {
+                            val b = ByteArray(4)
+                            inp.readNBytes(b, 0, 4)
+                            b.joinToString(".") { (it.toInt() and 0xFF).toString() }
+                        }
+                        0x03 -> {
+                            val len = inp.read()
+                            val b = ByteArray(len)
+                            inp.readNBytes(b, 0, len)
+                            String(b, Charsets.UTF_8)
+                        }
+                        else -> return
+                    }
+                    val pHi = inp.read()
+                    val pLo = inp.read()
+                    val dstPort = ((pHi and 0xFF) shl 8) or (pLo and 0xFF)
+
+                    Socket().use { upstream ->
+                        upstream.connect(InetSocketAddress(host, dstPort), 2000)
+                        forwardedConnections.incrementAndGet()
+                        out.write(byteArrayOf(0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0))
+                        out.flush()
+                        val t1 = Thread { pipe(inp, upstream.getOutputStream()) }.apply { isDaemon = true; start() }
+                        pipe(upstream.getInputStream(), out)
+                        t1.join(1000)
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        private fun pipe(inp: InputStream, out: OutputStream) {
+            val buf = ByteArray(4096)
+            try {
+                while (true) {
+                    val n = inp.read(buf)
+                    if (n <= 0) break
+                    out.write(buf, 0, n)
+                    out.flush()
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        fun stop() {
+            running.set(false)
+            runCatching { server.close() }
+        }
+    }
+
+    @Test
+    @Timeout(value = 25, unit = TimeUnit.SECONDS)
+    fun `local conformance verifies custom namespace, salted and unsalted PUT GET, and bootstrap peer loss`(): Unit = runBlocking {
+        val boot1 = startNode()
+        val boot2 = startNode()
+        val client = startNode(listenPort = -1)
+
+        client.addPeer(Libp2pKademliaTransport.Libp2pPeer(boot1.myNodeId, "127.0.0.1", boot1.localPort))
+        client.addPeer(Libp2pKademliaTransport.Libp2pPeer(boot2.myNodeId, "127.0.0.1", boot2.localPort))
+
+        // Verify custom /pqchat/bep44/ namespace key prefix
+        val kpUnsalted = Ed25519Engine.generateEphemeralKeyPair()
+        val targetUnsalted = Ed25519Engine.computeTarget(kpUnsalted.publicKey)
+        assertEquals("/pqchat/bep44/", Libp2pWireCodec.KEY_NAMESPACE_PREFIX)
+
+        // 1. PUT & GET without salt
+        val payloadUnsalted = CryptoUtils.secureRandomBytes(BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES)
+        assertTrue(client.putMutable(targetUnsalted, payloadUnsalted, DhtClient.DEFAULT_MUTABLE_SEQ, null, kpUnsalted.seed, skipLocalStore = true))
+        val gotUnsalted = client.getMutable(targetUnsalted, null, skipLocalStore = true, timeoutMs = 3000L)
+        assertNotNull(gotUnsalted)
+        assertArrayEquals(payloadUnsalted, gotUnsalted!!.v)
+        localConformanceRows.add("| Custom `/pqchat/bep44/` + Unsalted PUT/GET | PASS | Verified 900B signed record without salt |")
+
+        // 2. PUT & GET with salt
+        val kpSalted = Ed25519Engine.generateEphemeralKeyPair()
+        val targetSalted = Ed25519Engine.computeTarget(kpSalted.publicKey)
+        val salt = "pqchat-salt-v1".toByteArray(Charsets.UTF_8)
+        val payloadSalted = CryptoUtils.secureRandomBytes(BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES)
+        assertTrue(client.putMutable(targetSalted, payloadSalted, DhtClient.DEFAULT_MUTABLE_SEQ, salt, kpSalted.seed, skipLocalStore = true))
+        val gotSalted = client.getMutable(targetSalted, salt, skipLocalStore = true, timeoutMs = 3000L)
+        assertNotNull(gotSalted)
+        assertArrayEquals(payloadSalted, gotSalted!!.v)
+        assertArrayEquals(salt, gotSalted.salt)
+        localConformanceRows.add("| Salted PUT/GET | PASS | Verified 900B signed record with salt |")
+
+        // 3. Lose bootstrap peer #1 and verify PUT & GET continue working via bootstrap peer #2
+        boot1.stop()
+        val kpAfterLoss = Ed25519Engine.generateEphemeralKeyPair()
+        val targetAfterLoss = Ed25519Engine.computeTarget(kpAfterLoss.publicKey)
+        val payloadAfterLoss = CryptoUtils.secureRandomBytes(BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES)
+        assertTrue(client.putMutable(targetAfterLoss, payloadAfterLoss, DhtClient.DEFAULT_MUTABLE_SEQ, null, kpAfterLoss.seed, skipLocalStore = true))
+        val gotAfterLoss = client.getMutable(targetAfterLoss, null, skipLocalStore = true, timeoutMs = 3000L)
+        assertNotNull(gotAfterLoss)
+        assertArrayEquals(payloadAfterLoss, gotAfterLoss!!.v)
+        localConformanceRows.add("| Bootstrap Peer Loss Failover | PASS | Continued PUT/GET via peer #2 after stopping peer #1 |")
+    }
+
+    @Test
+    @Timeout(value = 25, unit = TimeUnit.SECONDS)
+    fun `tor TCP transport delivers over SOCKS5 and leaks zero direct DHT packets after proxy failure`(): Unit = runBlocking {
+        val remotePeer = startNode()
+        val socksProxy = LocalSocks5TcpProxy()
+        val clearnetCanary = ServerSocket(0)
+        val directLeakHits = AtomicInteger(0)
+        val canaryRunning = AtomicBoolean(true)
+        val canaryThread = Thread {
+            while (canaryRunning.get()) {
+                val s = try { clearnetCanary.accept() } catch (_: Exception) { break }
+                directLeakHits.incrementAndGet()
+                runCatching { s.close() }
+            }
+        }.apply { isDaemon = true; start() }
+
+        try {
+            val client = startNode(listenPort = -1)
+            client.addPeer(Libp2pKademliaTransport.Libp2pPeer(remotePeer.myNodeId, "127.0.0.1", remotePeer.localPort))
+            client.setTorProxy(
+                TorProxyConfig(
+                    enabled = true,
+                    socksHost = "127.0.0.1",
+                    socksPort = socksProxy.port
+                )
+            )
+            assertEquals(TorTransportMode.SOCKS5_TCP, client.torTransportMode)
+
+            // 1. Successful delivery through compatible Tor SOCKS5 TCP transport
+            val kp = Ed25519Engine.generateEphemeralKeyPair()
+            val target = Ed25519Engine.computeTarget(kp.publicKey)
+            val payload = CryptoUtils.secureRandomBytes(BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES)
+            assertTrue(client.putMutable(target, payload, DhtClient.DEFAULT_MUTABLE_SEQ, null, kp.seed, skipLocalStore = true))
+            val got = client.getMutable(target, null, skipLocalStore = true, timeoutMs = 3000L)
+            assertNotNull(got)
+            assertArrayEquals(payload, got!!.v)
+            assertTrue(socksProxy.forwardedConnections.get() >= 2, "Traffic must traverse Tor SOCKS5 TCP proxy")
+            localConformanceRows.add("| Tor SOCKS5 TCP Transport Delivery | PASS | Delivered PUT+GET via SOCKS5 TCP tunnel (${socksProxy.forwardedConnections.get()} proxied conns) |")
+
+            // 2. Kill Tor SOCKS5 proxy and verify fail-closed + ZERO direct clearnet packets to canary
+            socksProxy.stop()
+            val clientFailClosed = startNode(listenPort = -1)
+            clientFailClosed.addPeer(
+                Libp2pKademliaTransport.Libp2pPeer(
+                    CryptoUtils.secureRandomBytes(20),
+                    "127.0.0.1",
+                    clearnetCanary.localPort
+                )
+            )
+            clientFailClosed.setTorProxy(
+                TorProxyConfig(
+                    enabled = true,
+                    socksHost = "127.0.0.1",
+                    socksPort = socksProxy.port
+                )
+            )
+
+            val putAfterFailure = clientFailClosed.putMutable(target, payload, DhtClient.DEFAULT_MUTABLE_SEQ, null, kp.seed, skipLocalStore = true)
+            val getAfterFailure = clientFailClosed.getMutable(target, null, skipLocalStore = true, timeoutMs = 1500L)
+            assertFalse(putAfterFailure, "PUT must fail closed when Tor proxy is down")
+            assertNull(getAfterFailure, "GET must fail closed when Tor proxy is down")
+            assertEquals(0, directLeakHits.get(), "Zero direct clearnet DHT packets allowed after Tor proxy failure")
+            localConformanceRows.add("| Tor Failure Zero Clearnet Leak | PASS | Fail-closed enforced with 0 direct packets to clearnet canary |")
+        } finally {
+            canaryRunning.set(false)
+            runCatching { clearnetCanary.close() }
+            runCatching { socksProxy.stop() }
+            canaryThread.join(500)
+        }
+    }
+
+    @Test
+    @Timeout(value = 25, unit = TimeUnit.SECONDS)
+    fun `cross-implementation interop with live go-libp2p peers when configured in CI`(): Unit = runBlocking {
+        val peer1Env = System.getenv("LIBP2P_INTEROP_PEER1")?.trim().orEmpty()
+        val peer2Env = System.getenv("LIBP2P_INTEROP_PEER2")?.trim().orEmpty()
+        if (peer1Env.isEmpty() || peer2Env.isEmpty()) {
+            crossImplInteropRows.add("| Android <-> go-libp2p Private CI Network | SKIPPED | Run in CI job `libp2p_interop.yml` with go-libp2p peers |")
+            return@runBlocking
+        }
+
+        val (h1, p1) = peer1Env.split(":").let { it[0] to it[1].toInt() }
+        val (h2, p2) = peer2Env.split(":").let { it[0] to it[1].toInt() }
+
+        val client = startNode(listenPort = -1)
+        client.addPeer(Libp2pKademliaTransport.Libp2pPeer(CryptoUtils.sha256("go-peer-1".toByteArray()).copyOf(20), h1, p1))
+        client.addPeer(Libp2pKademliaTransport.Libp2pPeer(CryptoUtils.sha256("go-peer-2".toByteArray()).copyOf(20), h2, p2))
+
+        val kp1 = Ed25519Engine.generateEphemeralKeyPair()
+        val target1 = Ed25519Engine.computeTarget(kp1.publicKey)
+        val payload1 = CryptoUtils.secureRandomBytes(BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES)
+        assertTrue(client.putMutable(target1, payload1, DhtClient.DEFAULT_MUTABLE_SEQ, null, kp1.seed, skipLocalStore = true))
+        val got1 = client.getMutable(target1, null, skipLocalStore = true, timeoutMs = 3000L)
+        assertNotNull(got1)
+        assertArrayEquals(payload1, got1!!.v)
+
+        val kp2 = Ed25519Engine.generateEphemeralKeyPair()
+        val target2 = Ed25519Engine.computeTarget(kp2.publicKey)
+        val salt = "go-interop-salt".toByteArray(Charsets.UTF_8)
+        val payload2 = CryptoUtils.secureRandomBytes(BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES)
+        assertTrue(client.putMutable(target2, payload2, DhtClient.DEFAULT_MUTABLE_SEQ, salt, kp2.seed, skipLocalStore = true))
+        val got2 = client.getMutable(target2, salt, skipLocalStore = true, timeoutMs = 3000L)
+        assertNotNull(got2)
+        assertArrayEquals(payload2, got2!!.v)
+
+        crossImplInteropRows.add("| Android <-> go-libp2p Unsalted & Salted PUT/GET | PASS | Verified against live go-libp2p peers $peer1Env and $peer2Env |")
+    }
+}

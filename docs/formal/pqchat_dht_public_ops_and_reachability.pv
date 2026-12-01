@@ -1,0 +1,118 @@
+(* ==================================================================== *)
+(* PQChat.DHT Formal Model 9: Public BEP-44 GET/PUT, Target/Value/Seq   *)
+(* Equality, Group Frame (0x06), Resync Beacon (0x0E), and Reachability *)
+(*                                                                      *)
+(* Kotlin Linkage:                                                      *)
+(*   - DhtLeafNode.kt::putMutable / getMutable                          *)
+(*   - BinaryFrameCodec.kt::encodeGroupFrame / decodeGroupFrame         *)
+(*   - ChatRepository.kt::sendResyncBeacon / processResyncBeacon0x0E    *)
+(* Test Linkage:                                                        *)
+(*   - AdversarialDhtSecurityTest, ThreeNodeGroupTest,                  *)
+(*     ChatRepositoryRekeyIntegrationTest                               *)
+(* Observer Assumptions:                                                *)
+(*   - Active Dolev-Yao network adversary controlling public DHT channel*)
+(*   - Symbolic timing abstraction (wall-clock timing evaluated in      *)
+(*     docs/measurements/blinded_private_dht_experiment.md)             *)
+(* ==================================================================== *)
+
+type skey.
+type pkey.
+type key.
+
+fun pk(skey): pkey.
+fun sha1(pkey): bitstring.
+fun sign(bitstring, skey): bitstring.
+reduc forall m: bitstring, sk: skey; checksign(sign(m, sk), pk(sk)) = m.
+
+fun aead_enc(bitstring, key, bitstring): bitstring.
+reduc forall m: bitstring, k: key, aad: bitstring;
+      aead_dec(aead_enc(m, k, aad), k, aad) = m.
+
+fun put_record(bitstring, pkey, bitstring, bitstring, bitstring): bitstring [data].
+fun get_query(bitstring): bitstring [data].
+
+const SEQ_1: bitstring.
+const SEQ_2: bitstring.
+const TYPE_GROUP_0x06: bitstring.
+const TYPE_RESYNC_0x0E: bitstring.
+
+free c_dht: channel.
+free secret_group_payload: bitstring [private].
+free secret_resync_state: bitstring [private].
+
+event DhtPutIssued(bitstring, pkey, bitstring, bitstring).
+event DhtGetVerified(bitstring, pkey, bitstring, bitstring).
+event GroupFrameSent(bitstring, bitstring, bitstring, bitstring).
+event GroupFrameAccepted(bitstring, bitstring, bitstring, bitstring).
+event Resync0x0ESent(bitstring, bitstring, bitstring).
+event Resync0x0EAccepted(bitstring, bitstring, bitstring).
+
+(* Security Queries *)
+query attacker(secret_group_payload).
+query attacker(secret_resync_state).
+query t: bitstring, p: pkey, s: bitstring, v: bitstring;
+      inj-event(DhtGetVerified(t, p, s, v)) ==> inj-event(DhtPutIssued(t, p, s, v)).
+query t: bitstring, gid: bitstring, sid: bitstring, m: bitstring;
+      inj-event(GroupFrameAccepted(t, gid, sid, m)) ==> inj-event(GroupFrameSent(t, gid, sid, m)).
+query t: bitstring, s: bitstring, st: bitstring;
+      inj-event(Resync0x0EAccepted(t, s, st)) ==> inj-event(Resync0x0ESent(t, s, st)).
+
+(* Authentication Event Reachability Sanity Queries (expected: FALSE = reachable!) *)
+query t: bitstring, p: pkey, s: bitstring, v: bitstring; event(DhtGetVerified(t, p, s, v)).
+query t: bitstring, gid: bitstring, sid: bitstring, m: bitstring; event(GroupFrameAccepted(t, gid, sid, m)).
+query t: bitstring, s: bitstring, st: bitstring; event(Resync0x0EAccepted(t, s, st)).
+
+let Sender(sk_grp: skey, k_grp: key, gid: bitstring, sid: bitstring, sk_resync: skey, k_resync: key) =
+  let pk_grp = pk(sk_grp) in
+  let target_grp = sha1(pk_grp) in
+  let aad_grp = (target_grp, gid, sid, TYPE_GROUP_0x06) in
+  let ct_grp = aead_enc(secret_group_payload, k_grp, aad_grp) in
+  let sig_grp = sign((ct_grp, SEQ_1), sk_grp) in
+  event DhtPutIssued(target_grp, pk_grp, SEQ_1, ct_grp);
+  event GroupFrameSent(target_grp, gid, sid, secret_group_payload);
+  out(c_dht, put_record(target_grp, pk_grp, SEQ_1, ct_grp, sig_grp));
+
+  let pk_rs = pk(sk_resync) in
+  let target_rs = sha1(pk_rs) in
+  let aad_rs = (target_rs, SEQ_2, TYPE_RESYNC_0x0E) in
+  let ct_rs = aead_enc(secret_resync_state, k_resync, aad_rs) in
+  let sig_rs = sign((ct_rs, SEQ_2), sk_resync) in
+  event Resync0x0ESent(target_rs, SEQ_2, secret_resync_state);
+  out(c_dht, put_record(target_rs, pk_rs, SEQ_2, ct_rs, sig_rs)).
+
+let Receiver(expected_pk_grp: pkey, k_grp: key, gid: bitstring, sid: bitstring, expected_pk_rs: pkey, k_resync: key) =
+  let expected_target_grp = sha1(expected_pk_grp) in
+  out(c_dht, get_query(expected_target_grp));
+  in(c_dht, put_record(t_in: bitstring, pk_in: pkey, seq_in: bitstring, v_in: bitstring, sig_in: bitstring));
+  if t_in = expected_target_grp then
+  if pk_in = expected_pk_grp then
+  if sha1(pk_in) = t_in then
+  if seq_in = SEQ_1 then
+  let (v_signed: bitstring, seq_signed: bitstring) = checksign(sig_in, pk_in) in
+  if v_signed = v_in && seq_signed = seq_in then
+  event DhtGetVerified(t_in, pk_in, seq_in, v_in);
+  let aad_grp = (t_in, gid, sid, TYPE_GROUP_0x06) in
+  let msg = aead_dec(v_in, k_grp, aad_grp) in
+  event GroupFrameAccepted(t_in, gid, sid, msg);
+
+  let expected_target_rs = sha1(expected_pk_rs) in
+  out(c_dht, get_query(expected_target_rs));
+  in(c_dht, put_record(tr: bitstring, pkr: pkey, seqr: bitstring, vr: bitstring, sigr: bitstring));
+  if tr = expected_target_rs && pkr = expected_pk_rs && sha1(pkr) = tr && seqr = SEQ_2 then
+  let (vr_signed: bitstring, seqr_signed: bitstring) = checksign(sigr, pkr) in
+  if vr_signed = vr && seqr_signed = seqr then
+  let aad_rs = (tr, seqr, TYPE_RESYNC_0x0E) in
+  let rs_plain = aead_dec(vr, k_resync, aad_rs) in
+  event Resync0x0EAccepted(tr, seqr, rs_plain).
+
+process
+  new sk_grp: skey;
+  new k_grp: key;
+  new gid: bitstring;
+  new sid: bitstring;
+  new sk_resync: skey;
+  new k_resync: key;
+  (
+    Sender(sk_grp, k_grp, gid, sid, sk_resync, k_resync) |
+    Receiver(pk(sk_grp), k_grp, gid, sid, pk(sk_resync), k_resync)
+  )

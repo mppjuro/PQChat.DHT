@@ -7,7 +7,10 @@ import re
 from pathlib import Path
 from typing import Iterable, List, Set
 
-from testbed.ed25519 import compute_target, generate_keypair
+if __package__:
+    from .testbed.ed25519 import compute_target, generate_keypair
+else:
+    from testbed.ed25519 import compute_target, generate_keypair
 
 
 QR_PAYLOAD_SIZE = 864

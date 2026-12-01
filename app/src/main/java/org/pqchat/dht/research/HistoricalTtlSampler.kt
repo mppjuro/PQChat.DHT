@@ -55,6 +55,8 @@ class HistoricalTtlSampler(
     private var samplerJob: Job? = null
     private val isRunning = AtomicBoolean(false)
 
+    fun trackedCount(): Int = trackedPackets.size
+
     private fun trackingKey(prefix: String, backend: String): String = "${backend}_${prefix}"
 
     private fun resolveClientForBackend(backend: String): DhtClient {

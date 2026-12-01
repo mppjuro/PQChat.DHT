@@ -24,6 +24,7 @@ import org.pqchat.dht.dht.leaf.DhtLeafNode
 import org.pqchat.dht.media.voice.VoiceSegmentAssembler
 import org.pqchat.dht.protocol.ChunkingEngine
 import org.pqchat.dht.protocol.CoverAckProtocol
+import org.pqchat.dht.protocol.KeyRevocationManager
 import org.pqchat.dht.protocol.RatchetChain
 import org.pqchat.dht.research.ResearchTelemetryManager
 import org.pqchat.dht.traffic.BlindRepublishPool
@@ -87,6 +88,88 @@ internal class ChatRepositoryContext(
 
     val rekeyInProgressContactsFlow = MutableStateFlow<Set<String>>(emptySet())
     val rekeyInProgressContacts: StateFlow<Set<String>> = rekeyInProgressContactsFlow.asStateFlow()
+
+    val keyRevocationManager = KeyRevocationManager()
+    val verifiedRevocationAlertsFlow = MutableStateFlow<Map<String, KeyRevocationManager.VerifiedRevocationAlert>>(emptyMap())
+    val verifiedRevocationAlerts: StateFlow<Map<String, KeyRevocationManager.VerifiedRevocationAlert>> =
+        verifiedRevocationAlertsFlow.asStateFlow()
+
+    init {
+        loadPersistedRevocations()
+    }
+
+    fun isIdentifierRevoked(identifier: String): Boolean =
+        verifiedRevocationAlertsFlow.value.containsKey(identifier)
+
+    fun getRevocationAlert(identifier: String): KeyRevocationManager.VerifiedRevocationAlert? =
+        verifiedRevocationAlertsFlow.value[identifier]
+
+    fun recordVerifiedRevocation(alert: KeyRevocationManager.VerifiedRevocationAlert) {
+        val updated = verifiedRevocationAlertsFlow.value.toMutableMap()
+        updated[alert.revokedIdentifier] = alert
+        verifiedRevocationAlertsFlow.value = updated
+        persistRevocations(updated)
+    }
+
+    fun clearRevocationForContact(contactId: String) {
+        val current = verifiedRevocationAlertsFlow.value
+        if (!current.containsKey(contactId)) return
+        val updated = current.toMutableMap()
+        updated.remove(contactId)
+        verifiedRevocationAlertsFlow.value = updated
+        keyRevocationManager.clearVerifiedRevokedEpoch(contactId)
+        persistRevocations(updated)
+    }
+
+    fun loadPersistedRevocations() {
+        val raw = settingsManager?.loadVerifiedRevocationAlertsJson() ?: return
+        if (raw.isBlank()) return
+        runCatching {
+            val arr = org.json.JSONArray(raw)
+            val map = LinkedHashMap<String, KeyRevocationManager.VerifiedRevocationAlert>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.getJSONObject(i)
+                val id = obj.getString("revokedIdentifier")
+                map[id] = KeyRevocationManager.VerifiedRevocationAlert(
+                    revokedIdentifier = id,
+                    associatedContactId = obj.optString("associatedContactId").ifEmpty { null },
+                    groupId = obj.optString("groupId").ifEmpty { null },
+                    revokedEpoch = obj.getLong("revokedEpoch"),
+                    reasonCode = obj.getInt("reasonCode").toByte(),
+                    revokedAtTimestampUtc = obj.getLong("revokedAtTimestampUtc"),
+                    offlineMasterPublicKeyHex = obj.getString("offlineMasterPublicKeyHex"),
+                    compromisedIdentityHashHex = obj.getString("compromisedIdentityHashHex"),
+                    note = obj.optString("note", ""),
+                    requiresQrRehandshake = obj.optBoolean("requiresQrRehandshake", true)
+                )
+            }
+            if (map.isNotEmpty()) {
+                verifiedRevocationAlertsFlow.value = map
+            }
+        }
+    }
+
+    private fun persistRevocations(map: Map<String, KeyRevocationManager.VerifiedRevocationAlert>) {
+        val sm = settingsManager ?: return
+        runCatching {
+            val arr = org.json.JSONArray()
+            for (alert in map.values) {
+                val obj = org.json.JSONObject()
+                obj.put("revokedIdentifier", alert.revokedIdentifier)
+                obj.put("associatedContactId", alert.associatedContactId ?: "")
+                obj.put("groupId", alert.groupId ?: "")
+                obj.put("revokedEpoch", alert.revokedEpoch)
+                obj.put("reasonCode", alert.reasonCode.toInt())
+                obj.put("revokedAtTimestampUtc", alert.revokedAtTimestampUtc)
+                obj.put("offlineMasterPublicKeyHex", alert.offlineMasterPublicKeyHex)
+                obj.put("compromisedIdentityHashHex", alert.compromisedIdentityHashHex)
+                obj.put("note", alert.note)
+                obj.put("requiresQrRehandshake", alert.requiresQrRehandshake)
+                arr.put(obj)
+            }
+            sm.saveVerifiedRevocationAlertsJson(arr.toString())
+        }
+    }
 
     val imageDownloadProgressFlow = MutableStateFlow<Map<String, ChatRepository.ImageDownloadProgress>>(emptyMap())
     val imageDownloadProgress: StateFlow<Map<String, ChatRepository.ImageDownloadProgress>> =

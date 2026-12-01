@@ -64,26 +64,20 @@ jobs:
           sudo cp "$PROVERIF_CACHE_BIN" /usr/local/bin/proverif
           sudo chmod +x /usr/local/bin/proverif
 
-      - name: Run Formal Verification Suite (44 Lemmas / 8 Models)
+      - name: Run Formal Verification Suite (All ProVerif Models + Reachability & Control)
         run: bash docs/formal/run_verification.sh
 
       - name: Publish Formal Verification Summary to GitHub Job Summary
         if: always()
         run: |
-          echo "## 🛡️ Formal Protocol Verification Summary (ProVerif 2.05)" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "| Model (.pv) | Verified Security Properties | Status |" >> $GITHUB_STEP_SUMMARY
-          echo "| :--- | :--- | :---: |" >> $GITHUB_STEP_SUMMARY
-          echo "| **pqchat_protocol.pv** | Hybrid KEM Secrecy, MitM Resistance, Authenticated Key Exchange, Reactions/Pins/Micro-Doc/Introducer & Cover-ACK Read Receipts (18 lemmas) | ✅ PROVED |" >> $GITHUB_STEP_SUMMARY
-          echo "| **pqchat_secrecy.pv** | Chain Key & Payload Secrecy, Key Confirmation Agreement (5 lemmas) | ✅ PROVED |" >> $GITHUB_STEP_SUMMARY
-          echo "| **pqchat_forward_secrecy.pv** | Forward Secrecy upon Chain Compromise (2 lemmas) | ✅ PROVED |" >> $GITHUB_STEP_SUMMARY
-          echo "| **pqchat_post_compromise.pv** | Post-Compromise Security (PCS) via Hybrid KEM Rekey (2 lemmas) | ✅ PROVED |" >> $GITHUB_STEP_SUMMARY
-          echo "| **pqchat_replay.pv** | Anti-Replay Injective Handshake & Message Delivery (2 lemmas) | ✅ PROVED |" >> $GITHUB_STEP_SUMMARY
-          echo "| **pqchat_unlinkability.pv** | Target Hopping, Ephemeral NodeID Rotation & 900B Tombstone Indistinguishability (1 lemma) | ✅ PROVED |" >> $GITHUB_STEP_SUMMARY
-          echo "| **pqchat_group_protocol.pv** | Frame 0x06 Key Secrecy, Group AAD Binding, Forward Secrecy / PCS (4 lemmas) | ✅ PROVED |" >> $GITHUB_STEP_SUMMARY
-          echo "| **pqchat_duress_wipe.pv** | Duress Master Key Purge, Row-Bound V2 Integrity across polls/votes, Strict V2 Anti-Downgrade (10 lemmas) | ✅ PROVED |" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "**Summary:** 44 out of 44 security lemmas mathematically verified under the Dolev-Yao attacker model." >> $GITHUB_STEP_SUMMARY
+          if [ -f "docs/formal/verification_summary.md" ]; then
+            cat docs/formal/verification_summary.md >> $GITHUB_STEP_SUMMARY
+          elif [ -f "docs/formal/report.txt" ]; then
+            python3 docs/formal/verify_lemmas.py docs/formal/report.txt --summary-md docs/formal/verification_summary.md || true
+            cat docs/formal/verification_summary.md >> $GITHUB_STEP_SUMMARY
+          else
+            echo "ERROR: Formal verification report not generated." >> $GITHUB_STEP_SUMMARY
+          fi
           if [ -f "docs/formal/report.txt" ]; then
             echo "" >> $GITHUB_STEP_SUMMARY
             echo "<details><summary>Detailed ProVerif Output Log</summary>" >> $GITHUB_STEP_SUMMARY

@@ -17,6 +17,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import org.pqchat.dht.crypto.CryptoUtils
+import org.pqchat.dht.protocol.KeyRevocationManager
 import org.pqchat.dht.data.db.AppDatabase
 import org.pqchat.dht.data.db.ContactEntity
 import org.pqchat.dht.data.db.GroupEntity
@@ -132,6 +133,56 @@ class ChatViewModel @JvmOverloads constructor(
             else flowOf(false)
         }
         .stateIn(viewModelScope, SharingStarted.Lazily, false)
+
+    val verifiedRevocationAlerts: StateFlow<Map<String, KeyRevocationManager.VerifiedRevocationAlert>> =
+        repository.verifiedRevocationAlerts
+
+    fun revokeCompromisedContact(
+        contactId: String,
+        note: String = "Compromised device revoked"
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val masterSeed = settingsManager?.getOrCreateMasterIdentitySeed()
+                ?: CryptoUtils.secureRandomBytes(32)
+            val offlineKp = KeyRevocationManager.deriveOfflineMasterKeyPair(masterSeed)
+            try {
+                repository.sendKeyRevocationFrame(
+                    contactId = contactId,
+                    revokedIdentifier = contactId,
+                    offlineMasterSeed = offlineKp.seed,
+                    note = note
+                )
+            } finally {
+                offlineKp.seed.fill(0)
+                masterSeed.fill(0)
+            }
+        }
+    }
+
+    fun revokeCompromisedGroupMember(
+        groupId: String,
+        memberId: String,
+        associatedContactId: String?,
+        note: String = "Group member compromised"
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val masterSeed = settingsManager?.getOrCreateMasterIdentitySeed()
+                ?: CryptoUtils.secureRandomBytes(32)
+            val offlineKp = KeyRevocationManager.deriveOfflineMasterKeyPair(masterSeed)
+            try {
+                repository.broadcastGroupKeyRevocation(
+                    groupId = groupId,
+                    revokedMemberId = memberId,
+                    revokedContactId = associatedContactId,
+                    offlineMasterSeed = offlineKp.seed,
+                    note = note
+                )
+            } finally {
+                offlineKp.seed.fill(0)
+                masterSeed.fill(0)
+            }
+        }
+    }
 
     val imageDownloadProgress: StateFlow<Map<String, ChatRepository.ImageDownloadProgress>> = repository.imageDownloadProgress
 
@@ -871,6 +922,35 @@ class ChatViewModel @JvmOverloads constructor(
         }
     }
 
+    fun sendVectorSketch(
+        sketch: org.pqchat.dht.media.VectorSketchCodec.VectorSketch,
+        targetContactId: String? = null
+    ) {
+        val contactId = targetContactId ?: _selectedContactId.value ?: return
+        if (sketch.strokes.isEmpty()) return
+        val ttl = _ephemeralTtlSeconds.value
+        val replyTarget = _replyingToMessage.value
+        clearReplyingToMessage()
+        val replyEpoch = replyTarget?.seqEpoch
+        val replySeqNum = replyTarget?.seqNum
+        viewModelScope.launch(Dispatchers.IO) {
+            _statusNotification.value = "Encoding single-frame vector sketch..."
+            val group = repository.getGroup(contactId)
+            val success = runCatching {
+                if (group != null) {
+                    repository.sendGroupVectorSketch(contactId, sketch, ttl, replyEpoch, replySeqNum)
+                } else {
+                    repository.sendVectorSketch(contactId, sketch, ttl, replyEpoch, replySeqNum)
+                }
+            }.getOrDefault(false)
+            _statusNotification.value = if (success) {
+                "Vector sketch queued (1 DHT record per recipient)"
+            } else {
+                "Error: failed to send vector sketch"
+            }
+        }
+    }
+
     fun sendCompressedMicroDoc(
         title: String,
         markdownBody: String,
@@ -1132,6 +1212,7 @@ class ChatViewModel @JvmOverloads constructor(
 
                         if (restoredAttempt == null) {
                             repository.addContact(newContact)
+                            repository.clearRevocationAfterQrRehandshake(newContact.id)
                         } else {
                             val staged = synchronized(restoredPairingLock) {
                                 if (restoredPairingAttempt !== restoredAttempt || !isActive) {
@@ -1332,6 +1413,7 @@ class ChatViewModel @JvmOverloads constructor(
                     )
 
                     repository.addContact(newContact)
+                    repository.clearRevocationAfterQrRehandshake(newContact.id)
                     _isHandshaking.value = false
                     _handshakeCompleted.value = HandshakeCompletedState(
                         contactId = newContactId,
@@ -1477,6 +1559,7 @@ class ChatViewModel @JvmOverloads constructor(
                             resyncRootKeyIn = bobResult.resyncRootAtoB
                         )
                         repository.addContact(newContact)
+                        repository.clearRevocationAfterQrRehandshake(newContact.id)
                         _isHandshaking.value = false
                         _handshakeCompleted.value = HandshakeCompletedState(
                             contactId = newContactId,
@@ -1557,6 +1640,7 @@ class ChatViewModel @JvmOverloads constructor(
                 _statusNotification.value = "Could not save this verified pairing. Return to your contacts and try again."
                 return false
             }
+            repository.clearRevocationAfterQrRehandshake(contactId)
         } else {
             withContext(Dispatchers.IO) { repository.setContactVerified(contactId, true) }
         }

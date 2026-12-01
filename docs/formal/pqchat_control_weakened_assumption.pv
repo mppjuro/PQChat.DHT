@@ -1,0 +1,51 @@
+(* ==================================================================== *)
+(* PQChat.DHT Formal Model 10: Negative Control Model (Weakened Check)  *)
+(*                                                                      *)
+(* Deliberately weakens the Receiver's BEP-44 GET verification by       *)
+(* omitting the key-equality check (pk_in = expected_pk), allowing a    *)
+(* Dolev-Yao attacker to substitute a record signed by an attacker key. *)
+(*                                                                      *)
+(* Expected ProVerif Verdict:                                           *)
+(*   RESULT inj-event(WeakGetAccepted(...)) ==> ... is false.           *)
+(* Confirms that our formal models are non-vacuous and sensitive to     *)
+(* weakening security assumptions.                                      *)
+(* ==================================================================== *)
+
+type skey.
+type pkey.
+
+fun pk(skey): pkey.
+fun sha1(pkey): bitstring.
+fun sign(bitstring, skey): bitstring.
+reduc forall m: bitstring, sk: skey; checksign(sign(m, sk), pk(sk)) = m.
+fun put_record(bitstring, pkey, bitstring, bitstring, bitstring): bitstring [data].
+
+const SEQ_1: bitstring.
+free c_dht: channel.
+
+event HonestPut(bitstring, bitstring).
+event WeakGetAccepted(bitstring, bitstring).
+
+(* Expected to be FALSIFIED (false) when pk equality check is removed *)
+query t: bitstring, v: bitstring;
+      inj-event(WeakGetAccepted(t, v)) ==> inj-event(HonestPut(t, v)).
+
+process
+  new sk_honest: skey;
+  new honest_val: bitstring;
+  let target_h = sha1(pk(sk_honest)) in
+  (
+    (
+      event HonestPut(target_h, honest_val);
+      out(c_dht, put_record(target_h, pk(sk_honest), SEQ_1, honest_val, sign((honest_val, SEQ_1), sk_honest)))
+    )
+    |
+    (
+      (* Weakened receiver: checks signature under attacker-supplied pk_in without checking pk_in = pk(sk_honest) *)
+      in(c_dht, put_record(t_in: bitstring, pk_in: pkey, seq_in: bitstring, v_in: bitstring, sig_in: bitstring));
+      if t_in = target_h then
+      let (v_signed: bitstring, seq_signed: bitstring) = checksign(sig_in, pk_in) in
+      if v_signed = v_in && seq_signed = seq_in then
+      event WeakGetAccepted(t_in, v_in)
+    )
+  )

@@ -524,7 +524,7 @@ jobs:
             app/build/reports/tests/testDebugUnitTest/
 
   multi-emulator-dht-real-e2e:
-    name: Multi-Emulator ${{ matrix.mode }} DHT E2E (${{ matrix.nodes }} Nodes)
+    name: "Multi-Emulator E2E — ${{ matrix.label }}"
     needs: fast-unit-tests
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -532,11 +532,32 @@ jobs:
       fail-fast: false
       max-parallel: 1
       matrix:
-        mode: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.use_fake_dht == true && '["testbed"]') || '["real"]') }}
-        nodes: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.nodes != '' && inputs.nodes != 'all' && format('["{0}"]', inputs.nodes)) || '["2","3","4"]') }}
         include:
-          - mode: chaos
-            nodes: '2'
+          - label: "Fast Functional Testbed (3 Nodes)"
+            mode: testbed
+            nodes: "3"
+            fast_mode: true
+            manual_sync: true
+          - label: "Production Scheduler Direct + Doze (2 Nodes)"
+            mode: production
+            nodes: "2"
+            fast_mode: false
+            manual_sync: false
+          - label: "Production Scheduler Group + Doze (3 Nodes)"
+            mode: production
+            nodes: "3"
+            fast_mode: false
+            manual_sync: false
+          - label: "Real Mainline DHT Smoke (2 Nodes)"
+            mode: real
+            nodes: "2"
+            fast_mode: true
+            manual_sync: true
+          - label: "Chaos 3G 30% Loss (2 Nodes)"
+            mode: chaos
+            nodes: "2"
+            fast_mode: false
+            manual_sync: false
 
     steps:
       - name: Checkout repository
@@ -848,17 +869,27 @@ jobs:
           export PATH="$ANDROID_HOME/platform-tools:$PATH"
           python3 -m pip install -r tools/requirements-e2e.txt
 
+          EXTRA_ARGS="--verify-cover-ack"
           if [ "${{ matrix.mode }}" = "real" ]; then
             DHT_ARGS="--real-dht --basic"
             OUTPUT_DIR="build/e2e-screenshots-real-dht-${{ matrix.nodes }}nodes"
+          elif [ "${{ matrix.mode }}" = "production" ]; then
+            DHT_ARGS="--full"
+            EXTRA_ARGS="--no-fast-mode --no-manual-sync --verify-cover-ack --verify-network-loss --verify-doze-delivery"
+            OUTPUT_DIR="build/e2e-screenshots-production-${{ matrix.nodes }}nodes"
           else
-            DHT_ARGS=""
+            DHT_ARGS="--full"
             OUTPUT_DIR="build/e2e-screenshots-dht-testbed-${{ matrix.nodes }}nodes"
+          fi
+
+          if [ "${{ matrix.fast_mode }}" = "true" ]; then
+            EXTRA_ARGS="$EXTRA_ARGS --e2e-fast-mode"
           fi
 
           mkdir -p "$OUTPUT_DIR"
           python3 tools/e2e_emulator_orchestrator.py \
             $DHT_ARGS \
+            $EXTRA_ARGS \
             --nodes ${{ matrix.nodes }} \
             --alice emulator-5554 \
             --bob emulator-5556 \
@@ -867,9 +898,7 @@ jobs:
             --apk app/build/outputs/apk/debug/app-debug.apk \
             --output-dir "$OUTPUT_DIR" \
             --emulator-logs-dir /tmp \
-            --skip-debloat \
-            --e2e-fast-mode \
-            $([ "${{ matrix.mode }}" = "testbed" ] && echo "--full")
+            --skip-debloat
 
       - name: Check pairing audit before publication
         id: pairing_audit
@@ -878,6 +907,7 @@ jobs:
           case "${{ matrix.mode }}" in
             chaos) output_dir="build/e2e-chaos" ;;
             real) output_dir="build/e2e-screenshots-real-dht-${{ matrix.nodes }}nodes" ;;
+            production) output_dir="build/e2e-screenshots-production-${{ matrix.nodes }}nodes" ;;
             testbed) output_dir="build/e2e-screenshots-dht-testbed-${{ matrix.nodes }}nodes" ;;
           esac
           test -f "$output_dir/.pairing-audit-passed"
@@ -890,25 +920,29 @@ jobs:
           name: network-chaos-measurements
           path: |
             docs/measurements/network_chaos_results.csv
-            ${{ steps.pairing_audit.outputs.output_dir }}/
+            ${{ steps.pairing_audit.outputs.output_dir }}/junit-e2e.xml
+            ${{ steps.pairing_audit.outputs.output_dir }}/report.md
+            ${{ steps.pairing_audit.outputs.output_dir }}/anonymized_screenshots/
+            ${{ steps.pairing_audit.outputs.output_dir }}/*_emulator.log
 
       - name: Publish E2E Summary to GitHub Job Summary
         if: always() && steps.pairing_audit.outcome == 'success'
         run: |
-          if [ "${{ matrix.mode }}" = "real" ]; then
-            echo "## 📱 Multi-Emulator Real Mainline DHT Smoke Results (${{ matrix.nodes }} Nodes)" >> $GITHUB_STEP_SUMMARY
-          elif [ "${{ matrix.mode }}" = "testbed" ]; then
-            echo "## 📱 Multi-Emulator DHT Testbed Results (${{ matrix.nodes }} Nodes)" >> $GITHUB_STEP_SUMMARY
-          fi
+          echo "## 📱 Multi-Emulator E2E — ${{ matrix.label }}" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
           cat "${{ steps.pairing_audit.outputs.output_dir }}/report.md" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload E2E Screenshots & Trace Artifacts
+      - name: Upload E2E JUnit XML & Anonymized Screenshots
         if: always() && matrix.mode != 'chaos' && steps.pairing_audit.outcome == 'success'
         uses: actions/upload-artifact@v7
         with:
-          name: ${{ matrix.mode }}-dht-e2e-trace-${{ matrix.nodes }}nodes
-          path: ${{ steps.pairing_audit.outputs.output_dir }}/
+          name: ${{ matrix.mode }}-e2e-artifacts-${{ matrix.nodes }}nodes
+          path: |
+            ${{ steps.pairing_audit.outputs.output_dir }}/junit-e2e.xml
+            ${{ steps.pairing_audit.outputs.output_dir }}/report.md
+            ${{ steps.pairing_audit.outputs.output_dir }}/anonymized_screenshots/
+            ${{ steps.pairing_audit.outputs.output_dir }}/*_emulator.log
+          if-no-files-found: ignore
 
       - name: Stop Emulators
         if: always()
@@ -1073,21 +1107,21 @@ jobs:
 
       - name: Download Real DHT Measurement Artifacts
         continue-on-error: true
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
           name: real-dht-measurements
           path: build/ci_telemetry/real_dht
 
       - name: Download DHT Testbed Correlation Artifacts
         continue-on-error: true
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
           name: dht-testbed-correlation-artifacts
           path: build/ci_telemetry/testbed
 
       - name: Download Adversarial Simulation Artifacts
         continue-on-error: true
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
           name: adversarial-simulation-results
           path: build/ci_telemetry/adversarial
@@ -1288,7 +1322,7 @@ jobs:
           path: ${{ env.APK_NAME }}
 
       - name: Download Real DHT Measurement Artifacts
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
           name: real-dht-measurements
           path: build/nightly-measurements

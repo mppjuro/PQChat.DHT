@@ -1,0 +1,237 @@
+#!/usr/bin/env python3
+"""Unit and regression tests for tools/research_analyzer.py."""
+
+import hashlib
+import json
+import os
+import random
+import tempfile
+import unittest
+import zipfile
+
+from tools import research_analyzer as ra
+
+
+class TestResearchAnalyzer(unittest.TestCase):
+    """Tests stratified interval calculation, Lilliefors KS, session bootstrap, and integrity aborts."""
+
+    def test_two_ten_second_sessions_do_not_leak_inter_session_gap(self):
+        """Two 10-second sessions separated by 1 hour must never produce a ~3590s cross-session interval."""
+        ds = ra.ResearchDataset()
+        # Session 1: t = 0..10s (every 2s -> five intervals of 2.0s)
+        for idx, t_s in enumerate([0, 2, 4, 6, 8, 10]):
+            ds.packet_events.append(
+                {
+                    "event_id": f"s1_{idx}",
+                    "session_id": "sess_A",
+                    "device_id": "dev_1",
+                    "lambda_epoch": "epoch_0.5",
+                    "poisson_lambda": 0.5,
+                    "role": "FIRST_SEND",
+                    "timestamp_epoch_ms": 1_700_000_000_000 + t_s * 1000,
+                    "target_prefix": f"{idx:02x}ab",
+                }
+            )
+        # Session 2: 1 hour later, t = 3600..3610s (every 2s -> five intervals of 2.0s)
+        for idx, t_s in enumerate([3600, 3602, 3604, 3606, 3608, 3610]):
+            ds.packet_events.append(
+                {
+                    "event_id": f"s2_{idx}",
+                    "session_id": "sess_B",
+                    "device_id": "dev_1",
+                    "lambda_epoch": "epoch_0.5",
+                    "poisson_lambda": 0.5,
+                    "role": "COVER_DUMMY_SENT",
+                    "timestamp_epoch_ms": 1_700_000_000_000 + t_s * 1000,
+                    "target_prefix": f"{(idx + 10):02x}cd",
+                }
+            )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            analyzer = ra.ResearchAnalyzer(ds, tmpdir)
+            traffic = analyzer.analyze_traffic_shaping()
+
+        self.assertEqual(traffic["primary_observation_type"], "PUT_EMISSION")
+        self.assertEqual(traffic["sample_intervals_count"], 10)
+        self.assertAlmostEqual(traffic["mean_interval_sec"], 2.0, places=6)
+        self.assertLessEqual(max(traffic["intervals_sec"]), 10.0)
+        put_layer = traffic["by_observation_type"]["PUT_EMISSION"]
+        self.assertEqual(put_layer["strata_count"], 2)
+        self.assertEqual(put_layer["session_bootstrap_ci95"]["session_count"], 2)
+
+    def test_stratification_by_device_lambda_epoch_and_observation_type(self):
+        """Intervals must be isolated by device, lambda epoch, and layer (SCHEDULED_TICK vs PUT_EMISSION vs KRPC_DATAGRAM)."""
+        ds = ra.ResearchDataset()
+        base = 1_700_000_000_000
+
+        # Device 1, epoch A, PUT_EMISSION: 0s, 4s, 8s (dt = 4s)
+        for i, t in enumerate([0, 4, 8]):
+            ds.packet_events.append(
+                {
+                    "event_id": f"d1_put_{i}",
+                    "session_id": "s1",
+                    "device_id": "dev_1",
+                    "lambda_epoch": "ep_fast",
+                    "role": "FIRST_SEND",
+                    "timestamp_epoch_ms": base + t * 1000,
+                }
+            )
+        # Device 2, epoch A, PUT_EMISSION: 1s, 5s, 9s (dt = 4s; interleaved with dev_1!)
+        for i, t in enumerate([1, 5, 9]):
+            ds.packet_events.append(
+                {
+                    "event_id": f"d2_put_{i}",
+                    "session_id": "s1",
+                    "device_id": "dev_2",
+                    "lambda_epoch": "ep_fast",
+                    "role": "COVER_DUMMY_SENT",
+                    "timestamp_epoch_ms": base + t * 1000,
+                }
+            )
+        # Device 1, epoch B, PUT_EMISSION: 100s, 110s, 120s (dt = 10s; different lambda epoch!)
+        for i, t in enumerate([100, 110, 120]):
+            ds.packet_events.append(
+                {
+                    "event_id": f"d1_epB_{i}",
+                    "session_id": "s1",
+                    "device_id": "dev_1",
+                    "lambda_epoch": "ep_slow",
+                    "role": "FIRST_SEND",
+                    "timestamp_epoch_ms": base + t * 1000,
+                }
+            )
+        # Device 1, epoch A, KRPC_DATAGRAM: 0.0s, 0.2s, 0.4s (dt = 0.2s)
+        for i, t_ms in enumerate([0, 200, 400]):
+            ds.packet_events.append(
+                {
+                    "event_id": f"d1_krpc_{i}",
+                    "session_id": "s1",
+                    "device_id": "dev_1",
+                    "lambda_epoch": "ep_fast",
+                    "role": "POLL_BATCH_REAL",
+                    "timestamp_epoch_ms": base + t_ms,
+                }
+            )
+        # Device 1, epoch A, SCHEDULED_TICK via traffic_intervals: 3.0s, 3.0s
+        for i in range(2):
+            ds.traffic_intervals.append(
+                {
+                    "event_id": f"ti_{i}",
+                    "session_id": "s1",
+                    "device_id": "dev_1",
+                    "lambda_epoch": "ep_fast",
+                    "scheduled_delay_ms": 3000.0,
+                    "actual_delay_ms": 4000.0,
+                }
+            )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            traffic = ra.ResearchAnalyzer(ds, tmpdir).analyze_traffic_shaping()
+
+        layers = traffic["by_observation_type"]
+        # PUT_EMISSION has 3 strata: (dev1, ep_fast)=[4,4], (dev2, ep_fast)=[4,4], (dev1, ep_slow)=[10,10] -> mean=6.0
+        self.assertEqual(layers["PUT_EMISSION"]["strata_count"], 3)
+        self.assertEqual(layers["PUT_EMISSION"]["sample_intervals_count"], 6)
+        self.assertAlmostEqual(layers["PUT_EMISSION"]["mean_interval_sec"], 6.0, places=6)
+
+        # KRPC_DATAGRAM isolated: [0.2, 0.2] -> mean=0.2
+        self.assertEqual(layers["KRPC_DATAGRAM"]["sample_intervals_count"], 2)
+        self.assertAlmostEqual(layers["KRPC_DATAGRAM"]["mean_interval_sec"], 0.2, places=6)
+
+        # SCHEDULED_TICK isolated: [3.0, 3.0] -> mean=3.0
+        self.assertEqual(layers["SCHEDULED_TICK"]["sample_intervals_count"], 2)
+        self.assertAlmostEqual(layers["SCHEDULED_TICK"]["mean_interval_sec"], 3.0, places=6)
+
+    def test_ks_calibrated_for_estimated_lambda(self):
+        """Lilliefors-calibrated KS p-value must be stricter than uncalibrated known-lambda KS and reject periodic traffic."""
+        # For a fixed D=0.12 at n=80, Lilliefors p-value must be strictly smaller than uncalibrated KS p-value
+        p_lilliefors = ra.compute_lilliefors_exp_pvalue(0.12, 80, n_sim=500, seed=42)
+        p_uncalibrated = ra._ks_asymptotic_pvalue(0.12, 80)
+        self.assertLess(p_lilliefors, p_uncalibrated)
+
+        # Genuine exponential sample should not be rejected
+        rng = random.Random(123)
+        exp_samples = [rng.expovariate(0.5) for _ in range(120)]
+        _, _, _, _, p_exp = ra.compute_ks_exponential(exp_samples)
+        self.assertGreater(p_exp, 0.05)
+
+        # Constant/periodic intervals must be strongly rejected
+        const_samples = [2.0] * 60
+        _, _, _, _, p_const = ra.compute_ks_exponential(const_samples)
+        self.assertLess(p_const, 0.01)
+
+    def test_session_bootstrap_ci95_resamples_whole_sessions(self):
+        session_samples = {
+            "s1": [1.0, 1.1, 0.9],
+            "s2": [2.0, 2.1, 1.9],
+            "s3": [3.0, 3.1, 2.9],
+            "s4": [4.0, 4.1, 3.9],
+        }
+        ci = ra.compute_session_bootstrap_ci95(session_samples, n_bootstrap=500, seed=7)
+        self.assertEqual(ci["session_count"], 4)
+        self.assertFalse(ci["bootstrap_degenerate"])
+        self.assertAlmostEqual(ci["estimate"], 2.5, places=6)
+        self.assertLessEqual(ci["ci95_low"], ci["estimate"])
+        self.assertGreaterEqual(ci["ci95_high"], ci["estimate"])
+        self.assertGreater(ci["ci95_half"], 0.0)
+
+    def test_aborts_on_sha256_mismatch_and_inconsistent_manifest(self):
+        """CLI must abort and produce zero output files when SHA-256 or manifest is inconsistent."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            csv_content = (
+                "event_id,session_id,device_id,role,timestamp_epoch_ms\n"
+                "e1,s1,d1,FIRST_SEND,1000\n"
+                "e2,s1,d1,FIRST_SEND,2000\n"
+            ).encode("utf-8")
+            good_sha = hashlib.sha256(csv_content).hexdigest()
+
+            # Case 1: SHA-256 mismatch
+            bad_sha_zip = os.path.join(tmpdir, "bad_sha.zip")
+            with zipfile.ZipFile(bad_sha_zip, "w") as zf:
+                zf.writestr("packet_events.csv", csv_content)
+                zf.writestr(
+                    "chunk_manifest.json",
+                    json.dumps({"sessionId": "s1", "entryChecksums": {"packet_events.csv": "0" * 64}}),
+                )
+            out_bad_sha = os.path.join(tmpdir, "out_bad_sha")
+            rc = ra.main(["--input-dir", bad_sha_zip, "--output-dir", out_bad_sha, "--no-plots", "--no-latex"])
+            self.assertEqual(rc, 1)
+            self.assertFalse(os.path.exists(os.path.join(out_bad_sha, "research_summary.json")))
+
+            # Case 2: Inconsistent session_manifest.json (totalEvents mismatch)
+            bad_manifest_zip = os.path.join(tmpdir, "bad_manifest.zip")
+            with zipfile.ZipFile(bad_manifest_zip, "w") as zf:
+                zf.writestr("packet_events.csv", csv_content)
+                zf.writestr(
+                    "chunk_manifest.json",
+                    json.dumps({"sessionId": "s1", "entryChecksums": {"packet_events.csv": good_sha}}),
+                )
+                zf.writestr(
+                    "session_manifest.json",
+                    json.dumps({"sessionId": "s1", "totalEvents": 999}),
+                )
+            out_bad_manifest = os.path.join(tmpdir, "out_bad_manifest")
+            rc2 = ra.main(["--input-dir", bad_manifest_zip, "--output-dir", out_bad_manifest, "--no-plots", "--no-latex"])
+            self.assertEqual(rc2, 1)
+            self.assertFalse(os.path.exists(os.path.join(out_bad_manifest, "research_summary.json")))
+
+            # Case 3: Valid bundle succeeds
+            good_zip = os.path.join(tmpdir, "good.zip")
+            with zipfile.ZipFile(good_zip, "w") as zf:
+                zf.writestr("packet_events.csv", csv_content)
+                zf.writestr(
+                    "chunk_manifest.json",
+                    json.dumps({"sessionId": "s1", "entryChecksums": {"packet_events.csv": good_sha}}),
+                )
+                zf.writestr(
+                    "session_manifest.json",
+                    json.dumps({"sessionId": "s1", "totalEvents": 2}),
+                )
+            out_good = os.path.join(tmpdir, "out_good")
+            rc3 = ra.main(["--input-dir", good_zip, "--output-dir", out_good, "--no-plots", "--no-latex"])
+            self.assertEqual(rc3, 0)
+            self.assertTrue(os.path.exists(os.path.join(out_good, "research_summary.json")))
+
+
+if __name__ == "__main__":
+    unittest.main()

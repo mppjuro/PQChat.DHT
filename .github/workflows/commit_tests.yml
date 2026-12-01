@@ -2,19 +2,9 @@ name: Commit Tests
 
 on:
   push:
-    branches: [ "main", "fix/**", "test/**" ]
-    paths:
-      - 'app/**'
-      - 'tools/**'
-      - 'scripts/**'
-      - '.github/workflows/commit_tests.yml'
+    branches: [ "**" ]
   pull_request:
     branches: [ "main" ]
-    paths:
-      - 'app/**'
-      - 'tools/**'
-      - 'scripts/**'
-      - '.github/workflows/commit_tests.yml'
   workflow_dispatch:
     inputs:
       nodes:
@@ -595,7 +585,8 @@ jobs:
             --output-dir build/e2e-screenshots-${{ matrix.nodes }}nodes \
             --emulator-logs-dir /tmp \
             --full \
-            --e2e-fast-mode
+            --e2e-fast-mode \
+            --verify-cover-ack
 
       - name: Check pairing audit before publication
         id: pairing_audit
@@ -621,7 +612,12 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: simulated-dht-e2e-trace-${{ matrix.nodes }}nodes
-          path: build/e2e-screenshots-${{ matrix.nodes }}nodes/
+          path: |
+            build/e2e-screenshots-${{ matrix.nodes }}nodes/junit-e2e.xml
+            build/e2e-screenshots-${{ matrix.nodes }}nodes/report.md
+            build/e2e-screenshots-${{ matrix.nodes }}nodes/anonymized_screenshots/
+            build/e2e-screenshots-${{ matrix.nodes }}nodes/*_emulator.log
+          if-no-files-found: ignore
 
       - name: Stop Emulators
         if: always()

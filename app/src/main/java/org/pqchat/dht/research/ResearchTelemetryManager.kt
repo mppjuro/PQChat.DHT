@@ -45,7 +45,7 @@ class ResearchTelemetryManager(
     private val context: Context? = null,
     private val settingsManager: AppSettingsManager? = null,
     private val dhtClient: DhtClient? = null,
-    val firebaseSync: ResearchSync = FirebaseResearchSync(context),
+    val firebaseSync: ResearchSync = OptionalResearchSyncFactory.create(context),
     val resourceProfiler: org.pqchat.dht.debug.AndroidResourceProfiler? = null,
     val baseDir: File? = null,
     customTtlSampler: HistoricalTtlSampler? = null,
@@ -296,22 +296,27 @@ class ResearchTelemetryManager(
         )
     } else null
 
+    private val activeUploadJob = AtomicReference<Job?>(null)
+    private val offlineDurationsMs = ConcurrentLinkedQueue<Long>()
+
     init {
         initCsvFiles()
+        purgeExpiredLocalTraces()
 
-        // Listen to settings toggle changes
+        // 1. Active DHT retention probes are gated strictly by activeProbesEnabled (default FALSE)
         scope.launch {
-            settingsManager?.let { settings ->
-                combine(settings.isAnonymousStatsEnabled, settings.localResearchEnabled) { cloud, local ->
-                    cloud || local
-                }.distinctUntilChanged().collect { enabled ->
-                    if (enabled) ttlSampler?.start { sessionId } else ttlSampler?.stop()
-                }
+            settingsManager?.activeProbesEnabled?.collect { probesEnabled ->
+                if (probesEnabled) ttlSampler?.start { sessionId } else ttlSampler?.stop()
             }
         }
+        // 2. Remote upload consent (default FALSE); revoking immediately cancels any active upload
         scope.launch {
-            settingsManager?.isAnonymousStatsEnabled?.collect { cloud ->
-                if (cloud) firebaseSync.ensureAuthenticated()
+            settingsManager?.isAnonymousStatsEnabled?.collect { uploadEnabled ->
+                if (uploadEnabled) {
+                    if (firebaseSync.isConfigured()) firebaseSync.ensureAuthenticated()
+                } else {
+                    cancelActiveUpload("Remote upload consent revoked")
+                }
             }
         }
 
@@ -321,22 +326,153 @@ class ResearchTelemetryManager(
                 val jitter = (-5 * 60 * 1000L..5 * 60 * 1000L).random()
                 val nextDelay = (30 * 60 * 1000L + jitter).coerceAtLeast(10 * 60 * 1000L)
                 delay(nextDelay)
+                purgeExpiredLocalTraces()
                 val isProfiling = resourceProfiler?.isProfiling?.value == true
-                if (isEnabled && firebaseSync.isSafeToSync(isProfiling) && firebaseSync.isConfigured()) {
+                if (isRemoteUploadEnabled && firebaseSync.isSafeToSync(isProfiling) && firebaseSync.isConfigured()) {
                     try {
                         val payloads = computeChunkedSessionPayloads()
-                        if (isEnabled) firebaseSync.syncResearchSessionChunks(sessionId, payloads, isManual = false)
+                        if (isRemoteUploadEnabled) {
+                            firebaseSync.syncResearchSessionChunks(
+                                sessionId = sessionId,
+                                payloads = payloads,
+                                isManual = false,
+                                isConsentStillValid = { isRemoteUploadEnabled }
+                            )
+                        }
                     } catch (_: Exception) {}
                 }
             }
         }
     }
 
-    val isEnabled: Boolean
+    /** Remote upload consent (optional receiver such as Firebase). Default FALSE. */
+    val isRemoteUploadEnabled: Boolean
         get() = settingsManager?.isAnonymousStatsEnabled?.value == true
 
-    private val localEnabled get() = settingsManager?.localResearchEnabled?.value == true
-    val isSamplingNetwork get() = isEnabled || localEnabled
+    /** Backward-compatible alias for remote upload consent. Default FALSE. */
+    val isEnabled: Boolean
+        get() = isRemoteUploadEnabled
+
+    /** Passive local measurement consent (device-only traces & local export). Default FALSE. */
+    val isLocalMeasurementEnabled: Boolean
+        get() = settingsManager?.localResearchEnabled?.value == true
+
+    private val localEnabled get() = isLocalMeasurementEnabled
+
+    /** Active DHT retention probe consent (separate from passive measurement & upload). Default FALSE. */
+    val isActiveProbesEnabled: Boolean
+        get() = settingsManager?.activeProbesEnabled?.value == true
+
+    /** True only when passive local measurement or remote upload consent is explicitly enabled. */
+    val isSamplingNetwork: Boolean
+        get() = isLocalMeasurementEnabled || isRemoteUploadEnabled
+
+    /** Records an offline/disconnected wait interval (ms) for coarse bucketed export. */
+    fun recordOfflineDuration(durationMs: Long) {
+        if (!isSamplingNetwork || durationMs < 0L) return
+        offlineDurationsMs.add(durationMs)
+    }
+
+    /** Cancels any in-flight remote telemetry upload immediately (e.g., on consent revocation). */
+    fun cancelActiveUpload(reason: String = "Consent revoked") {
+        activeUploadJob.getAndSet(null)?.cancel(CancellationException(reason))
+    }
+
+    /**
+     * Purges raw local trace files older than the configured retention window
+     * (default 7 days) across both telemetryDir and LocalEncryptedResearchStore.
+     */
+    fun purgeExpiredLocalTraces(nowMs: Long = clockProvider()): Int {
+        val retentionMs = settingsManager?.localTraceRetentionMs?.value
+            ?: AppSettingsManager.DEFAULT_LOCAL_TRACE_RETENTION_MS
+        if (retentionMs <= 0L) return 0
+        val cutoffMs = nowMs - retentionMs
+        var purged = 0
+        synchronized(csvLock) {
+            val base = baseDir ?: context?.filesDir
+            if (base != null) {
+                val dir = File(base, "research_telemetry")
+                if (dir.exists()) {
+                    dir.listFiles { f -> f.isFile && f.extension.equals("csv", ignoreCase = true) }
+                        ?.forEach { file ->
+                            if (file.lastModified() in 1L..cutoffMs && file.delete()) {
+                                purged++
+                            }
+                        }
+                }
+            }
+        }
+        val localDir = File(baseDir ?: context?.noBackupFilesDir ?: return purged, "local_research")
+        if (localDir.exists()) {
+            purged += localStore.purgeExpiredRawTraces(retentionMs, nowMs)
+        }
+        return purged
+    }
+
+    /**
+     * Builds a privacy-preserving aggregate export containing ONLY latency histograms,
+     * delivery outcomes, resource costs, and coarse offline duration buckets.
+     * Contains ZERO cross-device target/group prefixes and ZERO exact wall-clock timestamps.
+     */
+    fun buildPrivacyPreservingExport(): PrivacyPreservingResearchExport {
+        val hw = computeHardwareStats()
+        val retentionHours = (
+            settingsManager?.localTraceRetentionMs?.value
+                ?: AppSettingsManager.DEFAULT_LOCAL_TRACE_RETENTION_MS
+        ) / (60L * 60L * 1000L)
+
+        val e2eLatencies = mutableListOf<Long>()
+        deliveryLatencyByLifecycleMap.values.forEach { q -> e2eLatencies.addAll(q) }
+        if (e2eLatencies.isEmpty()) {
+            e2eLatencies.addAll(rttSamples)
+        }
+
+        val totalSent = firstSendCount.value
+        val delivered = deliveredAckCount.get() + directDeliveredWithoutTrackerCount.get()
+        val pending = inFlightRepublishes.size
+        val failed = (totalSent - delivered - pending).coerceAtLeast(0)
+
+        return PrivacyPreservingResearchExport(
+            schemaVersion = 2,
+            exportCohortBucket = "local_aggregate_v2",
+            putLatencyHistogram = LatencyHistogram.fromSamplesMs(putLatencySamples),
+            getLatencyHistogram = LatencyHistogram.fromSamplesMs(getLatencySamples),
+            e2eDeliveryLatencyHistogram = LatencyHistogram.fromSamplesMs(e2eLatencies),
+            deliveryOutcomes = DeliveryOutcomeSummary(
+                totalSent = totalSent,
+                deliveredCount = delivered,
+                failedCount = failed,
+                pendingCount = pending,
+                ownRepublishCount = ownRepublishCount.value,
+                crowdRepublishCount = crowdRepublishCount.value,
+                ttlAliveCount = aliveTtlCount.get(),
+                ttlExpiredCount = expiredTtlCount.get()
+            ),
+            resourceCosts = ResourceCostSummary(
+                batteryDrainUahPerHour = hw.batteryDrainUahPerHour,
+                energyOverheadUahPerDeliveredMsg = hw.energyOverheadUahPerDeliveredMsg,
+                udpTxBytesPerHour = hw.udpTxBytesPerHour.toDouble(),
+                udpRxBytesPerHour = hw.udpRxBytesPerHour.toDouble(),
+                localTraceRetentionHours = retentionHours
+            ),
+            offlineDurationHistogram = OfflineDurationHistogram.fromDurationsMs(offlineDurationsMs)
+        )
+    }
+
+    /** Generates a human-inspectable preview of the exact privacy-preserving export payload. */
+    fun previewPrivacyPreservingExport(): ExportPreview = buildPrivacyPreservingExport().toExportPreview()
+
+    /**
+     * Writes the privacy-preserving aggregate export locally as JSON without requiring
+     * Google Play Services or Firebase.
+     */
+    fun exportLocalPrivacyPreservingReport(outputDir: File = telemetryDir): File {
+        outputDir.mkdirs()
+        val json = buildPrivacyPreservingExport().toJsonString()
+        val outFile = File(outputDir, "pqchat_privacy_export_${UUID.randomUUID().toString().take(8)}.json")
+        outFile.writeText(json, Charsets.UTF_8)
+        return outFile
+    }
 
     private val localStore by lazy {
         LocalEncryptedResearchStore(File(baseDir ?: requireNotNull(context).noBackupFilesDir, "local_research"))
@@ -482,7 +618,7 @@ class ResearchTelemetryManager(
 
         if (localEnabled) {
             localStore.record(event)
-            if (!isEnabled && role == PacketRole.FIRST_SEND) {
+            if (isActiveProbesEnabled && !isEnabled && role == PacketRole.FIRST_SEND) {
                 ttlSampler?.trackPacket(target, now)
             }
         }
@@ -573,12 +709,14 @@ class ResearchTelemetryManager(
             PacketRole.FIRST_SEND -> {
                 _firstSendCount.value += 1
                 inFlightRepublishes[targetPrefix] = InFlightTracker(targetPrefix, now)
-                ttlSampler?.trackPacket(
-                    target = target,
-                    initialPutEpochMs = now,
-                    republishActive = true,
-                    republishMode = RepublishMode.OWN_REPUBLISH
-                )
+                if (isActiveProbesEnabled) {
+                    ttlSampler?.trackPacket(
+                        target = target,
+                        initialPutEpochMs = now,
+                        republishActive = true,
+                        republishMode = RepublishMode.OWN_REPUBLISH
+                    )
+                }
             }
             PacketRole.OWN_REPUBLISH -> {
                 _ownRepublishCount.value += 1
@@ -595,7 +733,7 @@ class ResearchTelemetryManager(
                 val tracker = inFlightRepublishes[targetPrefix]
                 if (tracker != null) {
                     tracker.crowdRelayed = true
-                } else {
+                } else if (isActiveProbesEnabled) {
                     ttlSampler?.trackPacket(
                         target = target,
                         initialPutEpochMs = now,
@@ -2755,14 +2893,28 @@ class ResearchTelemetryManager(
     }
 
     /**
-     * Manually triggers an immediate batch synchronization to Google Cloud Firestore (Firebase Spark free tier).
+     * Manually triggers an immediate batch synchronization to the optional remote receiver
+     * (e.g. Google Cloud Firestore on Firebase Spark free tier).
      * Automatically splits large multi-day sessions into <= 550 KB chunks.
-     * Strictly requires explicit user opt-in (isEnabled == true).
+     * Strictly requires explicit remote upload consent (isRemoteUploadEnabled == true)
+     * and aborts immediately if consent is revoked mid-upload.
      */
     suspend fun forceFirebaseSync(): Boolean = withContext(Dispatchers.IO) {
-        if (!isEnabled) return@withContext false
-        val payloads = computeChunkedSessionPayloads()
-        isEnabled && firebaseSync.syncResearchSessionChunks(sessionId, payloads, isManual = true)
+        if (!isRemoteUploadEnabled) return@withContext false
+        val currentJob = coroutineContext[Job]
+        activeUploadJob.set(currentJob)
+        try {
+            val payloads = computeChunkedSessionPayloads()
+            if (!isRemoteUploadEnabled) return@withContext false
+            firebaseSync.syncResearchSessionChunks(
+                sessionId = sessionId,
+                payloads = payloads,
+                isManual = true,
+                isConsentStillValid = { isRemoteUploadEnabled }
+            )
+        } finally {
+            activeUploadJob.compareAndSet(currentJob, null)
+        }
     }
 
     fun stop() {

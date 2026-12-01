@@ -44,6 +44,8 @@ jobs:
           pip install numpy
 
       - name: Execute DHT Retention Step (Live BitTorrent Mainline DHT)
+        env:
+          DHT_PROBE_MASTER_SEED: ${{ secrets.DHT_PROBE_MASTER_SEED }}
         run: |
           cd main-repo
           STATE_FILE="../retention-data/dht_state.json"
@@ -71,6 +73,7 @@ jobs:
             echo "================================================================="
             python3 tools/dht_harness/dht_retention_cli.py \
               --mode publish \
+              --env live \
               --count 300 \
               --state "$STATE_FILE" \
               --output "$OUTPUT_CSV" \
@@ -81,9 +84,16 @@ jobs:
             echo "================================================================="
             python3 tools/dht_harness/dht_retention_cli.py \
               --mode retrieve \
+              --env live \
               --state "$STATE_FILE" \
               --output "$OUTPUT_CSV" \
               --timeout 10.0
+          fi
+
+      - name: Verify no private seeds in public retention state
+        run: |
+          if [ -f retention-data/dht_state.json ]; then
+            python3 -c "import json, sys; txt = open('retention-data/dht_state.json', encoding='utf-8').read(); sys.exit(1) if ('seed_hex' in txt or 'sk_hex' in txt) else print('OK: no private seeds in dht_state.json')"
           fi
 
       - name: Commit and Push state & CSV to metrics-retention branch
@@ -91,7 +101,8 @@ jobs:
           cd retention-data
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add dht_state.json metrics_dht_retention_measured.csv
+          [ -f dht_state.json ] && git add dht_state.json
+          [ -f metrics_dht_retention_measured.csv ] && git add metrics_dht_retention_measured.csv
           if git diff --staged --quiet; then
             echo "No state or telemetry updates to commit."
           else

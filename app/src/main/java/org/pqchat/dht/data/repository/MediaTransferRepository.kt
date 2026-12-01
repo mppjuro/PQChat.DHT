@@ -78,6 +78,7 @@ internal class MediaTransferRepository(
         replyToSeqEpoch: Int? = null,
         replyToSeqNum: Int? = null
     ): Boolean = withContext(Dispatchers.IO) {
+        if (ctx.isIdentifierRevoked(contactId)) return@withContext false
         if (voiceBytes.isEmpty()) return@withContext false
         val hasReply = replyToSeqEpoch != null && replyToSeqNum != null
         val maxSegmentSize = if (hasReply) {
@@ -220,6 +221,7 @@ internal class MediaTransferRepository(
         rawBytes: ByteArray,
         coding: org.pqchat.dht.data.settings.AttachmentCoding
     ): Boolean = withContext(Dispatchers.IO) {
+        if (ctx.isIdentifierRevoked(contactId)) return@withContext false
         if (coding != org.pqchat.dht.data.settings.AttachmentCoding.OFF) {
             val plan = AttachmentCodingPlan.create(rawBytes.size, coding.dataShards, coding.totalShards)
                 ?: return@withContext false
