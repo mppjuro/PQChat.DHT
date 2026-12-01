@@ -1,0 +1,293 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Security Leak Auditor for Android Logcat & Emulator Logs.
+
+Scans `/tmp/emu_*.log`, `adb logcat -d` dumps, and E2E log artifacts for:
+1. Private keys, chain/Ed25519/ML-KEM seeds, TARGET0 digests, or 864-byte pairing QR payloads
+2. Unencrypted test plaintext message strings leaking into logs
+3. `AEADBadTagException` cryptographic authentication failures
+4. Android `StrictMode` policy violations
+
+Never echoes matched secret payloads to stdout or `$GITHUB_STEP_SUMMARY`.
+Exits non-zero when any finding is detected so CI jobs fail closed on leaks.
+"""
+
+import argparse
+import base64
+from dataclasses import dataclass
+import glob
+import os
+from pathlib import Path
+import re
+import sys
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+
+if hasattr(sys.stdout, "reconfigure"):
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+DEFAULT_FORBIDDEN_PLAINTEXTS: Tuple[str, ...] = (
+    "Hello_Bob_PQ_Direct_Message",
+    "Hello_Alice_Direct_ACK_PQC",
+    "NetLoss_Recovery_Msg_PQC",
+    "Post_Doze_Delivery_Msg_PQC",
+    "Ephemeral_Group_Secret_60s",
+    "Ephemeral Secret Auto Purge Test",
+    "Physical Canary SOS Note",
+    "Charlie_here_group_pqc_confirmed",
+    "Dave_4th_node_pqc_group_active",
+    "Mobile_network_delivery_probe",
+    "Rotation_Crypto_State_Probe",
+    "Post_Doze_Wake_Verified",
+)
+
+PEM_PRIVATE_KEY_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
+LABELED_SECRET_RE = re.compile(
+    r"\b(?:privateKey|secretKey|masterKey|chainKey|msgKey|edSeed|seedInit|"
+    r"sharedSecret|mlKemSecret|x25519Private|senderKey)\b\s*[:=]\s*"
+    r"(?:[0-9a-fA-F]{32,}|[A-Za-z0-9+/=_-]{44,})",
+    re.IGNORECASE,
+)
+TARGET0_HEX_RE = re.compile(r"\bTARGET0\s*[:=]\s*[0-9a-fA-F]{40}\b", re.IGNORECASE)
+PAIRING_BASE64_RE = re.compile(r"(?<![A-Za-z0-9+/=])([A-Za-z0-9+/]{1150,1156}={0,2})(?![A-Za-z0-9+/=])")
+AEAD_EXCEPTION_RE = re.compile(r"\b(?:javax\.crypto\.)?AEADBadTagException\b")
+STRICT_MODE_RE = re.compile(
+    r"(?:StrictMode policy violation|android\.os\.StrictMode\$[A-Za-z]*Violation\b)"
+)
+
+
+@dataclass(frozen=True)
+class AuditFinding:
+    """Single security finding discovered in a scanned log file (never holds secret text)."""
+
+    file_path: str
+    line_number: int
+    category: str
+    rule_id: str
+
+
+def _is_log_file_in_dir(path: Path) -> bool:
+    name_lower = path.name.lower()
+    if name_lower.endswith(".log"):
+        return True
+    if name_lower.endswith(".txt") and "logcat" in name_lower:
+        return True
+    return False
+
+
+def collect_target_files(inputs: Sequence[str]) -> List[Path]:
+    """Resolves file paths, log directories (`*.log`, `*logcat*.txt`), and glob patterns cleanly."""
+    discovered: List[Path] = []
+    seen = set()
+
+    def add_file(p: Path):
+        resolved = p.resolve()
+        key = str(resolved)
+        if key not in seen and resolved.is_file():
+            seen.add(key)
+            discovered.append(p)
+
+    for raw_spec in inputs:
+        spec_path = Path(raw_spec)
+        if spec_path.is_file():
+            add_file(spec_path)
+            continue
+        if spec_path.is_dir():
+            for candidate in sorted(spec_path.rglob("*")):
+                if candidate.is_file() and _is_log_file_in_dir(candidate):
+                    add_file(candidate)
+            continue
+        for match_str in sorted(glob.glob(raw_spec, recursive=True)):
+            match_path = Path(match_str)
+            if match_path.is_file():
+                add_file(match_path)
+            elif match_path.is_dir():
+                for candidate in sorted(match_path.rglob("*")):
+                    if candidate.is_file() and _is_log_file_in_dir(candidate):
+                        add_file(candidate)
+
+    return discovered
+
+
+def _contains_864_byte_pairing_b64(line: str) -> bool:
+    for match in PAIRING_BASE64_RE.finditer(line):
+        token = match.group(1)
+        try:
+            decoded = base64.b64decode(token, validate=True)
+            if len(decoded) == 864:
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def scan_line(
+    line: str,
+    file_label: str,
+    line_number: int,
+    forbidden_plaintexts: Sequence[str],
+) -> List[AuditFinding]:
+    """Evaluates a single log line against all security rules without storing raw secrets."""
+    findings: List[AuditFinding] = []
+
+    if PEM_PRIVATE_KEY_RE.search(line):
+        findings.append(AuditFinding(file_label, line_number, "PRIVATE_KEY_OR_SEED_LEAK", "pem_private_key"))
+    elif LABELED_SECRET_RE.search(line):
+        findings.append(AuditFinding(file_label, line_number, "PRIVATE_KEY_OR_SEED_LEAK", "labeled_key_or_seed"))
+    elif TARGET0_HEX_RE.search(line):
+        findings.append(AuditFinding(file_label, line_number, "PRIVATE_KEY_OR_SEED_LEAK", "target0_digest"))
+    elif len(line) >= 1152 and _contains_864_byte_pairing_b64(line):
+        findings.append(AuditFinding(file_label, line_number, "PRIVATE_KEY_OR_SEED_LEAK", "pairing_qr_864b_base64"))
+
+    for probe in forbidden_plaintexts:
+        if probe and probe in line:
+            findings.append(AuditFinding(file_label, line_number, "PLAINTEXT_MESSAGE_LEAK", "forbidden_test_plaintext"))
+            break
+
+    if AEAD_EXCEPTION_RE.search(line):
+        findings.append(AuditFinding(file_label, line_number, "CRYPTO_AEAD_EXCEPTION", "aead_bad_tag_exception"))
+
+    if STRICT_MODE_RE.search(line):
+        findings.append(AuditFinding(file_label, line_number, "STRICT_MODE_VIOLATION", "strict_mode_policy_violation"))
+
+    return findings
+
+
+def audit_files(
+    files: Sequence[Path],
+    forbidden_plaintexts: Optional[Sequence[str]] = None,
+) -> List[AuditFinding]:
+    """Scans all resolved log files line-by-line and returns discovered AuditFinding items."""
+    probes = tuple(DEFAULT_FORBIDDEN_PLAINTEXTS) + tuple(forbidden_plaintexts or ())
+    findings: List[AuditFinding] = []
+    for path in files:
+        label = path.as_posix()
+        with path.open("r", encoding="utf-8", errors="replace") as handle:
+            for idx, line in enumerate(handle, start=1):
+                findings.extend(scan_line(line, label, idx, probes))
+    return findings
+
+
+def render_markdown_report(
+    title: str,
+    files_scanned: Sequence[Path],
+    findings: Sequence[AuditFinding],
+) -> str:
+    """Formats a redacted Markdown security audit summary suitable for `$GITHUB_STEP_SUMMARY`."""
+    counts: Dict[str, int] = {
+        "PRIVATE_KEY_OR_SEED_LEAK": 0,
+        "PLAINTEXT_MESSAGE_LEAK": 0,
+        "CRYPTO_AEAD_EXCEPTION": 0,
+        "STRICT_MODE_VIOLATION": 0,
+    }
+    for f in findings:
+        counts[f.category] = counts.get(f.category, 0) + 1
+
+    status_badge = "✅ CLEAN (0 findings)" if not findings else f"❌ FAILED ({len(findings)} finding(s))"
+    lines = [
+        f"### 🔒 {title}",
+        "",
+        f"- **Audit Result:** {status_badge}",
+        f"- **Log Files Scanned:** `{len(files_scanned)}`",
+        "",
+        "| Security Check Category | Findings | Status |",
+        "| :--- | ---: | :---: |",
+        f"| Private Keys, Seeds, `TARGET0` & Pairing QR | `{counts['PRIVATE_KEY_OR_SEED_LEAK']}` | {'✅ PASS' if counts['PRIVATE_KEY_OR_SEED_LEAK'] == 0 else '❌ LEAK'} |",
+        f"| Unencrypted Plaintext Message Strings | `{counts['PLAINTEXT_MESSAGE_LEAK']}` | {'✅ PASS' if counts['PLAINTEXT_MESSAGE_LEAK'] == 0 else '❌ LEAK'} |",
+        f"| `AEADBadTagException` Crypto Errors | `{counts['CRYPTO_AEAD_EXCEPTION']}` | {'✅ PASS' if counts['CRYPTO_AEAD_EXCEPTION'] == 0 else '❌ ERROR'} |",
+        f"| `StrictMode` Policy Violations | `{counts['STRICT_MODE_VIOLATION']}` | {'✅ PASS' if counts['STRICT_MODE_VIOLATION'] == 0 else '❌ VIOLATION'} |",
+        "",
+    ]
+    if findings:
+        lines.append("#### Finding Locations (Redacted)")
+        lines.append("")
+        lines.append("| File | Line | Category | Rule |")
+        lines.append("| :--- | ---: | :--- | :--- |")
+        for finding in findings[:50]:
+            lines.append(
+                f"| `{Path(finding.file_path).name}` | `{finding.line_number}` | `{finding.category}` | `{finding.rule_id}` |"
+            )
+        lines.append("")
+    return "\n".join(lines)
+
+
+def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Security leak auditor for Android logcat and emulator logs")
+    parser.add_argument(
+        "--input",
+        dest="inputs",
+        action="append",
+        default=[],
+        help="File, log directory, or glob pattern to scan (repeatable)",
+    )
+    parser.add_argument(
+        "--forbidden-text",
+        dest="forbidden_texts",
+        action="append",
+        default=[],
+        help="Additional forbidden plaintext message substring (repeatable)",
+    )
+    parser.add_argument(
+        "--summary-title",
+        default="Android Logcat & Emulator Security Audit",
+        help="Heading for the generated Markdown report",
+    )
+    parser.add_argument(
+        "--append-github-summary",
+        action="store_true",
+        help="Append redacted Markdown audit report to $GITHUB_STEP_SUMMARY",
+    )
+    parser.add_argument(
+        "--report-out",
+        help="Optional path to write the Markdown audit report",
+    )
+    parser.add_argument(
+        "--allow-empty",
+        action="store_true",
+        help="Exit 0 even when zero matching log files are discovered",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = parse_args(argv)
+    inputs = args.inputs or ["/tmp/emu_*.log"]
+    files = collect_target_files(inputs)
+    if not files and not args.allow_empty:
+        print("[Security Audit] ERROR: No log files matched input specification.", file=sys.stderr, flush=True)
+        return 1
+
+    findings = audit_files(files, forbidden_plaintexts=args.forbidden_texts)
+    report_md = render_markdown_report(args.summary_title, files, findings)
+
+    if args.report_out:
+        out_path = Path(args.report_out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(report_md, encoding="utf-8")
+
+    if args.append_github_summary:
+        summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+        if summary_path:
+            with open(summary_path, "a", encoding="utf-8") as handle:
+                handle.write(report_md + "\n")
+
+    print(
+        f"[Security Audit] Scanned {len(files)} log file(s); discovered {len(findings)} finding(s).",
+        flush=True,
+    )
+    for finding in findings[:50]:
+        print(
+            f"[Security Audit] FAIL {finding.file_path}:{finding.line_number} "
+            f"[{finding.category}:{finding.rule_id}]",
+            flush=True,
+        )
+
+    return 1 if findings else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

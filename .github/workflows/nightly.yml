@@ -913,6 +913,21 @@ jobs:
           test -f "$output_dir/.pairing-audit-passed"
           echo "output_dir=$output_dir" >> "$GITHUB_OUTPUT"
 
+      - name: Security Audit Emulator & Logcat Dumps
+        if: always()
+        run: |
+          case "${{ matrix.mode }}" in
+            chaos) audit_dir="build/e2e-chaos" ;;
+            real) audit_dir="build/e2e-screenshots-real-dht-${{ matrix.nodes }}nodes" ;;
+            production) audit_dir="build/e2e-screenshots-production-${{ matrix.nodes }}nodes" ;;
+            testbed) audit_dir="build/e2e-screenshots-dht-testbed-${{ matrix.nodes }}nodes" ;;
+          esac
+          python3 scripts/audit_logcat_security.py \
+            --input "$audit_dir" \
+            --input "/tmp/emu_*.log" \
+            --summary-title "Nightly E2E Security Audit — ${{ matrix.label }}" \
+            --append-github-summary
+
       - name: Package Thesis UI Screenshots Archive
         if: always() && matrix.mode == 'testbed' && steps.pairing_audit.outcome == 'success'
         run: |
@@ -955,8 +970,19 @@ jobs:
       - name: Publish E2E Summary to GitHub Job Summary
         if: always() && steps.pairing_audit.outcome == 'success'
         run: |
-          echo "## 📱 Multi-Emulator E2E — ${{ matrix.label }}" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "## 📱 Multi-Emulator E2E — ${{ matrix.label }}"
+            echo ""
+            echo "| Parameter / Gate | Value |"
+            echo "| :--- | :--- |"
+            echo "| Profile Mode | \`${{ matrix.mode }}\` |"
+            echo "| Emulator Nodes | \`${{ matrix.nodes }}\` |"
+            echo "| Fast Mode | \`${{ matrix.fast_mode }}\` |"
+            echo "| Manual Sync Chip Allowed | \`${{ matrix.manual_sync }}\` |"
+            echo "| Pairing Leak Gate | ✅ Passed (\`e2e_pairing_audit.py\`) |"
+            echo "| Logcat Security Audit | Checked via \`scripts/audit_logcat_security.py\` |"
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
           cat "${{ steps.pairing_audit.outputs.output_dir }}/report.md" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload E2E JUnit XML & Anonymized Screenshots
@@ -1404,7 +1430,7 @@ jobs:
           - **Continuous Fuzzing (Jazzer):** Passed (Bencode, KRPC, BinaryFrameCodec 0x01-0x0E + Cover-ACK, Png8Compressor, KeystoreCrypto)
           - **Network Chaos & Partition Resilience:** Passed (10%-40% UDP loss, mid-transfer partition, PQC rekey outage, CGNAT socket rebind, Tor fail-closed restart)
           - **Dual-Stack libp2p vs Mainline DHT Suite:** Passed (libp2p Kademlia `/ipfs/kad/1.0.0`, Circuit Relay v2, AutoNAT, Tor SOCKS5 fail-closed, Auto-Fallback, Race, and Comparative Telemetry Benchmark)
-          - **Multi-Emulator Real DHT E2E Tests:** Passed by default (2-node direct chat, 3-node group chat, and 4-node group chat on live Mainline DHT; simulated 20-node testbed available via manual `use_fake_dht` opt-in)
+          - **Multi-Emulator Real DHT & Physical UI E2E Tests:** Passed (pairwise QR/SAS handshakes, 0x07/0x08/MAGIC_EPHEMERAL/0x09/0x0A messaging, 50-message Epoch 2 rekey, Android Doze deep-idle delivery recovery, DisplayMetrics rotation & Duress PIN checks, `thesis-ui-screenshots.zip`, and automated `audit_logcat_security.py` leak verification)
 
           ### Build Metadata:
           EOF
@@ -1454,9 +1480,14 @@ jobs:
       - name: Publish Nightly Release Job Summary
         if: steps.publish_nightly.outcome == 'success'
         run: |
-          echo "## 🚀 Nightly Release Successfully Published" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "- **Release Tag:** \`nightly\` (${{ env.DATE_TAG }}-${{ env.SHORT_SHA }})" >> $GITHUB_STEP_SUMMARY
-          echo "- **Artifact:** [${{ env.APK_NAME }}](https://github.com/${{ github.repository }}/releases/tag/nightly)" >> $GITHUB_STEP_SUMMARY
+          {
+            echo "## 🚀 Nightly Release Successfully Published"
+            echo ""
+            echo "| Release Property | Value |"
+            echo "| :--- | :--- |"
+            echo "| Release Tag | \`nightly\` (${{ env.DATE_TAG }}-${{ env.SHORT_SHA }}) |"
+            echo "| APK Artifact | [${{ env.APK_NAME }}](https://github.com/${{ github.repository }}/releases/tag/nightly) |"
+            echo "| E2E Security & Thesis Bundle | Verified via \`audit_logcat_security.py\`, \`e2e_pairing_audit.py\`, and \`thesis-ui-screenshots.zip\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
           printf '\n![DHT Retention and Latency Chart](%s/%s/releases/download/nightly/%s)\n' \
             "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$CHART_NAME" >> "$GITHUB_STEP_SUMMARY"

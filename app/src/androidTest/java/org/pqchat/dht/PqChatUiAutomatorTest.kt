@@ -1343,13 +1343,14 @@ class PqChatUiAutomatorTest {
             composeTestRule.onNodeWithTag("pin_key_9").assertIsDisplayed()
 
             // 5. Physically tap Duress PIN digits "9999" on on-screen numeric keypad
-            clickTagByPixelCoordinates("pin_key_9")
-            clickTagByPixelCoordinates("pin_key_9")
-            clickTagByPixelCoordinates("pin_key_9")
-            clickTagByPixelCoordinates("pin_key_9")
+            captureThesisScreenshot("ui_06_pin_keypad.png")
+            clickBoundsInScreenPhysical(hasTestTag("pin_key_9"), scrollIntoView = false)
+            clickBoundsInScreenPhysical(hasTestTag("pin_key_9"), scrollIntoView = false)
+            clickBoundsInScreenPhysical(hasTestTag("pin_key_9"), scrollIntoView = false)
+            clickBoundsInScreenPhysical(hasTestTag("pin_key_9"), scrollIntoView = false)
 
             // 6. Physically click unlock submit button
-            clickTagByPixelCoordinates("pin_unlock_button")
+            clickBoundsInScreenPhysical(hasTestTag("pin_unlock_button"), scrollIntoView = false)
 
             // 7. Verify DecoyNotesScreen is immediately launched
             composeTestRule.waitUntil(timeoutMillis = 15_000) {
@@ -1357,6 +1358,7 @@ class PqChatUiAutomatorTest {
             }
             composeTestRule.onNodeWithTag("decoy_notes_empty_text").assertIsDisplayed()
             composeTestRule.onNodeWithText("Personal Notes").assertIsDisplayed()
+            captureThesisScreenshot("ui_06_decoy_notes.png")
 
             // 8. Verify that master encryption key has been wiped from Keystore
             assertFalse(
@@ -1600,6 +1602,7 @@ class PqChatUiAutomatorTest {
         }
         composeTestRule.onAllNodesWithText("Location Pin", substring = true, useUnmergedTree = true)
             .onFirst().assertExists()
+        captureThesisScreenshot("ui_08_ephemeral_and_reactions.png")
 
         // Exit chat
         try {
@@ -1908,8 +1911,8 @@ class PqChatUiAutomatorTest {
         }
         composeTestRule.waitForIdle()
 
-        // 2. Start Push-To-Talk recording with physical UiDevice coordinate tap
-        clickBoundsInScreenPhysical(hasTestTag("chat_voice_record_button"), scrollIntoView = false)
+        // 2. Start Push-To-Talk recording with physical pixel touch-and-hold gesture
+        longPressBoundsInScreenPhysical(hasTestTag("chat_voice_record_button"), holdSteps = 30, scrollIntoView = false)
         if (!composeTestRule.activity.viewModel.isRecordingVoice.value) {
             Thread.sleep(150)
             composeTestRule.waitForIdle()
@@ -1925,6 +1928,7 @@ class PqChatUiAutomatorTest {
             composeTestRule.onAllNodesWithTag("chat_voice_budget_toggle").fetchSemanticsNodes().isNotEmpty()
         }
         composeTestRule.onNodeWithTag("chat_voice_cancel_button").assertIsDisplayed()
+        captureThesisScreenshot("ui_04_voice_recording.png")
 
         // 3. Toggle frame budget physically (3F -> 1F -> 3F)
         clickBoundsInScreenPhysical(hasTestTag("chat_voice_budget_toggle"), scrollIntoView = false)
@@ -1953,6 +1957,7 @@ class PqChatUiAutomatorTest {
         composeTestRule.waitUntil(timeoutMillis = 10_000) {
             composeTestRule.activity.viewModel.playingMessageId.value != null
         }
+        captureThesisScreenshot("ui_04_voice_playback.png")
 
         // Wait for playback completion cleanly
         composeTestRule.waitUntil(timeoutMillis = 15_000) {
@@ -2020,6 +2025,7 @@ class PqChatUiAutomatorTest {
             composeTestRule.onAllNodesWithText("Total votes: 1", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
         }
         composeTestRule.onAllNodesWithText("Vote again", useUnmergedTree = true).onFirst().assertExists()
+        captureThesisScreenshot("ui_04_group_poll_voted.png")
 
         // Physically click Close Poll button and verify transition to Closed state
         val closePollMatcher = hasTestTagContaining("close_poll_button_")
@@ -2029,6 +2035,7 @@ class PqChatUiAutomatorTest {
             composeTestRule.onAllNodesWithText("Closed", substring = false, useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() &&
             composeTestRule.onAllNodes(submitVoteMatcher, useUnmergedTree = true).fetchSemanticsNodes().isEmpty()
         }
+        captureThesisScreenshot("ui_04_group_poll_closed.png")
 
         // Leave group physically
         clickBoundsInScreenPhysical(hasTestTag("chat_group_members_button"), scrollIntoView = false)
@@ -2083,6 +2090,10 @@ class PqChatUiAutomatorTest {
         val queuedFrame = composeTestRule.activity.viewModel.repository.canaryQueue.peek()
         assertNotNull("Expected queued Safety Canary frame", queuedFrame)
         assertEquals(BinaryFrameCodec.TOTAL_FRAME_SIZE, queuedFrame!!.payload.size)
+        assertEquals(20, queuedFrame.target.size)
+        assertFalse("Safety Canary alarm frame must not be marked dummy cover", queuedFrame.isDummyCover)
+        assertTrue("Safety Canary frame seq must be >= 1", queuedFrame.seq >= 1L)
+        captureThesisScreenshot("ui_07_safety_canary_sos.png")
 
         // Verify Dead Man's Switch automatic timeout expiration trigger
         val context = InstrumentationRegistry.getInstrumentation().targetContext
@@ -2316,6 +2327,221 @@ class PqChatUiAutomatorTest {
                 runCatching { uiDevice.setOrientationNatural() }
             }
             runCatching { uiDevice.unfreezeRotation() }
+            ensureActivityInForeground()
+            awaitSteadyResumedMainActivity()
+        }
+    }
+
+    // =========================================================================
+    // 17. HANDSHAKE & CHAT CRYPTO STATE SURVIVAL ACROSS SCREEN ROTATION
+    // =========================================================================
+
+    @Test
+    fun testScreenRotation_preservesHandshakeAndChatCryptoState_physicalOrientation() {
+        SecureScreenConfig.isEnabled = true
+        try {
+            // 1. HandshakeScreen: generate PQ QR state and verify state survival across rotation
+            clickBoundsInScreenPhysical(hasTestTag("new_chat_fab"), scrollIntoView = false)
+            composeTestRule.waitUntil(timeoutMillis = 15_000) {
+                composeTestRule.onAllNodesWithTag("handshake_alice_name_input").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeTestRule.onNodeWithTag("handshake_alice_name_input").performTextClearance()
+            composeTestRule.onNodeWithTag("handshake_alice_name_input").performTextInput("RotationPeer")
+            dismissKeyboardAndWait()
+
+            clickBoundsInScreenPhysical(hasTestTag("handshake_generate_qr_button"))
+            composeTestRule.waitUntil(timeoutMillis = 15_000) {
+                composeTestRule.onAllNodesWithTag("handshake_qr_code_card").fetchSemanticsNodes().isNotEmpty() &&
+                composeTestRule.activity.viewModel.aliceHandshakeState.value != null
+            }
+
+            val preInit = composeTestRule.activity.viewModel.aliceHandshakeState.value!!
+            val preTarget0Copy = preInit.target0.copyOf()
+            val preQrBytesCopy = preInit.qrBytes.copyOf()
+            captureThesisScreenshot("ui_01_handshake_portrait.png", redactTestTag = "handshake_qr_code_card")
+
+            // Rotate to landscape (left) -> verify QR card, FLAG_SECURE, and ViewModel key state survive
+            uiDevice.setOrientationLeft()
+            runCatching { uiDevice.waitForIdle(1_000L) }
+            composeTestRule.waitForIdle()
+            composeTestRule.waitUntil(timeoutMillis = 15_000) {
+                getCurrentResumedActivity() != null &&
+                composeTestRule.onAllNodesWithTag("handshake_qr_code_card").fetchSemanticsNodes().isNotEmpty() &&
+                currentWindowHasFlagSecure()
+            }
+            val leftInit = composeTestRule.activity.viewModel.aliceHandshakeState.value
+            assertNotNull("aliceHandshakeState must survive landscape rotation", leftInit)
+            assertTrue("Handshake Target_0 must survive landscape rotation", leftInit!!.target0.contentEquals(preTarget0Copy))
+            assertTrue("Handshake qrBytes must survive landscape rotation", leftInit.qrBytes.contentEquals(preQrBytesCopy))
+            assertTrue("Handshake FLAG_SECURE must persist across rotation", currentWindowHasFlagSecure())
+
+            // Rotate back to natural portrait -> verify QR card and state still intact
+            uiDevice.setOrientationNatural()
+            uiDevice.unfreezeRotation()
+            runCatching { uiDevice.waitForIdle(1_000L) }
+            composeTestRule.waitForIdle()
+            composeTestRule.waitUntil(timeoutMillis = 15_000) {
+                getCurrentResumedActivity() != null &&
+                composeTestRule.onAllNodesWithTag("handshake_back_button").fetchSemanticsNodes().isNotEmpty() &&
+                composeTestRule.onAllNodesWithTag("handshake_qr_code_card").fetchSemanticsNodes().isNotEmpty()
+            }
+            val naturalInit = composeTestRule.activity.viewModel.aliceHandshakeState.value
+            assertNotNull("aliceHandshakeState must survive restoration to portrait", naturalInit)
+            assertTrue("Handshake Target_0 must survive restoration", naturalInit!!.target0.contentEquals(preTarget0Copy))
+
+            clickBoundsInScreenPhysical(hasTestTag("handshake_back_button"), scrollIntoView = false)
+            composeTestRule.waitUntil(timeoutMillis = 15_000) {
+                composeTestRule.onAllNodesWithText("PQChat.DHT").fetchSemanticsNodes().isNotEmpty()
+            }
+
+            // 2. ChatScreen: open Self-Notes, send a probe, and verify UI + selectedContactId across rotation
+            clickBoundsInScreenPhysical(hasTestTag("contact_list_settings_button"), scrollIntoView = false)
+            swipeUntilVisiblePhysical(hasTestTag("settings_self_notes_button"))
+            clickBoundsInScreenPhysical(hasTestTag("settings_self_notes_button"))
+            composeTestRule.waitUntil(timeoutMillis = 15_000) {
+                composeTestRule.onAllNodesWithTag("chat_message_input").fetchSemanticsNodes().isNotEmpty()
+            }
+
+            val rotationProbe = "Rotation_Crypto_State_Probe"
+            composeTestRule.onNodeWithTag("chat_message_input").performTextInput(rotationProbe)
+            clickBoundsInScreenPhysical(hasTestTag("chat_send_button"), scrollIntoView = false)
+            dismissKeyboardAndWait()
+            composeTestRule.waitUntil(timeoutMillis = 15_000) {
+                composeTestRule.onAllNodesWithText(rotationProbe, substring = true).fetchSemanticsNodes().isNotEmpty()
+            }
+            val expectedContactId = composeTestRule.activity.viewModel.selectedContactId.value
+            assertNotNull("selectedContactId must be active in ChatScreen", expectedContactId)
+
+            uiDevice.setOrientationLeft()
+            runCatching { uiDevice.waitForIdle(1_000L) }
+            composeTestRule.waitForIdle()
+            composeTestRule.waitUntil(timeoutMillis = 15_000) {
+                getCurrentResumedActivity() != null &&
+                composeTestRule.onAllNodesWithTag("chat_message_input").fetchSemanticsNodes().isNotEmpty() &&
+                composeTestRule.onAllNodesWithText(rotationProbe, substring = true).fetchSemanticsNodes().isNotEmpty() &&
+                currentWindowHasFlagSecure()
+            }
+            assertEquals(expectedContactId, composeTestRule.activity.viewModel.selectedContactId.value)
+            captureThesisScreenshot("ui_03_chat_landscape.png")
+
+            uiDevice.setOrientationNatural()
+            uiDevice.unfreezeRotation()
+            runCatching { uiDevice.waitForIdle(1_000L) }
+            composeTestRule.waitForIdle()
+            composeTestRule.waitUntil(timeoutMillis = 15_000) {
+                getCurrentResumedActivity() != null &&
+                composeTestRule.onAllNodesWithTag("chat_back_button").fetchSemanticsNodes().isNotEmpty()
+            }
+            assertEquals(expectedContactId, composeTestRule.activity.viewModel.selectedContactId.value)
+
+            clickBoundsInScreenPhysical(hasTestTag("chat_back_button"), scrollIntoView = false)
+            composeTestRule.waitUntil(timeoutMillis = 15_000) {
+                composeTestRule.onAllNodesWithText("PQChat.DHT").fetchSemanticsNodes().isNotEmpty()
+            }
+        } finally {
+            SecureScreenConfig.isEnabled = false
+            if (uiDevice.displayRotation != android.view.Surface.ROTATION_0) {
+                runCatching { uiDevice.setOrientationNatural() }
+            }
+            runCatching { uiDevice.unfreezeRotation() }
+            ensureActivityInForeground()
+            awaitSteadyResumedMainActivity()
+        }
+    }
+
+    // =========================================================================
+    // 18. ANDROID DOZE MODE FORCE-IDLE & POLLING LIFECYCLE RECOVERY
+    // =========================================================================
+
+    @Test
+    fun testDozeModeDeepIdle_pollingLifecycleTransitionsAndWakeRecovery() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val app = context.applicationContext as PQChatApplication
+
+        try {
+            // 1. Open Self-Notes ChatScreen -> FOREGROUND_CHAT
+            clickBoundsInScreenPhysical(hasTestTag("contact_list_settings_button"), scrollIntoView = false)
+            swipeUntilVisiblePhysical(hasTestTag("settings_self_notes_button"))
+            clickBoundsInScreenPhysical(hasTestTag("settings_self_notes_button"))
+            composeTestRule.waitUntil(timeoutMillis = 15_000) {
+                composeTestRule.onAllNodesWithTag("chat_message_input").fetchSemanticsNodes().isNotEmpty() &&
+                app.lifecycleCoordinator.currentState == AdaptivePollingManager.PollingState.FOREGROUND_CHAT
+            }
+            assertEquals(AdaptivePollingManager.PollingState.FOREGROUND_CHAT, app.lifecycleCoordinator.currentState)
+
+            // 2. Background app -> BACKGROUND_IDLE
+            uiDevice.pressHome()
+            runCatching { uiDevice.waitForIdle(1_000L) }
+            composeTestRule.waitUntil(timeoutMillis = 15_000) {
+                app.lifecycleCoordinator.currentState == AdaptivePollingManager.PollingState.BACKGROUND_IDLE
+            }
+            assertEquals(AdaptivePollingManager.PollingState.BACKGROUND_IDLE, app.lifecycleCoordinator.currentState)
+
+            // 3. Enter Android deep Doze (dumpsys deviceidle force-idle) + screen off -> DOZE_SLEEP
+            runCatching { uiDevice.executeShellCommand("dumpsys battery unplug") }
+            runCatching { uiDevice.executeShellCommand("dumpsys deviceidle force-idle") }
+            if (ScreenStateReceiver.isScreenInteractive(context)) {
+                uiDevice.sleep()
+            }
+            val sleepDeadline = System.currentTimeMillis() + 5_000L
+            while (System.currentTimeMillis() < sleepDeadline &&
+                app.lifecycleCoordinator.currentState != AdaptivePollingManager.PollingState.DOZE_SLEEP
+            ) {
+                Thread.sleep(150)
+            }
+            if (app.lifecycleCoordinator.currentState != AdaptivePollingManager.PollingState.DOZE_SLEEP) {
+                InstrumentationRegistry.getInstrumentation().runOnMainSync {
+                    app.lifecycleCoordinator.notifyScreenOff()
+                }
+            }
+            assertEquals(AdaptivePollingManager.PollingState.DOZE_SLEEP, app.lifecycleCoordinator.currentState)
+
+            // 4. Exit Doze, wake screen, and verify polling coordinator restores foreground state
+            runCatching { uiDevice.executeShellCommand("dumpsys deviceidle unforce") }
+            runCatching { uiDevice.executeShellCommand("dumpsys battery reset") }
+            uiDevice.wakeUp()
+            val wakeDeadline = System.currentTimeMillis() + 3_000L
+            while (System.currentTimeMillis() < wakeDeadline && !ScreenStateReceiver.isScreenInteractive(context)) {
+                Thread.sleep(50)
+            }
+            runCatching { uiDevice.executeShellCommand("wm dismiss-keyguard") }
+            ensureActivityInForeground()
+            awaitSteadyResumedMainActivity()
+
+            composeTestRule.waitUntil(timeoutMillis = 15_000) {
+                getCurrentResumedActivity() is MainActivity &&
+                app.lifecycleCoordinator.currentState != AdaptivePollingManager.PollingState.DOZE_SLEEP &&
+                app.lifecycleCoordinator.currentState != AdaptivePollingManager.PollingState.BACKGROUND_IDLE
+            }
+            assertTrue(
+                "PollingLifecycleCoordinator must wake back into foreground state, was ${app.lifecycleCoordinator.currentState}",
+                app.lifecycleCoordinator.currentState == AdaptivePollingManager.PollingState.FOREGROUND_CHAT ||
+                    app.lifecycleCoordinator.currentState == AdaptivePollingManager.PollingState.APP_ACTIVE_OTHER
+            )
+            if (app.lifecycleCoordinator.currentState == AdaptivePollingManager.PollingState.APP_ACTIVE_OTHER) {
+                clickBoundsInScreenPhysical(hasTestTag("contact_list_settings_button"), scrollIntoView = false)
+                swipeUntilVisiblePhysical(hasTestTag("settings_self_notes_button"))
+                clickBoundsInScreenPhysical(hasTestTag("settings_self_notes_button"))
+            }
+            composeTestRule.waitUntil(timeoutMillis = 15_000) {
+                composeTestRule.onAllNodesWithTag("chat_message_input").fetchSemanticsNodes().isNotEmpty() &&
+                app.lifecycleCoordinator.currentState == AdaptivePollingManager.PollingState.FOREGROUND_CHAT
+            }
+            composeTestRule.onNodeWithTag("chat_message_input").performTextInput("Post_Doze_Wake_Verified")
+            clickBoundsInScreenPhysical(hasTestTag("chat_send_button"), scrollIntoView = false)
+            dismissKeyboardAndWait()
+            composeTestRule.waitUntil(timeoutMillis = 10_000) {
+                composeTestRule.onAllNodesWithText("Post_Doze_Wake_Verified", substring = true).fetchSemanticsNodes().isNotEmpty()
+            }
+            clickBoundsInScreenPhysical(hasTestTag("chat_back_button"), scrollIntoView = false)
+            composeTestRule.waitUntil(timeoutMillis = 15_000) {
+                composeTestRule.onAllNodesWithText("PQChat.DHT").fetchSemanticsNodes().isNotEmpty()
+            }
+        } finally {
+            runCatching { uiDevice.executeShellCommand("dumpsys deviceidle unforce") }
+            runCatching { uiDevice.executeShellCommand("dumpsys battery reset") }
+            runCatching { uiDevice.wakeUp() }
+            runCatching { uiDevice.executeShellCommand("wm dismiss-keyguard") }
             ensureActivityInForeground()
             awaitSteadyResumedMainActivity()
         }

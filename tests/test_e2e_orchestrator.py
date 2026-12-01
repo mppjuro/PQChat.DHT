@@ -48,6 +48,14 @@ class TestE2eOrchestratorAndWorkflows(unittest.TestCase):
                     (Path(tmpdir) / "thesis_screenshots" / png_name).is_file(),
                     f"Missing thesis screenshot {png_name}",
                 )
+            passed_steps = {entry["step"] for entry in orch.report_entries if entry["status"] == "PASS"}
+            for expected_step in (
+                "Group Emoji Reaction (0x07)",
+                "Group Location Pin (0x08)",
+                "Group Ephemeral Message (MAGIC_EPHEMERAL)",
+                "Duress PIN & DecoyNotesScreen",
+            ):
+                self.assertIn(expected_step, passed_steps)
 
     def test_missing_required_assertion_fails_orchestration(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -81,10 +89,12 @@ class TestE2eOrchestratorAndWorkflows(unittest.TestCase):
         self.assertIn("junit-e2e.xml", nightly)
         self.assertIn("anonymized_screenshots/", nightly)
         self.assertIn("thesis-ui-screenshots.zip", nightly)
+        self.assertIn("scripts/audit_logcat_security.py", nightly)
 
         self.assertIn('branches: [ "**" ]', commit_wf)
         self.assertIn("pull_request:", commit_wf)
         self.assertIn("junit-e2e.xml", commit_wf)
+        self.assertIn("scripts/audit_logcat_security.py", commit_wf)
 
 
 if __name__ == "__main__":

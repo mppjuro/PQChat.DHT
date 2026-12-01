@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""Unit tests for scripts/audit_logcat_security.py."""
+
+import base64
+from contextlib import redirect_stdout
+import io
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from scripts import audit_logcat_security as auditor
+
+
+class AuditLogcatSecurityTest(unittest.TestCase):
+    """Validates logcat/emulator security scanning rules and zero-echo guarantees."""
+
+    def test_clean_logs_pass_including_benign_strictmode_mentions(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            log_dir = Path(tmpdir)
+            (log_dir / "alice_logcat.txt").write_text(
+                "01-01 12:00:00.000 I/ChatRepo: Dispatched 900B encrypted frame\n"
+                "01-01 12:00:01.000 D/StrictMode: StrictMode thread policy initialized\n",
+                encoding="utf-8",
+            )
+            # Non-log artifacts such as report.md inside an output directory must be skipped
+            (log_dir / "report.md").write_text(
+                "| PASS | Bob received 'Hello_Bob_PQ_Direct_Message' |\n",
+                encoding="utf-8",
+            )
+            files = auditor.collect_target_files([str(log_dir)])
+            self.assertEqual(len(files), 1)
+            stdout_buf = io.StringIO()
+            with redirect_stdout(stdout_buf):
+                rc = auditor.main(["--input", str(log_dir)])
+            self.assertEqual(rc, 0)
+            self.assertIn("discovered 0 finding(s)", stdout_buf.getvalue())
+
+    def test_detects_keys_seeds_target0_and_pairing_payload_without_echoing_secret(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            log_file = Path(tmpdir) / "emu_5554.log"
+            secret_hex = "a1b2c3d4" * 8
+            target0_hex = "0123456789abcdef" * 2 + "deadbeef"
+            qr_b64 = base64.b64encode(bytes((i * 11) % 256 for i in range(864))).decode("ascii")
+            log_file.write_text(
+                f"seedInit={secret_hex}\n"
+                f"privateKey: {secret_hex}\n"
+                f"TARGET0={target0_hex}\n"
+                f"-----BEGIN PRIVATE KEY-----\n"
+                f"QR_PAYLOAD={qr_b64}\n",
+                encoding="utf-8",
+            )
+            stdout_buf = io.StringIO()
+            with redirect_stdout(stdout_buf):
+                rc = auditor.main(["--input", str(log_file)])
+            self.assertEqual(rc, 1)
+            output = stdout_buf.getvalue()
+            self.assertNotIn(secret_hex, output)
+            self.assertNotIn(target0_hex, output)
+            self.assertNotIn(qr_b64, output)
+            self.assertIn("PRIVATE_KEY_OR_SEED_LEAK", output)
+
+    def test_detects_plaintext_aead_and_strictmode_violations(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            log_file = Path(tmpdir) / "alice_logcat.txt"
+            log_file.write_text(
+                "E/ChatRepo: payload=Hello_Bob_PQ_Direct_Message\n"
+                "E/Crypto: javax.crypto.AEADBadTagException: Tag mismatch\n"
+                "D/StrictMode: StrictMode policy violation: duration=85 ms\n",
+                encoding="utf-8",
+            )
+            findings = auditor.audit_files([log_file], forbidden_plaintexts=["CustomSecretProbe"])
+            categories = {f.category for f in findings}
+            self.assertEqual(
+                categories,
+                {"PLAINTEXT_MESSAGE_LEAK", "CRYPTO_AEAD_EXCEPTION", "STRICT_MODE_VIOLATION"},
+            )
+            self.assertEqual(auditor.main(["--input", str(log_file)]), 1)
+
+    def test_appends_markdown_summary_without_leaking_values(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            log_file = Path(tmpdir) / "single-avd-logcat.txt"
+            summary_file = Path(tmpdir) / "step_summary.md"
+            custom_secret = "Sensitive_Canary_Plaintext_Probe"
+            log_file.write_text(f"D/Leak: {custom_secret}\n", encoding="utf-8")
+            with patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary_file)}):
+                rc = auditor.main([
+                    "--input", str(log_file),
+                    "--forbidden-text", custom_secret,
+                    "--summary-title", "Test Security Audit",
+                    "--append-github-summary",
+                ])
+            self.assertEqual(rc, 1)
+            summary_md = summary_file.read_text(encoding="utf-8")
+            self.assertIn("### 🔒 Test Security Audit", summary_md)
+            self.assertIn("PLAINTEXT_MESSAGE_LEAK", summary_md)
+            self.assertNotIn(custom_secret, summary_md)
+
+
+if __name__ == "__main__":
+    unittest.main()

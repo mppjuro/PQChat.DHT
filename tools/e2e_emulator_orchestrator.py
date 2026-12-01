@@ -1366,7 +1366,12 @@ class MultiEmulatorOrchestrator:
         if getattr(self.args, "verify_cover_ack", True):
             required.append("Sender Cover-ACK State")
         if self.nodes_count >= 3 and not self.args.basic:
-            required.append("Group Created by Alice")
+            required.extend([
+                "Group Created by Alice",
+                "Group Emoji Reaction (0x07)",
+                "Group Location Pin (0x08)",
+                "Group Ephemeral Message (MAGIC_EPHEMERAL)",
+            ])
         if getattr(self.args, "verify_network_loss", False):
             required.append("Network Loss Recovery")
         if getattr(self.args, "verify_doze_delivery", False):
@@ -1537,6 +1542,7 @@ class MultiEmulatorOrchestrator:
             self._phase_4_join_group_on_participants()
             self._phase_5_group_multi_turn_messaging()
             if not self.args.basic and self.nodes_count >= 3:
+                self._phase_5b_reactions_location_and_ephemeral()
                 self._phase_6_group_polls()
                 self._phase_7_group_voice_notes()
                 self._phase_8_group_50_message_auto_rekey()
@@ -2489,6 +2495,130 @@ class MultiEmulatorOrchestrator:
                 self.alice.trigger_sync()
             return entered
         return False
+
+    def _phase_5b_reactions_location_and_ephemeral(self, group_name: str = "PQ_MultiNode_Group"):
+        """Verifies delivery of emoji reactions (0x07), location pins (0x08), and ephemeral messages (MAGIC_EPHEMERAL) across Alice, Bob, and Charlie using physical ADB taps."""
+        print(f"\n--- PHASE 5B: REACTIONS (0x07), LOCATION PIN (0x08) & EPHEMERAL MESSAGES IN '{group_name}' ---", flush=True)
+        no_sync = getattr(self.args, "no_manual_sync", False)
+        sync_tag = None if no_sync else "chat_sync_chip"
+        msg_timeout = 120 if self.args.real_dht else (70 if self.args.nodes >= 3 else 45)
+        participants = [dev for dev in (self.alice, self.bob, self.charlie) if dev is not None]
+        if len(participants) < 3:
+            return
+
+        for dev in participants:
+            if not self._ensure_device_in_group_chat(dev, group_name):
+                self.log_step("Group Emoji Reaction (0x07)", "FAIL", f"{dev.name} could not open '{group_name}'")
+                self.log_step("Group Location Pin (0x08)", "FAIL", f"{dev.name} could not open '{group_name}'")
+                self.log_step("Group Ephemeral Message (MAGIC_EPHEMERAL)", "FAIL", f"{dev.name} could not open '{group_name}'")
+                return
+            dev.close_keyboard()
+
+        # 1. Emoji Reaction (0x07): Alice taps react button + emoji, Bob and Charlie verify reaction badge
+        alice_react_ok = (
+            self.alice.click_element(test_tag_prefix="react_button_", auto_scroll=True)
+            and self.alice.wait_for_element(test_tag_prefix="reaction_emoji_", timeout=10)
+            and self.alice.click_element(test_tag_prefix="reaction_emoji_", auto_scroll=False)
+        )
+        self.alice.close_keyboard()
+        self.sync_if_allowed(self.alice, auto_scroll=False)
+        self.sleep(2.0 if not self.args.real_dht else 4.0)
+
+        alice_tick = None if no_sync else (lambda: self.sync_if_allowed(self.alice, auto_scroll=False))
+        reaction_delivered = []
+        for dev in (self.bob, self.charlie):
+            dev.close_keyboard()
+            dev.scroll_down()
+            ok = self.args.dry_run or dev.wait_for_element(
+                test_tag_prefix="reaction_badge_",
+                timeout=msg_timeout,
+                sync_chip_tag=sync_tag,
+                on_tick=alice_tick,
+            )
+            reaction_delivered.append((dev.name, ok))
+        sc_react = self.bob.screencap("08b_bob_reaction_0x07")
+        react_all_ok = alice_react_ok and all(ok for _, ok in reaction_delivered)
+        self.log_step(
+            "Group Emoji Reaction (0x07)",
+            "PASS" if react_all_ok else "FAIL",
+            f"Alice tapped reaction={alice_react_ok}; observers={dict(reaction_delivered)}",
+            sc_react,
+        )
+
+        # 2. Location Pin (0x08): Bob taps location pin button, sends note, Alice and Charlie verify
+        loc_note = "E2E_Loc_Pin_0x08"
+        bob_loc_ok = (
+            self.bob.click_element(test_tag="chat_location_pin_button", auto_scroll=False)
+            and self.bob.wait_for_element(test_tag="location_pin_note_input", timeout=10)
+            and self.bob.click_element(test_tag="location_pin_note_input", auto_scroll=False)
+        )
+        if bob_loc_ok:
+            self.bob.type_text(loc_note)
+            bob_loc_ok = self.bob.click_element(test_tag="send_location_pin_confirm_button", auto_scroll=False)
+        self.bob.close_keyboard()
+        self.sync_if_allowed(self.bob, auto_scroll=False)
+        self.sleep(2.0 if not self.args.real_dht else 4.0)
+
+        bob_tick = None if no_sync else (lambda: self.sync_if_allowed(self.bob, auto_scroll=False))
+        loc_delivered = []
+        for dev in (self.alice, self.charlie):
+            dev.close_keyboard()
+            dev.scroll_down()
+            ok = self.args.dry_run or (
+                dev.wait_for_element(text=loc_note, timeout=msg_timeout, sync_chip_tag=sync_tag, on_tick=bob_tick)
+                or dev.find_node(text="Location Pin") is not None
+            )
+            loc_delivered.append((dev.name, ok))
+        sc_loc = self.charlie.screencap("08c_charlie_location_pin_0x08")
+        loc_all_ok = bob_loc_ok and all(ok for _, ok in loc_delivered)
+        self.log_step(
+            "Group Location Pin (0x08)",
+            "PASS" if loc_all_ok else "FAIL",
+            f"Bob sent location pin={bob_loc_ok}; observers={dict(loc_delivered)}",
+            sc_loc,
+        )
+
+        # 3. Ephemeral Self-Destructing Message (MAGIC_EPHEMERAL): Charlie selects 60s TTL, sends, Alice & Bob verify
+        eph_msg = "Ephemeral_Group_Secret_60s"
+        charlie_eph_ok = (
+            self.charlie.click_element(test_tag="chat_ephemeral_ttl_button", auto_scroll=False)
+            and self.charlie.wait_for_element(test_tag="chat_ephemeral_ttl_item_60", timeout=10)
+            and self.charlie.click_element(test_tag="chat_ephemeral_ttl_item_60", auto_scroll=False)
+            and self.charlie.click_element(test_tag="chat_message_input", auto_scroll=False)
+        )
+        if charlie_eph_ok:
+            self.charlie.type_text(eph_msg)
+            charlie_eph_ok = self.charlie.click_element(test_tag="chat_send_button", content_desc="Send", auto_scroll=False)
+        self.charlie.close_keyboard()
+        self.sync_if_allowed(self.charlie, auto_scroll=False)
+        self.sleep(2.0 if not self.args.real_dht else 4.0)
+
+        charlie_tick = None if no_sync else (lambda: self.sync_if_allowed(self.charlie, auto_scroll=False))
+        eph_delivered = []
+        for dev in (self.alice, self.bob):
+            dev.close_keyboard()
+            dev.scroll_down()
+            ok = self.args.dry_run or dev.wait_for_element(
+                text=eph_msg,
+                timeout=msg_timeout,
+                sync_chip_tag=sync_tag,
+                on_tick=charlie_tick,
+            )
+            eph_delivered.append((dev.name, ok))
+        sc_eph = self.alice.screencap("08d_alice_ephemeral_msg")
+
+        # Reset TTL back to Off on Charlie so later poll/voice/rekey messages stay persistent
+        if self.charlie.click_element(test_tag="chat_ephemeral_ttl_button", capture_on_fail=False, auto_scroll=False):
+            if self.charlie.wait_for_element(test_tag="chat_ephemeral_ttl_item_0", timeout=5):
+                self.charlie.click_element(test_tag="chat_ephemeral_ttl_item_0", capture_on_fail=False, auto_scroll=False)
+
+        eph_all_ok = charlie_eph_ok and all(ok for _, ok in eph_delivered)
+        self.log_step(
+            "Group Ephemeral Message (MAGIC_EPHEMERAL)",
+            "PASS" if eph_all_ok else "FAIL",
+            f"Charlie sent 60s ephemeral message={charlie_eph_ok}; observers={dict(eph_delivered)}",
+            sc_eph,
+        )
 
     def _phase_6_group_polls(self, group_name: str = "PQ_MultiNode_Group"):
         """Verifies end-to-end encrypted group poll creation, physical voting, and closing (0x0A)."""
