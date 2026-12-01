@@ -1,0 +1,84 @@
+name: libp2p Interop & Tor Transport Verification
+
+on:
+  push:
+    branches: [ "main" ]
+    paths:
+      - 'app/src/main/java/org/pqchat/dht/network/**'
+      - 'app/src/test/java/org/pqchat/dht/network/**'
+      - 'tools/libp2p_interop/**'
+      - '.github/workflows/libp2p_interop.yml'
+  pull_request:
+    branches: [ "main" ]
+    paths:
+      - 'app/src/main/java/org/pqchat/dht/network/**'
+      - 'app/src/test/java/org/pqchat/dht/network/**'
+      - 'tools/libp2p_interop/**'
+      - '.github/workflows/libp2p_interop.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  go-libp2p-interop-and-tor:
+    name: Android <-> go-libp2p Interop & Tor Fail-Closed Verification
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Go 1.23
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+          cache: 'gradle'
+
+      - name: Build & Self-Check Independent go-libp2p Peer
+        working-directory: tools/libp2p_interop
+        run: |
+          go mod tidy
+          go build -o libp2p-interop-peer .
+          ./libp2p-interop-peer --self-check
+
+      - name: Launch Private CI go-libp2p Bootstrap Cluster (2 Peers) & Run Android Interop Suite
+        run: |
+          chmod +x gradlew
+          ./tools/libp2p_interop/libp2p-interop-peer --bridge-port 41001 > /tmp/go_peer1.log 2>&1 &
+          PEER1_PID=$!
+          sleep 2
+          BOOT_ADDR=$(grep -m1 '^READY ' /tmp/go_peer1.log | sed -E 's/.*libp2p=([^ ]+).*/\1/')
+          ./tools/libp2p_interop/libp2p-interop-peer --bridge-port 41002 --bootstrap "$BOOT_ADDR" > /tmp/go_peer2.log 2>&1 &
+          PEER2_PID=$!
+          sleep 2
+
+          set +e
+          LIBP2P_INTEROP_PEER1="127.0.0.1:41001" \
+          LIBP2P_INTEROP_PEER2="127.0.0.1:41002" \
+          LIBP2P_INTEROP_PEER1_PID="$PEER1_PID" \
+          ./gradlew testDebugUnitTest \
+            --tests "org.pqchat.dht.network.transport.Libp2pInteropAndTorTransportTest" \
+            --tests "org.pqchat.dht.network.tor.TorFailClosedTest"
+          TEST_RC=$?
+          set -e
+
+          kill $PEER1_PID $PEER2_PID 2>/dev/null || true
+          exit $TEST_RC
+
+      - name: Publish Separate Local Conformance vs Interoperability Summary
+        if: always()
+        run: |
+          echo "## 🌐 Transport Conformance & Interoperability Report" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          if [ -f "app/build/reports/transport_interop_report.md" ]; then
+            cat app/build/reports/transport_interop_report.md >> $GITHUB_STEP_SUMMARY
+          else
+            echo "Interop report file not generated." >> $GITHUB_STEP_SUMMARY
+          fi
