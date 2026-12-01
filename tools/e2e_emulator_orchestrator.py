@@ -547,6 +547,47 @@ logcat -c
             print(f"[{self.name}] Failed to extract Alice QR payload: {e}", flush=True)
         return None
 
+    def extract_sas_8_digits(self) -> Optional[str]:
+        """Reads the 8-digit SAS verification code from the current UI hierarchy."""
+        if self.dry_run:
+            return "12345678"
+        root = self.dump_ui()
+        if root is None:
+            return None
+        sas_patterns = [
+            re.compile(r"\b(\d{4})[\s\-](\d{4})\b"),
+            re.compile(r"\b(\d{8})\b"),
+        ]
+        for node in root.iter("node"):
+            for attr in ("text", "content-desc"):
+                val = node.attrib.get(attr, "")
+                if not val:
+                    continue
+                for pat in sas_patterns:
+                    m = pat.search(val)
+                    if m:
+                        digits = "".join(m.groups())
+                        if len(digits) == 8 and digits.isdigit():
+                            return digits
+        return None
+
+    def check_sender_cover_ack_state(self) -> bool:
+        """Verifies real Cover-ACK delivery state on the sender via UI indicator or logcat."""
+        if self.dry_run:
+            return True
+        root = self.dump_ui()
+        if root is not None:
+            for node in root.iter("node"):
+                desc = (node.attrib.get("content-desc") or "").lower()
+                text = (node.attrib.get("text") or "").lower()
+                rid = (node.attrib.get("resource-id") or "").lower()
+                if any(tok in desc or tok in text or tok in rid for tok in ("delivered", "cover-ack", "cover_ack", "double check", "ack_delivered")):
+                    return True
+        code, out, _ = self.shell("logcat -d -s CoverAckProtocol:I ChatRepository:I")
+        if code == 0 and any(tok in out for tok in ("COVER_ACK_RECEIVED", "Cover-ACK verified", "DeliveryState.DELIVERED", "status=DELIVERED")):
+            return True
+        return False
+
     @staticmethod
     def parse_bounds(bounds_str: str) -> Optional[Tuple[int, int, int, int]]:
         m = re.match(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", bounds_str)
@@ -1145,10 +1186,110 @@ class MultiEmulatorOrchestrator:
         self.log_step(step_name, "PASS", details)
         return True
 
+    def sync_if_allowed(self, device: AdbDevice, auto_scroll: bool = True) -> bool:
+        """Triggers manual Sync chip only when --no-manual-sync is not set."""
+        if getattr(self.args, "no_manual_sync", False):
+            return False
+        return device.click_element(test_tag="chat_sync_chip", capture_on_fail=False, auto_scroll=auto_scroll)
+
+    def get_required_assertions(self) -> List[str]:
+        """Returns the list of mandatory assertions that must PASS for this E2E profile."""
+        required = [
+            "SAS 8-Digit Match (alice_bob)",
+            "Alice -> Bob Direct Message",
+        ]
+        if getattr(self.args, "verify_cover_ack", True):
+            required.append("Sender Cover-ACK State")
+        if self.nodes_count >= 3 and not self.args.basic:
+            required.append("Group Created by Alice")
+        if getattr(self.args, "verify_network_loss", False):
+            required.append("Network Loss Recovery")
+        if getattr(self.args, "verify_doze_delivery", False):
+            required.append("Post-Doze Delivery")
+        return required
+
+    def evaluate_required_assertions(self) -> Tuple[bool, List[str]]:
+        """Checks that every required assertion is present and has status PASS."""
+        passed_steps = {e["step"] for e in self.report_entries if e["status"] == "PASS"}
+        missing = [req for req in self.get_required_assertions() if req not in passed_steps]
+        return (len(missing) == 0), missing
+
+    def export_anonymized_screenshots(self) -> Path:
+        """Copies captured step screenshots into anonymized_screenshots/ with metadata stripped."""
+        anon_dir = self.output_dir / "anonymized_screenshots"
+        anon_dir.mkdir(parents=True, exist_ok=True)
+        idx = 1
+        for entry in self.report_entries:
+            sc_name = entry.get("screenshot")
+            if not sc_name:
+                continue
+            src = self.output_dir / sc_name
+            if not src.is_file():
+                continue
+            dst = anon_dir / f"step_{idx:03d}.png"
+            raw = src.read_bytes()
+            # Strip PNG tEXt/iTXt/zTXt metadata chunks if valid PNG
+            if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+                out = bytearray(raw[:8])
+                pos = 8
+                while pos + 12 <= len(raw):
+                    length = int.from_bytes(raw[pos:pos + 4], "big")
+                    ctype = raw[pos + 4:pos + 8]
+                    chunk_end = pos + 12 + length
+                    if chunk_end > len(raw):
+                        break
+                    if ctype not in (b"tEXt", b"iTXt", b"zTXt"):
+                        out.extend(raw[pos:chunk_end])
+                    pos = chunk_end
+                dst.write_bytes(bytes(out))
+            else:
+                dst.write_bytes(raw)
+            idx += 1
+        return anon_dir
+
+    def write_junit_xml(self, missing_required: List[str]) -> Path:
+        """Writes standard JUnit XML report (junit-e2e.xml) for CI publishing."""
+        junit_path = self.output_dir / "junit-e2e.xml"
+        suite = ET.Element("testsuite")
+        suite.set("name", f"PQChat.E2E.{self.nodes_count}Nodes")
+        total_cases = len(self.report_entries) + len(missing_required)
+        failures = sum(1 for e in self.report_entries if e["status"] == "FAIL") + len(missing_required)
+        suite.set("tests", str(total_cases))
+        suite.set("failures", str(failures))
+        suite.set("errors", "0")
+
+        for e in self.report_entries:
+            tc_el = ET.SubElement(suite, "testcase")
+            tc_el.set("classname", "org.pqchat.dht.e2e.MultiEmulatorOrchestrator")
+            tc_el.set("name", e["step"])
+            if e["status"] == "FAIL":
+                fail_el = ET.SubElement(tc_el, "failure")
+                fail_el.set("message", e["details"])
+                fail_el.text = f"[{e['time']}] {e['step']}: {e['details']}"
+
+        for req in missing_required:
+            tc_el = ET.SubElement(suite, "testcase")
+            tc_el.set("classname", "org.pqchat.dht.e2e.RequiredAssertions")
+            tc_el.set("name", f"RequiredAssertion::{req}")
+            fail_el = ET.SubElement(tc_el, "failure")
+            fail_el.set("message", f"Missing required E2E assertion: {req}")
+            fail_el.text = f"Mandatory assertion '{req}' did not complete with status PASS."
+
+        tree = ET.ElementTree(suite)
+        tree.write(junit_path, encoding="utf-8", xml_declaration=True)
+        return junit_path
+
     def generate_report(self):
+        req_ok, missing_required = self.evaluate_required_assertions()
+        self.write_junit_xml(missing_required)
+        self.export_anonymized_screenshots()
         report_text = f"# PQChat.DHT Multi-Emulator E2E Test Report ({self.nodes_count} Nodes)\n\n"
         report_text += f"- **Execution Timestamp:** {datetime.datetime.now().isoformat()}\n"
         report_text += f"- **Active Nodes Count:** {self.nodes_count}\n"
+        report_text += f"- **Fast Mode:** `{self.args.e2e_fast_mode}`\n"
+        report_text += f"- **Manual Sync Allowed:** `{not getattr(self.args, 'no_manual_sync', False)}`\n"
+        if missing_required:
+            report_text += f"- **Missing Required Assertions (FAIL):** `{', '.join(missing_required)}`\n"
         for dev in self.active_devices:
             report_text += f"- **{dev.name} Serial:** `{dev.serial}`\n"
         report_text += "\n## Test Step Results\n\n"
@@ -1159,11 +1300,11 @@ class MultiEmulatorOrchestrator:
             report_text += f"| {e['time']} | {e['step']} | {e['status']} | {e['details']} | {sc_md} |\n"
 
         passes = sum(1 for e in self.report_entries if e["status"] == "PASS")
-        fails = sum(1 for e in self.report_entries if e["status"] == "FAIL")
+        fails = sum(1 for e in self.report_entries if e["status"] == "FAIL") + len(missing_required)
         report_text += "\n\n## Summary\n\n"
         report_text += f"- **Total Steps:** {len(self.report_entries)}\n"
         report_text += f"- **Passed:** {passes}\n"
-        report_text += f"- **Failed:** {fails}\n\n"
+        report_text += f"- **Failed (incl. missing required assertions):** {fails}\n\n"
 
         with open(self.report_path, "w", encoding="utf-8") as f:
             f.write(report_text)
@@ -1206,13 +1347,19 @@ class MultiEmulatorOrchestrator:
                     self._phase_7_group_voice_notes()
                     self._phase_8_group_50_message_auto_rekey()
 
+            if getattr(self.args, "verify_network_loss", False) or getattr(self.args, "verify_doze_delivery", False):
+                self._phase_network_loss_and_doze_recovery()
+
             if getattr(self.args, "full", False) and not self.args.basic:
                 self._phase_optional_diagnostics()
 
             for dev in self.active_devices:
                 dev.dump_logcat(f"{dev.name.lower()}_logcat")
 
-            all_passed = all(e["status"] in ("PASS", "WARN") for e in self.report_entries)
+            req_ok, missing_required = self.evaluate_required_assertions()
+            all_passed = req_ok and all(e["status"] in ("PASS", "WARN") for e in self.report_entries)
+            if not req_ok:
+                print(f"[Orchestrator] ERROR: Missing required assertions: {missing_required}", flush=True)
             self.generate_report()
             print("=" * 70, flush=True)
             print(f"E2E ORCHESTRATION FINISHED: {'SUCCESS' if all_passed else 'FAILURE'}", flush=True)
@@ -1521,16 +1668,21 @@ class MultiEmulatorOrchestrator:
             start_sas = time.time()
             init_sas = False
             resp_sas = False
+            init_sas_digits: Optional[str] = None
+            resp_sas_digits: Optional[str] = None
 
             if self.args.dry_run:
                 init_sas = True
                 resp_sas = True
+                init_sas_digits = "12345678"
+                resp_sas_digits = "12345678"
 
             while time.time() - start_sas < sas_timeout and not (init_sas and resp_sas):
                 if not init_sas:
                     initiator.ensure_app_foreground()
                     if initiator.find_node(test_tag="handshake_confirm_verified_button") or initiator.find_node(text="Confirm identity"):
-                        print(f"[{initiator.name}] SAS verification dialog appeared! Confirming...", flush=True)
+                        init_sas_digits = initiator.extract_sas_8_digits()
+                        print(f"[{initiator.name}] SAS verification dialog appeared (8-digit SAS read: {init_sas_digits is not None})! Confirming...", flush=True)
                         initiator.click_element(test_tag="handshake_confirm_verified_button", text="Confirm identity")
                         init_sas = True
                     elif initiator.find_node(test_tag="chat_message_input") or initiator.find_node(test_tag=f"contact_item_{responder.name}"):
@@ -1540,7 +1692,8 @@ class MultiEmulatorOrchestrator:
                 if not resp_sas:
                     responder.ensure_app_foreground()
                     if responder.find_node(test_tag="handshake_confirm_verified_button") or responder.find_node(text="Confirm identity"):
-                        print(f"[{responder.name}] SAS verification dialog appeared! Confirming...", flush=True)
+                        resp_sas_digits = responder.extract_sas_8_digits()
+                        print(f"[{responder.name}] SAS verification dialog appeared (8-digit SAS read: {resp_sas_digits is not None})! Confirming...", flush=True)
                         responder.click_element(test_tag="handshake_confirm_verified_button", text="Confirm identity")
                         resp_sas = True
                     elif responder.find_node(test_tag="chat_message_input") or responder.find_node(test_tag=f"contact_item_{initiator.name}"):
@@ -1553,11 +1706,28 @@ class MultiEmulatorOrchestrator:
                 self.sleep(2.0)
 
             sc_sas = initiator.screencap(f"{step_num}_{pair_label}_sas")
-            if init_sas and resp_sas:
+            sas_digits_matched = (
+                init_sas_digits is not None
+                and resp_sas_digits is not None
+                and len(init_sas_digits) == 8
+                and init_sas_digits == resp_sas_digits
+            )
+            if init_sas and resp_sas and sas_digits_matched:
+                self.log_step(
+                    f"SAS 8-Digit Match ({pair_label})",
+                    "PASS",
+                    f"8-digit SAS matched across both {initiator.name} and {responder.name} screens",
+                    sc_sas,
+                )
                 self.log_step(f"SAS Verified ({pair_label})", "PASS", f"SAS verification completed on {initiator.name} and {responder.name}", sc_sas)
                 handshake_ok = True
             else:
-                self.log_step(f"SAS Verified ({pair_label})", fail_status, f"SAS verification not reached within timeout (initiator={init_sas}, responder={resp_sas}){retry_note}", sc_sas)
+                self.log_step(
+                    f"SAS 8-Digit Match ({pair_label})",
+                    fail_status,
+                    f"8-digit SAS comparison failed (initiator_read={init_sas_digits is not None}, responder_read={resp_sas_digits is not None}, equal={init_sas_digits == resp_sas_digits}){retry_note}",
+                    sc_sas,
+                )
                 handshake_ok = False
 
         finally:
@@ -1665,19 +1835,39 @@ class MultiEmulatorOrchestrator:
         self.sleep(0.5)
         self.alice.click_element(test_tag="chat_send_button", content_desc="Send")
         self.alice.close_keyboard()
-        self.alice.click_element(test_tag="chat_sync_chip", capture_on_fail=False)
+        self.sync_if_allowed(self.alice)
         self.sleep(send_settle)
 
         # Bob receives direct message
         self.bob.close_keyboard()
         print(f"[Bob] Waiting for direct message '{direct_msg}'...", flush=True)
-        alice_dm_tick = lambda: self.alice.click_element(test_tag="chat_sync_chip", capture_on_fail=False)
-        rcv_ok = self.bob.wait_for_element(text=direct_msg, timeout=dm_timeout, sync_chip_tag="chat_sync_chip", on_tick=alice_dm_tick)
+        no_sync = getattr(self.args, "no_manual_sync", False)
+        alice_dm_tick = None if no_sync else (lambda: self.sync_if_allowed(self.alice))
+        sync_tag = None if no_sync else "chat_sync_chip"
+        rcv_ok = self.bob.wait_for_element(text=direct_msg, timeout=dm_timeout, sync_chip_tag=sync_tag, on_tick=alice_dm_tick)
         sc_bob_rcv = self.bob.screencap("02_bob_rcv_direct_msg")
         if rcv_ok:
             self.log_step("Alice -> Bob Direct Message", "PASS", f"Bob received '{direct_msg}' via DHT", sc_bob_rcv)
         else:
             self.log_step("Alice -> Bob Direct Message", "FAIL", f"Bob did not receive '{direct_msg}' within {dm_timeout}s", sc_bob_rcv)
+
+        # Verify real Cover-ACK state on sender (Alice) after Bob's receipt
+        if getattr(self.args, "verify_cover_ack", True):
+            cover_ack_timeout = 90 if no_sync else 35
+            cover_ack_start = time.time()
+            cover_ack_ok = bool(self.args.dry_run)
+            while not cover_ack_ok and (time.time() - cover_ack_start) < cover_ack_timeout:
+                if not no_sync:
+                    self.sync_if_allowed(self.alice)
+                if self.alice.check_sender_cover_ack_state():
+                    cover_ack_ok = True
+                    break
+                self.sleep(2.0)
+            sc_cover_ack = self.alice.screencap("02_alice_cover_ack_state")
+            if cover_ack_ok:
+                self.log_step("Sender Cover-ACK State", "PASS", "Confirmed real Cover-ACK delivered state on sender (Alice)", sc_cover_ack)
+            else:
+                self.log_step("Sender Cover-ACK State", "FAIL", f"Sender (Alice) did not observe Cover-ACK delivered state within {cover_ack_timeout}s", sc_cover_ack)
 
         # Turn 2: Bob replies to Alice
         direct_ack = "Hello_Alice_Direct_ACK_PQC"
@@ -2553,6 +2743,62 @@ class MultiEmulatorOrchestrator:
             else:
                 self.log_step("GroupKeySync Logcat Evidence", "WARN", "Epoch 2 UI verified; rotated key logcat tag truncated or filtered")
 
+    def _phase_network_loss_and_doze_recovery(self):
+        """Tests message delivery after network outage and after Android Doze idle mode."""
+        print("\n--- PHASE: NETWORK LOSS & DOZE DELIVERY RECOVERY ---", flush=True)
+        no_sync = getattr(self.args, "no_manual_sync", False)
+        sync_tag = None if no_sync else "chat_sync_chip"
+        timeout = 180 if no_sync else 60
+
+        if getattr(self.args, "verify_network_loss", False):
+            net_msg = "NetLoss_Recovery_Msg_PQC"
+            if self.args.dry_run:
+                self.log_step("Network Loss Recovery", "PASS", f"Dry-run: verified delivery of '{net_msg}' after outage")
+            else:
+                self.bob.shell("svc wifi disable")
+                self.bob.shell("svc data disable")
+                self.sleep(2.0)
+                self.alice.ensure_app_foreground()
+                self.alice.click_element(test_tag="chat_message_input")
+                self.alice.type_text(net_msg)
+                self.alice.click_element(test_tag="chat_send_button", content_desc="Send")
+                self.alice.close_keyboard()
+                self.sleep(4.0)
+                self.bob.shell("svc wifi enable")
+                self.bob.shell("svc data enable")
+                self.sleep(3.0)
+                ok = self.bob.wait_for_element(text=net_msg, timeout=timeout, sync_chip_tag=sync_tag)
+                sc = self.bob.screencap("12_bob_network_loss_recovery")
+                if ok:
+                    self.log_step("Network Loss Recovery", "PASS", f"Bob received '{net_msg}' after network outage", sc)
+                else:
+                    self.log_step("Network Loss Recovery", "FAIL", f"Bob missed '{net_msg}' after network outage", sc)
+
+        if getattr(self.args, "verify_doze_delivery", False):
+            doze_msg = "Post_Doze_Delivery_Msg_PQC"
+            if self.args.dry_run:
+                self.log_step("Post-Doze Delivery", "PASS", f"Dry-run: verified delivery of '{doze_msg}' after Doze")
+            else:
+                self.bob.shell("dumpsys battery unplug")
+                self.bob.shell("dumpsys deviceidle force-idle")
+                self.sleep(2.0)
+                self.alice.ensure_app_foreground()
+                self.alice.click_element(test_tag="chat_message_input")
+                self.alice.type_text(doze_msg)
+                self.alice.click_element(test_tag="chat_send_button", content_desc="Send")
+                self.alice.close_keyboard()
+                self.sleep(5.0)
+                self.bob.shell("dumpsys deviceidle unforce")
+                self.bob.shell("dumpsys battery reset")
+                self.bob.wake_and_unlock()
+                self.bob.ensure_app_foreground()
+                ok = self.bob.wait_for_element(text=doze_msg, timeout=timeout, sync_chip_tag=sync_tag)
+                sc = self.bob.screencap("13_bob_post_doze_delivery")
+                if ok:
+                    self.log_step("Post-Doze Delivery", "PASS", f"Bob received '{doze_msg}' after exiting Doze", sc)
+                else:
+                    self.log_step("Post-Doze Delivery", "FAIL", f"Bob missed '{doze_msg}' after exiting Doze", sc)
+
     def _phase_optional_diagnostics(self):
         print("\n--- PHASE: DIAGNOSTICS & TELEMETRY ---", flush=True)
         try:
@@ -2568,7 +2814,7 @@ class MultiEmulatorOrchestrator:
             self.log_step("Diagnostics Optional", "WARN", f"Skipped: {e}")
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="PQChat.DHT E2E Multi-Emulator Orchestrator")
     parser.add_argument("--alice", default="emulator-5554", help="ADB serial for Alice emulator")
     parser.add_argument("--bob", default="emulator-5556", help="ADB serial for Bob emulator")
@@ -2584,11 +2830,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--skip-debloat", action="store_true", help="Skip debloat if emulators were already prepared")
     parser.add_argument("--real-dht", action="store_true", help="Run against real BitTorrent Mainline DHT network instead of simulated local cluster")
     parser.add_argument("--e2e-fast-mode", action="store_true", default=True, help="Enable deterministic fast traffic & polling mode (default: True)")
-    parser.add_argument("--no-fast-mode", action="store_false", dest="e2e_fast_mode", help="Disable fast traffic & polling mode")
+    parser.add_argument("--no-fast-mode", action="store_false", dest="e2e_fast_mode", help="Disable fast traffic & polling mode (production scheduler)")
+    parser.add_argument("--no-manual-sync", action="store_true", default=False, help="Forbid tapping manual Sync chip (rely strictly on production scheduler)")
+    parser.add_argument("--verify-cover-ack", action="store_true", default=True, help="Require real sender Cover-ACK state assertion")
+    parser.add_argument("--verify-network-loss", action="store_true", default=False, help="Run and require network outage recovery assertion")
+    parser.add_argument("--verify-doze-delivery", action="store_true", default=False, help="Run and require post-Doze delivery assertion")
     parser.add_argument("--network-profile", choices=NETWORK_PROFILES,
                         help="Run the Linux mobile chaos scenario on two disposable emulators")
     parser.add_argument("--packet-loss", type=int, default=30, help="Percentage of testbed replies to drop")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.network_profile:
         if args.nodes != 2 or args.real_dht or args.dry_run or not 0 <= args.packet_loss <= 100:
             parser.error("Chaos requires two live emulators, the local testbed and 0..100 percent loss")

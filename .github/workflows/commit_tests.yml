@@ -2,19 +2,9 @@ name: Commit Tests
 
 on:
   push:
-    branches: [ "main", "fix/**", "test/**" ]
-    paths:
-      - 'app/**'
-      - 'tools/**'
-      - 'scripts/**'
-      - '.github/workflows/commit_tests.yml'
+    branches: [ "**" ]
   pull_request:
     branches: [ "main" ]
-    paths:
-      - 'app/**'
-      - 'tools/**'
-      - 'scripts/**'
-      - '.github/workflows/commit_tests.yml'
   workflow_dispatch:
     inputs:
       nodes:
@@ -591,7 +581,8 @@ jobs:
             --apk app/build/outputs/apk/debug/app-debug.apk \
             --output-dir build/e2e-screenshots-${{ matrix.nodes }}nodes \
             --full \
-            --e2e-fast-mode
+            --e2e-fast-mode \
+            --verify-cover-ack
 
       - name: Publish Simulated E2E Summary to GitHub Job Summary
         if: always()
@@ -613,8 +604,11 @@ jobs:
         with:
           name: simulated-dht-e2e-trace-${{ matrix.nodes }}nodes
           path: |
-            build/e2e-screenshots-${{ matrix.nodes }}nodes/
+            build/e2e-screenshots-${{ matrix.nodes }}nodes/junit-e2e.xml
+            build/e2e-screenshots-${{ matrix.nodes }}nodes/report.md
+            build/e2e-screenshots-${{ matrix.nodes }}nodes/anonymized_screenshots/
             /tmp/emu_*.log
+          if-no-files-found: ignore
 
       - name: Stop Emulators
         if: always()
