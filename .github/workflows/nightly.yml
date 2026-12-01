@@ -1068,21 +1068,21 @@ jobs:
 
       - name: Download Real DHT Measurement Artifacts
         continue-on-error: true
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
           name: real-dht-measurements
           path: build/ci_telemetry/real_dht
 
       - name: Download DHT Testbed Correlation Artifacts
         continue-on-error: true
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
           name: dht-testbed-correlation-artifacts
           path: build/ci_telemetry/testbed
 
       - name: Download Adversarial Simulation Artifacts
         continue-on-error: true
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
           name: adversarial-simulation-results
           path: build/ci_telemetry/adversarial
@@ -1283,7 +1283,7 @@ jobs:
           path: ${{ env.APK_NAME }}
 
       - name: Download Real DHT Measurement Artifacts
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
           name: real-dht-measurements
           path: build/nightly-measurements
