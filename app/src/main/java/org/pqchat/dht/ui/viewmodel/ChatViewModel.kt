@@ -22,6 +22,7 @@ import org.pqchat.dht.data.db.ContactEntity
 import org.pqchat.dht.data.db.GroupEntity
 import org.pqchat.dht.data.db.GroupMemberEntity
 import org.pqchat.dht.data.db.MessageEntity
+import org.pqchat.dht.data.db.RestoredPeer
 import org.pqchat.dht.data.repository.ChatRepository
 import org.pqchat.dht.dht.leaf.DhtClient
 import org.pqchat.dht.dht.leaf.DhtLeafNode
@@ -93,6 +94,9 @@ class ChatViewModel @JvmOverloads constructor(
     val contacts: StateFlow<List<ContactEntity>> = repository.getAllContactsFlow()
         .stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
 
+    val restoredPeers = repository.getRestoredPeersFlow()
+        .stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
+
     val groups: StateFlow<List<GroupEntity>> = repository.getAllGroupsFlow()
         .stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
 
@@ -161,6 +165,15 @@ class ChatViewModel @JvmOverloads constructor(
 
     private val _handshakeCompleted = MutableStateFlow<HandshakeCompletedState?>(null)
     val handshakeCompleted: StateFlow<HandshakeCompletedState?> = _handshakeCompleted.asStateFlow()
+
+    private class RestoredPairingAttempt(val peer: RestoredPeer) {
+        var contact: ContactEntity? = null
+    }
+
+    private val restoredPairingLock = Any()
+    private var restoredPairingAttempt: RestoredPairingAttempt? = null
+    private val _restoredPeerForPairing = MutableStateFlow<RestoredPeer?>(null)
+    val restoredPeerForPairing = _restoredPeerForPairing.asStateFlow()
 
     private val isBobHandshakeProcessing = java.util.concurrent.atomic.AtomicBoolean(false)
 
@@ -378,37 +391,9 @@ class ChatViewModel @JvmOverloads constructor(
         var decoded: org.pqchat.dht.media.StegoIdentityBackup.BackupPayload? = null
         try {
             decoded = org.pqchat.dht.media.StegoIdentityBackup.importBackupFromPng8(pngBytes, passphrase)
+            val importedContacts = repository.importBackupContacts(decoded.contacts)
             val restoredFp = decoded.masterIdentitySeed?.let { seedBytes ->
                 settingsManager.restoreMasterIdentitySeed(seedBytes)
-            }
-            var importedContacts = 0
-            for (rec in decoded.contacts) {
-                val bitmap = if (rec.receivedBitmap.size == 128) {
-                    rec.receivedBitmap.copyOf()
-                } else {
-                    ByteArray(128).also { dst ->
-                        System.arraycopy(rec.receivedBitmap, 0, dst, 0, minOf(rec.receivedBitmap.size, 128))
-                    }
-                }
-                val entity = ContactEntity(
-                    id = rec.id,
-                    name = rec.name,
-                    chainKeyOut = rec.chainKeyOut.copyOf(),
-                    chainKeyIn = rec.chainKeyIn.copyOf(),
-                    counterOut = rec.counterOut,
-                    counterIn = rec.counterIn,
-                    rekeyEpoch = rec.rekeyEpoch,
-                    receivedBitmapBase = rec.receivedBitmapBase,
-                    receivedBitmap = bitmap,
-                    lastActive = rec.lastActive,
-                    isInitiator = rec.isInitiator,
-                    sas = rec.sas,
-                    fingerprint = rec.fingerprint,
-                    isVerified = rec.isVerified
-                )
-                repository.addContact(entity)
-                entity.zeroSensitiveMemory()
-                importedContacts++
             }
             var restoredCfg = false
             decoded.localConfig?.let { cfg ->
@@ -427,7 +412,7 @@ class ChatViewModel @JvmOverloads constructor(
                 settingsManager.setIntervalDozeSleep(cfg.intervalDozeSleepMs)
                 restoredCfg = true
             }
-            _statusNotification.value = "Restored PNG-8 backup ($importedContacts contacts)"
+            _statusNotification.value = "Restored PNG-8 backup ($importedContacts contacts to pair again)"
             Result.success(
                 StegoBackupImportSummary(
                     restoredIdentityFingerprint = restoredFp,
@@ -435,10 +420,20 @@ class ChatViewModel @JvmOverloads constructor(
                     restoredConfig = restoredCfg
                 )
             )
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (t: Throwable) {
             Result.failure(t)
         } finally {
             decoded?.zero()
+        }
+    }
+
+    fun beginRestoredPeerPairing(peer: RestoredPeer) {
+        resetHandshakeState()
+        synchronized(restoredPairingLock) {
+            restoredPairingAttempt = RestoredPairingAttempt(peer)
+            _restoredPeerForPairing.value = peer
         }
     }
 
@@ -1078,6 +1073,7 @@ class ChatViewModel @JvmOverloads constructor(
      * Sensitive private key sk_A is preserved across corrupted/invalid frames and only wiped on verified key confirmation.
      */
     fun startAliceHandshake(contactName: String = "Bob") {
+        val restoredAttempt = synchronized(restoredPairingLock) { restoredPairingAttempt }
         val aliceInit = HandshakeManager.aliceCreateHandshake()
         _aliceHandshakeState.value = aliceInit
         _isHandshaking.value = true
@@ -1119,7 +1115,7 @@ class ChatViewModel @JvmOverloads constructor(
                             decapsulationSuccess = true
                         )
 
-                        val newContactId = UUID.randomUUID().toString()
+                        val newContactId = restoredAttempt?.peer?.backupContactId ?: UUID.randomUUID().toString()
                         val newContact = ContactEntity(
                             id = newContactId,
                             name = contactName,
@@ -1134,7 +1130,23 @@ class ChatViewModel @JvmOverloads constructor(
                             resyncRootKeyIn = session.resyncRootKeyIn
                         )
 
-                        repository.addContact(newContact)
+                        if (restoredAttempt == null) {
+                            repository.addContact(newContact)
+                        } else {
+                            val staged = synchronized(restoredPairingLock) {
+                                if (restoredPairingAttempt !== restoredAttempt || !isActive) {
+                                    false
+                                } else {
+                                    restoredAttempt.contact?.zeroSensitiveMemory()
+                                    restoredAttempt.contact = newContact
+                                    true
+                                }
+                            }
+                            if (!staged) {
+                                newContact.zeroSensitiveMemory()
+                                return@launch
+                            }
+                        }
                         _aliceHandshakeState.value = null
                         _isHandshaking.value = false
                         _handshakeCompleted.value = HandshakeCompletedState(
@@ -1173,6 +1185,7 @@ class ChatViewModel @JvmOverloads constructor(
         contactName: String = "Alice",
         intervalMs: Long = 15_000L
     ) {
+        if (_restoredPeerForPairing.value != null) return
         if (!isBobHandshakeProcessing.compareAndSet(false, true)) {
             android.util.Log.w("BobHandshake", "Bob handshake is already running, ignoring duplicate invocation")
             return
@@ -1521,20 +1534,44 @@ class ChatViewModel @JvmOverloads constructor(
         }
     }
 
-    fun confirmHandshakeAndVerify(contactId: String) {
-        viewModelScope.launch(Dispatchers.IO) {
-            repository.setContactVerified(contactId, true)
+    suspend fun confirmHandshakeAndVerify(contactId: String): Boolean {
+        val restored = synchronized(restoredPairingLock) { restoredPairingAttempt }
+        if (restored != null) {
+            val contact = synchronized(restoredPairingLock) {
+                if (restoredPairingAttempt !== restored) return@synchronized null
+                restored.contact?.takeIf { it.id == contactId }?.also { restored.contact = null }
+            } ?: return false
+            val completed = try {
+                withContext(Dispatchers.IO) {
+                    repository.completeRestoredPeerPairing(contact.copy(isVerified = true))
+                }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                false
+            } finally {
+                contact.zeroSensitiveMemory()
+            }
+            if (!completed) {
+                resetHandshakeState(keepRestoredPeer = true)
+                _statusNotification.value = "Could not save this verified pairing. Return to your contacts and try again."
+                return false
+            }
+        } else {
+            withContext(Dispatchers.IO) { repository.setContactVerified(contactId, true) }
         }
         _selectedContactId.value = contactId
         resetHandshakeState()
+        return true
     }
 
     fun confirmHandshakeWithoutVerification(contactId: String) {
+        if (_restoredPeerForPairing.value != null) return
         _selectedContactId.value = contactId
         resetHandshakeState()
     }
 
-    fun resetHandshakeState() {
+    fun resetHandshakeState(keepRestoredPeer: Boolean = false) {
         aliceHandshakeJob?.cancel()
         aliceHandshakeJob = null
         bobHandshakeJob?.cancel()
@@ -1548,6 +1585,12 @@ class ChatViewModel @JvmOverloads constructor(
         _isHandshaking.value = false
         _handshakeCompleted.value = null
         _statusNotification.value = null
+        synchronized(restoredPairingLock) {
+            restoredPairingAttempt?.contact?.zeroSensitiveMemory()
+            val peer = _restoredPeerForPairing.value.takeIf { keepRestoredPeer }
+            restoredPairingAttempt = peer?.let(::RestoredPairingAttempt)
+            _restoredPeerForPairing.value = peer
+        }
     }
 
     fun dismissNotification() {

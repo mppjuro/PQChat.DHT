@@ -2703,7 +2703,7 @@ fun SettingsScreen(
                             val res = viewModel.importStegoBackupPng(bytes, passCopy)
                             isImporting = false
                             res.onSuccess { summary ->
-                                importStatus = "Restored offline (${summary.restoredContactsCount} contacts" +
+                                importStatus = "Restored offline (${summary.restoredContactsCount} contacts to pair again" +
                                     (if (summary.restoredIdentityFingerprint != null) ", identity ${summary.restoredIdentityFingerprint}" else "") +
                                     (if (summary.restoredConfig) ", local config" else "") + ")"
                             }.onFailure { err ->

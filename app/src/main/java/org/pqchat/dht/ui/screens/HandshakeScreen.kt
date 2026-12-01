@@ -91,16 +91,18 @@ fun HandshakeScreen(
     val bobHandshakeDetail by viewModel.bobHandshakeDetail.collectAsState()
     val notification by viewModel.statusNotification.collectAsState()
     val handshakeCompleted by viewModel.handshakeCompleted.collectAsState()
+    val restoredPeer by viewModel.restoredPeerForPairing.collectAsState()
+    var confirmingHandshake by remember { mutableStateOf(false) }
 
     var galleryScanError by remember { mutableStateOf<String?>(null) }
 
     // Ensure fresh handshake state on entrance and cleanup on disposal
     LaunchedEffect(Unit) {
-        contactName = ""
+        contactName = viewModel.restoredPeerForPairing.value?.displayName.orEmpty()
         qrBase64Input = ""
         isManualInputExpanded = false
         galleryScanError = null
-        viewModel.resetHandshakeState()
+        viewModel.resetHandshakeState(keepRestoredPeer = true)
     }
 
     DisposableEffect(Unit) {
@@ -223,11 +225,11 @@ fun HandshakeScreen(
                     selected = selectedTab == 0,
                     onClick = {
                         selectedTab = 0
-                        contactName = ""
+                        contactName = restoredPeer?.displayName.orEmpty()
                         qrBase64Input = ""
                         isManualInputExpanded = false
                         galleryScanError = null
-                        viewModel.resetHandshakeState()
+                        viewModel.resetHandshakeState(keepRestoredPeer = true)
                     },
                     text = { Text("Alice (Display QR)") },
                     icon = { Icon(Icons.Default.QrCode, contentDescription = null) },
@@ -235,6 +237,7 @@ fun HandshakeScreen(
                 )
                 Tab(
                     selected = selectedTab == 1,
+                    enabled = restoredPeer == null,
                     onClick = {
                         selectedTab = 1
                         contactName = ""
@@ -462,10 +465,10 @@ fun HandshakeScreen(
                         ) {
                             OutlinedButton(
                                 onClick = {
-                                    contactName = ""
+                                    contactName = restoredPeer?.displayName.orEmpty()
                                     qrBase64Input = ""
                                     galleryScanError = null
-                                    viewModel.resetHandshakeState()
+                                    viewModel.resetHandshakeState(keepRestoredPeer = true)
                                 },
                                 colors = ButtonDefaults.outlinedButtonColors(contentColor = AmberWarning),
                                 border = BorderStroke(1.dp, AmberWarning),
@@ -478,7 +481,7 @@ fun HandshakeScreen(
                             }
                             Button(
                                 onClick = {
-                                    viewModel.resetHandshakeState()
+                                    viewModel.resetHandshakeState(keepRestoredPeer = true)
                                     val name = contactName.trim().ifBlank { "Bob" }
                                     viewModel.startAliceHandshake(name)
                                 },
@@ -868,10 +871,12 @@ fun HandshakeScreen(
             AlertDialog(
                 modifier = Modifier.semantics { testTagsAsResourceId = true },
                 onDismissRequest = {
-                    contactName = ""
-                    qrBase64Input = ""
-                    viewModel.resetHandshakeState()
-                    onBack()
+                    if (!confirmingHandshake) {
+                        contactName = ""
+                        qrBase64Input = ""
+                        viewModel.resetHandshakeState()
+                        onBack()
+                    }
                 },
                 icon = {
                     Icon(
@@ -942,12 +947,21 @@ fun HandshakeScreen(
                 confirmButton = {
                     Button(
                         onClick = {
-                            val targetId = completedState.contactId
-                            viewModel.confirmHandshakeAndVerify(targetId)
-                            contactName = ""
-                            qrBase64Input = ""
-                            onSuccess(targetId)
+                            confirmingHandshake = true
+                            coroutineScope.launch {
+                                try {
+                                    val targetId = completedState.contactId
+                                    if (viewModel.confirmHandshakeAndVerify(targetId)) {
+                                        contactName = ""
+                                        qrBase64Input = ""
+                                        onSuccess(targetId)
+                                    }
+                                } finally {
+                                    confirmingHandshake = false
+                                }
+                            }
                         },
+                        enabled = !confirmingHandshake,
                         colors = ButtonDefaults.buttonColors(
                             containerColor = ElectricGreen,
                             contentColor = Color.Black
@@ -963,7 +977,7 @@ fun HandshakeScreen(
                     }
                 },
                 dismissButton = {
-                    OutlinedButton(
+                    if (restoredPeer == null) OutlinedButton(
                         onClick = {
                             val targetId = completedState.contactId
                             viewModel.confirmHandshakeWithoutVerification(targetId)

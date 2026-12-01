@@ -4,6 +4,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -23,10 +24,12 @@ import org.pqchat.dht.data.db.PendingRekeyOfferDao
 import org.pqchat.dht.data.db.PollDao
 import org.pqchat.dht.data.db.PollEntity
 import org.pqchat.dht.data.db.PollVoteEntity
+import org.pqchat.dht.data.db.RestoredPeer
 import org.pqchat.dht.data.db.SkippedKeyDao
 import org.pqchat.dht.data.settings.AppSettingsManager
 import org.pqchat.dht.dht.leaf.DhtClient
 import org.pqchat.dht.dht.leaf.DhtLeafNode
+import org.pqchat.dht.media.StegoIdentityBackup.ContactBackupRecord
 import org.pqchat.dht.media.voice.VoiceSegmentAssembler
 import org.pqchat.dht.protocol.RatchetChain
 import org.pqchat.dht.research.ResearchTelemetryManager
@@ -79,6 +82,9 @@ class ChatRepository(
     pollBatchRandom: Random = CryptoUtils.secureRandom,
     database: AppDatabase? = null
 ) : Closeable {
+
+    private val restoredPeerDao = database?.restoredPeerDao()
+    private val backupContactImporter = database?.let { BackupContactImporter(it, it.restoredPeerDao()) }
 
     private val ctx = ChatRepositoryContext(
         contactDao = contactDao,
@@ -313,6 +319,11 @@ class ChatRepository(
 
     // Handshake & contact delegates
     fun getAllContactsFlow(): Flow<List<ContactEntity>> = handshakeRepo.getAllContactsFlow()
+    fun getRestoredPeersFlow(): Flow<List<RestoredPeer>> = restoredPeerDao?.observe() ?: flowOf(emptyList())
+    suspend fun importBackupContacts(contacts: List<ContactBackupRecord>): Int =
+        if (contacts.isEmpty()) 0 else checkNotNull(backupContactImporter).importContacts(contacts)
+    suspend fun completeRestoredPeerPairing(contact: ContactEntity): Boolean =
+        checkNotNull(backupContactImporter).completePairing(contact)
     suspend fun addContact(contact: ContactEntity) = handshakeRepo.addContact(contact)
     suspend fun ensureSelfNotesContactExists() = handshakeRepo.ensureSelfNotesContactExists()
     suspend fun getContact(contactId: String): ContactEntity? = handshakeRepo.getContact(contactId)

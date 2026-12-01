@@ -49,6 +49,7 @@ fun ContactListScreen(
     val appColors = LocalAppColors.current
 
     val contacts by viewModel.contacts.collectAsState()
+    val restoredPeers by viewModel.restoredPeers.collectAsState()
     val groups by viewModel.groups.collectAsState()
     var showCreateGroupDialog by remember { mutableStateOf(false) }
     val dhtPeers by viewModel.dhtPeerCount.collectAsState()
@@ -491,7 +492,20 @@ fun ContactListScreen(
                     }
                 }
 
-                if (peerContacts.isEmpty()) {
+                items(restoredPeers, key = { "restored_${it.backupContactId}" }) { peer ->
+                    ListItem(
+                        headlineContent = { Text(peer.displayName) },
+                        supportingContent = { Text("Pair again before sending messages") },
+                        trailingContent = {
+                            TextButton(onClick = {
+                                viewModel.beginRestoredPeerPairing(peer)
+                                onNewChatClick()
+                            }) { Text("Pair again") }
+                        }
+                    )
+                }
+
+                if (peerContacts.isEmpty() && restoredPeers.isEmpty()) {
                     item(key = "empty_state") {
                         Surface(
                             color = appColors.surface.copy(alpha = 0.6f),
