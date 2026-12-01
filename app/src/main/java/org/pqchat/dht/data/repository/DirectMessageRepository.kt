@@ -1,5 +1,7 @@
 package org.pqchat.dht.data.repository
 
+import androidx.room.withTransaction
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -16,11 +18,14 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import org.pqchat.dht.crypto.BinaryFrameCodec
 import org.pqchat.dht.crypto.CryptoUtils
+import org.pqchat.dht.data.db.AppDatabase
+import org.pqchat.dht.data.db.DhtOutboxRecord
 import org.pqchat.dht.data.db.EncryptedBlob
 import org.pqchat.dht.data.db.EncryptedLong
 import org.pqchat.dht.data.db.EncryptedText
 import org.pqchat.dht.data.db.MessageEntity
 import org.pqchat.dht.data.db.SkippedKeyEntity
+import org.pqchat.dht.data.settings.DefaultRepublishConfig
 import org.pqchat.dht.debug.MessageDebugLogger
 import org.pqchat.dht.dht.leaf.DhtClient
 import org.pqchat.dht.dht.leaf.DhtLeafNode
@@ -37,6 +42,7 @@ import org.pqchat.dht.traffic.OutboundPoissonFrame
 import org.pqchat.dht.traffic.PacketClass
 import org.pqchat.dht.traffic.PendingAck
 import org.pqchat.dht.traffic.PollingWorker
+import org.pqchat.dht.traffic.putScheduledFrame
 import java.util.Locale
 import java.util.UUID
 
@@ -1433,13 +1439,13 @@ internal class DirectMessageRepository(
         var contact = ctx.contactDao.getContactById(contactId) ?: return false
         val isSelf = contactId == ChatRepository.SELF_CONTACT_ID
         var anyProcessed = false
+        var codedProbed = false
 
         if (!skipAckCheck) {
             ctx.pollingCoordinator.checkPendingAcks(contactId)
         }
         ctx.pollingCoordinator.executeDecoyGets(contactId)
 
-        var codedProbed = false
         if (pollPendingSkippedKeys(contactId)) {
             anyProcessed = true
             contact = ctx.contactDao.getContactById(contactId) ?: return true
@@ -2374,53 +2380,118 @@ internal class DirectMessageRepository(
     }
 
     suspend fun purgeExpiredMessages(now: Long = System.currentTimeMillis()): Int = withContext(Dispatchers.IO) {
-        val expired = ctx.messageDao.getExpiredMessages(now)
-        var count = 0
-        for (msg in expired) {
-            purgeSingleExpiredMessage(msg)
-            count++
-        }
-        count
+        ctx.messageDao.getExpiredMessages(now).count { purgeStoredExpiredMessage(it) }
     }
 
-    suspend fun purgeSingleExpiredMessage(msg: MessageEntity) = withContext(Dispatchers.IO) {
-        val rowId = MessageEntity.computeMessageRowId(msg.contactId, msg.seqEpoch, msg.seqNum, msg.isOutgoing)
-        val noiseText = CryptoUtils.toHex(CryptoUtils.secureRandomBytes(32))
-        val noiseBytes = CryptoUtils.secureRandomBytes(64)
-        val wipedEncText = EncryptedText(noiseText, "messages", rowId, "textContent")
-        val wipedEncBlob = EncryptedBlob(noiseBytes, "messages", rowId, "imageBytes")
-        val wipedEncVoice = EncryptedBlob(noiseBytes, "messages", rowId, "voiceBytes")
-        ctx.messageDao.wipeMessageContent(msg.id, wipedEncText, wipedEncBlob, wipedEncVoice)
+    suspend fun purgeSingleExpiredMessage(msg: MessageEntity) {
+        withContext(Dispatchers.IO) { purgeStoredExpiredMessage(msg) }
+    }
 
-        ctx.messageDao.deleteMessageById(msg.id)
+    private suspend fun purgeStoredExpiredMessage(msg: MessageEntity): Boolean {
+        val database = ctx.database
+        val records = ctx.getContactMutex(msg.contactId).withLock {
+            val saved = if (database == null) {
+                expireMessageAndSaveWrites(msg.id, null)
+            } else {
+                database.withTransaction { expireMessageAndSaveWrites(msg.id, database) }
+            } ?: return@withLock null
 
-        val tombstonePayload = BinaryFrameCodec.createTombstonePayload()
+            ctx.outboundPoissonQueue.removeForMessageId(msg.id)
+            if (PollingWorker.unregisterRepublishTask(msg.id) != null) {
+                ctx.onRepublishTaskUpdated?.invoke()
+            }
+            saved
+        } ?: return false
 
-        if (msg.slotTarget != null && msg.slotEdSeed != null) {
-            try {
-                ctx.dhtLeafNode.putMutable(
-                    target = msg.slotTarget,
-                    v = tombstonePayload,
-                    seq = DhtClient.DEFAULT_MUTABLE_SEQ + 1L,
-                    salt = null,
-                    sk = msg.slotEdSeed.raw,
-                    skipLocalStore = true
-                )
-            } catch (_: Exception) {}
+        msg.zeroSensitiveMemory()
+        if (database != null) {
+            if (records.isNotEmpty()) ctx.outboxPublisher.pushDue()
+        } else {
+            publishExpiryWritesWithoutDatabase(records)
+        }
+        return true
+    }
+
+    private suspend fun expireMessageAndSaveWrites(
+        messageId: Long,
+        database: AppDatabase?
+    ): List<DhtOutboxRecord>? {
+        val message = ctx.messageDao.getMessageById(messageId) ?: return null
+        val records = createExpiryWrites(message)
+        val dao = database?.dhtOutboxDao()
+        dao?.deleteForMessage(messageId)
+        if (records.isNotEmpty()) dao?.insertAll(records)
+
+        val rowId = message.messageRowId
+        ctx.messageDao.wipeMessageContent(
+            messageId,
+            EncryptedText(CryptoUtils.toHex(CryptoUtils.secureRandomBytes(32)), "messages", rowId, "textContent"),
+            EncryptedBlob(CryptoUtils.secureRandomBytes(64), "messages", rowId, "imageBytes"),
+            EncryptedBlob(CryptoUtils.secureRandomBytes(64), "messages", rowId, "voiceBytes")
+        )
+        ctx.messageDao.deleteMessageById(messageId)
+        message.zeroSensitiveMemory()
+        return records
+    }
+
+    private fun createExpiryWrites(message: MessageEntity): List<DhtOutboxRecord> = buildList {
+        val now = System.currentTimeMillis()
+        val slotTarget = message.slotTarget
+        val slotSeed = message.rawSlotEdSeed
+        if (slotTarget != null && slotSeed != null) {
+            addExpiryWrite(slotTarget, slotSeed.copyOf(), DhtClient.DEFAULT_MUTABLE_SEQ + 1L, now)
         }
 
-        if (msg.ackRatchetKey != null) {
+        val ackKey = message.rawAckRatchetKey
+        if (ackKey != null) {
+            val ackId = message.seqNum.toString()
+            val ackTarget = message.ackTarget ?: CoverAckProtocol.computeAckTarget(ackKey, ackId)
+            val ackSeed = CoverAckProtocol.deriveAckSeed(ackKey, ackId)
+            // Read receipts already use the first increment of the ACK slot sequence.
+            addExpiryWrite(ackTarget, ackSeed, DhtClient.DEFAULT_MUTABLE_SEQ + 2L, now)
+        }
+    }
+
+    private fun MutableList<DhtOutboxRecord>.addExpiryWrite(target: ByteArray, seed: ByteArray, seq: Long, now: Long) {
+        try {
+            add(DhtOutboxRecord.signed(
+                id = UUID.randomUUID().toString(),
+                messageId = null,
+                target = target,
+                value = BinaryFrameCodec.createTombstonePayload(),
+                seq = seq,
+                seed = seed,
+                packetClass = PacketClass.BACKGROUND_COVER.name,
+                nextAttemptAt = now,
+                deadline = now + DefaultRepublishConfig.MAX_TTL,
+                remainingAttempts = 3
+            ))
+        } catch (_: IllegalArgumentException) {
+            // An invalid signing key or mismatched target cannot prevent local expiry.
+        } finally {
+            seed.fill(0)
+        }
+    }
+
+    private suspend fun publishExpiryWritesWithoutDatabase(records: List<DhtOutboxRecord>) {
+        for (record in records) {
+            val frame = OutboundPoissonFrame(
+                target = record.target,
+                payload = record.value.raw,
+                seq = record.seq,
+                sk = ByteArray(0),
+                packetClass = PacketClass.BACKGROUND_COVER,
+                preSignedPublicKey = record.publicKey,
+                preSignedSig = record.signature
+            )
+            if (ctx.isStrictPoissonShaping()) {
+                ctx.outboundPoissonQueue.enqueue(frame)
+                continue
+            }
             try {
-                val ackSeed = CoverAckProtocol.deriveAckSeed(msg.ackRatchetKey.raw, "${msg.seqNum}")
-                val ackTarget = msg.ackTarget ?: CoverAckProtocol.computeAckTarget(msg.ackRatchetKey.raw, "${msg.seqNum}")
-                ctx.dhtLeafNode.putMutable(
-                    target = ackTarget,
-                    v = tombstonePayload,
-                    seq = DhtClient.DEFAULT_MUTABLE_SEQ + 1L,
-                    salt = null,
-                    sk = ackSeed,
-                    skipLocalStore = true
-                )
+                ctx.dhtLeafNode.putScheduledFrame(frame)
+            } catch (error: CancellationException) {
+                throw error
             } catch (_: Exception) {}
         }
     }

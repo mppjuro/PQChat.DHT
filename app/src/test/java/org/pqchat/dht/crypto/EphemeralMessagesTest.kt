@@ -6,6 +6,7 @@ import org.junit.Before
 import org.junit.Test
 import org.pqchat.dht.data.db.*
 import org.pqchat.dht.data.repository.ChatRepository
+import org.pqchat.dht.dht.bencode.Bencode
 import org.pqchat.dht.dht.leaf.DhtClient
 import org.pqchat.dht.dht.leaf.DhtLeafNode
 import org.pqchat.dht.protocol.CoverAckProtocol
@@ -138,21 +139,23 @@ class EphemeralMessagesTest {
             val target: ByteArray,
             val v: ByteArray,
             val seq: Long,
-            val sk: ByteArray
+            val publicKey: ByteArray,
+            val signature: ByteArray
         )
 
         val puts = CopyOnWriteArrayList<PutCall>()
 
-        override suspend fun putMutable(
+        override suspend fun putMutablePreSigned(
             target: ByteArray,
             v: ByteArray,
             seq: Long,
             salt: ByteArray?,
-            sk: ByteArray,
+            pk: ByteArray,
+            sig: ByteArray,
             skipLocalStore: Boolean
         ): Boolean {
-            puts.add(PutCall(target.copyOf(), v.copyOf(), seq, sk.copyOf()))
-            return delegate.putMutable(target, v, seq, salt, sk, skipLocalStore)
+            puts.add(PutCall(target.copyOf(), v.copyOf(), seq, pk.copyOf(), sig.copyOf()))
+            return delegate.putMutablePreSigned(target, v, seq, salt, pk, sig, skipLocalStore)
         }
     }
 
@@ -234,8 +237,9 @@ class EphemeralMessagesTest {
         )
 
         val contactId = "contact_alice"
-        val slotTarget = ByteArray(20) { 0x12.toByte() }
         val slotEdSeed = ByteArray(32) { 0x34.toByte() }
+        val slotPublicKey = Ed25519Engine.generateKeyPairFromSeed(slotEdSeed).publicKey
+        val slotTarget = Ed25519Engine.computeTarget(slotPublicKey)
         val ackRatchetKey = ByteArray(32) { 0x56.toByte() }
         val ackTarget = CoverAckProtocol.computeAckTarget(ackRatchetKey, "1")
 
@@ -294,15 +298,17 @@ class EphemeralMessagesTest {
         assertEquals(DhtClient.DEFAULT_MUTABLE_SEQ + 1L, slotPut!!.seq)
         assertEquals(BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES, slotPut.v.size)
         assertEquals(900, slotPut.v.size)
-        assertArrayEquals(slotEdSeed, slotPut.sk)
+        assertArrayEquals(slotPublicKey, slotPut.publicKey)
+        assertTrue(Ed25519Engine.verify(slotPut.publicKey, Bencode.encodeBep44SignData(slotPut.v, slotPut.seq), slotPut.signature))
 
         val ackPut = dhtClient.puts.firstOrNull { it.target.contentEquals(ackTarget) }
         assertNotNull("Tombstone must be sent to ackTarget", ackPut)
-        assertEquals(DhtClient.DEFAULT_MUTABLE_SEQ + 1L, ackPut!!.seq)
+        assertEquals(DhtClient.DEFAULT_MUTABLE_SEQ + 2L, ackPut!!.seq)
         assertEquals(BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES, ackPut.v.size)
         assertEquals(900, ackPut.v.size)
-        val expectedAckSeed = CoverAckProtocol.deriveAckSeed(ackRatchetKey, "1")
-        assertArrayEquals(expectedAckSeed, ackPut.sk)
+        assertArrayEquals(ackTarget, Ed25519Engine.computeTarget(ackPut.publicKey))
+        assertTrue(Ed25519Engine.verify(ackPut.publicKey, Bencode.encodeBep44SignData(ackPut.v, ackPut.seq), ackPut.signature))
+        assertFalse(slotPut.v.contentEquals(ackPut.v))
     }
 
     @Test
