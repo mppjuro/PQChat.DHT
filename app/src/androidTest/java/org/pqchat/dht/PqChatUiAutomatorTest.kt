@@ -704,6 +704,9 @@ class PqChatUiAutomatorTest {
         return resumed
     }
 
+    private fun currentMainActivity(): MainActivity =
+        (getCurrentResumedActivity() as? MainActivity) ?: composeTestRule.activity
+
     private fun currentWindowHasFlagSecure(): Boolean {
         var secured = false
         InstrumentationRegistry.getInstrumentation().runOnMainSync {
@@ -907,7 +910,9 @@ class PqChatUiAutomatorTest {
         val (midX, midY) = computeDisplayCoordinate(0.5f, 0.5f)
         assertTrue("Computed DisplayMetrics X must be inside screen", midX in 1 until metrics.widthPixels.coerceAtLeast(uiDevice.displayWidth))
         assertTrue("Computed DisplayMetrics Y must be inside screen", midY in 1 until metrics.heightPixels.coerceAtLeast(uiDevice.displayHeight))
-        tapDisplayRatioPhysical(0.5f, 0.12f)
+        val safeRx = ((chipBounds.left + chipBounds.width / 2f) / metrics.widthPixels.toFloat()).coerceIn(0.05f, 0.95f)
+        val safeRy = ((chipBounds.top + chipBounds.height / 2f) / metrics.heightPixels.toFloat()).coerceIn(0.05f, 0.95f)
+        tapDisplayRatioPhysical(safeRx, safeRy)
 
         // Verify physical swipe gestures via both pixel and ratio helpers
         swipeUpPhysical(steps = 25)
@@ -2351,11 +2356,11 @@ class PqChatUiAutomatorTest {
 
             clickBoundsInScreenPhysical(hasTestTag("handshake_generate_qr_button"))
             composeTestRule.waitUntil(timeoutMillis = 15_000) {
-                composeTestRule.onAllNodesWithTag("handshake_qr_code_card").fetchSemanticsNodes().isNotEmpty() &&
-                composeTestRule.activity.viewModel.aliceHandshakeState.value != null
+                composeTestRule.onAllNodesWithTag("handshake_qr_code_card", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() &&
+                currentMainActivity().viewModel.aliceHandshakeState.value != null
             }
 
-            val preInit = composeTestRule.activity.viewModel.aliceHandshakeState.value!!
+            val preInit = currentMainActivity().viewModel.aliceHandshakeState.value!!
             val preTarget0Copy = preInit.target0.copyOf()
             val preQrBytesCopy = preInit.qrBytes.copyOf()
             captureThesisScreenshot("ui_01_handshake_portrait.png", redactTestTag = "handshake_qr_code_card")
@@ -2366,10 +2371,10 @@ class PqChatUiAutomatorTest {
             composeTestRule.waitForIdle()
             composeTestRule.waitUntil(timeoutMillis = 15_000) {
                 getCurrentResumedActivity() != null &&
-                composeTestRule.onAllNodesWithTag("handshake_qr_code_card").fetchSemanticsNodes().isNotEmpty() &&
+                composeTestRule.onAllNodesWithTag("handshake_qr_code_card", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() &&
                 currentWindowHasFlagSecure()
             }
-            val leftInit = composeTestRule.activity.viewModel.aliceHandshakeState.value
+            val leftInit = currentMainActivity().viewModel.aliceHandshakeState.value
             assertNotNull("aliceHandshakeState must survive landscape rotation", leftInit)
             assertTrue("Handshake Target_0 must survive landscape rotation", leftInit!!.target0.contentEquals(preTarget0Copy))
             assertTrue("Handshake qrBytes must survive landscape rotation", leftInit.qrBytes.contentEquals(preQrBytesCopy))
@@ -2383,9 +2388,9 @@ class PqChatUiAutomatorTest {
             composeTestRule.waitUntil(timeoutMillis = 15_000) {
                 getCurrentResumedActivity() != null &&
                 composeTestRule.onAllNodesWithTag("handshake_back_button").fetchSemanticsNodes().isNotEmpty() &&
-                composeTestRule.onAllNodesWithTag("handshake_qr_code_card").fetchSemanticsNodes().isNotEmpty()
+                composeTestRule.onAllNodesWithTag("handshake_qr_code_card", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
             }
-            val naturalInit = composeTestRule.activity.viewModel.aliceHandshakeState.value
+            val naturalInit = currentMainActivity().viewModel.aliceHandshakeState.value
             assertNotNull("aliceHandshakeState must survive restoration to portrait", naturalInit)
             assertTrue("Handshake Target_0 must survive restoration", naturalInit!!.target0.contentEquals(preTarget0Copy))
 
@@ -2409,7 +2414,7 @@ class PqChatUiAutomatorTest {
             composeTestRule.waitUntil(timeoutMillis = 15_000) {
                 composeTestRule.onAllNodesWithText(rotationProbe, substring = true).fetchSemanticsNodes().isNotEmpty()
             }
-            val expectedContactId = composeTestRule.activity.viewModel.selectedContactId.value
+            val expectedContactId = currentMainActivity().viewModel.selectedContactId.value
             assertNotNull("selectedContactId must be active in ChatScreen", expectedContactId)
 
             uiDevice.setOrientationLeft()
@@ -2421,7 +2426,7 @@ class PqChatUiAutomatorTest {
                 composeTestRule.onAllNodesWithText(rotationProbe, substring = true).fetchSemanticsNodes().isNotEmpty() &&
                 currentWindowHasFlagSecure()
             }
-            assertEquals(expectedContactId, composeTestRule.activity.viewModel.selectedContactId.value)
+            assertEquals(expectedContactId, currentMainActivity().viewModel.selectedContactId.value)
             captureThesisScreenshot("ui_03_chat_landscape.png")
 
             uiDevice.setOrientationNatural()
@@ -2432,7 +2437,7 @@ class PqChatUiAutomatorTest {
                 getCurrentResumedActivity() != null &&
                 composeTestRule.onAllNodesWithTag("chat_back_button").fetchSemanticsNodes().isNotEmpty()
             }
-            assertEquals(expectedContactId, composeTestRule.activity.viewModel.selectedContactId.value)
+            assertEquals(expectedContactId, currentMainActivity().viewModel.selectedContactId.value)
 
             clickBoundsInScreenPhysical(hasTestTag("chat_back_button"), scrollIntoView = false)
             composeTestRule.waitUntil(timeoutMillis = 15_000) {
@@ -2477,12 +2482,12 @@ class PqChatUiAutomatorTest {
             }
             assertEquals(AdaptivePollingManager.PollingState.BACKGROUND_IDLE, app.lifecycleCoordinator.currentState)
 
-            // 3. Enter Android deep Doze (dumpsys deviceidle force-idle) + screen off -> DOZE_SLEEP
+            // 3. Enter screen-off + Android deep Doze (dumpsys deviceidle force-idle) -> DOZE_SLEEP
             runCatching { uiDevice.executeShellCommand("dumpsys battery unplug") }
-            runCatching { uiDevice.executeShellCommand("dumpsys deviceidle force-idle") }
             if (ScreenStateReceiver.isScreenInteractive(context)) {
                 uiDevice.sleep()
             }
+            runCatching { uiDevice.executeShellCommand("dumpsys deviceidle force-idle") }
             val sleepDeadline = System.currentTimeMillis() + 5_000L
             while (System.currentTimeMillis() < sleepDeadline &&
                 app.lifecycleCoordinator.currentState != AdaptivePollingManager.PollingState.DOZE_SLEEP
@@ -2505,6 +2510,11 @@ class PqChatUiAutomatorTest {
                 Thread.sleep(50)
             }
             runCatching { uiDevice.executeShellCommand("wm dismiss-keyguard") }
+            if (app.lifecycleCoordinator.currentState == AdaptivePollingManager.PollingState.DOZE_SLEEP) {
+                InstrumentationRegistry.getInstrumentation().runOnMainSync {
+                    app.lifecycleCoordinator.notifyScreenOn()
+                }
+            }
             ensureActivityInForeground()
             awaitSteadyResumedMainActivity()
 

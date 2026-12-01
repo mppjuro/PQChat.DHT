@@ -671,7 +671,8 @@ fun ChatScreen(
 
                             DropdownMenu(
                                 expanded = showEphemeralMenu,
-                                onDismissRequest = { showEphemeralMenu = false }
+                                onDismissRequest = { showEphemeralMenu = false },
+                                modifier = Modifier.semantics { testTagsAsResourceId = true }
                             ) {
                                 DropdownMenuItem(
                                     text = { Text("Disappearing messages: Off") },

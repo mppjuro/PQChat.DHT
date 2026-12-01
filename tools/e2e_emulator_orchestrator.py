@@ -2582,8 +2582,8 @@ class MultiEmulatorOrchestrator:
         eph_msg = "Ephemeral_Group_Secret_60s"
         charlie_eph_ok = (
             self.charlie.click_element(test_tag="chat_ephemeral_ttl_button", auto_scroll=False)
-            and self.charlie.wait_for_element(test_tag="chat_ephemeral_ttl_item_60", timeout=10)
-            and self.charlie.click_element(test_tag="chat_ephemeral_ttl_item_60", auto_scroll=False)
+            and self.charlie.wait_for_element(test_tag="chat_ephemeral_ttl_item_60", text="1 minute", timeout=10)
+            and self.charlie.click_element(test_tag="chat_ephemeral_ttl_item_60", text="1 minute", auto_scroll=False)
             and self.charlie.click_element(test_tag="chat_message_input", auto_scroll=False)
         )
         if charlie_eph_ok:
@@ -2609,8 +2609,13 @@ class MultiEmulatorOrchestrator:
 
         # Reset TTL back to Off on Charlie so later poll/voice/rekey messages stay persistent
         if self.charlie.click_element(test_tag="chat_ephemeral_ttl_button", capture_on_fail=False, auto_scroll=False):
-            if self.charlie.wait_for_element(test_tag="chat_ephemeral_ttl_item_0", timeout=5):
-                self.charlie.click_element(test_tag="chat_ephemeral_ttl_item_0", capture_on_fail=False, auto_scroll=False)
+            if self.charlie.wait_for_element(test_tag="chat_ephemeral_ttl_item_0", text="Disappearing messages: Off", timeout=5):
+                self.charlie.click_element(
+                    test_tag="chat_ephemeral_ttl_item_0",
+                    text="Disappearing messages: Off",
+                    capture_on_fail=False,
+                    auto_scroll=False,
+                )
 
         eph_all_ok = charlie_eph_ok and all(ok for _, ok in eph_delivered)
         self.log_step(

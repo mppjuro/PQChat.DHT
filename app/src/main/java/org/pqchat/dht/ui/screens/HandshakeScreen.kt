@@ -23,6 +23,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -62,12 +63,20 @@ fun HandshakeScreen(
     SecureScreenEffect()
 
     val context = LocalContext.current
+    val hostActivity = remember(context) {
+        var ctx = context
+        while (ctx is android.content.ContextWrapper) {
+            if (ctx is android.app.Activity) break
+            ctx = ctx.baseContext
+        }
+        ctx as? android.app.Activity
+    }
     val clipboard = androidx.compose.ui.platform.LocalClipboard.current
     val coroutineScope = rememberCoroutineScope()
-    var selectedTab by remember(initialTabIsBob) { mutableIntStateOf(if (initialTabIsBob) 1 else 0) }
-    var contactName by remember { mutableStateOf("") }
-    var qrBase64Input by remember { mutableStateOf("") }
-    var isManualInputExpanded by remember { mutableStateOf(false) }
+    var selectedTab by rememberSaveable(initialTabIsBob) { mutableIntStateOf(if (initialTabIsBob) 1 else 0) }
+    var contactName by rememberSaveable { mutableStateOf("") }
+    var qrBase64Input by rememberSaveable { mutableStateOf("") }
+    var isManualInputExpanded by rememberSaveable { mutableStateOf(false) }
 
     // Camera Permission State
     var hasCameraPermission by remember {
@@ -96,20 +105,30 @@ fun HandshakeScreen(
 
     var galleryScanError by remember { mutableStateOf<String?>(null) }
 
-    // Ensure fresh handshake state on entrance and cleanup on disposal
+    // Ensure fresh handshake state on entrance while preserving active handshakes across config changes
     LaunchedEffect(Unit) {
-        contactName = viewModel.restoredPeerForPairing.value?.displayName.orEmpty()
-        qrBase64Input = ""
-        isManualInputExpanded = false
-        galleryScanError = null
-        viewModel.resetHandshakeState(keepRestoredPeer = true)
+        val hasActiveHandshake =
+            viewModel.aliceHandshakeState.value != null ||
+            viewModel.bobHandshakeStatus.value != BobHandshakeStatus.IDLE ||
+            viewModel.handshakeCompleted.value != null
+        if (!hasActiveHandshake) {
+            if (contactName.isBlank()) {
+                contactName = viewModel.restoredPeerForPairing.value?.displayName.orEmpty()
+            }
+            qrBase64Input = ""
+            isManualInputExpanded = false
+            galleryScanError = null
+            viewModel.resetHandshakeState(keepRestoredPeer = true)
+        }
     }
 
     DisposableEffect(Unit) {
         onDispose {
-            contactName = ""
-            qrBase64Input = ""
-            viewModel.resetHandshakeState()
+            if (hostActivity?.isChangingConfigurations != true) {
+                contactName = ""
+                qrBase64Input = ""
+                viewModel.resetHandshakeState()
+            }
         }
     }
 
@@ -157,7 +176,7 @@ fun HandshakeScreen(
     }
 
     var qrBitmap by remember { mutableStateOf<Bitmap?>(null) }
-    var isAnimatedQr by remember { mutableStateOf(false) }
+    var isAnimatedQr by rememberSaveable { mutableStateOf(false) }
     var animatedFrames by remember { mutableStateOf<List<Bitmap>>(emptyList()) }
     var currentFrameIndex by remember { mutableIntStateOf(0) }
 
