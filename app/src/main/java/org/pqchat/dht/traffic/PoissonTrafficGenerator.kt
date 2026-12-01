@@ -212,7 +212,32 @@ class PoissonTrafficGenerator(
         } else {
             emitDummyCover(delayMs)
         }
-        if (event.payloadSize > 0) _eventFlow.emit(event)
+        if (event.payloadSize > 0) {
+            if (org.pqchat.dht.BuildConfig.DEBUG) {
+                val category = when {
+                    event.isAck -> org.pqchat.dht.debug.MessageDebugLogger.TrafficPacketCategory.COVER_ACK
+                    event.isBlindRepublish -> org.pqchat.dht.debug.MessageDebugLogger.TrafficPacketCategory.BLIND_REPUBLISH
+                    event.isFirstSend -> org.pqchat.dht.debug.MessageDebugLogger.TrafficPacketCategory.REAL_MESSAGE
+                    event.intervalSeconds > 0.0 -> org.pqchat.dht.debug.MessageDebugLogger.TrafficPacketCategory.POISSON_NOISE
+                    else -> org.pqchat.dht.debug.MessageDebugLogger.TrafficPacketCategory.COVER_TRAFFIC
+                }
+                val label = when (category) {
+                    org.pqchat.dht.debug.MessageDebugLogger.TrafficPacketCategory.COVER_ACK -> "Cover ACK"
+                    org.pqchat.dht.debug.MessageDebugLogger.TrafficPacketCategory.BLIND_REPUBLISH -> "Blind Republish"
+                    org.pqchat.dht.debug.MessageDebugLogger.TrafficPacketCategory.REAL_MESSAGE -> "Real Message"
+                    org.pqchat.dht.debug.MessageDebugLogger.TrafficPacketCategory.POISSON_NOISE -> "Poisson Dummy"
+                    else -> "Empty Cover"
+                }
+                org.pqchat.dht.debug.MessageDebugLogger.logCoverTrafficEvent(
+                    category = category,
+                    targetHashHex = event.targetHex,
+                    frameSizeBytes = event.payloadSize,
+                    intervalSeconds = event.intervalSeconds,
+                    label = label
+                )
+            }
+            _eventFlow.emit(event)
+        }
         return event
     }
 

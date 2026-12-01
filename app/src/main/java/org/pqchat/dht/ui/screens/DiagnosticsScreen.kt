@@ -25,11 +25,13 @@ import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.TextObfuscationMode
 import androidx.compose.foundation.text.input.clearText
 import androidx.compose.ui.res.stringResource
+import org.pqchat.dht.BuildConfig
 import org.pqchat.dht.R
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import org.pqchat.dht.crypto.BinaryFrameCodec
 import org.pqchat.dht.crypto.CryptoUtils
+import org.pqchat.dht.ui.components.NetworkTopologyVisualizer
 import org.pqchat.dht.ui.theme.*
 import org.pqchat.dht.ui.viewmodel.ChatViewModel
 import java.text.SimpleDateFormat
@@ -205,6 +207,13 @@ fun DiagnosticsScreen(
                     }
                 }
                 Spacer(modifier = Modifier.height(14.dp))
+            }
+
+            if (BuildConfig.DEBUG) {
+                item {
+                    NetworkTopologyVisualizer()
+                    Spacer(modifier = Modifier.height(16.dp))
+                }
             }
 
             item {

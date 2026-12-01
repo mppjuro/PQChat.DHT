@@ -1,5 +1,8 @@
 package org.pqchat.dht.debug
 
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import org.pqchat.dht.BuildConfig
 import org.pqchat.dht.crypto.BinaryFrameCodec
 import org.pqchat.dht.crypto.CryptoUtils
@@ -10,6 +13,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Diagnostic & Cryptographic Metadata Logger for PQChat DHT.
@@ -27,6 +31,132 @@ object MessageDebugLogger {
 
     var isEnabled: Boolean = BuildConfig.DEBUG
     val emitCount = AtomicInteger(0)
+
+    enum class TrafficPacketCategory {
+        REAL_MESSAGE,
+        COVER_TRAFFIC,
+        POISSON_NOISE,
+        COVER_ACK,
+        BLIND_REPUBLISH,
+        CONTROL_FRAME
+    }
+
+    data class TrafficTimelineEvent(
+        val id: Long,
+        val timestampMs: Long,
+        val category: TrafficPacketCategory,
+        val direction: String,
+        val frameSizeBytes: Int,
+        val targetHashPrefix: String,
+        val label: String,
+        val intervalSeconds: Double? = null
+    )
+
+    private const val MAX_TRAFFIC_EVENTS = 120
+    private val nextTrafficEventId = AtomicLong(0L)
+    private val _trafficEvents = MutableStateFlow<List<TrafficTimelineEvent>>(emptyList())
+    val trafficEvents: StateFlow<List<TrafficTimelineEvent>> = _trafficEvents.asStateFlow()
+
+    private fun recordTrafficEvent(
+        category: TrafficPacketCategory,
+        direction: String,
+        targetHashHex: String,
+        frameSizeBytes: Int = BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES,
+        intervalSeconds: Double? = null,
+        label: String = category.name,
+        timestampMs: Long = System.currentTimeMillis()
+    ) {
+        if (!BuildConfig.DEBUG || !isEnabled) return
+        val prefix = targetHashHex.take(8).ifBlank { "00000000" }
+        val event = TrafficTimelineEvent(
+            id = nextTrafficEventId.incrementAndGet(),
+            timestampMs = timestampMs,
+            category = category,
+            direction = direction,
+            frameSizeBytes = frameSizeBytes,
+            targetHashPrefix = prefix,
+            label = label,
+            intervalSeconds = intervalSeconds
+        )
+        synchronized(this) {
+            val current = _trafficEvents.value
+            val updated = if (current.size >= MAX_TRAFFIC_EVENTS) {
+                current.drop(current.size - MAX_TRAFFIC_EVENTS + 1) + event
+            } else {
+                current + event
+            }
+            _trafficEvents.value = updated
+        }
+    }
+
+    /**
+     * Records a scheduled Poisson / Cover Traffic / ACK / Republish emission into the
+     * debug-only visualizer stream without emitting noisy JSON banners or advancing [emitCount].
+     */
+    fun logCoverTrafficEvent(
+        category: TrafficPacketCategory,
+        targetHashHex: String,
+        frameSizeBytes: Int = BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES,
+        intervalSeconds: Double? = null,
+        label: String = category.name
+    ) {
+        recordTrafficEvent(
+            category = category,
+            direction = "OUTGOING",
+            targetHashHex = targetHashHex,
+            frameSizeBytes = frameSizeBytes,
+            intervalSeconds = intervalSeconds,
+            label = label
+        )
+    }
+
+    fun clearTrafficEvents() {
+        synchronized(this) {
+            _trafficEvents.value = emptyList()
+        }
+    }
+
+    /**
+     * Emits a synthetic debug-only Poisson + Cover Traffic burst (uniform 900-byte frames)
+     * for live topology and adversary-indistinguishability demonstrations.
+     */
+    fun emitDebugDemoBurst() {
+        if (!BuildConfig.DEBUG) return
+        val prevEnabled = isEnabled
+        isEnabled = true
+        try {
+            val now = System.currentTimeMillis()
+            val sample = listOf(
+                Triple(TrafficPacketCategory.POISSON_NOISE, "Poisson Noise", 1.8),
+                Triple(TrafficPacketCategory.COVER_TRAFFIC, "Empty Cover Slot", 2.4),
+                Triple(TrafficPacketCategory.REAL_MESSAGE, "Text Message (0x02)", 1.1),
+                Triple(TrafficPacketCategory.COVER_ACK, "Cover ACK (0x01)", 2.1),
+                Triple(TrafficPacketCategory.POISSON_NOISE, "Poisson Noise", 3.0),
+                Triple(TrafficPacketCategory.BLIND_REPUBLISH, "Blind Republish", 2.7),
+                Triple(TrafficPacketCategory.COVER_TRAFFIC, "Empty Cover Slot", 1.5),
+                Triple(TrafficPacketCategory.REAL_MESSAGE, "Voice / Media", 0.9),
+                Triple(TrafficPacketCategory.POISSON_NOISE, "Poisson Noise", 2.2),
+                Triple(TrafficPacketCategory.COVER_ACK, "Cover ACK (0x01)", 1.9),
+                Triple(TrafficPacketCategory.COVER_TRAFFIC, "Empty Cover Slot", 2.6),
+                Triple(TrafficPacketCategory.REAL_MESSAGE, "Group Frame", 1.4)
+            )
+            sample.forEachIndexed { idx, (category, label, interval) ->
+                val ts = now - ((sample.size - 1 - idx) * 2_200L)
+                val targetPrefix = "%08x".format(0xA100_0000L + idx * 0x1357L)
+                recordTrafficEvent(
+                    category = category,
+                    direction = "OUTGOING",
+                    targetHashHex = targetPrefix,
+                    frameSizeBytes = BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES,
+                    intervalSeconds = interval,
+                    label = label,
+                    timestampMs = ts
+                )
+            }
+        } finally {
+            isEnabled = prevEnabled
+        }
+    }
 
     // ==========================================
     // OUTGOING MESSAGES (SENT TO SERVER / DHT)
@@ -86,6 +216,13 @@ object MessageDebugLogger {
             )
         )
 
+        recordTrafficEvent(
+            category = TrafficPacketCategory.REAL_MESSAGE,
+            direction = "OUTGOING",
+            targetHashHex = CryptoUtils.toHex(slot.target),
+            frameSizeBytes = frame.size,
+            label = "TEXT (0x02)"
+        )
         emitLog("MESSAGE SENT TO DHT SERVER [TEXT]", jsonMap)
     }
 
@@ -146,6 +283,13 @@ object MessageDebugLogger {
             )
         )
 
+        recordTrafficEvent(
+            category = TrafficPacketCategory.CONTROL_FRAME,
+            direction = "OUTGOING",
+            targetHashHex = CryptoUtils.toHex(slot.target),
+            frameSizeBytes = frame.size,
+            label = "REKEY OFFER (0x03)"
+        )
         emitLog("SENT PQC KEY ROTATION OFFER (REKEY OFFER)", jsonMap)
     }
 
@@ -205,6 +349,13 @@ object MessageDebugLogger {
             )
         )
 
+        recordTrafficEvent(
+            category = TrafficPacketCategory.CONTROL_FRAME,
+            direction = "OUTGOING",
+            targetHashHex = CryptoUtils.toHex(slot.target),
+            frameSizeBytes = frame.size,
+            label = "REKEY RESPONSE (0x04)"
+        )
         emitLog("SENT PQC ROTATION RESPONSE (REKEY RESPONSE)", jsonMap)
     }
 
@@ -261,6 +412,13 @@ object MessageDebugLogger {
             )
         )
 
+        recordTrafficEvent(
+            category = TrafficPacketCategory.REAL_MESSAGE,
+            direction = "OUTGOING",
+            targetHashHex = CryptoUtils.toHex(target),
+            frameSizeBytes = frame.size,
+            label = "CHUNK (0x05)"
+        )
         emitLog("SENT BINARY CHUNK [CHUNK ${chunkIndex + 1}/$totalChunks]", jsonMap)
     }
 
@@ -314,6 +472,13 @@ object MessageDebugLogger {
             )
         )
 
+        recordTrafficEvent(
+            category = TrafficPacketCategory.CONTROL_FRAME,
+            direction = "OUTGOING",
+            targetHashHex = CryptoUtils.toHex(target),
+            frameSizeBytes = frame.size,
+            label = "HANDSHAKE (0x01)"
+        )
         emitLog("SENT POST-QUANTUM HANDSHAKE FINALIZE TO DHT (BOB -> ALICE)", jsonMap)
     }
 
@@ -575,6 +740,22 @@ object MessageDebugLogger {
             )
         )
 
+        val trafficCategory = when (frameMsg.msgType) {
+            BinaryFrameCodec.TYPE_TEXT_MESSAGE,
+            BinaryFrameCodec.TYPE_CHUNK_DATA,
+            BinaryFrameCodec.TYPE_VOICE_NOTE,
+            BinaryFrameCodec.TYPE_LOCATION_PIN,
+            BinaryFrameCodec.TYPE_REACTION,
+            BinaryFrameCodec.TYPE_COMPRESSED_MICRO_DOC -> TrafficPacketCategory.REAL_MESSAGE
+            else -> TrafficPacketCategory.CONTROL_FRAME
+        }
+        recordTrafficEvent(
+            category = trafficCategory,
+            direction = "INCOMING",
+            targetHashHex = CryptoUtils.toHex(target),
+            frameSizeBytes = frame.size,
+            label = typeLabel
+        )
         emitLog("RECEIVED MESSAGE FROM DHT SERVER [$typeLabel]", jsonMap)
     }
 
@@ -636,6 +817,13 @@ object MessageDebugLogger {
             )
         )
 
+        recordTrafficEvent(
+            category = TrafficPacketCategory.CONTROL_FRAME,
+            direction = "INCOMING",
+            targetHashHex = CryptoUtils.toHex(target),
+            frameSizeBytes = frame.size,
+            label = "HANDSHAKE (0x01)"
+        )
         emitLog("RECEIVED AND DECAPSULATED POST-QUANTUM HANDSHAKE (ALICE <- BOB)", jsonMap)
     }
 
