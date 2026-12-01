@@ -342,7 +342,7 @@ func startGoLibp2pHost(ctx context.Context, listenPort int, bootstrapAddr string
 }
 
 func runSelfCheck(ctx context.Context) error {
-	h1, dht1, err := startGoLibp2pHost(ctx, 0, "")
+	h1, _, err := startGoLibp2pHost(ctx, 0, "")
 	if err != nil {
 		return err
 	}

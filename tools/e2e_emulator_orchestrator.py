@@ -578,13 +578,15 @@ logcat -c
         root = self.dump_ui()
         if root is not None:
             for node in root.iter("node"):
-                desc = (node.attrib.get("content-desc") or "").lower()
-                text = (node.attrib.get("text") or "").lower()
-                rid = (node.attrib.get("resource-id") or "").lower()
-                if any(tok in desc or tok in text or tok in rid for tok in ("delivered", "cover-ack", "cover_ack", "double check", "ack_delivered")):
+                desc = (node.attrib.get("content-desc") or "").strip().lower()
+                text = (node.attrib.get("text") or "").strip().lower()
+                rid = (node.attrib.get("resource-id") or "").strip().lower()
+                if text in ("confirmed_dht", "read", "delivered") or rid.startswith("message_status_read_"):
                     return True
-        code, out, _ = self.shell("logcat -d -s CoverAckProtocol:I ChatRepository:I")
-        if code == 0 and any(tok in out for tok in ("COVER_ACK_RECEIVED", "Cover-ACK verified", "DeliveryState.DELIVERED", "status=DELIVERED")):
+                if any(tok in desc or tok in text or tok in rid for tok in ("confirmed_dht", "cover-ack", "cover_ack", "double check", "ack_delivered")):
+                    return True
+        code, out, _ = self.shell("logcat -d -s CoverAckProtocol:I ChatRepository:I DirectMessageRepository:I")
+        if code == 0 and any(tok in out for tok in ("CONFIRMED_DHT", "COVER_ACK_RECEIVED", "Cover-ACK verified", "DeliveryState.DELIVERED", "status=DELIVERED")):
             return True
         return False
 
@@ -1858,6 +1860,7 @@ class MultiEmulatorOrchestrator:
             cover_ack_ok = bool(self.args.dry_run)
             while not cover_ack_ok and (time.time() - cover_ack_start) < cover_ack_timeout:
                 if not no_sync:
+                    self.sync_if_allowed(self.bob)
                     self.sync_if_allowed(self.alice)
                 if self.alice.check_sender_cover_ack_state():
                     cover_ack_ok = True
