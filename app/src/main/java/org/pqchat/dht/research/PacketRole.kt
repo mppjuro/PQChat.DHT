@@ -75,5 +75,8 @@ enum class PacketRole(val displayName: String) {
     /**
      * Decoy query executed within an adaptive polling batch to mask contact count.
      */
-    POLL_BATCH_DECOY("Decoy target query in batch (Poll Batch Decoy)")
+    POLL_BATCH_DECOY("Decoy target query in batch (Poll Batch Decoy)"),
+
+    /** A coded attachment recovered from authenticated shards. */
+    ATTACHMENT_RECOVERY("Coded attachment recovered")
 }

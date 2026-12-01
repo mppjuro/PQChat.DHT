@@ -26,6 +26,8 @@ import org.pqchat.dht.data.repository.ChatRepository
 import org.pqchat.dht.dht.leaf.DhtClient
 import org.pqchat.dht.dht.leaf.DhtLeafNode
 import org.pqchat.dht.protocol.ChunkingEngine
+import org.pqchat.dht.protocol.AttachmentCodingPlan
+import org.pqchat.dht.data.settings.AttachmentCoding
 import org.pqchat.dht.protocol.HandshakeManager
 import org.pqchat.dht.traffic.AdaptivePollingManager
 import org.pqchat.dht.traffic.PoissonTrafficGenerator
@@ -1026,24 +1028,37 @@ class ChatViewModel @JvmOverloads constructor(
         }
     }
 
-    /**
-     * Compresses user-selected image file into PNG8 format (with maxEdge and colorCount settings)
-     * and sends it over DHT using the 800-byte Chunking Engine.
-     */
-    fun sendImagePayload(rawBytes: ByteArray) {
-        val contactId = _selectedContactId.value ?: return
+    data class PreparedImage(
+        val bytes: ByteArray,
+        val coding: AttachmentCoding,
+        val firstWrites: Int,
+        val reservedWrites: Int,
+        val withinLimit: Boolean
+    )
+
+    suspend fun prepareImage(rawBytes: ByteArray): PreparedImage = withContext(Dispatchers.IO) {
         val maxEdge = settingsManager.imageMaxEdge.value
         val colorCount = settingsManager.imageColorCount.value
+        val coding = settingsManager.attachmentCoding.value
+        val bytes = org.pqchat.dht.media.Png8Compressor.compressToPng8(rawBytes, maxEdge, colorCount)
+        if (coding == AttachmentCoding.OFF) {
+            val chunks = (bytes.size + ChunkingEngine.CHUNK_SIZE - 1) / ChunkingEngine.CHUNK_SIZE
+            return@withContext PreparedImage(bytes, coding, chunks, chunks, chunks in 1..ChunkingEngine.MAX_LEGACY_CHUNKS)
+        }
+        val plan = AttachmentCodingPlan.create(bytes.size, coding.dataShards, coding.totalShards)
+        PreparedImage(bytes, coding, plan?.initialRecords ?: 0, plan?.budgetedRecords ?: 0, plan != null)
+    }
 
+    fun sendPreparedImage(contactId: String, image: PreparedImage) {
+        if (!image.withinLimit || _selectedContactId.value != contactId) return
         viewModelScope.launch(Dispatchers.IO) {
-            _statusNotification.value = "Compressing image (PNG8)..."
-            val finalBytes = org.pqchat.dht.media.Png8Compressor.compressToPng8(rawBytes, maxEdge, colorCount)
-            _statusNotification.value = "Sending image (${finalBytes.size} B) via DHT..."
-            val success = repository.sendImagePayload(contactId, finalBytes)
-            if (success) {
-                _statusNotification.value = "Image (${finalBytes.size} B) sent via DHT"
-            } else {
-                _statusNotification.value = "Error sending image"
+            val success = repository.sendImagePayload(contactId, image.bytes, image.coding)
+            _statusNotification.value = when {
+                !success && image.coding != AttachmentCoding.OFF ->
+                    "Image could not be queued. Check the attachment budget and rekey status."
+                !success -> "Error sending image"
+                image.coding != AttachmentCoding.OFF -> "Image queued for DHT delivery"
+                else -> "Image (${image.bytes.size} B) sent via DHT"
             }
         }
     }

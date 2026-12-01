@@ -406,6 +406,21 @@ class ResearchTelemetryManager(
         }
     }
 
+    /** Records coding dimensions and observed recovery without a target or payload identifier. */
+    fun recordAttachmentRecovery(dataShards: Int, totalShards: Int, receivedShards: Int, usedParity: Boolean) {
+        val recovery = if (usedParity) "PARITY_ASSISTED" else "DATA_COMPLETE"
+        recordPacketEvent(
+            role = PacketRole.ATTACHMENT_RECOVERY,
+            target = ByteArray(0),
+            seqNum = 0,
+            payloadBytes = 0,
+            nodesQueried = 0,
+            nodesResponded = 0,
+            lookupHops = 0,
+            errorCode = "${recovery}_K${dataShards}_N${totalShards}_SHARDS${receivedShards}"
+        )
+    }
+
     /**
      * Records an outbound or inbound packet event.
      */

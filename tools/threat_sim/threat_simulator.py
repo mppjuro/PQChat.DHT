@@ -26,6 +26,9 @@ Outputs:
   - Quantitative statistical summary with 95% CI and random guessing baseline comparison
   - Sensitivity analysis across lookahead window, decoy ratios, Sybil fractions, and rates
   - 4-panel publication-quality visualization figure saved to tools/threat_sim/ and docs/
+
+For equal-budget record recovery under correlated node mortality, run
+tools/threat_sim/erasure_recovery.py.
 """
 
 import os

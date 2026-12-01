@@ -1439,6 +1439,7 @@ internal class DirectMessageRepository(
         }
         ctx.pollingCoordinator.executeDecoyGets(contactId)
 
+        var codedProbed = false
         if (pollPendingSkippedKeys(contactId)) {
             anyProcessed = true
             contact = ctx.contactDao.getContactById(contactId) ?: return true
@@ -1505,7 +1506,10 @@ internal class DirectMessageRepository(
                                     if (decoded.msgType == BinaryFrameCodec.TYPE_CHUNK_DATA) {
                                         return@async Triple(probeIdx, chunkItem, decoded)
                                     }
-                                } catch (_: Exception) {}
+                                } catch (_: Exception) {
+                                } finally {
+                                    chunkKey.fill(0)
+                                }
                             }
                             null
                         }
@@ -1521,7 +1525,22 @@ internal class DirectMessageRepository(
                 }
             }
 
-            if (item == null) break
+            if (item == null) {
+                val coded = try {
+                    if (codedProbed) CodedAttachmentReceiver.Result.NONE else {
+                        codedProbed = true
+                        ctx.codedAttachmentReceiver.probeCurrent(contact, currentSlot)
+                    }
+                } finally {
+                    currentSlot.msgKey.fill(0)
+                    currentSlot.edPrivateKeySeed.fill(0)
+                    currentSlot.nextChainKey.fill(0)
+                }
+                if (coded != CodedAttachmentReceiver.Result.NONE) anyProcessed = true
+                if (coded != CodedAttachmentReceiver.Result.COMPLETE) break
+                contact = ctx.contactDao.getContactById(contactId) ?: break
+                continue
+            }
 
             if (isChunkTransfer && initialChunkPayload != null && initialFrameMsg != null) {
                 val completed = ctx.mediaTransferRepo.processIncomingChunkTransfer(

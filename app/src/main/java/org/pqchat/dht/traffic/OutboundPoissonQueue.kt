@@ -56,6 +56,7 @@ data class OutboundPoissonFrame(
     val isBlindRepublish: Boolean = false,
     val preSignedPublicKey: ByteArray? = null,
     val preSignedSig: ByteArray? = null,
+    val beforeSend: (suspend () -> Boolean)? = null,
     val onSent: (suspend (success: Boolean) -> Unit)? = null
 ) {
     fun zeroSensitiveMemory() {
@@ -87,6 +88,17 @@ data class OutboundPoissonFrame(
         result = 31 * result + isDummyCover.hashCode()
         result = 31 * result + packetClass.hashCode()
         return result
+    }
+}
+
+internal suspend fun DhtClient.putScheduledFrame(frame: OutboundPoissonFrame): Boolean {
+    if (frame.beforeSend?.invoke() == false) return false
+    val publicKey = frame.preSignedPublicKey
+    val signature = frame.preSignedSig
+    return if (publicKey != null && signature != null) {
+        putMutablePreSigned(frame.target, frame.payload, frame.seq, frame.salt, publicKey, signature, frame.skipLocalStore)
+    } else {
+        putMutable(frame.target, frame.payload, frame.seq, frame.salt, frame.sk, frame.skipLocalStore)
     }
 }
 

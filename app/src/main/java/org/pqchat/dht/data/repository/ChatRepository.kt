@@ -76,7 +76,8 @@ class ChatRepository(
     val groupMemberDao: GroupMemberDao? = null,
     val pollDao: PollDao? = null,
     settingsManager: AppSettingsManager? = null,
-    pollBatchRandom: Random = CryptoUtils.secureRandom
+    pollBatchRandom: Random = CryptoUtils.secureRandom,
+    database: AppDatabase? = null
 ) : Closeable {
 
     private val ctx = ChatRepositoryContext(
@@ -99,7 +100,8 @@ class ChatRepository(
         groupMemberDao = groupMemberDao,
         pollDao = pollDao,
         settingsManager = settingsManager,
-        pollBatchRandom = pollBatchRandom
+        pollBatchRandom = pollBatchRandom,
+        database = database
     )
 
     private val handshakeRepo = HandshakeRepository(ctx)
@@ -117,6 +119,7 @@ class ChatRepository(
 
         ctx.repositoryScope.launch {
             loadPendingTransfersProgress()
+            ctx.outboxPublisher.pushDue()
         }
     }
 
@@ -169,7 +172,8 @@ class ChatRepository(
         groupDao = database.groupDao(),
         groupMemberDao = database.groupMemberDao(),
         pollDao = database.pollDao(),
-        settingsManager = settingsManager
+        settingsManager = settingsManager,
+        database = database
     )
 
     var isStrictPoissonShapingEnabled: Boolean
@@ -338,8 +342,12 @@ class ChatRepository(
         replyToSeqEpoch: Int? = null,
         replyToSeqNum: Int? = null
     ): Boolean = mediaTransferRepo.sendVoiceNote(contactId, voiceBytes, durationMs, ephemeralTtlSeconds, replyToSeqEpoch, replyToSeqNum)
-    suspend fun sendImagePayload(contactId: String, rawBytes: ByteArray): Boolean =
-        mediaTransferRepo.sendImagePayload(contactId, rawBytes)
+    suspend fun sendImagePayload(
+        contactId: String,
+        rawBytes: ByteArray,
+        coding: org.pqchat.dht.data.settings.AttachmentCoding =
+            ctx.settingsManager?.attachmentCoding?.value ?: org.pqchat.dht.data.settings.AttachmentCoding.OFF
+    ): Boolean = mediaTransferRepo.sendImagePayload(contactId, rawBytes, coding)
     suspend fun resumePendingChunkTransfers(contactId: String): Boolean =
         mediaTransferRepo.resumePendingChunkTransfers(contactId)
 

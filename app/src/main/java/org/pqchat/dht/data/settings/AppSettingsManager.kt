@@ -186,6 +186,16 @@ class AppSettingsManager(
     )
     val imageColorCount: StateFlow<Int> = _imageColorCount.asStateFlow()
 
+    private val _attachmentCoding = MutableStateFlow(
+        AttachmentCoding.entries.find { it.name == prefs?.getString(KEY_ATTACHMENT_CODING, null) } ?: AttachmentCoding.OFF
+    )
+    val attachmentCoding: StateFlow<AttachmentCoding> = _attachmentCoding.asStateFlow()
+
+    fun setAttachmentCoding(coding: AttachmentCoding) {
+        prefs?.edit()?.putString(KEY_ATTACHMENT_CODING, coding.name)?.apply()
+        _attachmentCoding.value = coding
+    }
+
     private val _isCrowdsourcedRepublishEnabled = MutableStateFlow(
         prefs?.getBoolean(KEY_CROWDSOURCED_REPUBLISH, true) ?: true
     )
@@ -764,6 +774,7 @@ class AppSettingsManager(
         private const val KEY_REPUBLISH_MAX_TTL = "republish_max_ttl"
         private const val KEY_IMAGE_MAX_EDGE = "image_max_edge"
         private const val KEY_IMAGE_COLOR_COUNT = "image_color_count"
+        private const val KEY_ATTACHMENT_CODING = "attachment_coding"
         private const val KEY_CROWDSOURCED_REPUBLISH = "crowdsourced_republish_enabled"
         private const val KEY_TOR_ENABLED = "tor_enabled"
         private const val KEY_BIOMETRIC_LOCK = "biometric_lock_enabled"

@@ -916,10 +916,7 @@ class Libp2pKademliaTransport(
                 val batch = candidatePool.values
                     .filter { it.endpointKey !in queriedKeys }
                     .sortedWith { a, b ->
-                        DhtLeafNode.compareBytes(
-                            DhtLeafNode.xorDistance(a.nodeId, target),
-                            DhtLeafNode.xorDistance(b.nodeId, target)
-                        )
+                        Libp2pWireCodec.compareKadDistance(target, a.nodeId, b.nodeId)
                     }
                     .take(maxOf(8, _replicationK))
                 if (batch.isEmpty()) break
@@ -1146,10 +1143,7 @@ class Libp2pKademliaTransport(
             val batch = candidatePool.values
                 .filter { it.endpointKey !in queried }
                 .sortedWith { a, b ->
-                    DhtLeafNode.compareBytes(
-                        DhtLeafNode.xorDistance(a.nodeId, target),
-                        DhtLeafNode.xorDistance(b.nodeId, target)
-                    )
+                    Libp2pWireCodec.compareKadDistance(target, a.nodeId, b.nodeId)
                 }
                 .take(4)
             if (batch.isEmpty()) break
@@ -1179,20 +1173,14 @@ class Libp2pKademliaTransport(
             }
         }
         return candidatePool.values.sortedWith { a, b ->
-            DhtLeafNode.compareBytes(
-                DhtLeafNode.xorDistance(a.nodeId, target),
-                DhtLeafNode.xorDistance(b.nodeId, target)
-            )
+            Libp2pWireCodec.compareKadDistance(target, a.nodeId, b.nodeId)
         }
     }
 
     private fun selectClosestPeers(target: ByteArray, count: Int): List<Libp2pPeer> {
         return routingPeers.values
             .sortedWith { a, b ->
-                DhtLeafNode.compareBytes(
-                    DhtLeafNode.xorDistance(a.nodeId, target),
-                    DhtLeafNode.xorDistance(b.nodeId, target)
-                )
+                Libp2pWireCodec.compareKadDistance(target, a.nodeId, b.nodeId)
             }
             .take(count)
     }

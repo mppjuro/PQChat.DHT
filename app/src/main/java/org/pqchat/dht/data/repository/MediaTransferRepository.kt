@@ -1,5 +1,8 @@
 package org.pqchat.dht.data.repository
 
+import androidx.room.withTransaction
+import kotlinx.coroutines.launch
+
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.update
@@ -15,6 +18,9 @@ import org.pqchat.dht.debug.MessageDebugLogger
 import org.pqchat.dht.dht.leaf.DhtClient
 import org.pqchat.dht.media.voice.VoiceCodec
 import org.pqchat.dht.protocol.ChunkingEngine
+import org.pqchat.dht.protocol.AttachmentCodingPlan
+import org.pqchat.dht.data.db.AttachmentBudgetReservation
+import org.pqchat.dht.data.db.DhtOutboxRecord
 import org.pqchat.dht.protocol.CoverAckProtocol
 import org.pqchat.dht.protocol.RatchetChain
 import org.pqchat.dht.protocol.RekeyCoordinator
@@ -209,7 +215,17 @@ internal class MediaTransferRepository(
         }
     }
 
-    suspend fun sendImagePayload(contactId: String, rawBytes: ByteArray): Boolean = withContext(Dispatchers.IO) {
+    suspend fun sendImagePayload(
+        contactId: String,
+        rawBytes: ByteArray,
+        coding: org.pqchat.dht.data.settings.AttachmentCoding
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (coding != org.pqchat.dht.data.settings.AttachmentCoding.OFF) {
+            val plan = AttachmentCodingPlan.create(rawBytes.size, coding.dataShards, coding.totalShards)
+                ?: return@withContext false
+            return@withContext sendCodedImage(contactId, rawBytes, plan)
+        }
+        if (rawBytes.isEmpty() || rawBytes.size > ChunkingEngine.MAX_LEGACY_ATTACHMENT_BYTES) return@withContext false
         ctx.getContactMutex(contactId).withLock {
             val contact = ctx.contactDao.getContactById(contactId) ?: return@withLock false
 
@@ -456,6 +472,84 @@ internal class MediaTransferRepository(
         }
     }
 
+    private suspend fun sendCodedImage(
+        contactId: String,
+        bytes: ByteArray,
+        plan: AttachmentCodingPlan
+    ): Boolean {
+        val database = ctx.database ?: return false
+        val accepted = ctx.getContactMutex(contactId).withLock {
+            val contact = ctx.contactDao.getContactById(contactId) ?: return@withLock false
+            if (ctx.pendingRekeyOfferDao?.getPendingOffer(contactId) != null ||
+                ctx.messageDao.getQueuedMessagesForContact(contactId).isNotEmpty()
+            ) return@withLock false
+            if (RekeyCoordinator.shouldOfferRekey(contact.counterOut)) {
+                ctx.handshakeRepo.sendRekeyOfferInternal(contact)
+                return@withLock false
+            }
+            val timestamp = System.currentTimeMillis()
+            val reservationId = "out/$contactId/${contact.counterOut}"
+            val slot = RatchetChain.deriveSlot(contact.chainKeyOut, contact.counterOut)
+            try {
+                database.withTransaction {
+                    val budget = database.attachmentBudgetDao()
+                    budget.purgeExpired(timestamp)
+                    if (budget.find(reservationId) != null ||
+                        budget.getReservedRecords(contactId, true, timestamp) >
+                        AttachmentCodingPlan.MAX_RECORDS_PER_RECIPIENT - plan.budgetedRecords
+                    ) return@withTransaction false
+                    val id = ctx.messageDao.insertMessage(MessageEntity(
+                        contactId = contactId,
+                        isOutgoing = true,
+                        seqEpoch = contact.counterOut / 65536,
+                        seqNum = contact.counterOut,
+                        ackNum = contact.counterIn,
+                        timestamp = timestamp,
+                        textContent = "[Image: ${bytes.size} B]",
+                        imageBytes = bytes,
+                        status = "PENDING_DELIVERY",
+                        ackTarget = CoverAckProtocol.computeAckTarget(slot.msgKey, "${contact.counterOut}"),
+                        ackRatchetKey = slot.msgKey
+                    ))
+                    val shards = ChunkingEngine.splitCoded(bytes, plan, slot, contact.counterIn, contact.outboundDirection)
+                    val deadline = timestamp + AttachmentCodingPlan.LAST_WRITE_AFTER_MS
+                    val records = try {
+                        shards.flatMap { shard ->
+                            List(AttachmentCodingPlan.PUBLISH_ROUNDS) { round ->
+                                DhtOutboxRecord.signed(
+                                    id = "$reservationId/${shard.chunkIndex}/$round",
+                                    messageId = id,
+                                    target = shard.target,
+                                    value = shard.frame,
+                                    seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                                    seed = shard.edPrivateKeySeed,
+                                    packetClass = PacketClass.IMAGE_CHUNK.name,
+                                    nextAttemptAt = timestamp + round * AttachmentCodingPlan.REFRESH_AFTER_MS,
+                                    deadline = deadline
+                                )
+                            }
+                        }
+                    } finally {
+                        shards.forEach { it.edPrivateKeySeed.fill(0) }
+                    }
+                    database.dhtOutboxDao().insertAll(records)
+                    budget.insert(AttachmentBudgetReservation(
+                        reservationId, contactId, true, plan.budgetedRecords,
+                        deadline + AttachmentCodingPlan.BUDGET_WINDOW_MS
+                    ))
+                    ctx.contactDao.updateOutgoingState(contactId, contact.counterOut + 1, slot.nextChainKey)
+                    true
+                }
+            } finally {
+                slot.msgKey.fill(0)
+                slot.edPrivateKeySeed.fill(0)
+                slot.nextChainKey.fill(0)
+            }
+        }
+        if (accepted) ctx.repositoryScope.launch { ctx.outboxPublisher.pushDue() }
+        return accepted
+    }
+
     internal suspend fun drainQueuedImageMessage(
         contactId: String,
         currentContact: ContactEntity,
@@ -596,6 +690,10 @@ internal class MediaTransferRepository(
         isSelf: Boolean,
         contact: ContactEntity
     ): Boolean {
+        if (chunkPayload.totalChunks !in 1..ChunkingEngine.MAX_LEGACY_CHUNKS ||
+            chunkPayload.chunkIndex !in 0 until chunkPayload.totalChunks ||
+            chunkPayload.chunkIndex != initialChunkIndex
+        ) return false
         val transferIdHex = CryptoUtils.toHex(chunkPayload.transferId)
         val bitmap = SlidingWindowBitmap(contact.receivedBitmapBase, 1024, contact.receivedBitmap)
 
@@ -620,8 +718,11 @@ internal class MediaTransferRepository(
                         target = subTarget,
                         direction = contact.inboundDirection
                     )
-                    if (subFrame.msgType == BinaryFrameCodec.TYPE_CHUNK_DATA) {
-                        val subChunk = subFrame.payload as BinaryFrameCodec.DecodedPayload.ChunkData
+                    val subChunk = subFrame.payload as? BinaryFrameCodec.DecodedPayload.ChunkData
+                    if (subChunk != null && subChunk.chunkIndex == j &&
+                        subChunk.totalChunks == chunkPayload.totalChunks &&
+                        subChunk.transferId.contentEquals(chunkPayload.transferId)
+                    ) {
                         ctx.chunkDao.insertChunk(
                             transferId = transferIdHex,
                             chunkIndex = subChunk.chunkIndex,
@@ -629,7 +730,14 @@ internal class MediaTransferRepository(
                             data = subChunk.data
                         )
                     }
-                } catch (_: Exception) {}
+                } catch (error: kotlinx.coroutines.CancellationException) {
+                    throw error
+                } catch (_: Exception) {
+                } finally {
+                    subMsgKey.fill(0)
+                }
+            } else {
+                subMsgKey.fill(0)
             }
         }
 
@@ -746,13 +854,17 @@ internal class MediaTransferRepository(
         val bitmap = SlidingWindowBitmap(contact.receivedBitmapBase, 1024, contact.receivedBitmap)
 
         for (pending in pendingList) {
-            val missing = pending.parseMissingIndices()
+            if (pending.totalChunks !in 1..ChunkingEngine.MAX_LEGACY_CHUNKS ||
+                pending.rawMissingIndices.length > ChunkingEngine.MAX_LEGACY_CHUNKS * 4
+            ) continue
+            val transferId = runCatching { CryptoUtils.fromHex(pending.transferId) }.getOrNull() ?: continue
+            val missing = pending.parseMissingIndices().filter { it in 0 until pending.totalChunks }
             if (missing.isEmpty()) continue
 
             for (chunkIdx in missing) {
                 val subTarget = ChunkingEngine.deriveChunkTarget(pending.rawBaseEdSeed, chunkIdx)
-                val subKey = ChunkingEngine.deriveChunkMsgKey(pending.rawBaseMsgKey, chunkIdx)
                 val subItem = ctx.dhtLeafNode.getMutable(subTarget, skipLocalStore = pending.isSelf) ?: continue
+                val subKey = ChunkingEngine.deriveChunkMsgKey(pending.rawBaseMsgKey, chunkIdx)
                 try {
                     val subFrame = BinaryFrameCodec.unpackAeadFrame(
                         key = subKey,
@@ -760,8 +872,10 @@ internal class MediaTransferRepository(
                         target = subTarget,
                         direction = pending.direction
                     )
-                    if (subFrame.msgType == BinaryFrameCodec.TYPE_CHUNK_DATA) {
-                        val subChunk = subFrame.payload as BinaryFrameCodec.DecodedPayload.ChunkData
+                    val subChunk = subFrame.payload as? BinaryFrameCodec.DecodedPayload.ChunkData
+                    if (subChunk != null && subChunk.chunkIndex == chunkIdx &&
+                        subChunk.totalChunks == pending.totalChunks && subChunk.transferId.contentEquals(transferId)
+                    ) {
                         ctx.chunkDao.insertChunk(
                             transferId = pending.transferId,
                             chunkIndex = subChunk.chunkIndex,
@@ -769,7 +883,12 @@ internal class MediaTransferRepository(
                             data = subChunk.data
                         )
                     }
-                } catch (_: Exception) {}
+                } catch (error: kotlinx.coroutines.CancellationException) {
+                    throw error
+                } catch (_: Exception) {
+                } finally {
+                    subKey.fill(0)
+                }
             }
 
             val count = ctx.chunkDao.countChunks(pending.transferId)
@@ -777,7 +896,7 @@ internal class MediaTransferRepository(
                 val allChunks = ctx.chunkDao.getChunksForTransfer(pending.transferId)
                 val decodedList = allChunks.map {
                     BinaryFrameCodec.DecodedPayload.ChunkData(
-                        transferId = CryptoUtils.fromHex(pending.transferId),
+                        transferId = transferId,
                         chunkIndex = it.chunkIndex,
                         totalChunks = it.totalChunks,
                         data = it.rawData

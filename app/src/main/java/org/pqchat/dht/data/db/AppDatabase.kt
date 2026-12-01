@@ -20,9 +20,11 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         GroupEntity::class,
         GroupMemberEntity::class,
         PollEntity::class,
-        PollVoteEntity::class
+        PollVoteEntity::class,
+        DhtOutboxRecord::class,
+        AttachmentBudgetReservation::class
     ],
-    version = 18,
+    version = 19,
     exportSchema = true
 )
 @TypeConverters(KeystoreConverters::class)
@@ -36,6 +38,8 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun groupDao(): GroupDao
     abstract fun groupMemberDao(): GroupMemberDao
     abstract fun pollDao(): PollDao
+    abstract fun dhtOutboxDao(): DhtOutboxDao
+    abstract fun attachmentBudgetDao(): AttachmentBudgetDao
 
     companion object {
         @Volatile
@@ -769,6 +773,28 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_18_19 = object : Migration(18, 19) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("""
+                    CREATE TABLE dht_outbox (
+                        id TEXT NOT NULL PRIMARY KEY, messageId INTEGER, target BLOB NOT NULL,
+                        value BLOB NOT NULL, seq INTEGER NOT NULL, publicKey BLOB NOT NULL,
+                        signature BLOB NOT NULL, packetClass TEXT NOT NULL, nextAttemptAt INTEGER NOT NULL,
+                        deadline INTEGER NOT NULL, remainingAttempts INTEGER NOT NULL
+                    )
+                """.trimIndent())
+                db.execSQL("CREATE INDEX index_dht_outbox_messageId ON dht_outbox (messageId)")
+                db.execSQL("CREATE INDEX index_dht_outbox_nextAttemptAt ON dht_outbox (nextAttemptAt)")
+                db.execSQL("""
+                    CREATE TABLE attachment_budgets (
+                        id TEXT NOT NULL PRIMARY KEY, contactId TEXT NOT NULL, outgoing INTEGER NOT NULL,
+                        records INTEGER NOT NULL, expiresAt INTEGER NOT NULL
+                    )
+                """.trimIndent())
+                db.execSQL("CREATE INDEX index_attachment_budgets_contactId_outgoing_expiresAt ON attachment_budgets (contactId, outgoing, expiresAt)")
+            }
+        }
+
         fun getInstance(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
                 val instance = Room.databaseBuilder(
@@ -781,7 +807,7 @@ abstract class AppDatabase : RoomDatabase() {
                         MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9,
                         MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13,
                         MIGRATION_13_14, MIGRATION_14_15, MIGRATION_15_16, MIGRATION_16_17,
-                        MIGRATION_17_18
+                        MIGRATION_17_18, MIGRATION_18_19
                     )
                     .fallbackToDestructiveMigrationOnDowngrade(true)
                     .build()

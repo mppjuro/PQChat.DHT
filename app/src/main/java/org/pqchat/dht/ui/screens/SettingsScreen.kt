@@ -72,6 +72,7 @@ fun SettingsScreen(
     val republishMaxTtl by viewModel.republishMaxTtl.collectAsState()
     val imageMaxEdge by viewModel.imageMaxEdge.collectAsState()
     val imageColorCount by viewModel.imageColorCount.collectAsState()
+    val attachmentCoding by viewModel.settingsManager.attachmentCoding.collectAsState()
     val isCrowdsourcedRepublishEnabled by viewModel.isCrowdsourcedRepublishEnabled.collectAsState()
     val isTorEnabled by viewModel.isTorEnabled.collectAsState()
     val isBiometricLockEnabled by viewModel.isBiometricLockEnabled.collectAsState()
@@ -283,6 +284,23 @@ fun SettingsScreen(
                         color = appColors.textSecondary,
                         modifier = Modifier.padding(top = 4.dp, bottom = 16.dp)
                     )
+
+                    Text("Attachment erasure coding", style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        "Set how many shards are needed to recover an attachment. Use updated apps on both devices.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = appColors.textSecondary
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        AttachmentCoding.entries.forEach { coding ->
+                            FilterChip(
+                                selected = attachmentCoding == coding,
+                                onClick = { viewModel.settingsManager.setAttachmentCoding(coding) },
+                                label = { Text(coding.label) }
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(12.dp))
 
                     // 1. Resolution (longest edge)
                     Row(

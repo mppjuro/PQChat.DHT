@@ -244,6 +244,20 @@ object Libp2pWireCodec {
     }
 
     /**
+     * Compare peer distance to the binary target of one signed record. Attachment
+     * shards have separate targets and are looked up independently by both transports.
+     */
+    internal fun compareKadDistance(target: ByteArray, leftPeer: ByteArray, rightPeer: ByteArray): Int {
+        require(target.size == 20 && leftPeer.size >= 20 && rightPeer.size >= 20)
+        for (index in target.indices) {
+            val left = (leftPeer[index].toInt() xor target[index].toInt()) and 0xFF
+            val right = (rightPeer[index].toInt() xor target[index].toInt()) and 0xFF
+            if (left != right) return left.compareTo(right)
+        }
+        return 0
+    }
+
+    /**
      * Encapsulates a rigid 900-byte BEP-44 payload alongside its sequence number, Ed25519
      * public key, and signature so every libp2p peer can verify record authenticity independently.
      */

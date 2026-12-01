@@ -146,29 +146,19 @@ class PoissonTrafficGenerator(
         val outboundFrame = queuedFrame ?: coverProvider()
         val event = if (outboundFrame != null) {
             val tStart = System.currentTimeMillis()
-            val ok = try {
-                if (outboundFrame.isBlindRepublish) {
-                    dhtLeafNode.putMutablePreSigned(
-                        target = outboundFrame.target,
-                        v = outboundFrame.payload,
-                        seq = outboundFrame.seq,
-                        salt = outboundFrame.salt,
-                        pk = outboundFrame.preSignedPublicKey ?: ByteArray(0),
-                        sig = outboundFrame.preSignedSig ?: ByteArray(0),
-                        skipLocalStore = true
-                    )
-                } else {
-                    dhtLeafNode.putMutable(
-                        target = outboundFrame.target,
-                        v = outboundFrame.payload,
-                        seq = outboundFrame.seq,
-                        salt = outboundFrame.salt,
-                        sk = outboundFrame.sk,
-                        skipLocalStore = outboundFrame.skipLocalStore
-                    )
+            if (outboundFrame.beforeSend?.invoke() == false) {
+                outboundFrame.onSent?.invoke(false)
+                outboundFrame.sk.fill(0)
+                return emitDummyCover(delayMs).also { fallback ->
+                    if (fallback.payloadSize > 0) _eventFlow.emit(fallback)
                 }
+            }
+            var ok = false
+            try {
+                ok = dhtLeafNode.putScheduledFrame(outboundFrame.copy(beforeSend = null))
             } finally {
                 outboundFrame.sk.fill(0)
+                outboundFrame.onSent?.invoke(ok)
             }
             val isDummy = outboundFrame.isDummyCover
             val isAck = outboundFrame.isCoverAck
@@ -197,9 +187,6 @@ class PoissonTrafficGenerator(
                 )
             } catch (_: Throwable) {}
             decoyTargetPool.registerPopulatedTarget(outboundFrame.target)
-            try {
-                outboundFrame.onSent?.invoke(ok)
-            } catch (_: Throwable) {}
             CoverEvent(
                 timestamp = System.currentTimeMillis(),
                 targetHex = CryptoUtils.toHex(outboundFrame.target),

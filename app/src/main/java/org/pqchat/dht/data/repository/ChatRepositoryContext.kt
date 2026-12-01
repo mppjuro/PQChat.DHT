@@ -67,13 +67,16 @@ internal class ChatRepositoryContext(
     val groupMemberDao: GroupMemberDao?,
     val pollDao: PollDao?,
     var settingsManager: AppSettingsManager?,
-    var pollBatchRandom: Random
+    var pollBatchRandom: Random,
+    val database: org.pqchat.dht.data.db.AppDatabase?
 ) {
     lateinit var handshakeRepo: HandshakeRepository
     lateinit var directMessageRepo: DirectMessageRepository
     lateinit var groupChatRepo: GroupChatRepository
     lateinit var mediaTransferRepo: MediaTransferRepository
     lateinit var pollingCoordinator: RepublishAndPollingCoordinator
+    val outboxPublisher = DhtOutboxPublisher(this)
+    val codedAttachmentReceiver = CodedAttachmentReceiver(this)
 
     val repositoryScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     val targetLastSeenSeq = ConcurrentHashMap<String, Long>()

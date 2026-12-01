@@ -23,6 +23,16 @@ import java.util.concurrent.TimeUnit
  * - Rigid 900-byte Ed25519 signed BEP-44 record envelope verification
  */
 class Libp2pWireCodecTest {
+    @Test
+    fun `each shard target has an independent XOR neighborhood`() {
+        val firstTarget = ByteArray(20)
+        val otherTarget = ByteArray(20).also { it[0] = 0x80.toByte() }
+        val firstPeer = firstTarget.copyOf().also { it[19] = 1 }
+        val otherPeer = otherTarget.copyOf().also { it[19] = 1 }
+        assertTrue(Libp2pWireCodec.compareKadDistance(firstTarget, firstPeer, otherPeer) < 0)
+        assertTrue(Libp2pWireCodec.compareKadDistance(otherTarget, firstPeer, otherPeer) > 0)
+        assertArrayEquals(otherTarget, Libp2pWireCodec.extractTargetFromKadKey(Libp2pWireCodec.buildKadKey(otherTarget)))
+    }
 
     @Test
     fun `varint round-trip and malformed bounds enforcement`() {

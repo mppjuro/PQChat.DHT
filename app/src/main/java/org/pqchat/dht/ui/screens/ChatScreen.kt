@@ -76,7 +76,10 @@ import java.text.SimpleDateFormat
 import java.util.*
 import androidx.compose.animation.core.*
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import org.pqchat.dht.data.repository.ChatRepository
+import org.pqchat.dht.data.settings.AttachmentCoding
+import org.pqchat.dht.protocol.AttachmentCodingPlan
 import org.pqchat.dht.protocol.CompressedMicroDocData
 import org.pqchat.dht.protocol.ContactIntroducerData
 import org.pqchat.dht.protocol.LocationPinData
@@ -123,6 +126,8 @@ fun ChatScreen(
     var showGroupMembersDialog by remember { mutableStateOf(false) }
     var editedContactName by remember { mutableStateOf("") }
     var fullscreenImageBytes by remember { mutableStateOf<ByteArray?>(null) }
+    val attachmentScope = rememberCoroutineScope()
+    var pendingImage by remember(contactId) { mutableStateOf<ChatViewModel.PreparedImage?>(null) }
     val ephemeralTtlSeconds by viewModel.ephemeralTtlSeconds.collectAsState()
     val replyingToMessage by viewModel.replyingToMessage.collectAsState()
     var showEphemeralMenu by remember { mutableStateOf(false) }
@@ -168,14 +173,19 @@ fun ChatScreen(
         contract = ActivityResultContracts.GetContent()
     ) { uri ->
         if (uri != null) {
-            try {
-                val inputStream = context.contentResolver.openInputStream(uri)
-                val bytes = inputStream?.readBytes()
-                inputStream?.close()
-                if (bytes != null && bytes.isNotEmpty()) {
-                    viewModel.sendImagePayload(bytes)
+            attachmentScope.launch {
+                try {
+                    val bytes = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                    }
+                    if (bytes != null && bytes.isNotEmpty()) {
+                        pendingImage = viewModel.prepareImage(bytes)
+                    }
+                } catch (error: kotlinx.coroutines.CancellationException) {
+                    throw error
+                } catch (_: Exception) {
+                    Toast.makeText(context, "Could not open the attachment", Toast.LENGTH_SHORT).show()
                 }
-            } catch (_: Exception) {
             }
         }
     }
@@ -1332,6 +1342,33 @@ fun ChatScreen(
             )
         }
 
+        pendingImage?.let { image ->
+            AlertDialog(
+                onDismissRequest = { pendingImage = null },
+                title = { Text("Send image?") },
+                text = {
+                    val summary = when {
+                        !image.withinLimit -> "This image exceeds the attachment record limit."
+                        image.coding == AttachmentCoding.OFF ->
+                            "${image.bytes.size} bytes · ${image.firstWrites} initial record writes. The first record may be refreshed."
+                        else -> "${image.bytes.size} bytes · Reed–Solomon ${image.coding.label}. " +
+                            "${image.firstWrites} initial record writes and up to ${image.reservedWrites} including one refresh. " +
+                            "Per-recipient limit is ${AttachmentCodingPlan.MAX_RECORDS_PER_RECIPIENT} reserved writes per day."
+                    }
+                    Text(summary)
+                },
+                confirmButton = {
+                    TextButton(
+                        enabled = image.withinLimit,
+                        onClick = {
+                            pendingImage = null
+                            viewModel.sendPreparedImage(contactId, image)
+                        }
+                    ) { Text("Send") }
+                },
+                dismissButton = { TextButton(onClick = { pendingImage = null }) { Text("Cancel") } }
+            )
+        }
         if (showLocationPinDialog) {
             LocationPinDialog(
                 onDismiss = { showLocationPinDialog = false },

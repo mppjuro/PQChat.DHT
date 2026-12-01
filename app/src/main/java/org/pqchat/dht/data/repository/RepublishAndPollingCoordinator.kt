@@ -34,6 +34,7 @@ import org.pqchat.dht.protocol.SlidingWindowBitmap
 import org.pqchat.dht.research.PacketRole
 import org.pqchat.dht.traffic.PollingWorker
 import org.pqchat.dht.traffic.RepublishPolicy
+import org.pqchat.dht.traffic.putScheduledFrame
 
 /**
  * Coordinates cover-traffic ACKs, cyclic BEP-44 message republishing, decoy GET/PUT traffic,
@@ -292,6 +293,7 @@ internal class RepublishAndPollingCoordinator(
         if (wasUndelivered) {
             val targetStatus = if (primaryRead) "READ" else "DELIVERED"
             ctx.messageDao.updateStatus(msg.id, targetStatus)
+            ctx.database?.dhtOutboxDao()?.deleteForMessage(msg.id)
             PollingWorker.unregisterRepublishTask(msg.id)
             ctx.onRepublishTaskUpdated?.invoke()
 
@@ -332,6 +334,7 @@ internal class RepublishAndPollingCoordinator(
                 for (candidate in awaiting) {
                     if (candidate.seqNum in readSeqs && candidate.status != "READ") {
                         ctx.messageDao.updateStatus(candidate.id, "READ")
+                        ctx.database?.dhtOutboxDao()?.deleteForMessage(candidate.id)
                         PollingWorker.unregisterRepublishTask(candidate.id)
                         changed = true
                     }
@@ -347,6 +350,7 @@ internal class RepublishAndPollingCoordinator(
         for (msg in pending) {
             if (msg.seqNum < lastReceivedSeq) {
                 ctx.messageDao.updateStatus(msg.id, "DELIVERED")
+                ctx.database?.dhtOutboxDao()?.deleteForMessage(msg.id)
                 PollingWorker.unregisterRepublishTask(msg.id)
                 ctx.onRepublishTaskUpdated?.invoke()
 
@@ -546,14 +550,7 @@ internal class RepublishAndPollingCoordinator(
                 var requeued = false
                 val ok = try {
                     val sent = try {
-                        ctx.dhtLeafNode.putMutable(
-                            target = frame.target,
-                            v = frame.payload,
-                            seq = frame.seq,
-                            salt = frame.salt,
-                            sk = frame.sk,
-                            skipLocalStore = frame.skipLocalStore
-                        )
+                        ctx.dhtLeafNode.putScheduledFrame(frame)
                     } catch (e: CancellationException) {
                         ctx.outboundPoissonQueue.pushFront(frame)
                         requeued = true
@@ -561,7 +558,7 @@ internal class RepublishAndPollingCoordinator(
                     } catch (_: Exception) {
                         false
                     }
-                    if (!sent && ctx.dhtLeafNode.torTransportMode == TorTransportMode.BLOCKED_ERROR) {
+                    if (!sent && frame.beforeSend == null && ctx.dhtLeafNode.torTransportMode == TorTransportMode.BLOCKED_ERROR) {
                         ctx.outboundPoissonQueue.pushFront(frame)
                         requeued = true
                     }
@@ -607,6 +604,21 @@ internal class RepublishAndPollingCoordinator(
             }
             return false
         }
+    }
+
+    private inner class CodedAttachmentPollTask(
+        private val contactId: String,
+        private val probe: CodedAttachmentReceiver.Probe,
+        override val isFocused: Boolean
+    ) : PollTask {
+        override val target: ByteArray get() = probe.target
+        override val isSelf: Boolean get() = contactId == ChatRepository.SELF_CONTACT_ID
+        override val seqNum: Long get() = probe.counter.toLong()
+        override val entityId: String get() = contactId
+        override val priorityWeight: Double = 1.0
+
+        override suspend fun execute(item: DhtLeafNode.MutableItem?): Boolean =
+            item != null && ctx.codedAttachmentReceiver.acceptProbe(contactId, probe, item) != CodedAttachmentReceiver.Result.NONE
     }
 
     private inner class ContactSlotPollTask(
@@ -1423,6 +1435,8 @@ internal class RepublishAndPollingCoordinator(
         }
         try {
             val tasks = mutableListOf<PollTask>()
+            val codedTasks = mutableListOf<PollTask>()
+            if (ctx.database != null) ctx.repositoryScope.launch { ctx.outboxPublisher.pushDue() }
 
             val contacts = ctx.contactDao.getAllContactsFlow().firstOrNull() ?: emptyList()
             val focusedGroup = if (focusContactId != null) ctx.groupDao?.getGroupById(focusContactId) else null
@@ -1459,6 +1473,11 @@ internal class RepublishAndPollingCoordinator(
                 }
 
                 val currentSlot = RatchetChain.deriveSlot(contact.chainKeyIn, contact.counterIn)
+                if (batchSize > 1) {
+                    ctx.codedAttachmentReceiver.nextProbe(contact, currentSlot, skipped)?.let { probe ->
+                        codedTasks.add(CodedAttachmentPollTask(contact.id, probe, isFocusedContact))
+                    }
+                }
                 tasks.add(
                     ContactSlotPollTask(
                         target = currentSlot.target,
@@ -1612,7 +1631,9 @@ internal class RepublishAndPollingCoordinator(
                 )
             }
 
-            val sampledTasks = sampleWeightedFairStratified(tasks, batchSize, focusContactId).toMutableList()
+            val codedQuota = if (codedTasks.isEmpty()) 0 else minOf(codedTasks.size, maxOf(1, batchSize / 4))
+            val sampledTasks = sampleWeightedFairStratified(tasks, batchSize - codedQuota, focusContactId).toMutableList()
+            sampledTasks += sampleWeightedFairStratified(codedTasks, codedQuota, focusContactId)
 
             val countNeeded = if (ctx.isFastTestMode) 0 else (batchSize - sampledTasks.size)
             if (countNeeded > 0) {
