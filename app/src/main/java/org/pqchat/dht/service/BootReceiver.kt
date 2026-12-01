@@ -3,11 +3,11 @@ package org.pqchat.dht.service
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import org.pqchat.dht.PQChatApplication
+import org.pqchat.dht.debug.SecureLog
 import org.pqchat.dht.traffic.PollingWorker
 
 /**
@@ -22,7 +22,7 @@ class BootReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent?) {
         val action = intent?.action ?: return
-        Log.i(TAG, "Received boot event broadcast: $action")
+        SecureLog.i(TAG, "Received boot event broadcast: $action")
 
         if (action != Intent.ACTION_BOOT_COMPLETED && action != Intent.ACTION_MY_PACKAGE_REPLACED) {
             return
@@ -40,9 +40,9 @@ class BootReceiver : BroadcastReceiver() {
                     scheduler.scheduleNextDozeAlarm()
                     scheduler.applyRepublishSchedule()
                 }
-                Log.i(TAG, "Successfully restored background tasks and Doze alarms after boot")
+                SecureLog.i(TAG, "Successfully restored background tasks and Doze alarms after boot")
             } catch (e: Exception) {
-                Log.e(TAG, "Error restoring background tasks on boot", e)
+                SecureLog.e(TAG, "Error restoring background tasks on boot", e)
             } finally {
                 pendingResult.finish()
             }

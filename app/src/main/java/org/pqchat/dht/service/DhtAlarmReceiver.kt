@@ -4,11 +4,12 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.os.PowerManager
-import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import org.pqchat.dht.PQChatApplication
+import org.pqchat.dht.debug.SecureLog
+import org.pqchat.dht.dht.leaf.TorTransportMode
 
 /**
  * BroadcastReceiver triggered by AlarmManager.setAndAllowWhileIdle during Doze mode.
@@ -26,7 +27,7 @@ class DhtAlarmReceiver : BroadcastReceiver() {
             wakeLock?.acquire(30_000L) // Max 30s safety timeout
             lockStartTime = org.pqchat.dht.debug.AndroidResourceProfiler.onWakeLockAcquired("pqchat:dht_doze_poll")
         } catch (e: Exception) {
-            Log.w(TAG, "Failed to acquire wake lock for Doze poll", e)
+            SecureLog.w(TAG, "Failed to acquire wake lock for Doze poll", e)
         }
 
         val pendingResult = goAsync()
@@ -35,19 +36,23 @@ class DhtAlarmReceiver : BroadcastReceiver() {
             try {
                 val repository = app?.repository
                 if (repository == null) {
-                    Log.w(TAG, "PQChatApplication repository not initialized, skipping Doze poll")
+                    SecureLog.w(TAG, "PQChatApplication repository not initialized, skipping Doze poll")
                     return@launch
                 }
 
                 repository.pollConstantBatch(null)
+                // Coalesce a single Poisson cover/outbound tick into the same radio wake window
+                if (app.dualStackClient.torTransportMode != TorTransportMode.BLOCKED_ERROR) {
+                    app.trafficGenerator.processCoverTrafficTick(delayMs = 0L)
+                }
             } catch (e: Exception) {
-                Log.e(TAG, "Error during Doze DHT poll pass", e)
+                SecureLog.e(TAG, "Error during Doze DHT poll pass", e)
             } finally {
                 // Ensure the next Doze alarm is scheduled even if polling fails or throws
                 try {
                     app?.pollingScheduler?.scheduleNextDozeAlarm()
                 } catch (e: Exception) {
-                    Log.e(TAG, "Failed to reschedule next Doze alarm in finally", e)
+                    SecureLog.e(TAG, "Failed to reschedule next Doze alarm in finally", e)
                 }
 
                 try {
@@ -55,7 +60,7 @@ class DhtAlarmReceiver : BroadcastReceiver() {
                         wakeLock.release()
                     }
                 } catch (e: Exception) {
-                    Log.w(TAG, "Failed to release wake lock", e)
+                    SecureLog.w(TAG, "Failed to release wake lock", e)
                 } finally {
                     if (lockStartTime > 0L) {
                         org.pqchat.dht.debug.AndroidResourceProfiler.onWakeLockReleased(lockStartTime, "pqchat:dht_doze_poll")

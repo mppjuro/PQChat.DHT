@@ -55,6 +55,9 @@ class PQChatApplication : Application() {
         super.onCreate()
         instance = this
 
+        // Plant global OPSEC SHA-256 redacting logging tree before any initialization logs
+        org.pqchat.dht.debug.SecureLog.resetToDefaultTree()
+
         // Register Bouncy Castle Provider (includes PQC in 1.78+)
         Security.removeProvider(BouncyCastleProvider.PROVIDER_NAME)
         Security.insertProviderAt(BouncyCastleProvider(), 1)

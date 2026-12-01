@@ -1290,7 +1290,7 @@ class ChatViewModel @JvmOverloads constructor(
     ) {
         if (_restoredPeerForPairing.value != null) return
         if (!isBobHandshakeProcessing.compareAndSet(false, true)) {
-            android.util.Log.w("BobHandshake", "Bob handshake is already running, ignoring duplicate invocation")
+            org.pqchat.dht.debug.SecureLog.w("BobHandshake", "Bob handshake is already running, ignoring duplicate invocation")
             return
         }
         bobHandshakeJob?.cancel()
@@ -1340,7 +1340,7 @@ class ChatViewModel @JvmOverloads constructor(
                         totalShards = coding.totalShards
                     )
                     val rttMs = System.currentTimeMillis() - tStart
-                    android.util.Log.i("BobHandshake", "PUT success=$success rtt=${rttMs}ms")
+                    org.pqchat.dht.debug.SecureLog.i("BobHandshake", "PUT success=$success rtt=${rttMs}ms")
                     researchTelemetry?.recordPacketEvent(
                         role = org.pqchat.dht.research.PacketRole.FIRST_SEND,
                         target = bobResult.target0,
@@ -1360,7 +1360,7 @@ class ChatViewModel @JvmOverloads constructor(
                     val lookupHops = dhtLeafNode.lastLookupHops
                     val isWeakPut = isLive && (putAck <= 1 || nodesResponded <= 2 || lookupHops <= 1)
                     if (isWeakPut) {
-                        android.util.Log.w("BobHandshake", "Initial PUT weakly replicated: putAck=$putAck, responded=$nodesResponded, hops=$lookupHops. Refreshing routing table...")
+                        org.pqchat.dht.debug.SecureLog.w("BobHandshake", "Initial PUT weakly replicated: putAck=$putAck, responded=$nodesResponded, hops=$lookupHops. Refreshing routing table...")
                         dhtLeafNode.rebootstrap(force = true)
                     }
 
@@ -1400,7 +1400,7 @@ class ChatViewModel @JvmOverloads constructor(
 
                     if (verified == null || isShallowFalsePositive) {
                         if (isShallowFalsePositive) {
-                            android.util.Log.w("BobHandshake", "GET verified only on 1 shallow hop (hops=${dhtLeafNode.lastLookupHops}, responded=${dhtLeafNode.lastNodesResponded}, putAck=$putAck) - treating as unpropagated and continuing republish loop")
+                            org.pqchat.dht.debug.SecureLog.w("BobHandshake", "GET verified only on 1 shallow hop (hops=${dhtLeafNode.lastLookupHops}, responded=${dhtLeafNode.lastNodesResponded}, putAck=$putAck) - treating as unpropagated and continuing republish loop")
                             dhtLeafNode.rebootstrap(force = true)
                         }
                         val q = dhtLeafNode.lastNodesQueried
@@ -1420,7 +1420,7 @@ class ChatViewModel @JvmOverloads constructor(
 
                     _bobHandshakeDetail.value = null
                     setBobHandshakeStatus(BobHandshakeStatus.PLACED_IN_DHT)
-                    android.util.Log.i("BobHandshake", "GET verified in DHT size=${verified.v.size}")
+                    org.pqchat.dht.debug.SecureLog.i("BobHandshake", "GET verified in DHT size=${verified.v.size}")
 
                     val newContactId = UUID.randomUUID().toString()
                     val newContact = ContactEntity(
@@ -1473,7 +1473,7 @@ class ChatViewModel @JvmOverloads constructor(
                                         dataShards = coding.dataShards,
                                         totalShards = coding.totalShards
                                     )
-                                    android.util.Log.i("BobHandshake", "Background extra republish #${idx + 1} sent")
+                                    org.pqchat.dht.debug.SecureLog.i("BobHandshake", "Background extra republish #${idx + 1} sent")
                                 }
                             } catch (_: Exception) {
                             } finally {
@@ -1489,7 +1489,7 @@ class ChatViewModel @JvmOverloads constructor(
                     isBobHandshakeProcessing.set(false)
                     throw e
                 } catch (e: Exception) {
-                    android.util.Log.e("BobHandshake", "Bob handshake failed (${e.javaClass.simpleName})")
+                    org.pqchat.dht.debug.SecureLog.e("BobHandshake", "Bob handshake failed (${e.javaClass.simpleName})")
                     _statusNotification.value = "Failed to process QR: ${e.message}"
                     setBobHandshakeStatus(BobHandshakeStatus.FAILED)
                     _isHandshaking.value = false
@@ -1556,7 +1556,7 @@ class ChatViewModel @JvmOverloads constructor(
                         discoveryEnabled = coding != AttachmentCoding.OFF,
                         timeoutMs = 5_000L
                     )
-                    android.util.Log.i("BobHandshake", "attempt=$republishCount put=$repOk visibleInNetwork=${visible != null}")
+                    org.pqchat.dht.debug.SecureLog.i("BobHandshake", "attempt=$republishCount put=$repOk visibleInNetwork=${visible != null}")
 
                     val isRepubGetLive = dhtLeafNode.isLastOperationOnLiveNetwork
                     val isRepubShallow = isRepubGetLive &&
@@ -1566,7 +1566,7 @@ class ChatViewModel @JvmOverloads constructor(
                         dhtLeafNode.lastPutNodesSucceeded <= 1
 
                     if (isRepubShallow) {
-                        android.util.Log.w("BobHandshake", "Republish attempt=$republishCount visible only on 1 shallow hop, continuing republish")
+                        org.pqchat.dht.debug.SecureLog.w("BobHandshake", "Republish attempt=$republishCount visible only on 1 shallow hop, continuing republish")
                         dhtLeafNode.rebootstrap(force = true)
                     }
 

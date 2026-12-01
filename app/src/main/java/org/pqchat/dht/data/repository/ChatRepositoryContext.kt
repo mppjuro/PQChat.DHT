@@ -651,19 +651,11 @@ internal class ChatRepositoryContext(
     }
 
     fun logI(tag: String, msg: String) {
-        try {
-            android.util.Log.i(tag, msg)
-        } catch (_: Throwable) {
-            println("[$tag] $msg")
-        }
+        org.pqchat.dht.debug.SecureLog.i(tag, msg)
     }
 
     fun logW(tag: String, msg: String) {
-        try {
-            android.util.Log.w(tag, msg)
-        } catch (_: Throwable) {
-            System.err.println("[$tag] $msg")
-        }
+        org.pqchat.dht.debug.SecureLog.w(tag, msg)
     }
 
     fun recordSelfNoteTelemetryIfEnabled(seqNum: Int) {

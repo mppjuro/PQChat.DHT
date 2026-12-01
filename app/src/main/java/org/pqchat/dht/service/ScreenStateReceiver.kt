@@ -5,9 +5,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.os.PowerManager
-import android.util.Log
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ProcessLifecycleOwner
+import org.pqchat.dht.debug.SecureLog
 
 /**
  * Dynamically registered BroadcastReceiver that monitors device screen state.
@@ -24,7 +24,7 @@ class ScreenStateReceiver(
         try {
             ProcessLifecycleOwner.get().lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
         } catch (e: Exception) {
-            Log.w(TAG, "Failed to query ProcessLifecycleOwner state", e)
+            SecureLog.w(TAG, "Failed to query ProcessLifecycleOwner state", e)
             false
         }
     }
@@ -36,17 +36,17 @@ class ScreenStateReceiver(
             try {
                 ProcessLifecycleOwner.get().lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
             } catch (e: Exception) {
-                Log.w(TAG, "Failed to query ProcessLifecycleOwner state", e)
+                SecureLog.w(TAG, "Failed to query ProcessLifecycleOwner state", e)
                 false
             }
         }
     ) : this(
         onScreenOffCallback = {
-            Log.i(TAG, "Screen turned OFF -> transitioning to DOZE_SLEEP")
+            SecureLog.i(TAG, "Screen turned OFF -> transitioning to DOZE_SLEEP")
             pollingScheduler.onDeviceScreenOff()
         },
         onScreenOnCallback = { isForegrounded ->
-            Log.i(TAG, "Screen turned ON (isForegrounded=$isForegrounded)")
+            SecureLog.i(TAG, "Screen turned ON (isForegrounded=$isForegrounded)")
             pollingScheduler.onDeviceScreenOn(isForegrounded)
         },
         isAppForegroundProvider = isAppForegroundProvider
@@ -54,7 +54,7 @@ class ScreenStateReceiver(
 
     override fun onReceive(context: Context, intent: Intent?) {
         val action = intent?.action ?: return
-        Log.d(TAG, "Screen state broadcast received: $action")
+        SecureLog.d(TAG, "Screen state broadcast received: $action")
 
         when (action) {
             Intent.ACTION_SCREEN_OFF -> {

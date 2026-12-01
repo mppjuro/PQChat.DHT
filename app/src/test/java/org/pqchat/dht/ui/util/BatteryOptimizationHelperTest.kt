@@ -24,4 +24,13 @@ class BatteryOptimizationHelperTest {
         val initiated = BatteryOptimizationHelper.requestIgnoreBatteryOptimizations(context)
         assertTrue("Request should successfully trigger system intent", initiated)
     }
+
+    @Test
+    fun testEvaluatePowerProfileReturnsConsistentDefaults() {
+        val context = RuntimeEnvironment.getApplication()
+        val profile = BatteryOptimizationHelper.evaluatePowerProfile(context, baseIntervalMinutes = 15L)
+        assertTrue(profile.recommendedPollIntervalMinutes >= 15L)
+        assertEquals(BatteryOptimizationHelper.isPowerSaveMode(context), profile.isPowerSaveMode)
+        assertEquals(BatteryOptimizationHelper.isDeviceIdleMode(context), profile.isDeviceIdleMode)
+    }
 }

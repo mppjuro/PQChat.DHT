@@ -51,6 +51,9 @@ data class EncryptedBlob(
     }
 
     override fun hashCode(): Int = raw.contentHashCode()
+
+    override fun toString(): String =
+        "EncryptedBlob(sha256=${org.pqchat.dht.debug.SecureLog.sha256Token(raw)}, bytes=${raw.size})"
 }
 
 /**

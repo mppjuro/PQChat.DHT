@@ -7,9 +7,9 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
-import android.util.Log
 import kotlinx.coroutines.*
 import org.pqchat.dht.PQChatApplication
+import org.pqchat.dht.debug.SecureLog
 import org.pqchat.dht.traffic.PollingWorker
 import org.pqchat.dht.ui.util.NotificationHelper
 
@@ -41,7 +41,7 @@ class ChatHeadService : Service() {
             val powerManager = getSystemService(Context.POWER_SERVICE) as? PowerManager
             wakeLock = powerManager?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKELOCK_TAG)
         } catch (e: Exception) {
-            Log.w(TAG, "Failed to create wake lock for ChatHeadService", e)
+            SecureLog.w(TAG, "Failed to create wake lock for ChatHeadService", e)
         }
     }
 
@@ -58,7 +58,7 @@ class ChatHeadService : Service() {
             val app = applicationContext as? PQChatApplication
             val repository = app?.repository
             if (repository == null) {
-                Log.e(TAG, "PQChatApplication repository not initialized, stopping ChatHeadService")
+                SecureLog.e(TAG, "PQChatApplication repository not initialized, stopping ChatHeadService")
                 stopSelf()
                 return@launch
             }
@@ -70,7 +70,7 @@ class ChatHeadService : Service() {
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    Log.e(TAG, "Error in continuous polling loop", e)
+                    SecureLog.e(TAG, "Error in continuous polling loop", e)
                 } finally {
                     releaseWakeLock()
                 }
@@ -88,7 +88,7 @@ class ChatHeadService : Service() {
                 lockStartTime = org.pqchat.dht.debug.AndroidResourceProfiler.onWakeLockAcquired(WAKELOCK_TAG)
             }
         } catch (e: Exception) {
-            Log.w(TAG, "Failed to acquire wake lock in ChatHeadService", e)
+            SecureLog.w(TAG, "Failed to acquire wake lock in ChatHeadService", e)
         }
     }
 
@@ -98,7 +98,7 @@ class ChatHeadService : Service() {
                 wakeLock?.release()
             }
         } catch (e: Exception) {
-            Log.w(TAG, "Failed to release wake lock in ChatHeadService", e)
+            SecureLog.w(TAG, "Failed to release wake lock in ChatHeadService", e)
         } finally {
             if (lockStartTime > 0L) {
                 org.pqchat.dht.debug.AndroidResourceProfiler.onWakeLockReleased(lockStartTime, WAKELOCK_TAG)
@@ -120,7 +120,7 @@ class ChatHeadService : Service() {
                 super.onTimeout(startId, fgsType)
             } catch (_: NoSuchMethodError) {}
         }
-        Log.w(TAG, "Foreground service dataSync timed out (startId=$startId, fgsType=$fgsType). Stopping service and delegating to PollingScheduler.")
+        SecureLog.w(TAG, "Foreground service dataSync timed out (startId=$startId, fgsType=$fgsType). Stopping service and delegating to PollingScheduler.")
 
         // 1. Cancel polling coroutines
         pollingJob?.cancel()
@@ -134,7 +134,7 @@ class ChatHeadService : Service() {
             app?.pollingScheduler?.scheduleNextDozeAlarm()
             PollingWorker.enqueuePeriodicWork(applicationContext)
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to delegate background polling on FGS timeout", e)
+            SecureLog.e(TAG, "Failed to delegate background polling on FGS timeout", e)
         }
 
         // 4. Safely stop self to avoid ForegroundServiceDidNotStopInTimeException

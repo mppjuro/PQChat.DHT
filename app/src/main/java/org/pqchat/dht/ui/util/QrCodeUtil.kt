@@ -520,7 +520,7 @@ object QrCodeUtil {
 
         val width = safeBitmap.width
         val height = safeBitmap.height
-        android.util.Log.d("QrCodeUtil", "Attempting QR decode on bitmap ${width}x${height}")
+        org.pqchat.dht.debug.SecureLog.d("QrCodeUtil", "Attempting QR decode on bitmap ${width}x${height}")
 
         val intArray = IntArray(width * height)
         safeBitmap.getPixels(intArray, 0, width, 0, 0, width, height)
@@ -538,7 +538,7 @@ object QrCodeUtil {
                 qrReader.reset()
                 val res = qrReader.decode(BinaryBitmap(HybridBinarizer(source)), hints).text
                 if (!res.isNullOrBlank()) {
-                    android.util.Log.d("QrCodeUtil", "QR decode success with HybridBinarizer on $label")
+                    org.pqchat.dht.debug.SecureLog.d("QrCodeUtil", "QR decode success with HybridBinarizer on $label")
                     return res
                 }
             } catch (_: Throwable) {}
@@ -548,7 +548,7 @@ object QrCodeUtil {
                 qrReader.reset()
                 val res = qrReader.decode(BinaryBitmap(GlobalHistogramBinarizer(source)), hints).text
                 if (!res.isNullOrBlank()) {
-                    android.util.Log.d("QrCodeUtil", "QR decode success with GlobalHistogramBinarizer on $label")
+                    org.pqchat.dht.debug.SecureLog.d("QrCodeUtil", "QR decode success with GlobalHistogramBinarizer on $label")
                     return res
                 }
             } catch (_: Throwable) {}
@@ -558,7 +558,7 @@ object QrCodeUtil {
                 qrReader.reset()
                 val res = qrReader.decode(BinaryBitmap(HybridBinarizer(source.invert())), hints).text
                 if (!res.isNullOrBlank()) {
-                    android.util.Log.d("QrCodeUtil", "QR decode success with Inverted HybridBinarizer on $label")
+                    org.pqchat.dht.debug.SecureLog.d("QrCodeUtil", "QR decode success with Inverted HybridBinarizer on $label")
                     return res
                 }
             } catch (_: Throwable) {}
@@ -568,7 +568,7 @@ object QrCodeUtil {
                 qrReader.reset()
                 val res = qrReader.decode(BinaryBitmap(GlobalHistogramBinarizer(source.invert())), hints).text
                 if (!res.isNullOrBlank()) {
-                    android.util.Log.d("QrCodeUtil", "QR decode success with Inverted GlobalHistogramBinarizer on $label")
+                    org.pqchat.dht.debug.SecureLog.d("QrCodeUtil", "QR decode success with Inverted GlobalHistogramBinarizer on $label")
                     return res
                 }
             } catch (_: Throwable) {}
@@ -626,12 +626,12 @@ object QrCodeUtil {
                             trySource(scaledSource, "Scaled Card ${targetSize}x${targetSize}")?.let { return it }
                         }
                     } catch (e: Exception) {
-                        android.util.Log.w("QrCodeUtil", "Scaled card attempt failed: ${e.message}")
+                        org.pqchat.dht.debug.SecureLog.w("QrCodeUtil", "Scaled card attempt failed: ${e.message}")
                     }
                 }
             }
         } catch (e: Exception) {
-            android.util.Log.w("QrCodeUtil", "White-card detection failed: ${e.message}")
+            org.pqchat.dht.debug.SecureLog.w("QrCodeUtil", "White-card detection failed: ${e.message}")
         }
 
         // Strategy C: If screenshot (aspect ratio > 1.2), crop specific screen bands
@@ -670,7 +670,7 @@ object QrCodeUtil {
                         }
                     }
                 } catch (e: Exception) {
-                    android.util.Log.w("QrCodeUtil", "Screen crop $label failed: ${e.message}")
+                    org.pqchat.dht.debug.SecureLog.w("QrCodeUtil", "Screen crop $label failed: ${e.message}")
                 }
             }
         }
@@ -687,7 +687,7 @@ object QrCodeUtil {
                     trySource(scaledSource, "Downscaled ${targetW}px")?.let { return it }
                 }
             } catch (e: Exception) {
-                android.util.Log.w("QrCodeUtil", "Downscaled decode failed: ${e.message}")
+                org.pqchat.dht.debug.SecureLog.w("QrCodeUtil", "Downscaled decode failed: ${e.message}")
             }
         }
 
@@ -695,14 +695,14 @@ object QrCodeUtil {
         try {
             val stego = org.pqchat.dht.media.Png8Compressor.extractFromArgbPixels(width, height, intArray)
             if (stego != null && stego.size == STEG_HANDSHAKE_PAYLOAD_SIZE) {
-                android.util.Log.d("QrCodeUtil", "Steganographic handshake recovered from bitmap pixels!")
+                org.pqchat.dht.debug.SecureLog.d("QrCodeUtil", "Steganographic handshake recovered from bitmap pixels!")
                 return base64Encode(stego)
             }
         } catch (e: Exception) {
-            android.util.Log.w("QrCodeUtil", "Pixel stego decode check failed: ${e.message}")
+            org.pqchat.dht.debug.SecureLog.w("QrCodeUtil", "Pixel stego decode check failed: ${e.message}")
         }
 
-        android.util.Log.w("QrCodeUtil", "All QR and steganography decode strategies failed for bitmap ${width}x${height}")
+        org.pqchat.dht.debug.SecureLog.w("QrCodeUtil", "All QR and steganography decode strategies failed for bitmap ${width}x${height}")
         return null
     }
 
@@ -719,7 +719,7 @@ object QrCodeUtil {
             // 1. First check for steganographic handshake in raw PNG or image file bytes
             val stego = org.pqchat.dht.media.Png8Compressor.extractStegoFromPng8(rawBytes)
             if (stego != null && stego.size == STEG_HANDSHAKE_PAYLOAD_SIZE) {
-                android.util.Log.d("QrCodeUtil", "Steganographic handshake detected in URI file (${stego.size} bytes)!")
+                org.pqchat.dht.debug.SecureLog.d("QrCodeUtil", "Steganographic handshake detected in URI file (${stego.size} bytes)!")
                 return base64Encode(stego)
             }
 
@@ -739,7 +739,7 @@ object QrCodeUtil {
                 null
             }
         } catch (e: Exception) {
-            android.util.Log.e("QrCodeUtil", "Error reading URI: ${e.message}", e)
+            org.pqchat.dht.debug.SecureLog.e("QrCodeUtil", "Error reading URI: ${e.message}", e)
             null
         }
     }

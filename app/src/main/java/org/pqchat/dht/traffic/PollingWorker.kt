@@ -1,54 +1,105 @@
 package org.pqchat.dht.traffic
 
 import android.content.Context
+import android.content.pm.ServiceInfo
+import android.os.Build
 import androidx.work.*
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.pqchat.dht.PQChatApplication
-import org.pqchat.dht.data.db.AppDatabase
-import org.pqchat.dht.data.repository.ChatRepository
+import org.pqchat.dht.debug.SecureLog
 import org.pqchat.dht.dht.leaf.DhtClient
-import org.pqchat.dht.dht.leaf.DhtLeafNode
+import org.pqchat.dht.dht.leaf.TorTransportMode
+import org.pqchat.dht.ui.util.BatteryOptimizationHelper
+import org.pqchat.dht.ui.util.NotificationHelper
 import java.util.concurrent.TimeUnit
 
 /**
  * Background WorkManager worker executed during Doze mode and periodic background windows.
+ *
+ * Audited for Android 15 (targetSdk 35) Doze restrictions:
+ * - Promotes to a `FOREGROUND_SERVICE_TYPE_DATA_SYNC` foreground notification via [getForegroundInfo]
+ *   and [setForeground] (with fail-safe handling for background start restrictions).
+ * - Coalesces inbound DHT batch polling with bounded [PoissonTrafficGenerator] ticks in a single
+ *   radio wake window guided by [BatteryOptimizationHelper.evaluatePowerProfile].
+ * - Enforces a strict [MAX_DATASYNC_WORKER_DURATION_MS] execution cap to preserve the 6-hour
+ *   rolling Android 15 `dataSync` foreground service budget.
  */
 class PollingWorker(
     appContext: Context,
     workerParams: WorkerParameters
 ) : CoroutineWorker(appContext, workerParams) {
 
+    override suspend fun getForegroundInfo(): ForegroundInfo {
+        return createForegroundInfo(applicationContext)
+    }
+
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         val app = applicationContext as? PQChatApplication
         val repository = app?.repository
         if (repository == null) {
-            android.util.Log.e("PollingWorker", "PQChatApplication repository not initialized, aborting worker")
+            SecureLog.e(TAG, "PQChatApplication repository not initialized, aborting worker")
             return@withContext Result.failure()
         }
 
+        val powerProfile = BatteryOptimizationHelper.evaluatePowerProfile(applicationContext)
+        val hasPendingOutbound = try {
+            app.trafficGenerator.outboundPoissonQueue.peek() != null ||
+                app.trafficGenerator.pendingAckQueue.peek() != null
+        } catch (_: Throwable) {
+            false
+        }
+
+        if (powerProfile.allowForegroundDataSyncPromotion || hasPendingOutbound) {
+            try {
+                setForeground(createForegroundInfo(applicationContext))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: IllegalStateException) {
+                // Android 12-15 ForegroundServiceStartNotAllowedException when started from deep Doze
+                SecureLog.w(TAG, "Deferred dataSync FGS promotion in background/Doze (${e.javaClass.simpleName}); running bounded pass")
+            } catch (e: Throwable) {
+                SecureLog.w(TAG, "Unable to promote PollingWorker to dataSync foreground (${e.javaClass.simpleName})")
+            }
+        }
+
         return@withContext try {
-            val settingsManager = app.settingsManager
-            val policy = settingsManager.getRepublishPolicy()
+            val policy = app.settingsManager.getRepublishPolicy()
 
-            // 1. Poll incoming contact and group slots via constant-size decoy-padded batch
-            repository.pollConstantBatch(null)
+            val completedWithinBudget = withTimeoutOrNull(MAX_DATASYNC_WORKER_DURATION_MS) {
+                // 1. Poll incoming contact and group slots via constant-size decoy-padded batch
+                repository.pollConstantBatch(null)
 
-            // 2. Check pending ACKs
-            repository.checkPendingAcks()
+                // 2. Check pending ACKs
+                repository.checkPendingAcks()
 
-            // 2b. Retransmit unconfirmed group control frames (Invites & Rekeys) for offline members
-            repository.retransmitUnconfirmedGroupControls(policy)
+                // 3. Keep Poisson cover/outbound shaping uninterrupted during Doze while coalescing radio wakeups
+                if (app.dualStackClient.torTransportMode != TorTransportMode.BLOCKED_ERROR) {
+                    executeDozePoissonPass(app.trafficGenerator, powerProfile)
+                }
 
-            // 3. Mark any messages that expired offline in Room DB
-            repository.expireOutdatedPendingMessages(policy.maxTtlMs)
+                // 4. Retransmit unconfirmed group control frames (Invites & Rekeys) for offline members
+                repository.retransmitUnconfirmedGroupControls(policy)
 
-            // 4. Keep Doze alarm synced for maintenance windows
+                // 5. Mark any messages that expired offline in Room DB
+                repository.expireOutdatedPendingMessages(policy.maxTtlMs)
+                true
+            }
+
+            if (completedWithinBudget == null) {
+                SecureLog.w(TAG, "PollingWorker hit ${MAX_DATASYNC_WORKER_DURATION_MS}ms dataSync safety cap; yielding cleanly")
+            }
+
+            // 6. Keep Doze alarm synced for maintenance windows even if timeout occurred
             app.pollingScheduler.scheduleNextDozeAlarm()
 
             Result.success()
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            android.util.Log.e("PollingWorker", "Error during PollingWorker background execution", e)
+            SecureLog.e(TAG, "Error during PollingWorker background execution", e)
             Result.retry()
         }
     }
@@ -78,11 +129,58 @@ class PollingWorker(
     }
 
     companion object {
+        private const val TAG = "PollingWorker"
         const val WORK_NAME = "PQChatPollingWorker"
         const val REPUBLISH_WORK_NAME = "PQChatRepublishWorker"
         const val TAG_REPUBLISH = "republish_work"
+        const val MAX_DATASYNC_WORKER_DURATION_MS = 180_000L
 
         private val republishTasks = java.util.concurrent.ConcurrentHashMap<Long, RepublishTask>()
+
+        /**
+         * Builds the `FOREGROUND_SERVICE_TYPE_DATA_SYNC` notification wrapper used by WorkManager
+         * when promoting [PollingWorker] on Android 12–15.
+         */
+        fun createForegroundInfo(context: Context): ForegroundInfo {
+            val isBatteryOptimized = !BatteryOptimizationHelper.isIgnoringBatteryOptimizations(context)
+            val notification = NotificationHelper.createPollingWorkerForegroundNotification(
+                context = context,
+                isBatteryOptimized = isBatteryOptimized
+            )
+            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ForegroundInfo(
+                    NotificationHelper.POLLING_WORKER_NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                )
+            } else {
+                ForegroundInfo(NotificationHelper.POLLING_WORKER_NOTIFICATION_ID, notification)
+            }
+        }
+
+        /**
+         * Executes coalesced [PoissonTrafficGenerator] ticks inside an already-awake Doze maintenance
+         * window so Poisson cover traffic and queued messages continue without extra modem wakeups.
+         */
+        suspend fun executeDozePoissonPass(
+            trafficGenerator: PoissonTrafficGenerator,
+            powerProfile: BatteryOptimizationHelper.PowerProfile
+        ): Int {
+            var emitted = 0
+            val maxTicks = if (powerProfile.coalescePoissonTicks) 1 else 2
+            for (i in 0 until maxTicks) {
+                if (i > 0 && trafficGenerator.outboundPoissonQueue.peek() == null &&
+                    trafficGenerator.pendingAckQueue.peek() == null
+                ) {
+                    break
+                }
+                val event = trafficGenerator.processCoverTrafficTick(delayMs = 0L)
+                if (event.payloadSize > 0) {
+                    emitted++
+                }
+            }
+            return emitted
+        }
 
         fun registerRepublishTask(task: RepublishTask) {
             // Remove any older republish task for the same contact targeting the exact same DHT slot to prevent self-clobbering
@@ -200,18 +298,27 @@ class PollingWorker(
             RepublishWorker.cancelRepublishWork(context)
         }
 
+        fun buildDozeAwarePeriodicWorkRequest(
+            context: Context,
+            baseIntervalMinutes: Long = 15L
+        ): PeriodicWorkRequest {
+            val powerProfile = BatteryOptimizationHelper.evaluatePowerProfile(context, baseIntervalMinutes)
+            val constraints = Constraints.Builder()
+                .setRequiredNetworkType(NetworkType.CONNECTED)
+                .setRequiresBatteryNotLow(powerProfile.isPowerSaveMode)
+                .build()
+
+            return PeriodicWorkRequestBuilder<PollingWorker>(
+                powerProfile.recommendedPollIntervalMinutes, TimeUnit.MINUTES
+            )
+                .setConstraints(constraints)
+                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 1, TimeUnit.MINUTES)
+                .build()
+        }
+
         fun enqueuePeriodicWork(context: Context, intervalMinutes: Long = 15L) {
             try {
-                val constraints = Constraints.Builder()
-                    .setRequiredNetworkType(NetworkType.CONNECTED)
-                    .build()
-
-                val periodicWork = PeriodicWorkRequestBuilder<PollingWorker>(
-                    intervalMinutes.coerceAtLeast(15L), TimeUnit.MINUTES
-                )
-                    .setConstraints(constraints)
-                    .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 1, TimeUnit.MINUTES)
-                    .build()
+                val periodicWork = buildDozeAwarePeriodicWorkRequest(context, intervalMinutes)
 
                 WorkManager.getInstance(context).enqueueUniquePeriodicWork(
                     WORK_NAME,
@@ -219,7 +326,7 @@ class PollingWorker(
                     periodicWork
                 )
             } catch (e: Throwable) {
-                android.util.Log.w("PollingWorker", "Failed to enqueue periodic work (e.g. in test environment)", e)
+                SecureLog.w(TAG, "Failed to enqueue periodic work (e.g. in test environment)", e)
             }
         }
 
@@ -227,7 +334,7 @@ class PollingWorker(
             try {
                 WorkManager.getInstance(context).cancelUniqueWork(WORK_NAME)
             } catch (e: Throwable) {
-                android.util.Log.w("PollingWorker", "Failed to cancel periodic work", e)
+                SecureLog.w(TAG, "Failed to cancel periodic work", e)
             }
         }
 
@@ -239,11 +346,12 @@ class PollingWorker(
 
                 val oneShot = OneTimeWorkRequestBuilder<PollingWorker>()
                     .setConstraints(constraints)
+                    .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
                     .build()
 
                 WorkManager.getInstance(context).enqueue(oneShot)
             } catch (e: Throwable) {
-                android.util.Log.w("PollingWorker", "Failed to enqueue one-shot work", e)
+                SecureLog.w(TAG, "Failed to enqueue one-shot work", e)
             }
         }
     }

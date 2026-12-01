@@ -19,6 +19,21 @@ object NotificationHelper {
     private const val FOREGROUND_CHANNEL_NAME = "PQChat Background Listener"
     private const val FOREGROUND_CHANNEL_DESC = "Keeps post-quantum DHT listener active in low-latency mode"
     const val FOREGROUND_NOTIFICATION_ID = 4402
+    const val POLLING_WORKER_NOTIFICATION_ID = 4403
+    const val DEFAULT_ENCRYPTED_PREVIEW = "New post-quantum encrypted message received"
+    const val ENCRYPTED_IMAGE_PREVIEW = "Encrypted image received"
+
+    /**
+     * Redacts plaintext message previews before passing them to Android's NotificationManager
+     * so OS notification services and logcat never receive decrypted message content.
+     */
+    fun sanitizeNotificationPreview(messagePreview: String): String {
+        return if (messagePreview.contains("Encrypted image", ignoreCase = true) || messagePreview.contains("📷")) {
+            ENCRYPTED_IMAGE_PREVIEW
+        } else {
+            DEFAULT_ENCRYPTED_PREVIEW
+        }
+    }
 
     fun createNotificationChannel(context: Context) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -68,10 +83,48 @@ object NotificationHelper {
             .build()
     }
 
+    /**
+     * Creates a low-priority foreground notification for [org.pqchat.dht.traffic.PollingWorker]
+     * (`dataSync` type) so Android 15 Doze maintenance and Poisson cover traffic run reliably.
+     */
+    fun createPollingWorkerForegroundNotification(
+        context: Context,
+        isBatteryOptimized: Boolean
+    ): android.app.Notification {
+        createNotificationChannel(context)
+
+        val intent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+
+        val pendingIntent = PendingIntent.getActivity(
+            context,
+            0,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val detailText = if (isBatteryOptimized) {
+            "Coalesced Doze DHT & Poisson sync (battery-saving window)"
+        } else {
+            "Background DHT & Poisson sync active"
+        }
+
+        return NotificationCompat.Builder(context, FOREGROUND_CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_lock_lock)
+            .setContentTitle("PQChat: Background DHT sync")
+            .setContentText(detailText)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setContentIntent(pendingIntent)
+            .setOngoing(true)
+            .build()
+    }
+
     fun showMessageNotification(
         context: Context,
         contactName: String,
-        messagePreview: String = "New post-quantum encrypted message received",
+        messagePreview: String = DEFAULT_ENCRYPTED_PREVIEW,
         notificationId: Int = (System.currentTimeMillis() % 10000).toInt()
     ) {
         createNotificationChannel(context)
@@ -87,10 +140,14 @@ object NotificationHelper {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+        val safePreview = sanitizeNotificationPreview(messagePreview)
+        // Omit raw contact name and plaintext content from OS notification logs (OPSEC)
+        @Suppress("UNUSED_VARIABLE")
+        val unusedContactName = contactName
         val builder = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_lock_lock)
-            .setContentTitle("PQChat: $contactName")
-            .setContentText(messagePreview)
+            .setContentTitle("PQChat")
+            .setContentText(safePreview)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setContentIntent(pendingIntent)

@@ -179,12 +179,12 @@ object MessageDebugLogger {
             "event" to "MESSAGE_SENT_TO_DHT_SERVER",
             "direction" to "OUTGOING",
             "context" to "Text message sent to contact",
-            "contactId" to contactId,
+            "contactIdHash" to SecureLog.sha256Token(contactId),
             "timestampIso" to formatIsoTimestamp(now),
             "dhtServerNetwork" to linkedMapOf(
-                "targetHex" to CryptoUtils.toHex(slot.target),
+                "targetSha256" to SecureLog.sha256Token(slot.target),
                 "bep44Seq" to DhtClient.DEFAULT_MUTABLE_SEQ,
-                "ed25519PublicKeyHex" to CryptoUtils.toHex(slot.edPublicKey)
+                "ed25519PublicKeySha256" to SecureLog.sha256Token(slot.edPublicKey)
             ),
             "beforeEncryption_Metadata" to linkedMapOf(
                 "totalPlaintextSize" to "${BinaryFrameCodec.CIPHERTEXT_SIZE} bytes (fixed size)",
@@ -242,12 +242,12 @@ object MessageDebugLogger {
             "event" to "MESSAGE_SENT_TO_DHT_SERVER",
             "direction" to "OUTGOING",
             "context" to "PQC key rotation offer (Rekey Offer)",
-            "contactId" to contactId,
+            "contactIdHash" to SecureLog.sha256Token(contactId),
             "timestampIso" to formatIsoTimestamp(now),
             "dhtServerNetwork" to linkedMapOf(
-                "targetHex" to CryptoUtils.toHex(slot.target),
+                "targetSha256" to SecureLog.sha256Token(slot.target),
                 "bep44Seq" to DhtClient.DEFAULT_MUTABLE_SEQ,
-                "ed25519PublicKeyHex" to CryptoUtils.toHex(slot.edPublicKey)
+                "ed25519PublicKeySha256" to SecureLog.sha256Token(slot.edPublicKey)
             ),
             "beforeEncryption_Metadata" to linkedMapOf(
                 "totalPlaintextSize" to "${BinaryFrameCodec.CIPHERTEXT_SIZE} bytes",
@@ -308,12 +308,12 @@ object MessageDebugLogger {
             "event" to "MESSAGE_SENT_TO_DHT_SERVER",
             "direction" to "OUTGOING",
             "context" to "PQC key rotation response (Rekey Response)",
-            "contactId" to contactId,
+            "contactIdHash" to SecureLog.sha256Token(contactId),
             "timestampIso" to formatIsoTimestamp(now),
             "dhtServerNetwork" to linkedMapOf(
-                "targetHex" to CryptoUtils.toHex(slot.target),
+                "targetSha256" to SecureLog.sha256Token(slot.target),
                 "bep44Seq" to DhtClient.DEFAULT_MUTABLE_SEQ,
-                "ed25519PublicKeyHex" to CryptoUtils.toHex(slot.edPublicKey)
+                "ed25519PublicKeySha256" to SecureLog.sha256Token(slot.edPublicKey)
             ),
             "beforeEncryption_Metadata" to linkedMapOf(
                 "totalPlaintextSize" to "${BinaryFrameCodec.CIPHERTEXT_SIZE} bytes",
@@ -376,10 +376,10 @@ object MessageDebugLogger {
             "event" to "MESSAGE_SENT_TO_DHT_SERVER",
             "direction" to "OUTGOING",
             "context" to "Binary data fragment (file / PNG image)",
-            "contactId" to contactId,
+            "contactIdHash" to SecureLog.sha256Token(contactId),
             "timestampIso" to formatIsoTimestamp(now),
             "dhtServerNetwork" to linkedMapOf(
-                "targetHex" to CryptoUtils.toHex(target),
+                "targetSha256" to SecureLog.sha256Token(target),
                 "bep44Seq" to seq
             ),
             "beforeEncryption_Metadata" to linkedMapOf(
@@ -510,16 +510,17 @@ object MessageDebugLogger {
                 },
                 "groupEpoch" to p.groupEpoch,
                 "currentCounter" to p.currentCounter,
-                "groupName" to p.groupName,
+                "groupNameSha256" to SecureLog.sha256Token(p.groupName),
+                "groupNameByteLength" to p.groupName.toByteArray(Charsets.UTF_8).size,
                 "memberCount" to p.members.size,
-                "description" to "Decentralized group control PQ Sender Keys over BEP 44"
+                "description" to "Decentralized group control PQ Sender Keys over BEP 44 (group name redacted)"
             )
             is BinaryFrameCodec.DecodedPayload.Reaction -> linkedMapOf<String, Any?>(
                 "type" to "Reaction (0x07)",
                 "targetSeqEpoch" to p.targetSeqEpoch,
                 "targetSeqNum" to p.targetSeqNum,
-                "emoji" to p.emoji,
-                "description" to "Single-frame micro-payload: Emoji reaction linked to message"
+                "emojiSha256" to SecureLog.sha256Token(p.emoji),
+                "description" to "Single-frame micro-payload: Emoji reaction linked to message (emoji redacted)"
             )
             is BinaryFrameCodec.DecodedPayload.LocationPin -> linkedMapOf<String, Any?>(
                 "type" to "LocationPin (0x08)",
@@ -527,8 +528,9 @@ object MessageDebugLogger {
                 "longitude" to p.longitude,
                 "altitude" to p.altitude,
                 "accuracy" to p.accuracy,
-                "note" to p.note,
-                "description" to "Single-frame micro-payload: Geographic coordinates pin / Security status"
+                "noteSha256" to SecureLog.sha256Token(p.note),
+                "noteByteLength" to p.note.toByteArray(Charsets.UTF_8).size,
+                "description" to "Single-frame micro-payload: Geographic coordinates pin / Security status (note redacted)"
             )
             is BinaryFrameCodec.DecodedPayload.VoiceNote -> linkedMapOf<String, Any?>(
                 "type" to "VoiceNote (0x09)",
@@ -543,35 +545,37 @@ object MessageDebugLogger {
             )
             is BinaryFrameCodec.DecodedPayload.GroupPollCreate -> linkedMapOf<String, Any?>(
                 "type" to "GroupPollCreate (0x0A:0x01)",
-                "pollId" to p.pollId.joinToString("") { "%02x".format(it) },
-                "question" to p.question,
+                "pollIdSha256" to SecureLog.sha256Token(p.pollId),
+                "questionSha256" to SecureLog.sha256Token(p.question),
+                "questionByteLength" to p.question.toByteArray(Charsets.UTF_8).size,
                 "optionCount" to p.options.size,
                 "isMultiChoice" to p.isMultiChoice,
                 "expirationTimestamp" to p.expirationTimestamp,
-                "description" to "Single-frame cryptographic group poll creation"
+                "description" to "Single-frame cryptographic group poll creation (question redacted)"
             )
             is BinaryFrameCodec.DecodedPayload.GroupPollVote -> linkedMapOf<String, Any?>(
                 "type" to "GroupPollVote (0x0A:0x02)",
-                "pollId" to p.pollId.joinToString("") { "%02x".format(it) },
+                "pollIdSha256" to SecureLog.sha256Token(p.pollId),
                 "selectedOptionsBitmask" to p.selectedOptionsBitmask,
                 "voteTimestamp" to p.voteTimestamp,
                 "description" to "Single-frame cryptographic group poll vote sealed with Group AAD"
             )
             is BinaryFrameCodec.DecodedPayload.GroupPollClose -> linkedMapOf<String, Any?>(
                 "type" to "GroupPollClose (0x0A:0x03)",
-                "pollId" to p.pollId.joinToString("") { "%02x".format(it) },
+                "pollIdSha256" to SecureLog.sha256Token(p.pollId),
                 "closedTimestamp" to p.closedTimestamp,
                 "description" to "Single-frame cryptographic group poll closure sealed with Group AAD"
             )
             is BinaryFrameCodec.DecodedPayload.SafetyCanary -> linkedMapOf<String, Any?>(
                 "type" to "SafetyCanary (0x0B)",
                 "triggerReason" to p.triggerReason,
-                "canaryId" to p.canaryId.joinToString("") { "%02x".format(it) },
+                "canaryIdSha256" to SecureLog.sha256Token(p.canaryId),
                 "triggerTimestamp" to p.triggerTimestamp,
                 "latitude" to p.latitude,
                 "longitude" to p.longitude,
-                "note" to p.note,
-                "description" to "Dead Man's Switch / Duress safety canary alarm frame"
+                "noteSha256" to SecureLog.sha256Token(p.note),
+                "noteByteLength" to p.note.toByteArray(Charsets.UTF_8).size,
+                "description" to "Dead Man's Switch / Duress safety canary alarm frame (note redacted)"
             )
             is BinaryFrameCodec.DecodedPayload.CompressedMicroDoc -> linkedMapOf<String, Any?>(
                 "type" to "CompressedMicroDoc (0x0C:0x01)",
@@ -659,12 +663,12 @@ object MessageDebugLogger {
             "event" to "MESSAGE_RECEIVED_FROM_DHT_SERVER",
             "direction" to "INCOMING",
             "context" to "Received message from DHT server ($typeLabel)",
-            "contactId" to contactId,
+            "contactIdHash" to contactId?.let { SecureLog.sha256Token(it) },
             "timestampIso" to formatIsoTimestamp(now),
             "dhtServerNetwork" to linkedMapOf(
-                "targetHex" to CryptoUtils.toHex(target),
+                "targetSha256" to SecureLog.sha256Token(target),
                 "bep44Seq" to seq,
-                "senderEd25519PublicKeyHex" to (senderEdPublicKey?.let { CryptoUtils.toHex(it) } ?: "unknown"),
+                "senderEd25519PublicKeySha256" to (senderEdPublicKey?.let { SecureLog.sha256Token(it) } ?: "unknown"),
                 "hasSignature" to (senderSignature != null)
             ),
             "beforeDecryption_EncryptedStructure" to linkedMapOf(
@@ -786,9 +790,9 @@ object MessageDebugLogger {
             "layer2_PostQuantum_PQC" to pqcLayerInfo,
             "layer3_DhtRouting_BEP44" to linkedMapOf(
                 "protocol" to "BitTorrent Mainline DHT (BEP 44 Mutable Item)",
-                "targetHex" to CryptoUtils.toHex(dhtTarget),
+                "targetSha256" to SecureLog.sha256Token(dhtTarget),
                 "bep44Seq" to dhtSeq,
-                "ed25519PublicKeyHex" to (edPublicKey?.let { CryptoUtils.toHex(it) } ?: "derived from seed")
+                "ed25519PublicKeySha256" to (edPublicKey?.let { SecureLog.sha256Token(it) } ?: "derived from seed")
             )
         )
     }
@@ -807,32 +811,30 @@ object MessageDebugLogger {
         if (!BuildConfig.DEBUG || !isEnabled) return
         emitCount.incrementAndGet()
         val jsonString = toJsonString(jsonMap, indentLevel = 0)
-        val banner = buildString {
-            appendLine("╔══════════════════════════════════════════════════════════════════════════════")
-            appendLine("║ [PQChat-DEBUG] $title")
-            appendLine("╚══════════════════════════════════════════════════════════════════════════════")
-            append(jsonString)
-        }
+        val banner = SecureLog.redactAndHash(
+            buildString {
+                appendLine("╔══════════════════════════════════════════════════════════════════════════════")
+                appendLine("║ [PQChat-DEBUG] $title")
+                appendLine("╚══════════════════════════════════════════════════════════════════════════════")
+                append(jsonString)
+            }
+        )
 
         // 1. Output to standard console / terminal (stdout)
         println(banner)
 
-        // 2. Output to Android Logcat (split into safe chunk sizes to avoid Logcat's 4KB truncation)
-        try {
-            val lines = banner.split("\n")
-            val chunk = java.lang.StringBuilder()
-            for (line in lines) {
-                if (chunk.length + line.length + 1 > 3500) {
-                    android.util.Log.i("PQChat-Debug", chunk.toString())
-                    chunk.setLength(0)
-                }
-                chunk.append(line).append("\n")
+        // 2. Output to Android Logcat via SecureLog (split into safe chunk sizes to avoid Logcat's 4KB truncation)
+        val lines = banner.split("\n")
+        val chunk = java.lang.StringBuilder()
+        for (line in lines) {
+            if (chunk.length + line.length + 1 > 3500) {
+                SecureLog.i("PQChat-Debug", chunk.toString())
+                chunk.setLength(0)
             }
-            if (chunk.isNotEmpty()) {
-                android.util.Log.i("PQChat-Debug", chunk.toString().trimEnd())
-            }
-        } catch (_: Throwable) {
-            // JVM test fallback: android.util.Log not mocked
+            chunk.append(line).append("\n")
+        }
+        if (chunk.isNotEmpty()) {
+            SecureLog.i("PQChat-Debug", chunk.toString().trimEnd())
         }
     }
 

@@ -1,11 +1,11 @@
 package org.pqchat.dht.service
 
 import android.content.Context
-import android.util.Log
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
+import org.pqchat.dht.debug.SecureLog
 
 /**
  * Unified Lifecycle and Screen State Coordinator for Adaptive Polling.
@@ -61,11 +61,11 @@ class PollingLifecycleCoordinator(
         val isForeground = try {
             lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
         } catch (e: Exception) {
-            Log.w(TAG, "Failed to query initial process lifecycle state", e)
+            SecureLog.w(TAG, "Failed to query initial process lifecycle state", e)
             false
         }
 
-        Log.i(TAG, "Starting polling lifecycle coordinator: isScreenOn=$isScreenOn, isForeground=$isForeground")
+        SecureLog.i(TAG, "Starting polling lifecycle coordinator: isScreenOn=$isScreenOn, isForeground=$isForeground")
         pollingScheduler.pollingManager.updateInputs(
             isScreenInteractive = isScreenOn,
             isAppForeground = isForeground
@@ -75,7 +75,7 @@ class PollingLifecycleCoordinator(
         try {
             lifecycleOwner.lifecycle.addObserver(this)
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to add lifecycle observer", e)
+            SecureLog.e(TAG, "Failed to add lifecycle observer", e)
         }
 
         // 3. Register dynamic ScreenStateReceiver
@@ -97,7 +97,7 @@ class PollingLifecycleCoordinator(
                 androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED
             )
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to register ScreenStateReceiver", e)
+            SecureLog.e(TAG, "Failed to register ScreenStateReceiver", e)
         }
     }
 
@@ -122,7 +122,7 @@ class PollingLifecycleCoordinator(
     }
 
     override fun onStart(owner: LifecycleOwner) {
-        Log.d(TAG, "Process entered foreground (onStart)")
+        SecureLog.d(TAG, "Process entered foreground (onStart)")
         val isScreenOn = isScreenInteractive(context)
         pollingScheduler.pollingManager.updateInputs(
             isScreenInteractive = isScreenOn,
@@ -131,7 +131,7 @@ class PollingLifecycleCoordinator(
     }
 
     override fun onStop(owner: LifecycleOwner) {
-        Log.d(TAG, "Process entered background (onStop)")
+        SecureLog.d(TAG, "Process entered background (onStop)")
         val isScreenOn = isScreenInteractive(context)
         pollingScheduler.pollingManager.updateInputs(
             isScreenInteractive = isScreenOn,

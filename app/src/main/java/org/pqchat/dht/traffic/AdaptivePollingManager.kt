@@ -165,7 +165,7 @@ class AdaptivePollingManager(
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    android.util.Log.e("AdaptivePollingManager", "Immediate poll request failed", e)
+                    org.pqchat.dht.debug.SecureLog.e("AdaptivePollingManager", "Immediate poll request failed", e)
                 } finally {
                     lastPollFinishedTimestamp = System.currentTimeMillis()
                     _isSyncing.value = false
@@ -396,7 +396,7 @@ class AdaptivePollingManager(
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    android.util.Log.e("AdaptivePollingManager", "Adaptive poll cycle failed", e)
+                    org.pqchat.dht.debug.SecureLog.e("AdaptivePollingManager", "Adaptive poll cycle failed", e)
                 } finally {
                     lastPollFinishedTimestamp = System.currentTimeMillis()
                     if (pollingJob == myJob) {
@@ -414,7 +414,7 @@ class AdaptivePollingManager(
                         try {
                             onIdlePreWarm?.invoke(activeChatContactId)
                         } catch (e: Exception) {
-                            android.util.Log.w("AdaptivePollingManager", "Idle pre-warming failed", e)
+                            org.pqchat.dht.debug.SecureLog.w("AdaptivePollingManager", "Idle pre-warming failed", e)
                         }
                     }
                 }
@@ -471,7 +471,7 @@ class AdaptivePollingManager(
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
-                        android.util.Log.w("AdaptivePollingManager", "Keepalive ping failed", e)
+                        org.pqchat.dht.debug.SecureLog.w("AdaptivePollingManager", "Keepalive ping failed", e)
                     }
                 }
             }

@@ -332,7 +332,7 @@ class PollingScheduler(
                 ctx.startService(intent)
             }
         } catch (e: Exception) {
-            android.util.Log.e("PollingScheduler", "Failed to start ChatHeadService", e)
+            org.pqchat.dht.debug.SecureLog.e("PollingScheduler", "Failed to start ChatHeadService", e)
         }
     }
 
@@ -342,7 +342,7 @@ class PollingScheduler(
         try {
             ctx.stopService(intent)
         } catch (e: Exception) {
-            android.util.Log.e("PollingScheduler", "Failed to stop ChatHeadService", e)
+            org.pqchat.dht.debug.SecureLog.e("PollingScheduler", "Failed to stop ChatHeadService", e)
         }
     }
 

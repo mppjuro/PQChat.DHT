@@ -2,10 +2,10 @@ package org.pqchat.dht
 
 import android.content.Context
 import android.content.Intent
-import android.util.Log
 import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
+import org.pqchat.dht.debug.SecureLog
 import org.pqchat.dht.dht.leaf.DhtLeafNode
 import org.pqchat.dht.media.voice.VoicePlayer
 import org.pqchat.dht.media.voice.VoiceRecorder
@@ -38,7 +38,7 @@ internal object TestRuntimeHooks {
         scope.launch {
             app.trafficGenerator.eventFlow.collect { event ->
                 if (event.intervalSeconds > 0 && event.isFirstSend) {
-                    Log.i("ChaosProbe", "scheduled-send")
+                    SecureLog.i("ChaosProbe", "scheduled-send")
                 }
             }
         }
@@ -46,7 +46,7 @@ internal object TestRuntimeHooks {
             val polling = app.pollingScheduler.pollingManager
             polling.isSyncing.collect { syncing ->
                 if (syncing && polling.activeChatContactId != null) {
-                    Log.i("ChaosProbe", "foreground-poll")
+                    SecureLog.i("ChaosProbe", "foreground-poll")
                 }
             }
         }

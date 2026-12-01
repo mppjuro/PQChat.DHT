@@ -405,12 +405,9 @@ open class DhtLeafNode(
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
     private fun logInfo(tag: String, msg: String) {
-        println("[$tag] $msg")
-        try {
-            android.util.Log.i(tag, msg)
-        } catch (_: Throwable) {
-            // Ignored in non-Android unit test environments
-        }
+        val safeMsg = org.pqchat.dht.debug.SecureLog.redactAndHash(msg)
+        println("[$tag] $safeMsg")
+        org.pqchat.dht.debug.SecureLog.i(tag, safeMsg)
     }
 
     @Volatile

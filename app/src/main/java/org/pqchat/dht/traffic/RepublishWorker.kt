@@ -5,6 +5,7 @@ import androidx.work.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.pqchat.dht.PQChatApplication
+import org.pqchat.dht.debug.SecureLog
 import org.pqchat.dht.dht.leaf.DhtClient
 import java.util.concurrent.TimeUnit
 
@@ -27,7 +28,7 @@ class RepublishWorker(
         val app = applicationContext as? PQChatApplication
         val repository = app?.repository
         if (repository == null) {
-            android.util.Log.e("RepublishWorker", "PQChatApplication repository not initialized, aborting worker")
+            SecureLog.e("RepublishWorker", "PQChatApplication repository not initialized, aborting worker")
             return@withContext Result.failure()
         }
 
@@ -58,7 +59,7 @@ class RepublishWorker(
 
             Result.success()
         } catch (e: Exception) {
-            android.util.Log.e("RepublishWorker", "Error during RepublishWorker background execution", e)
+            SecureLog.e("RepublishWorker", "Error during RepublishWorker background execution", e)
             Result.retry()
         }
     }
@@ -91,7 +92,7 @@ class RepublishWorker(
                     workRequest
                 )
             } catch (e: Throwable) {
-                android.util.Log.w("RepublishWorker", "Failed to schedule republish work", e)
+                SecureLog.w("RepublishWorker", "Failed to schedule republish work", e)
             }
         }
 
@@ -99,7 +100,7 @@ class RepublishWorker(
             try {
                 WorkManager.getInstance(context).cancelUniqueWork(WORK_NAME)
             } catch (e: Throwable) {
-                android.util.Log.w("RepublishWorker", "Failed to cancel republish work", e)
+                SecureLog.w("RepublishWorker", "Failed to cancel republish work", e)
             }
         }
 
