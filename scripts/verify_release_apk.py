@@ -136,7 +136,7 @@ def tap(point):
 
 def open_notes():
     """Open the existing self-conversation with the public app UI."""
-    tap(wait_for_node("the self-notes shortcut", lambda node: node.get("text", "").startswith("My Notes")))
+    tap(wait_for_node("the self-notes shortcut", lambda node: "My Notes (" in node.get("text", "")))
 
 
 def wait_for_note(note):

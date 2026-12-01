@@ -187,12 +187,12 @@ class AppSettingsManager(
     val imageColorCount: StateFlow<Int> = _imageColorCount.asStateFlow()
 
     private val _attachmentCoding = MutableStateFlow(
-        AttachmentCoding.entries.find { it.name == prefs?.getString(KEY_ATTACHMENT_CODING, null) } ?: AttachmentCoding.OFF
+        AttachmentCoding.fromStoredValue(prefs?.getString(KEY_ATTACHMENT_CODING, null))
     )
     val attachmentCoding: StateFlow<AttachmentCoding> = _attachmentCoding.asStateFlow()
 
     fun setAttachmentCoding(coding: AttachmentCoding) {
-        prefs?.edit()?.putString(KEY_ATTACHMENT_CODING, coding.name)?.apply()
+        prefs?.edit()?.putString(KEY_ATTACHMENT_CODING, "${coding.dataShards}:${coding.totalShards}")?.apply()
         _attachmentCoding.value = coding
     }
 

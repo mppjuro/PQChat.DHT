@@ -46,6 +46,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.core.content.FileProvider
+import kotlin.math.roundToInt
 import kotlinx.coroutines.launch
 import org.pqchat.dht.media.StegoIdentityBackup
 import org.pqchat.dht.ui.viewmodel.ChatViewModel
@@ -258,6 +259,49 @@ fun SettingsScreen(
 
             Spacer(modifier = Modifier.height(24.dp))
 
+            SectionCard(title = "Reed–Solomon delivery") {
+                val dataShards = attachmentCoding.dataShards
+                val totalShards = attachmentCoding.totalShards
+                val maxData = AttachmentCoding.MAX_DATA_SHARDS
+                val maxTotal = AttachmentCoding.MAX_TOTAL_SHARDS
+                val canChangeTotal = dataShards in 2 until maxData
+                val minTotal = if (canChangeTotal) dataShards + 1 else 1
+                val setCoding = viewModel.settingsManager::setAttachmentCoding
+
+                Text("Data shards (K)  $dataShards", style = MaterialTheme.typography.bodyMedium)
+                Slider(
+                    value = dataShards.toFloat(),
+                    onValueChange = { value ->
+                        val k = value.roundToInt()
+                        val n = if (k == 1) 1 else totalShards.coerceIn(k + 1, maxTotal)
+                        setCoding(AttachmentCoding(k, n))
+                    },
+                    valueRange = 1f..maxData.toFloat(),
+                    steps = maxData - 2,
+                    modifier = Modifier.testTag("settings_rs_k_slider")
+                )
+                Text("Total shards (N)  $totalShards", style = MaterialTheme.typography.bodyMedium)
+                Slider(
+                    value = totalShards.toFloat(),
+                    onValueChange = { value -> setCoding(AttachmentCoding(dataShards, value.roundToInt())) },
+                    enabled = canChangeTotal,
+                    valueRange = minTotal.toFloat()..maxTotal.toFloat(),
+                    steps = maxTotal - minTotal - 1,
+                    modifier = Modifier.testTag("settings_rs_n_slider")
+                )
+                Text(
+                    text = if (attachmentCoding == AttachmentCoding.OFF) {
+                        "1:1 uses ordinary DHT delivery."
+                    } else {
+                        "Any $dataShards of $totalShards shards can recover a record. Both devices need an app version that supports coded delivery."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = appColors.textSecondary
+                )
+            }
+
+            Spacer(modifier = Modifier.height(24.dp))
+
             // ==================== SECTION 2: IMAGE COMPRESSION (PNG8) ====================
             SettingsSectionHeader(
                 title = "Image Compression (DHT Transfer / PNG8)",
@@ -284,23 +328,6 @@ fun SettingsScreen(
                         color = appColors.textSecondary,
                         modifier = Modifier.padding(top = 4.dp, bottom = 16.dp)
                     )
-
-                    Text("Attachment erasure coding", style = MaterialTheme.typography.titleSmall)
-                    Text(
-                        "Set how many shards are needed to recover an attachment. Use updated apps on both devices.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = appColors.textSecondary
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        AttachmentCoding.entries.forEach { coding ->
-                            FilterChip(
-                                selected = attachmentCoding == coding,
-                                onClick = { viewModel.settingsManager.setAttachmentCoding(coding) },
-                                label = { Text(coding.label) }
-                            )
-                        }
-                    }
-                    Spacer(Modifier.height(12.dp))
 
                     // 1. Resolution (longest edge)
                     Row(
