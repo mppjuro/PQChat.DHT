@@ -68,12 +68,7 @@ class PQChatApplication : Application() {
 
         // Initialize Core Components & Singletons
         database = AppDatabase.getInstance(this)
-        if (DhtLeafNode.isEmulator()) {
-            DhtLeafNode.isLocalTestbedMode = true
-            if (DhtLeafNode.customBootstrapEndpoints.isEmpty()) {
-                DhtLeafNode.customBootstrapEndpoints = listOf(Pair("10.0.2.2", 30000))
-            }
-        }
+        TestRuntimeHooks.configureDht()
 
         dhtLeafNode = DhtLeafNode(port = DhtLeafNode.DEFAULT_DHT_PORT, nodeCacheDao = database.dhtNodeCacheDao())
         libp2pTransport = org.pqchat.dht.network.transport.Libp2pKademliaTransport(
@@ -114,11 +109,9 @@ class PQChatApplication : Application() {
             strictPoissonShapingEnabledProvider = { settingsManager.isStrictPoissonShapingEnabled.value },
             settingsManager = settingsManager
         )
-        val chaosTest = BuildConfig.DEBUG && DhtLeafNode.isEmulator() &&
-            java.io.File(filesDir, "network-chaos").isFile
         trafficGenerator = PoissonTrafficGenerator(
             dhtLeafNode = dualStackClient,
-            lambda = if (chaosTest) 1.0 / 5.0 else 1.0 / 480.0,
+            lambda = TestRuntimeHooks.poissonLambda(this),
             pendingAckQueue = pendingAckQueue,
             blindRepublishPool = repository.blindRepublishPool,
             outboundPoissonQueue = outboundPoissonQueue,
@@ -139,23 +132,7 @@ class PQChatApplication : Application() {
         appScope.launch {
             repository.flushOutboundPoissonQueueOnChanges(settingsManager.isStrictPoissonShapingEnabled)
         }
-        if (chaosTest) {
-            appScope.launch {
-                trafficGenerator.eventFlow.collect { event ->
-                    if (event.intervalSeconds > 0 && event.isFirstSend) {
-                        android.util.Log.i("ChaosProbe", "scheduled-send")
-                    }
-                }
-            }
-            appScope.launch {
-                val polling = pollingScheduler.pollingManager
-                polling.isSyncing.collect { syncing ->
-                    if (syncing && polling.activeChatContactId != null) {
-                        android.util.Log.i("ChaosProbe", "foreground-poll")
-                    }
-                }
-            }
-        }
+        TestRuntimeHooks.observeNetworkProbe(this, appScope)
         appScope.launch {
             settingsManager.transportMode.collect { mode ->
                 dualStackClient.setTransportMode(mode)

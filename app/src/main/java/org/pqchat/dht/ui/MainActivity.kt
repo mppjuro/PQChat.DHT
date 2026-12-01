@@ -1,6 +1,7 @@
 package org.pqchat.dht.ui
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -26,6 +27,7 @@ import org.pqchat.dht.data.repository.ChatRepository
 import org.pqchat.dht.ui.screens.*
 import org.pqchat.dht.ui.theme.PQChatTheme
 import androidx.fragment.app.FragmentActivity
+import org.pqchat.dht.TestRuntimeHooks
 import org.pqchat.dht.ui.util.BiometricAuthHelper
 import org.pqchat.dht.ui.util.NotificationHelper
 import org.pqchat.dht.ui.viewmodel.ChatViewModel
@@ -39,82 +41,10 @@ class MainActivity : FragmentActivity() {
         lockAppCallback?.invoke()
     }
 
-    private fun applyCustomBootstrap(intent: android.content.Intent?) {
-        val useRealDht = intent?.getBooleanExtra("use_real_dht", false) == true
-        val isTestbedExplicit = intent?.getBooleanExtra("is_local_testbed", false) == true
-        if (useRealDht || (intent?.hasExtra("is_local_testbed") == true && !isTestbedExplicit)) {
-            org.pqchat.dht.dht.leaf.DhtLeafNode.customBootstrapEndpoints = emptyList()
-            org.pqchat.dht.dht.leaf.DhtLeafNode.isLocalTestbedMode = false
-            (application as? org.pqchat.dht.PQChatApplication)?.let { app ->
-                app.dhtLeafNode.reconfigureCustomBootstrap(emptyList())
-            }
-        } else {
-            val bootstrapPort = intent?.getIntExtra("dht_bootstrap_port", -1) ?: -1
-            if (bootstrapPort > 0 || isTestbedExplicit) {
-                val port = if (bootstrapPort > 0) bootstrapPort else 30000
-                val host = intent?.getStringExtra("dht_bootstrap_host") ?: "10.0.2.2"
-                val endpoints = listOf(Pair(host, port))
-                org.pqchat.dht.dht.leaf.DhtLeafNode.customBootstrapEndpoints = endpoints
-                if (host == "10.0.2.2" || host == "127.0.0.1" || host.startsWith("10.") || host.startsWith("192.168.")) {
-                    org.pqchat.dht.dht.leaf.DhtLeafNode.isLocalTestbedMode = true
-                }
-                (application as? org.pqchat.dht.PQChatApplication)?.let { app ->
-                    app.dhtLeafNode.reconfigureCustomBootstrap(endpoints)
-                }
-            }
-        }
-
-        val e2eFastMode = intent?.getBooleanExtra("e2e_fast_mode", false) == true
-        if (e2eFastMode) {
-            val isRealDht = useRealDht || (intent.hasExtra("is_local_testbed") && !isTestbedExplicit)
-            (application as? org.pqchat.dht.PQChatApplication)?.let { app ->
-                val fgInterval = if (isRealDht) 3500L else 2000L
-                val activeInterval = if (isRealDht) 4000L else 2000L
-                val bgInterval = if (isRealDht) 5000L else 3000L
-                val dozeInterval = if (isRealDht) 8000L else 5000L
-                app.settingsManager.setIntervalForegroundChat(fgInterval)
-                app.settingsManager.setIntervalAppActive(activeInterval)
-                app.settingsManager.setIntervalBackgroundIdle(bgInterval)
-                app.settingsManager.setIntervalDozeSleep(dozeInterval)
-                app.pollingScheduler.pollingManager.jitterRatio = 0.0
-                app.pollingScheduler.pollingManager.updateIntervals(
-                    foreground = fgInterval,
-                    appActive = activeInterval,
-                    bgIdle = bgInterval,
-                    doze = dozeInterval
-                )
-                app.pollingScheduler.pollingManager.isFastMode = true
-                app.trafficGenerator.isFastMode = true
-                app.repository.isFastTestMode = true
-                app.repository.outboundPoissonQueue.isFastMode = true
-                org.pqchat.dht.dht.leaf.DhtLeafNode.isFastTestMode = true
-                app.researchTelemetryManager.ttlSampler?.stop()
-                app.repository.decoyTargetPool.clear()
-                app.repository.blindRepublishPool.clear()
-                app.repository.delayedPutMaxMs = 0L
-                app.repository.decoyPutSlotsCount = 0
-                org.pqchat.dht.media.voice.VoiceRecorder.isSyntheticAudioTestMode = true
-                org.pqchat.dht.media.voice.VoicePlayer.isSyntheticAudioTestMode = true
-
-                if (useRealDht) {
-                    app.repository.decoyTargetPool.isEnabled = false
-                    app.trafficGenerator.decoyTargetPool.isEnabled = false
-                    app.repository.blindRepublishPool.isEnabled = false
-                }
-            }
-        }
-    }
-
-    override fun onNewIntent(intent: android.content.Intent) {
+    override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        val hasBootstrapExtras = intent.hasExtra("use_real_dht") ||
-            intent.hasExtra("is_local_testbed") ||
-            intent.hasExtra("dht_bootstrap_port") ||
-            intent.hasExtra("dht_bootstrap_host") ||
-            intent.hasExtra("e2e_fast_mode")
-        if (hasBootstrapExtras) {
+        if (TestRuntimeHooks.applyLaunchOptions(this, intent)) {
             setIntent(intent)
-            applyCustomBootstrap(intent)
         }
     }
 
@@ -125,8 +55,7 @@ class MainActivity : FragmentActivity() {
         // Initialize Notification Channels
         NotificationHelper.createNotificationChannel(this)
 
-        applyCustomBootstrap(intent)
-
+        TestRuntimeHooks.applyLaunchOptions(this, intent)
 
         setContent {
             val themeMode by viewModel.themeMode.collectAsState()

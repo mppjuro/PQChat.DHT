@@ -9,6 +9,8 @@ if (file("google-services.json").exists()) {
     apply(plugin = "com.google.gms.google-services")
 }
 
+val releaseKeystore = providers.environmentVariable("PQCHAT_RELEASE_KEYSTORE").orNull
+
 android {
     namespace = "org.pqchat.dht"
     compileSdk {
@@ -21,8 +23,8 @@ android {
         applicationId = "org.pqchat.dht"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = providers.gradleProperty("releaseVersionCode").map(String::toInt).getOrElse(1)
+        versionName = providers.gradleProperty("releaseVersionName").getOrElse("1.0.0")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -45,8 +47,20 @@ android {
         buildConfigField("String", "FIREBASE_API_KEY", "\"$fbApiKey\"")
     }
 
+    signingConfigs {
+        if (releaseKeystore != null) {
+            create("officialRelease") {
+                storeFile = file(releaseKeystore)
+                storePassword = providers.environmentVariable("PQCHAT_RELEASE_STORE_PASSWORD").get()
+                keyAlias = providers.environmentVariable("PQCHAT_RELEASE_KEY_ALIAS").get()
+                keyPassword = providers.environmentVariable("PQCHAT_RELEASE_KEY_PASSWORD").get()
+            }
+        }
+    }
+
     buildTypes {
         release {
+            signingConfig = signingConfigs.findByName("officialRelease")
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(

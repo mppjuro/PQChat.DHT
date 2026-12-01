@@ -1,0 +1,120 @@
+package org.pqchat.dht
+
+import android.content.Context
+import android.content.Intent
+import android.util.Log
+import java.io.File
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.launch
+import org.pqchat.dht.dht.leaf.DhtLeafNode
+import org.pqchat.dht.media.voice.VoicePlayer
+import org.pqchat.dht.media.voice.VoiceRecorder
+import org.pqchat.dht.ui.MainActivity
+import org.pqchat.dht.ui.util.SecureScreenConfig
+
+internal object TestRuntimeHooks {
+    private const val USE_REAL_DHT = "use_real_dht"
+    private const val IS_LOCAL_TESTBED = "is_local_testbed"
+    private const val BOOTSTRAP_HOST = "dht_bootstrap_host"
+    private const val BOOTSTRAP_PORT = "dht_bootstrap_port"
+    private const val FAST_MODE = "e2e_fast_mode"
+    private const val QR_IMAGE_CAPTURE = "e2e_qr_image_capture"
+    private const val LOCAL_HOST = "10.0.2.2"
+    private const val LOCAL_PORT = 30000
+
+    fun configureDht() {
+        if (!DhtLeafNode.isEmulator()) return
+        DhtLeafNode.isLocalTestbedMode = true
+        if (DhtLeafNode.customBootstrapEndpoints.isEmpty()) {
+            DhtLeafNode.customBootstrapEndpoints = listOf(LOCAL_HOST to LOCAL_PORT)
+        }
+    }
+
+    fun poissonLambda(context: Context): Double =
+        if (isNetworkProbeEnabled(context)) 1.0 / 5.0 else 1.0 / 480.0
+
+    fun observeNetworkProbe(app: PQChatApplication, scope: CoroutineScope) {
+        if (!isNetworkProbeEnabled(app)) return
+        scope.launch {
+            app.trafficGenerator.eventFlow.collect { event ->
+                if (event.intervalSeconds > 0 && event.isFirstSend) {
+                    Log.i("ChaosProbe", "scheduled-send")
+                }
+            }
+        }
+        scope.launch {
+            val polling = app.pollingScheduler.pollingManager
+            polling.isSyncing.collect { syncing ->
+                if (syncing && polling.activeChatContactId != null) {
+                    Log.i("ChaosProbe", "foreground-poll")
+                }
+            }
+        }
+    }
+
+    fun applyLaunchOptions(activity: MainActivity, intent: Intent?): Boolean {
+        if (intent == null || !hasLaunchOptions(intent)) return false
+        val app = activity.application as? PQChatApplication ?: return false
+        val useRealDht = intent.getBooleanExtra(USE_REAL_DHT, false)
+        val localTestbed = intent.getBooleanExtra(IS_LOCAL_TESTBED, false)
+        val isRealDht = useRealDht || (intent.hasExtra(IS_LOCAL_TESTBED) && !localTestbed)
+        val port = intent.getIntExtra(BOOTSTRAP_PORT, -1)
+        if (isRealDht) {
+            DhtLeafNode.customBootstrapEndpoints = emptyList()
+            DhtLeafNode.isLocalTestbedMode = false
+            app.dhtLeafNode.reconfigureCustomBootstrap(emptyList())
+        } else if (port > 0 || localTestbed) {
+            val host = intent.getStringExtra(BOOTSTRAP_HOST) ?: LOCAL_HOST
+            app.dhtLeafNode.reconfigureCustomBootstrap(listOf(host to if (port > 0) port else LOCAL_PORT))
+        }
+
+        if (intent.getBooleanExtra(FAST_MODE, false)) {
+            enableFastMode(app, isRealDht, useRealDht)
+        }
+        if (DhtLeafNode.isEmulator() && intent.getBooleanExtra(QR_IMAGE_CAPTURE, false)) {
+            SecureScreenConfig.isEnabled = false
+        }
+        return true
+    }
+
+    private fun hasLaunchOptions(intent: Intent): Boolean =
+        intent.hasExtra(USE_REAL_DHT) || intent.hasExtra(IS_LOCAL_TESTBED) ||
+            intent.hasExtra(BOOTSTRAP_PORT) || intent.hasExtra(BOOTSTRAP_HOST) || intent.hasExtra(FAST_MODE) ||
+            intent.hasExtra(QR_IMAGE_CAPTURE)
+
+    private fun isNetworkProbeEnabled(context: Context): Boolean =
+        DhtLeafNode.isEmulator() && File(context.filesDir, "network-chaos").isFile
+
+    private fun enableFastMode(app: PQChatApplication, isRealDht: Boolean, useRealDht: Boolean) {
+        val foregroundInterval = if (isRealDht) 3500L else 2000L
+        val activeInterval = if (isRealDht) 4000L else 2000L
+        val backgroundInterval = if (isRealDht) 5000L else 3000L
+        val dozeInterval = if (isRealDht) 8000L else 5000L
+        app.settingsManager.setIntervalForegroundChat(foregroundInterval)
+        app.settingsManager.setIntervalAppActive(activeInterval)
+        app.settingsManager.setIntervalBackgroundIdle(backgroundInterval)
+        app.settingsManager.setIntervalDozeSleep(dozeInterval)
+
+        val polling = app.pollingScheduler.pollingManager
+        polling.jitterRatio = 0.0
+        polling.updateIntervals(foregroundInterval, activeInterval, backgroundInterval, dozeInterval)
+        polling.isFastMode = true
+        app.trafficGenerator.isFastMode = true
+        app.repository.isFastTestMode = true
+        app.repository.outboundPoissonQueue.isFastMode = true
+        DhtLeafNode.isFastTestMode = true
+        app.researchTelemetryManager.ttlSampler?.stop()
+        app.repository.decoyTargetPool.clear()
+        app.repository.blindRepublishPool.clear()
+        app.repository.delayedPutMaxMs = 0L
+        app.repository.decoyPutSlotsCount = 0
+        VoiceRecorder.isSyntheticAudioTestMode = true
+        VoicePlayer.isSyntheticAudioTestMode = true
+
+        if (useRealDht) {
+            app.repository.decoyTargetPool.isEnabled = false
+            app.trafficGenerator.decoyTargetPool.isEnabled = false
+            app.repository.blindRepublishPool.isEnabled = false
+        }
+    }
+}

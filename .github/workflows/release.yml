@@ -8,6 +8,10 @@ on:
         required: true
         type: string
         default: '0.0.1'
+      version_code:
+        description: 'Android versionCode, greater than the previous APK'
+        required: true
+        type: number
       prerelease:
         description: 'Mark as pre-release?'
         required: false
@@ -21,11 +25,16 @@ env:
   FIREBASE_PROJECT_ID: ${{ secrets.FIREBASE_PROJECT_ID }}
   FIREBASE_APP_ID: ${{ secrets.FIREBASE_APP_ID }}
   FIREBASE_API_KEY: ${{ secrets.FIREBASE_API_KEY }}
+  RELEASE_CERT_SHA256: ${{ vars.PQCHAT_RELEASE_CERT_SHA256 }}
+  RELEASE_BUILD_TOOLS: 36.0.0
 
 jobs:
   build-and-release:
     name: Build & Publish Release
     runs-on: ubuntu-latest
+    concurrency:
+      group: publish-pqchat-release
+      cancel-in-progress: false
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -57,25 +66,117 @@ jobs:
             echo "GOOGLE_SERVICES_JSON_BASE64 secret not set; using BuildConfig fallback or offline mode."
           fi
 
+      - name: Validate Release Version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_VERSION_CODE: ${{ inputs.version_code }}
+        run: |
+          VERSION="${INPUT_VERSION#v}"
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+            echo '::error::Use a version such as 0.0.2 or 1.0.0-rc.1.'
+            exit 1
+          fi
+          if [[ ! "$INPUT_VERSION_CODE" =~ ^[1-9][0-9]{0,9}$ ]] || (( INPUT_VERSION_CODE > 2100000000 )); then
+            echo '::error::Android versionCode must be an integer between 1 and 2100000000.'
+            exit 1
+          fi
+          {
+            printf 'VERSION=%s\n' "$VERSION"
+            printf 'VERSION_CODE=%s\n' "$INPUT_VERSION_CODE"
+            printf 'APK_NAME=PQChat.DHT-%s.apk\n' "$VERSION"
+            printf 'TAG_NAME=v%s\n' "$VERSION"
+          } >> "$GITHUB_ENV"
+
+      - name: Find Previous Published APK
+        id: previous_apk
+        uses: actions/github-script@v9
+        with:
+          retries: 2
+          script: |
+            const releases = await github.paginate(github.rest.repos.listReleases, { ...context.repo, per_page: 100 });
+            const published = releases.filter(release => !release.draft && release.published_at);
+            const numbered = published.filter(release => /^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(release.tag_name));
+            numbered.sort((a, b) => b.published_at.localeCompare(a.published_at) || b.id - a.id);
+            const release = numbered[0] ?? published.find(item => item.tag_name === "nightly");
+            if (!release) throw new Error("An existing published APK is required to verify the upgrade.");
+
+            const assets = await github.paginate(github.rest.repos.listReleaseAssets, {
+              ...context.repo, release_id: release.id, per_page: 100
+            });
+            const isApk = release.tag_name === "nightly"
+              ? name => /^PQChat\.DHT-nightly-\d{4}-\d{2}-\d{2}-[0-9a-f]{7,40}\.apk$/.test(name)
+              : name => name === `PQChat.DHT-${release.tag_name.slice(1)}.apk`;
+            const previous = assets.filter(asset => asset.state === "uploaded" && isApk(asset.name))
+              .sort((a, b) => b.created_at.localeCompare(a.created_at) || b.id - a.id)[0];
+            if (!previous) throw new Error(`No APK found in the previous release ${release.tag_name}.`);
+            core.setOutput("tag", release.tag_name);
+            core.setOutput("asset", previous.name);
+            core.info(`Previous APK: ${release.tag_name}/${previous.name}`);
+
+      - name: Download Previous Published APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREVIOUS_TAG: ${{ steps.previous_apk.outputs.tag }}
+          PREVIOUS_ASSET: ${{ steps.previous_apk.outputs.asset }}
+        run: gh release download "$PREVIOUS_TAG" --pattern "$PREVIOUS_ASSET" --output "$RUNNER_TEMP/previous.apk"
+
       - name: Run Quality Verification (Lint & Tests)
-        run: |
-          ./gradlew lintDebug
-          ./gradlew testDebugUnitTest
+        run: ./gradlew lintRelease testDebugUnitTest
 
-      - name: Build APK
-        run: ./gradlew assembleDebug
-
-      - name: Prepare Release APK
-        id: prepare_release
+      - name: Build Signed Release APK
+        env:
+          PQCHAT_RELEASE_KEYSTORE_BASE64: ${{ secrets.PQCHAT_RELEASE_KEYSTORE_BASE64 }}
+          PQCHAT_RELEASE_STORE_PASSWORD: ${{ secrets.PQCHAT_RELEASE_STORE_PASSWORD }}
+          PQCHAT_RELEASE_KEY_ALIAS: ${{ secrets.PQCHAT_RELEASE_KEY_ALIAS }}
+          PQCHAT_RELEASE_KEY_PASSWORD: ${{ secrets.PQCHAT_RELEASE_KEY_PASSWORD }}
         run: |
-          RAW_VERSION="${{ inputs.version }}"
-          # Strip optional 'v' prefix if given e.g. 'v0.0.1'
-          CLEAN_VERSION="${RAW_VERSION#v}"
-          APK_NAME="PQChat.DHT-${CLEAN_VERSION}.apk"
-          cp app/build/outputs/apk/debug/app-debug.apk "${APK_NAME}"
-          echo "VERSION=${CLEAN_VERSION}" >> $GITHUB_ENV
-          echo "APK_NAME=${APK_NAME}" >> $GITHUB_ENV
-          echo "TAG_NAME=v${CLEAN_VERSION}" >> $GITHUB_ENV
+          : "${PQCHAT_RELEASE_KEYSTORE_BASE64:?Set the PQCHAT_RELEASE_KEYSTORE_BASE64 secret}"
+          : "${PQCHAT_RELEASE_STORE_PASSWORD:?Set the PQCHAT_RELEASE_STORE_PASSWORD secret}"
+          : "${PQCHAT_RELEASE_KEY_ALIAS:?Set the PQCHAT_RELEASE_KEY_ALIAS secret}"
+          : "${PQCHAT_RELEASE_KEY_PASSWORD:?Set the PQCHAT_RELEASE_KEY_PASSWORD secret}"
+          : "${RELEASE_CERT_SHA256:?Set the PQCHAT_RELEASE_CERT_SHA256 repository variable}"
+          umask 077
+          export PQCHAT_RELEASE_KEYSTORE
+          PQCHAT_RELEASE_KEYSTORE=$(mktemp "$RUNNER_TEMP/pqchat-signing.XXXXXX")
+          trap 'rm -f -- "$PQCHAT_RELEASE_KEYSTORE"' EXIT
+          printf '%s' "$PQCHAT_RELEASE_KEYSTORE_BASE64" | base64 --decode > "$PQCHAT_RELEASE_KEYSTORE"
+          unset PQCHAT_RELEASE_KEYSTORE_BASE64
+          ./gradlew --no-daemon --no-configuration-cache :app:assembleRelease \
+            -PreleaseVersionCode="$VERSION_CODE" -PreleaseVersionName="$VERSION"
+          cp app/build/outputs/apk/release/app-release.apk "$APK_NAME"
+
+      - name: Verify Signed APK and Upgrade Eligibility
+        run: |
+          BIN="$ANDROID_HOME/build-tools/$RELEASE_BUILD_TOOLS"
+          if [ ! -x "$BIN/apksigner" ]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;$RELEASE_BUILD_TOOLS"
+          fi
+          python3 scripts/verify_release_apk.py \
+            --apk "$APK_NAME" --previous "$RUNNER_TEMP/previous.apk" \
+            --aapt2 "$BIN/aapt2" --apksigner "$BIN/apksigner" \
+            --version-code "$VERSION_CODE" --version-name "$VERSION" --cert-sha256 "$RELEASE_CERT_SHA256"
+
+      - name: Enable KVM for the Release Upgrade Check
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Verify In-Place Upgrade and Exported Launch Options
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          disable-animations: true
+          emulator-options: -no-snapshot -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
+          script: >-
+            python3 scripts/verify_release_apk.py --exercise-upgrade
+            --apk "$APK_NAME" --previous "$RUNNER_TEMP/previous.apk"
+            --aapt2 "$ANDROID_HOME/build-tools/$RELEASE_BUILD_TOOLS/aapt2"
+            --apksigner "$ANDROID_HOME/build-tools/$RELEASE_BUILD_TOOLS/apksigner"
+            --version-code "$VERSION_CODE" --version-name "$VERSION" --cert-sha256 "$RELEASE_CERT_SHA256"
 
       - name: Upload Release Artifact
         uses: actions/upload-artifact@v7
@@ -123,6 +224,7 @@ jobs:
           body_path: build/release_body.md
           prerelease: ${{ inputs.prerelease }}
           generate_release_notes: false
+          fail_on_unmatched_files: true
           files: |
             ${{ env.APK_NAME }}
             build/CHANGELOG.md
