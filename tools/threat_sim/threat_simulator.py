@@ -34,20 +34,78 @@ tools/threat_sim/erasure_recovery.py.
 import os
 import sys
 import math
-import numpy as np
-import matplotlib.pyplot as plt
+import random
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import List, Tuple, Dict, Optional
+from typing import Any, List, Tuple, Dict, Optional
+
+try:
+    import numpy as np
+    HAS_NUMPY = True
+except ImportError:
+    np = None  # type: ignore[assignment]
+    HAS_NUMPY = False
+
+try:
+    import matplotlib.pyplot as plt
+    HAS_MATPLOTLIB = True
+except ImportError:
+    plt = None  # type: ignore[assignment]
+    HAS_MATPLOTLIB = False
 
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
 
-# Set plot styling
-plt.style.use('seaborn-v0_8-whitegrid' if 'seaborn-v0_8-whitegrid' in plt.style.available else 'default')
-plt.rcParams['font.sans-serif'] = 'DejaVu Sans', 'Arial', 'Helvetica'
-plt.rcParams['axes.edgecolor'] = '#cccccc'
-plt.rcParams['axes.linewidth'] = 0.8
+if HAS_MATPLOTLIB:
+    # Set plot styling
+    plt.style.use('seaborn-v0_8-whitegrid' if 'seaborn-v0_8-whitegrid' in plt.style.available else 'default')
+    plt.rcParams['font.sans-serif'] = 'DejaVu Sans', 'Arial', 'Helvetica'
+    plt.rcParams['axes.edgecolor'] = '#cccccc'
+    plt.rcParams['axes.linewidth'] = 0.8
+
+
+def _mean(values: List[float]) -> float:
+    return (sum(values) / len(values)) if values else 0.0
+
+
+def _std_sample(values: List[float]) -> float:
+    n = len(values)
+    if n <= 1:
+        return 0.0
+    m = sum(values) / n
+    return math.sqrt(sum((x - m) ** 2 for x in values) / (n - 1))
+
+
+def _argmax(values: List[float]) -> int:
+    best_idx = 0
+    best_val = values[0]
+    for idx in range(1, len(values)):
+        if values[idx] > best_val:
+            best_val = values[idx]
+            best_idx = idx
+    return best_idx
+
+
+def _sample_poisson(rng: random.Random, lam: float) -> int:
+    if lam <= 0.0:
+        return 0
+    if lam < 30.0:
+        limit = math.exp(-lam)
+        k = 0
+        p = 1.0
+        while p > limit:
+            k += 1
+            p *= rng.random()
+        return k - 1
+    val = rng.gauss(lam, math.sqrt(lam))
+    return max(0, int(round(val)))
+
+
+def _linspace(start: float, stop: float, num: int) -> List[float]:
+    if num <= 1:
+        return [start]
+    step = (stop - start) / (num - 1)
+    return [start + i * step for i in range(num)]
 
 
 class LifecycleState(Enum):
@@ -104,6 +162,9 @@ class TrialResult:
     adversary_advantage: float
     delta_ts: List[float]
     corr_by_delta_t: Dict[float, float]
+    roc_y_true: List[int] = field(default_factory=list)
+    roc_y_scores: List[float] = field(default_factory=list)
+    roc_auc: float = 0.5
 
 
 @dataclass
@@ -120,8 +181,8 @@ class AggregatedMetrics:
 
 def compute_ci95(values: List[float]) -> AggregatedMetrics:
     n = len(values)
-    mean_val = float(np.mean(values))
-    std_val = float(np.std(values, ddof=1)) if n > 1 else 0.0
+    mean_val = _mean(values)
+    std_val = _std_sample(values)
     half_width = 1.96 * std_val / math.sqrt(n) if n > 1 else 0.0
     return AggregatedMetrics(
         mean=mean_val,
@@ -130,6 +191,143 @@ def compute_ci95(values: List[float]) -> AggregatedMetrics:
         ci95_half=half_width,
         std=std_val
     )
+
+
+def _compute_auc_fast(pos_scores: List[float], neg_scores: List[float]) -> float:
+    """Computes exact tie-aware ROC AUC via average-rank Mann-Whitney equivalence."""
+    n_pos = len(pos_scores)
+    n_neg = len(neg_scores)
+    if n_pos == 0 or n_neg == 0:
+        return 0.5
+    combined = [(s, 1) for s in pos_scores] + [(s, 0) for s in neg_scores]
+    combined.sort(key=lambda item: item[0])
+    n = len(combined)
+    rank_sum_pos = 0.0
+    i = 0
+    while i < n:
+        j = i + 1
+        while j < n and combined[j][0] == combined[i][0]:
+            j += 1
+        avg_rank = 0.5 * ((i + 1) + j)
+        pos_in_group = sum(combined[k][1] for k in range(i, j))
+        rank_sum_pos += pos_in_group * avg_rank
+        i = j
+    u_pos = rank_sum_pos - (n_pos * (n_pos + 1)) / 2.0
+    return max(0.0, min(1.0, u_pos / (n_pos * n_neg)))
+
+
+def compute_roc_auc(
+    y_true: List[int],
+    y_scores: List[float],
+    n_bootstrap: int = 300,
+    seed: int = 42,
+) -> Dict[str, Any]:
+    """
+    Computes exact tie-aware ROC curve (FPR, TPR, thresholds), trapezoidal AUC,
+    Youden's J optimal operating point, TPR at FPR=5%/10%, and stratified 95%
+    bootstrap confidence interval for AUC.
+    """
+    if len(y_true) != len(y_scores):
+        raise ValueError("y_true and y_scores must have identical length")
+    n_pos = sum(1 for y in y_true if y == 1)
+    n_neg = len(y_true) - n_pos
+    if n_pos == 0 or n_neg == 0:
+        return {
+            "n_samples": len(y_true),
+            "n_pos": n_pos,
+            "n_neg": n_neg,
+            "fpr": [0.0, 1.0],
+            "tpr": [0.0, 1.0],
+            "thresholds": [float("inf"), 0.0],
+            "auc": 0.5,
+            "auc_ci95_low": 0.5,
+            "auc_ci95_high": 0.5,
+            "auc_ci95_half": 0.0,
+            "youden_j": 0.0,
+            "optimal_threshold": 0.5,
+            "tpr_at_fpr_05": 0.05,
+            "tpr_at_fpr_10": 0.10,
+        }
+
+    paired = sorted(zip(y_scores, y_true), key=lambda x: x[0], reverse=True)
+    fpr: List[float] = [0.0]
+    tpr: List[float] = [0.0]
+    thresholds: List[float] = [float("inf")]
+
+    tp = 0
+    fp = 0
+    idx = 0
+    n = len(paired)
+    while idx < n:
+        cur_score = paired[idx][0]
+        while idx < n and paired[idx][0] == cur_score:
+            if paired[idx][1] == 1:
+                tp += 1
+            else:
+                fp += 1
+            idx += 1
+        fpr.append(fp / n_neg)
+        tpr.append(tp / n_pos)
+        thresholds.append(float(cur_score))
+
+    auc = 0.0
+    for k in range(1, len(fpr)):
+        auc += (fpr[k] - fpr[k - 1]) * (tpr[k] + tpr[k - 1]) * 0.5
+    auc = max(0.0, min(1.0, auc))
+
+    best_j = -1.0
+    best_thresh = thresholds[0]
+    for f_val, t_val, th_val in zip(fpr, tpr, thresholds):
+        j_val = t_val - f_val
+        if j_val > best_j:
+            best_j = j_val
+            best_thresh = th_val
+
+    def _interp_tpr(target_fpr: float) -> float:
+        for k in range(1, len(fpr)):
+            if fpr[k] >= target_fpr:
+                if fpr[k] == fpr[k - 1]:
+                    return tpr[k]
+                frac = (target_fpr - fpr[k - 1]) / (fpr[k] - fpr[k - 1])
+                return tpr[k - 1] + frac * (tpr[k] - tpr[k - 1])
+        return tpr[-1]
+
+    pos_scores = [s for y, s in zip(y_true, y_scores) if y == 1]
+    neg_scores = [s for y, s in zip(y_true, y_scores) if y == 0]
+    ci_low = auc
+    ci_high = auc
+    if n_bootstrap > 0 and n_pos >= 2 and n_neg >= 2:
+        rng = random.Random(seed)
+        # Cap per-replicate sample count for fast pure-Python execution if pool is very large
+        boot_pos = pos_scores if n_pos <= 600 else rng.sample(pos_scores, 600)
+        boot_neg = neg_scores if n_neg <= 2400 else rng.sample(neg_scores, 2400)
+        m_p = len(boot_pos)
+        m_n = len(boot_neg)
+        boot_aucs: List[float] = []
+        for _ in range(n_bootstrap):
+            s_p = [boot_pos[rng.randrange(m_p)] for _ in range(m_p)]
+            s_n = [boot_neg[rng.randrange(m_n)] for _ in range(m_n)]
+            boot_aucs.append(_compute_auc_fast(s_p, s_n))
+        boot_aucs.sort()
+        ci_low = boot_aucs[max(0, min(len(boot_aucs) - 1, int(0.025 * len(boot_aucs))))]
+        ci_high = boot_aucs[max(0, min(len(boot_aucs) - 1, int(0.975 * len(boot_aucs))))]
+
+    return {
+        "n_samples": len(y_true),
+        "n_pos": n_pos,
+        "n_neg": n_neg,
+        "fpr": fpr,
+        "tpr": tpr,
+        "thresholds": thresholds,
+        "auc": auc,
+        "auc_ci95_low": ci_low,
+        "auc_ci95_high": ci_high,
+        "auc_ci95_half": (ci_high - ci_low) / 2.0,
+        "youden_j": max(0.0, best_j),
+        "optimal_threshold": best_thresh,
+        "tpr_at_fpr_05": _interp_tpr(0.05),
+        "tpr_at_fpr_10": _interp_tpr(0.10),
+    }
 
 
 class EnhancedTrafficSimulator:
@@ -146,7 +344,7 @@ class EnhancedTrafficSimulator:
         self.cfg = cfg
         self.defense = defense
         self.seed = seed
-        np.random.seed(seed)
+        self._rng = random.Random(seed)
 
     def run_single_trial(self) -> TrialResult:
         pairs = self.cfg.num_client_pairs
@@ -181,7 +379,7 @@ class EnhancedTrafficSimulator:
             t = 0.0
             count = 0
             while t < total_time:
-                t += np.random.exponential(avg_interval)
+                t += self._rng.expovariate(1.0 / avg_interval)
                 if t < total_time:
                     count += 1
             msg_counts[p] = max(1, count)
@@ -203,11 +401,11 @@ class EnhancedTrafficSimulator:
         if self.defense.poisson_lambda > 0 and cover_allowed:
             mean_cov_puts = self.defense.poisson_lambda * total_time
             for c in all_clients:
-                actual_cov = np.random.poisson(mean_cov_puts)
+                actual_cov = _sample_poisson(self._rng, mean_cov_puts)
                 client_bytes[c] += actual_cov * pkg_put
                 # Sample wakeups for Poisson
                 for _ in range(actual_cov):
-                    client_wakes[c].append(np.random.uniform(0, total_time))
+                    client_wakes[c].append(self._rng.uniform(0, total_time))
 
         # Bandwidth from Polling GETs & Lookahead GETs
         polls_per_receiver = int(total_time / poll_interval)
@@ -221,7 +419,7 @@ class EnhancedTrafficSimulator:
                 client_bytes[r_id] += n_decoy_gets * pkg_get
 
             # Wakeup timestamps
-            t_w = np.random.uniform(0, poll_interval)
+            t_w = self._rng.uniform(0, poll_interval)
             while t_w < total_time:
                 client_wakes[r_id].append(t_w)
                 t_w += poll_interval
@@ -230,7 +428,7 @@ class EnhancedTrafficSimulator:
         for p in range(pairs):
             s_id = f"Alice_{p}"
             for _ in range(msg_counts[p]):
-                client_wakes[s_id].append(np.random.uniform(0, total_time))
+                client_wakes[s_id].append(self._rng.uniform(0, total_time))
 
         # 3. Adversary Inference & Correlation Evaluation
         adversary_stats = self._evaluate_adversary_stochastic(
@@ -241,9 +439,9 @@ class EnhancedTrafficSimulator:
             cover_allowed=cover_allowed
         )
 
-        per_client_bandwidth_kb_h = float(np.mean([client_bytes[c] / 1024.0 for c in all_clients]))
+        per_client_bandwidth_kb_h = _mean([client_bytes[c] / 1024.0 for c in all_clients])
         client_energies = [self._calculate_battery_energy(client_wakes[c], total_time) for c in all_clients]
-        per_client_energy_mwh = float(np.mean(client_energies))
+        per_client_energy_mwh = _mean(client_energies)
 
         baseline_acc = 1.0 / pairs
         adv_advantage = max(0.0, adversary_stats["top1_accuracy"] - baseline_acc)
@@ -256,7 +454,10 @@ class EnhancedTrafficSimulator:
             battery_energy_mwh=per_client_energy_mwh,
             adversary_advantage=adv_advantage,
             delta_ts=adversary_stats["delta_ts"],
-            corr_by_delta_t=adversary_stats["corr_by_delta_t"]
+            corr_by_delta_t=adversary_stats["corr_by_delta_t"],
+            roc_y_true=adversary_stats["roc_y_true"],
+            roc_y_scores=adversary_stats["roc_y_scores"],
+            roc_auc=adversary_stats["roc_auc"],
         )
 
     def _evaluate_adversary_stochastic(self, pairs: int, msg_counts: Dict[int, int],
@@ -309,41 +510,54 @@ class EnhancedTrafficSimulator:
         single_msg_correct = 0
         single_entropies = []
         max_h = math.log2(pairs) if pairs > 1 else 1.0
+        roc_y_true: List[int] = []
+        roc_y_scores: List[float] = []
+        roc_pos_scores: List[float] = []
+        roc_neg_scores: List[float] = []
 
         for p in range(pairs):
             n_msgs = msg_counts[p]
+            other_pairs = [i for i in range(pairs) if i != p]
             for m in range(n_msgs):
                 total_msgs += 1
 
                 # Check if target is intercepted by adversary
-                is_intercepted = (np.random.random() < p_intercept)
+                is_intercepted = (self._rng.random() < p_intercept)
                 if not is_intercepted:
                     # Honest storage nodes -> uniform prior (baseline 1/N)
-                    uniform_p = np.full(pairs, 1.0 / pairs)
+                    uniform_p = [1.0 / pairs] * pairs
                     pair_message_likelihoods[p].append(uniform_p)
+                    for j_idx, sc_val in enumerate(uniform_p):
+                        lbl = 1 if j_idx == p else 0
+                        roc_y_true.append(lbl)
+                        roc_y_scores.append(sc_val)
+                        if lbl == 1:
+                            roc_pos_scores.append(sc_val)
+                        else:
+                            roc_neg_scores.append(sc_val)
                     # Random guessing on unintercepted slot
-                    pred_rand = np.random.randint(pairs)
+                    pred_rand = self._rng.randrange(pairs)
                     if pred_rand == p:
                         single_msg_correct += 1
                     single_entropies.append(1.0) # Maximum entropy
                     continue
 
-                weights = np.full(pairs, 1e-4)
+                weights = [1e-4] * pairs
 
                 # 1. True Receiver Bob_p
                 # Jitter impact
                 j_ratio = self.defense.polling_jitter_ratio
                 if j_ratio > 0:
-                    j_val = np.random.uniform(-j_ratio, j_ratio)
+                    j_val = self._rng.uniform(-j_ratio, j_ratio)
                     eff_interval = max(1.0, poll_interval * (1.0 + j_val))
                 else:
                     eff_interval = poll_interval
 
                 # Delayed PUT impact
-                t_put_delay = np.random.uniform(0, self.defense.put_delay_max_sec) if self.defense.put_delay_max_sec > 0 else 0.0
+                t_put_delay = self._rng.uniform(0, self.defense.put_delay_max_sec) if self.defense.put_delay_max_sec > 0 else 0.0
 
-                dt_post = np.random.uniform(0.0, eff_interval)
-                dt_pre = -np.random.uniform(0.0, W * eff_interval)
+                dt_post = self._rng.uniform(0.0, eff_interval)
+                dt_pre = -self._rng.uniform(0.0, W * eff_interval)
 
                 w_post = math.exp(-dt_post / poll_interval) * decoy_put_blur
                 observed_delta_ts.append(dt_post)
@@ -357,11 +571,11 @@ class EnhancedTrafficSimulator:
                     weights[p] = w_post
 
                 # 2. Decoy GET queries hitting this target from other receivers
-                if self.defense.cover_get_ratio > 0:
-                    n_hits = np.random.poisson(lambda_decoy_hit)
+                if self.defense.cover_get_ratio > 0 and other_pairs:
+                    n_hits = _sample_poisson(self._rng, lambda_decoy_hit)
                     for _ in range(n_hits):
-                        decoy_r = np.random.choice([i for i in range(pairs) if i != p])
-                        dt_decoy = np.random.uniform(-W * poll_interval, window_sec)
+                        decoy_r = self._rng.choice(other_pairs)
+                        dt_decoy = self._rng.uniform(-W * poll_interval, window_sec)
                         if dt_decoy >= 0:
                             w_d = math.exp(-dt_decoy / poll_interval)
                         else:
@@ -373,26 +587,37 @@ class EnhancedTrafficSimulator:
                         observed_delta_ts.append(dt_decoy)
 
                 # Normalize weights to probability distribution
-                probs = weights / np.sum(weights)
+                w_sum = sum(weights)
+                probs = [w / w_sum for w in weights]
 
                 # Storing node direct observation: if node is storing node observer and no decoys,
                 # the target match gives direct correlation
                 if self.defense.is_storing_node_observer and self.defense.cover_get_ratio == 0:
-                    probs = np.full(pairs, 1e-6)
+                    probs = [1e-6] * pairs
                     probs[p] = 1.0
-                    probs = probs / np.sum(probs)
+                    p_sum = sum(probs)
+                    probs = [pr / p_sum for pr in probs]
 
                 # VPN variant: if VPN is active, clients are multiplexed behind VPN gateways
                 if self.defense.vpn_enabled:
                     # Multiplexing over VPN pool reduces confidence to gateway pool granularity
                     vpn_gateways = 5
                     blur_factor = 1.0 / vpn_gateways
-                    probs = (1.0 - blur_factor) * probs + blur_factor * np.full(pairs, 1.0 / pairs)
+                    unif_val = 1.0 / pairs
+                    probs = [(1.0 - blur_factor) * pr + blur_factor * unif_val for pr in probs]
 
                 pair_message_likelihoods[p].append(probs)
+                for j_idx, sc_val in enumerate(probs):
+                    lbl = 1 if j_idx == p else 0
+                    roc_y_true.append(lbl)
+                    roc_y_scores.append(sc_val)
+                    if lbl == 1:
+                        roc_pos_scores.append(sc_val)
+                    else:
+                        roc_neg_scores.append(sc_val)
 
-                pred_idx = int(np.argmax(probs))
-                sorted_p = np.sort(probs)[::-1]
+                pred_idx = _argmax(probs)
+                sorted_p = sorted(probs, reverse=True)
                 is_correct = (pred_idx == p)
                 if len(sorted_p) > 1 and (sorted_p[0] - sorted_p[1]) < 0.10:
                     is_correct = False
@@ -401,7 +626,7 @@ class EnhancedTrafficSimulator:
                     single_msg_correct += 1
 
                 # Normalized Shannon entropy
-                h = -np.sum([pr * math.log2(pr) for pr in probs if pr > 0])
+                h = -sum(pr * math.log2(pr) for pr in probs if pr > 0)
                 single_entropies.append(h / max_h)
 
                 delta_t_accuracy_pairs.append((dt_post, is_correct))
@@ -409,7 +634,8 @@ class EnhancedTrafficSimulator:
                     delta_t_accuracy_pairs.append((dt_pre, is_correct))
 
         top1_accuracy = single_msg_correct / max(1, total_msgs)
-        anonymity_degree = float(np.mean(single_entropies)) if single_entropies else 0.0
+        anonymity_degree = _mean(single_entropies)
+        trial_auc = _compute_auc_fast(roc_pos_scores, roc_neg_scores)
 
         # Multi-Message Bayesian Statistical Disclosure (Intersection Attack)
         multi_msg_accuracy = {}
@@ -421,16 +647,19 @@ class EnhancedTrafficSimulator:
                 if len(p_likelihoods) < M:
                     continue
                 evaluated_pairs += 1
-                accum_log = np.zeros(pairs)
+                accum_log = [0.0] * pairs
                 for m_idx in range(M):
-                    accum_log += np.log(p_likelihoods[m_idx] + 1e-9)
+                    row_l = p_likelihoods[m_idx]
+                    for j_idx in range(pairs):
+                        accum_log[j_idx] += math.log(row_l[j_idx] + 1e-9)
 
-                max_l = np.max(accum_log)
-                exp_p = np.exp(accum_log - max_l)
-                post_p = exp_p / np.sum(exp_p)
+                max_l = max(accum_log)
+                exp_p = [math.exp(v - max_l) for v in accum_log]
+                exp_sum = sum(exp_p)
+                post_p = [v / exp_sum for v in exp_p]
 
-                pred_m = int(np.argmax(post_p))
-                sorted_post = np.sort(post_p)[::-1]
+                pred_m = _argmax(post_p)
+                sorted_post = sorted(post_p, reverse=True)
                 if pred_m == p and (len(sorted_post) <= 1 or (sorted_post[0] - sorted_post[1]) >= 0.08):
                     correct_m += 1
 
@@ -438,19 +667,22 @@ class EnhancedTrafficSimulator:
 
         # Binned P(corr) vs delta_t
         corr_by_delta_t = {}
-        bins = np.linspace(-30.0, 30.0, 13)
+        bins = _linspace(-30.0, 30.0, 13)
         for i in range(len(bins) - 1):
             b_min, b_max = bins[i], bins[i+1]
-            in_bin = [corr for dt, corr in delta_t_accuracy_pairs if b_min <= dt < b_max]
+            in_bin = [1.0 if corr else 0.0 for dt, corr in delta_t_accuracy_pairs if b_min <= dt < b_max]
             b_mid = (b_min + b_max) / 2.0
-            corr_by_delta_t[b_mid] = float(np.mean(in_bin)) if in_bin else 0.0
+            corr_by_delta_t[b_mid] = _mean(in_bin) if in_bin else 0.0
 
         return {
             "top1_accuracy": top1_accuracy,
             "multi_msg_accuracy": multi_msg_accuracy,
             "anonymity_degree": anonymity_degree,
             "delta_ts": observed_delta_ts,
-            "corr_by_delta_t": corr_by_delta_t
+            "corr_by_delta_t": corr_by_delta_t,
+            "roc_y_true": roc_y_true,
+            "roc_y_scores": roc_y_scores,
+            "roc_auc": trial_auc,
         }
 
     def _calculate_battery_energy(self, wake_events: List[float], total_time: float) -> float:
@@ -487,6 +719,9 @@ def run_monte_carlo(cfg: SimulationConfig, defense: DefenseParameters,
     bw_list = []
     energy_list = []
     adv_list = []
+    auc_list = []
+    pooled_y_true: List[int] = []
+    pooled_y_scores: List[float] = []
     multi_m_lists = {1: [], 2: [], 5: [], 10: [], 20: []}
     corr_by_dt_samples = {}
 
@@ -499,6 +734,10 @@ def run_monte_carlo(cfg: SimulationConfig, defense: DefenseParameters,
         bw_list.append(res.bandwidth_kb_h)
         energy_list.append(res.battery_energy_mwh)
         adv_list.append(res.adversary_advantage)
+        auc_list.append(res.roc_auc)
+        if len(pooled_y_true) < 30000:
+            pooled_y_true.extend(res.roc_y_true)
+            pooled_y_scores.extend(res.roc_y_scores)
 
         for m_key in multi_m_lists.keys():
             if m_key in res.multi_msg_accuracy:
@@ -509,9 +748,10 @@ def run_monte_carlo(cfg: SimulationConfig, defense: DefenseParameters,
 
     corr_by_dt_agg = {}
     for dt_val, p_list in corr_by_dt_samples.items():
-        corr_by_dt_agg[dt_val] = float(np.mean(p_list))
+        corr_by_dt_agg[dt_val] = _mean(p_list)
 
     multi_m_agg = {m: compute_ci95(v_list) for m, v_list in multi_m_lists.items()}
+    roc_summary = compute_roc_auc(pooled_y_true, pooled_y_scores, n_bootstrap=250, seed=base_seed)
 
     return {
         "top1": compute_ci95(top1_list),
@@ -519,9 +759,93 @@ def run_monte_carlo(cfg: SimulationConfig, defense: DefenseParameters,
         "bandwidth": compute_ci95(bw_list),
         "energy": compute_ci95(energy_list),
         "advantage": compute_ci95(adv_list),
+        "auc": compute_ci95(auc_list),
+        "roc": roc_summary,
         "multi_m": multi_m_agg,
         "corr_by_delta_t": corr_by_dt_agg
     }
+
+
+def evaluate_posture_roc_auc(num_runs: int = 20, base_seed: int = 1000) -> List[Dict[str, Any]]:
+    """
+    Evaluates ROC curves and AUC (with 95% bootstrap CI) across canonical PQChat.DHT
+    defense postures for thesis reporting and research_analyzer integration.
+    """
+    cfg = SimulationConfig(num_client_pairs=25)
+    defenses = [
+        DefenseParameters(
+            name="Baseline (No Defenses)",
+            poisson_lambda=0.0,
+            cover_get_ratio=0.0,
+            polling_jitter_ratio=0.0,
+            put_delay_max_sec=0.0,
+            decoy_put_slots=0,
+        ),
+        DefenseParameters(
+            name="+ Polling Jitter (+-30%)",
+            poisson_lambda=0.0,
+            cover_get_ratio=0.0,
+            polling_jitter_ratio=0.3,
+            put_delay_max_sec=0.0,
+            decoy_put_slots=0,
+        ),
+        DefenseParameters(
+            name="+ Decoy GETs (Ratio 1.5)",
+            poisson_lambda=0.0,
+            cover_get_ratio=1.5,
+            polling_jitter_ratio=0.3,
+            put_delay_max_sec=0.0,
+            decoy_put_slots=0,
+        ),
+        DefenseParameters(
+            name="+ Delayed PUTs (5s) & Decoy Slots",
+            poisson_lambda=0.0,
+            cover_get_ratio=1.5,
+            polling_jitter_ratio=0.3,
+            put_delay_max_sec=5.0,
+            decoy_put_slots=1,
+        ),
+        DefenseParameters(
+            name="Full Defense (All + Poisson 1/480s)",
+            poisson_lambda=1.0 / 480.0,
+            cover_get_ratio=1.5,
+            polling_jitter_ratio=0.3,
+            put_delay_max_sec=5.0,
+            decoy_put_slots=1,
+        ),
+        DefenseParameters(
+            name="Full Defense + VPN/Tor",
+            poisson_lambda=1.0 / 480.0,
+            cover_get_ratio=1.5,
+            polling_jitter_ratio=0.3,
+            put_delay_max_sec=5.0,
+            decoy_put_slots=1,
+            vpn_enabled=True,
+        ),
+    ]
+    summaries: List[Dict[str, Any]] = []
+    for d in defenses:
+        agg = run_monte_carlo(cfg, d, num_runs=num_runs, base_seed=base_seed)
+        roc = agg["roc"]
+        summaries.append({
+            "posture_name": d.name,
+            "num_runs": num_runs,
+            "top1_mean": agg["top1"].mean,
+            "top1_ci95_half": agg["top1"].ci95_half,
+            "anonymity_mean": agg["anonymity"].mean,
+            "bandwidth_kb_h": agg["bandwidth"].mean,
+            "energy_mwh": agg["energy"].mean,
+            "auc": roc["auc"],
+            "auc_ci95_low": roc["auc_ci95_low"],
+            "auc_ci95_high": roc["auc_ci95_high"],
+            "auc_ci95_half": roc["auc_ci95_half"],
+            "youden_j": roc["youden_j"],
+            "tpr_at_fpr_05": roc["tpr_at_fpr_05"],
+            "tpr_at_fpr_10": roc["tpr_at_fpr_10"],
+            "fpr": roc["fpr"],
+            "tpr": roc["tpr"],
+        })
+    return summaries
 
 
 def execute_full_threat_evaluation(num_runs: int = 100):
@@ -622,6 +946,7 @@ def execute_full_threat_evaluation(num_runs: int = 100):
         posture_results.append((d, agg))
         print(f"[SIMULATED: {d.name:34s}] "
               f"Top-1: {agg['top1'].mean*100:5.1f}% ± {agg['top1'].ci95_half*100:4.1f}% | "
+              f"AUC: {agg['roc']['auc']:.3f} [{agg['roc']['auc_ci95_low']:.3f}, {agg['roc']['auc_ci95_high']:.3f}] | "
               f"Adv vs 1/N: +{agg['advantage'].mean*100:4.1f}% | "
               f"Anonymity: {agg['anonymity'].mean*100:5.1f}% ± {agg['anonymity'].ci95_half*100:4.1f}% | "
               f"BW: {agg['bandwidth'].mean:5.1f} KB/h | "
@@ -793,104 +1118,108 @@ def execute_full_threat_evaluation(num_runs: int = 100):
     fig_path_tools = os.path.join(output_dir_tools, "tradeoff_anonymity_bandwidth_battery.png")
     fig_path_docs = os.path.join(output_dir_docs, "tradeoff_anonymity_bandwidth_battery.png")
 
-    fig, axs = plt.subplots(2, 2, figsize=(16, 12), dpi=300)
-    ((ax_dt, ax_bar), (ax_inter, ax_res)) = axs
+    if HAS_MATPLOTLIB:
+        fig, axs = plt.subplots(2, 2, figsize=(16, 12), dpi=300)
+        ((ax_dt, ax_bar), (ax_inter, ax_res)) = axs
 
-    # Panel 1 (Top-Left): P(Correlation) vs Delta_t (incorporating Lookahead: Delta_t < 0 and Delta_t > 0)
-    colors_dt = ['#e53935', '#fb8c00', '#1e88e5', '#8e24aa', '#2e7d32']
-    for idx, (def_param, agg_res) in enumerate(posture_results[:5]):
-        cdict = agg_res["corr_by_delta_t"]
-        if cdict:
-            dts = sorted(cdict.keys())
-            probs = [cdict[t] * 100 for t in dts]
-            ax_dt.plot(dts, probs, marker='o', markersize=4.5, linewidth=2.0, color=colors_dt[idx],
-                       label=def_param.name.split('(')[0].strip())
+        # Panel 1 (Top-Left): P(Correlation) vs Delta_t (incorporating Lookahead: Delta_t < 0 and Delta_t > 0)
+        colors_dt = ['#e53935', '#fb8c00', '#1e88e5', '#8e24aa', '#2e7d32']
+        for idx, (def_param, agg_res) in enumerate(posture_results[:5]):
+            cdict = agg_res["corr_by_delta_t"]
+            if cdict:
+                dts = sorted(cdict.keys())
+                probs = [cdict[t] * 100 for t in dts]
+                ax_dt.plot(dts, probs, marker='o', markersize=4.5, linewidth=2.0, color=colors_dt[idx],
+                           label=def_param.name.split('(')[0].strip())
 
-    ax_dt.axvline(x=0.0, color='#333333', linestyle=':', alpha=0.8, label=r'PUT Emission ($t_{\mathrm{PUT}}$)')
-    ax_dt.axhline(y=random_baseline_pct, color='#555555', linestyle='--', alpha=0.7,
-                  label=f'Random Baseline 1/N ({random_baseline_pct:.1f}%)')
-    ax_dt.set_xlabel(r'Arrival Time Gap $\Delta t = t_{\mathrm{GET}} - t_{\mathrm{PUT}}$ (seconds)' + '\n' +
-                     r'[Lookahead Pre-Polling: $\Delta t < 0$ | Post-PUT Fetch: $\Delta t > 0$]',
-                     fontsize=9.5, fontweight='bold')
-    ax_dt.set_ylabel(r'Correlation Success $P(\mathrm{corr} \mid \Delta t)$ (%)', fontsize=9.5, fontweight='bold')
-    ax_dt.set_title(r'A. Timing Correlation Success vs $\Delta t$ (with Lookahead) [SIMULATED]', fontsize=11, fontweight='bold')
-    ax_dt.set_ylim(-5, 105)
-    ax_dt.legend(loc='upper right', fontsize=8.0, framealpha=0.92)
-    ax_dt.grid(True, linestyle='--', alpha=0.5)
+        ax_dt.axvline(x=0.0, color='#333333', linestyle=':', alpha=0.8, label=r'PUT Emission ($t_{\mathrm{PUT}}$)')
+        ax_dt.axhline(y=random_baseline_pct, color='#555555', linestyle='--', alpha=0.7,
+                      label=f'Random Baseline 1/N ({random_baseline_pct:.1f}%)')
+        ax_dt.set_xlabel(r'Arrival Time Gap $\Delta t = t_{\mathrm{GET}} - t_{\mathrm{PUT}}$ (seconds)' + '\n' +
+                         r'[Lookahead Pre-Polling: $\Delta t < 0$ | Post-PUT Fetch: $\Delta t > 0$]',
+                         fontsize=9.5, fontweight='bold')
+        ax_dt.set_ylabel(r'Correlation Success $P(\mathrm{corr} \mid \Delta t)$ (%)', fontsize=9.5, fontweight='bold')
+        ax_dt.set_title(r'A. Timing Correlation Success vs $\Delta t$ (with Lookahead) [SIMULATED]', fontsize=11, fontweight='bold')
+        ax_dt.set_ylim(-5, 105)
+        ax_dt.legend(loc='upper right', fontsize=8.0, framealpha=0.92)
+        ax_dt.grid(True, linestyle='--', alpha=0.5)
 
-    # Panel 2 (Top-Right): Defense Posture Comparison with 95% Confidence Interval Error Bars
-    posture_names = [
-        "Baseline\n(No Defense)",
-        "+ Polling\nJitter (±30%)",
-        "+ Decoy GETs\n(Ratio 1.5)",
-        "+ Delayed PUT\n& Decoy Slots",
-        "Full Defense\n(+ Poisson)"
-    ]
-    posture_top1 = [d[1]['top1'].mean * 100 for d in posture_results[:5]]
-    posture_top1_err = [d[1]['top1'].ci95_half * 100 for d in posture_results[:5]]
-    posture_anon = [d[1]['anonymity'].mean * 100 for d in posture_results[:5]]
-    posture_anon_err = [d[1]['anonymity'].ci95_half * 100 for d in posture_results[:5]]
+        # Panel 2 (Top-Right): Defense Posture Comparison with 95% Confidence Interval Error Bars
+        posture_names = [
+            "Baseline\n(No Defense)",
+            "+ Polling\nJitter (±30%)",
+            "+ Decoy GETs\n(Ratio 1.5)",
+            "+ Delayed PUT\n& Decoy Slots",
+            "Full Defense\n(+ Poisson)"
+        ]
+        posture_top1 = [d[1]['top1'].mean * 100 for d in posture_results[:5]]
+        posture_top1_err = [d[1]['top1'].ci95_half * 100 for d in posture_results[:5]]
+        posture_anon = [d[1]['anonymity'].mean * 100 for d in posture_results[:5]]
+        posture_anon_err = [d[1]['anonymity'].ci95_half * 100 for d in posture_results[:5]]
 
-    x = np.arange(len(posture_names))
-    width = 0.35
+        x = list(range(len(posture_names)))
+        width = 0.35
 
-    ax_bar.bar(x - width/2, posture_top1, width, yerr=posture_top1_err, capsize=4,
-               label='Adversary Top-1 Accuracy (%)', color='#e53935', alpha=0.88)
-    ax_bar.bar(x + width/2, posture_anon, width, yerr=posture_anon_err, capsize=4,
-               label='Degree of Anonymity (Entropy %)', color='#1e88e5', alpha=0.88)
-    ax_bar.axhline(y=random_baseline_pct, color='#333333', linestyle='--', linewidth=1.5,
-                   label=f'Random Baseline 1/N ({random_baseline_pct:.1f}%)')
+        ax_bar.bar([xi - width/2 for xi in x], posture_top1, width, yerr=posture_top1_err, capsize=4,
+                   label='Adversary Top-1 Accuracy (%)', color='#e53935', alpha=0.88)
+        ax_bar.bar([xi + width/2 for xi in x], posture_anon, width, yerr=posture_anon_err, capsize=4,
+                   label='Degree of Anonymity (Entropy %)', color='#1e88e5', alpha=0.88)
+        ax_bar.axhline(y=random_baseline_pct, color='#333333', linestyle='--', linewidth=1.5,
+                       label=f'Random Baseline 1/N ({random_baseline_pct:.1f}%)')
 
-    ax_bar.set_xticks(x)
-    ax_bar.set_xticklabels(posture_names, fontsize=8.5)
-    ax_bar.set_ylabel('Metric Score (%)', fontsize=9.5, fontweight='bold')
-    ax_bar.set_title(r'B. Defense Mechanisms Impact (with 95% CI & $1/N$ Baseline)', fontsize=11, fontweight='bold')
-    ax_bar.set_ylim(0, 115)
-    ax_bar.legend(loc='upper right', fontsize=8.0, framealpha=0.92)
-    ax_bar.grid(True, linestyle='--', alpha=0.5)
+        ax_bar.set_xticks(x)
+        ax_bar.set_xticklabels(posture_names, fontsize=8.5)
+        ax_bar.set_ylabel('Metric Score (%)', fontsize=9.5, fontweight='bold')
+        ax_bar.set_title(r'B. Defense Mechanisms Impact (with 95% CI & $1/N$ Baseline)', fontsize=11, fontweight='bold')
+        ax_bar.set_ylim(0, 115)
+        ax_bar.legend(loc='upper right', fontsize=8.0, framealpha=0.92)
+        ax_bar.grid(True, linestyle='--', alpha=0.5)
 
-    # Panel 3 (Bottom-Left): Multi-Message Statistical Disclosure (Intersection Attack Convergence)
-    m_ticks = np.array(m_eval_sizes)
-    ax_inter.plot(m_ticks, multi_msg_summary["Baseline (No Defenses)"],
-                  marker='s', linewidth=2.4, color='#e53935', label='Baseline (Immediate Disclosure)')
-    ax_inter.plot(m_ticks, multi_msg_summary["+ Decoy GETs (Ratio 1.5)"],
-                  marker='^', linewidth=2.2, color='#fb8c00', label='Decoys Only (Slow Intersection)')
-    ax_inter.plot(m_ticks, multi_msg_summary["Full Defense (All + Poisson 1/480s)"],
-                  marker='o', linewidth=2.5, color='#2e7d32', label='Full Defense (+ Poisson Cover Traffic)')
-    ax_inter.axhline(y=random_baseline_pct, color='#555555', linestyle='--',
-                     label=f'Random Baseline 1/N ({random_baseline_pct:.1f}%)')
+        # Panel 3 (Bottom-Left): Multi-Message Statistical Disclosure (Intersection Attack Convergence)
+        m_ticks = list(m_eval_sizes)
+        ax_inter.plot(m_ticks, multi_msg_summary["Baseline (No Defenses)"],
+                      marker='s', linewidth=2.4, color='#e53935', label='Baseline (Immediate Disclosure)')
+        ax_inter.plot(m_ticks, multi_msg_summary["+ Decoy GETs (Ratio 1.5)"],
+                      marker='^', linewidth=2.2, color='#fb8c00', label='Decoys Only (Slow Intersection)')
+        ax_inter.plot(m_ticks, multi_msg_summary["Full Defense (All + Poisson 1/480s)"],
+                      marker='o', linewidth=2.5, color='#2e7d32', label='Full Defense (+ Poisson Cover Traffic)')
+        ax_inter.axhline(y=random_baseline_pct, color='#555555', linestyle='--',
+                         label=f'Random Baseline 1/N ({random_baseline_pct:.1f}%)')
 
-    ax_inter.set_xticks(m_ticks)
-    ax_inter.set_xlabel(r'Number of Consecutive Messages Observed ($M$)', fontsize=9.5, fontweight='bold')
-    ax_inter.set_ylabel(r'Adversary Cumulative Top-1 Accuracy (%)', fontsize=9.5, fontweight='bold')
-    ax_inter.set_title(r'C. Statistical Disclosure / Intersection Attack vs $M$', fontsize=11, fontweight='bold')
-    ax_inter.set_ylim(-5, 105)
-    ax_inter.legend(loc='center right', fontsize=8.2, framealpha=0.92)
-    ax_inter.grid(True, linestyle='--', alpha=0.5)
+        ax_inter.set_xticks(m_ticks)
+        ax_inter.set_xlabel(r'Number of Consecutive Messages Observed ($M$)', fontsize=9.5, fontweight='bold')
+        ax_inter.set_ylabel(r'Adversary Cumulative Top-1 Accuracy (%)', fontsize=9.5, fontweight='bold')
+        ax_inter.set_title(r'C. Statistical Disclosure / Intersection Attack vs $M$', fontsize=11, fontweight='bold')
+        ax_inter.set_ylim(-5, 105)
+        ax_inter.legend(loc='center right', fontsize=8.2, framealpha=0.92)
+        ax_inter.grid(True, linestyle='--', alpha=0.5)
 
-    # Panel 4 (Bottom-Right): Resource Trade-off across Poisson Rates
-    ax_res_twin = ax_res.twinx()
-    x_indices = np.arange(len(lambda_values))
+        # Panel 4 (Bottom-Right): Resource Trade-off across Poisson Rates
+        ax_res_twin = ax_res.twinx()
+        x_indices = list(range(len(lambda_values)))
 
-    p1 = ax_res.plot(x_indices, sweep_bandwidth, marker='D', linewidth=2.2, color='#3949ab',
-                     label='UDP Bandwidth (KB/h)')
-    p2 = ax_res_twin.plot(x_indices, sweep_energy, marker='v', linewidth=2.2, color='#ef6c00',
-                          label='Modem Power (mWh/h)')
+        p1 = ax_res.plot(x_indices, sweep_bandwidth, marker='D', linewidth=2.2, color='#3949ab',
+                         label='UDP Bandwidth (KB/h)')
+        p2 = ax_res_twin.plot(x_indices, sweep_energy, marker='v', linewidth=2.2, color='#ef6c00',
+                              label='Modem Power (mWh/h)')
 
-    ax_res.set_xticks(x_indices)
-    ax_res.set_xticklabels(lambda_labels, rotation=35, ha='right', fontsize=8.0)
-    ax_res.set_xlabel(r'Poisson Cover Traffic Rate $\lambda$ (Mean Interval)', fontsize=9.5, fontweight='bold')
-    ax_res.set_ylabel('UDP Bandwidth (KB / hour)', fontsize=9.5, fontweight='bold', color='#3949ab')
-    ax_res_twin.set_ylabel('Modem Energy (mWh / hour)', fontsize=9.5, fontweight='bold', color='#ef6c00')
-    ax_res.tick_params(axis='y', labelcolor='#3949ab')
-    ax_res_twin.tick_params(axis='y', labelcolor='#ef6c00')
+        ax_res.set_xticks(x_indices)
+        ax_res.set_xticklabels(lambda_labels, rotation=35, ha='right', fontsize=8.0)
+        ax_res.set_xlabel(r'Poisson Cover Traffic Rate $\lambda$ (Mean Interval)', fontsize=9.5, fontweight='bold')
+        ax_res.set_ylabel('UDP Bandwidth (KB / hour)', fontsize=9.5, fontweight='bold', color='#3949ab')
+        ax_res_twin.set_ylabel('Modem Energy (mWh / hour)', fontsize=9.5, fontweight='bold', color='#ef6c00')
+        ax_res.tick_params(axis='y', labelcolor='#3949ab')
+        ax_res_twin.tick_params(axis='y', labelcolor='#ef6c00')
 
-    ax_res.set_title('D. Bandwidth & Battery Cost across Poisson Rates', fontsize=11, fontweight='bold')
-    ax_res.grid(True, linestyle='--', alpha=0.5)
+        ax_res.set_title('D. Bandwidth & Battery Cost across Poisson Rates', fontsize=11, fontweight='bold')
+        ax_res.grid(True, linestyle='--', alpha=0.5)
 
-    lines = p1 + p2
-    labels = [l.get_label() for l in lines]
-    ax_res.legend(lines, labels, loc='upper left', fontsize=8.0, framealpha=0.92)
+        lines = p1 + p2
+        labels = [l.get_label() for l in lines]
+        ax_res.legend(lines, labels, loc='upper left', fontsize=8.0, framealpha=0.92)
+        fig.savefig(fig_path_tools, dpi=300, bbox_inches="tight")
+        fig.savefig(fig_path_docs, dpi=300, bbox_inches="tight")
+        plt.close(fig)
 
     # 9. Load and Print SIMULATED vs MEASURED Comparison Table
     measured_csv_candidates = [
@@ -932,8 +1261,8 @@ def execute_full_threat_evaluation(num_runs: int = 100):
             pkey = name_map.get(d.name, "")
             m_vals = measured_by_posture.get(pkey, [])
             if m_vals:
-                m_mean = float(np.mean(m_vals))
-                m_ci = 1.96 * float(np.std(m_vals, ddof=1)) / math.sqrt(len(m_vals)) if len(m_vals) > 1 else 0.0
+                m_mean = _mean(m_vals)
+                m_ci = 1.96 * _std_sample(m_vals) / math.sqrt(len(m_vals)) if len(m_vals) > 1 else 0.0
                 meas_str = f"{m_mean*100:5.1f}% ± {m_ci*100:4.1f}%"
                 delta_str = f"{(m_mean - agg['top1'].mean)*100:+5.1f}%"
             else:
@@ -947,21 +1276,27 @@ def execute_full_threat_evaluation(num_runs: int = 100):
     with open(sim_csv_path, "w", newline="", encoding="utf-8") as f:
         import csv
         writer = csv.writer(f)
-        writer.writerow(["data_source", "posture_name", "top1_mean", "top1_ci95_half", "anonymity_entropy", "bandwidth_kb_h", "energy_mwh"])
+        writer.writerow(["data_source", "posture_name", "top1_mean", "top1_ci95_half", "roc_auc", "roc_auc_ci95_low", "roc_auc_ci95_high", "anonymity_entropy", "bandwidth_kb_h", "energy_mwh"])
         for d, agg in posture_results:
             writer.writerow([
                 "SIMULATED",
                 d.name,
                 agg["top1"].mean,
                 agg["top1"].ci95_half,
+                agg["roc"]["auc"],
+                agg["roc"]["auc_ci95_low"],
+                agg["roc"]["auc_ci95_high"],
                 agg["anonymity"].mean,
                 agg["bandwidth"].mean,
                 agg["energy"].mean
             ])
 
-    print(f"\n[Generated Publication-Quality Visualizations]")
-    print(f" -> {fig_path_tools}")
-    print(f" -> {fig_path_docs}")
+    if HAS_MATPLOTLIB:
+        print(f"\n[Generated Publication-Quality Visualizations]")
+        print(f" -> {fig_path_tools}")
+        print(f" -> {fig_path_docs}")
+    else:
+        print("\n[Skipped Matplotlib Visualizations (matplotlib not installed)]")
     print(f"[Exported SIMULATED Telemetry CSV]")
     print(f" -> {sim_csv_path}")
     print("\nSimulation completed successfully.")

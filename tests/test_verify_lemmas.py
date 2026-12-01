@@ -64,6 +64,39 @@ class TestVerifyLemmas(unittest.TestCase):
             rc = vl.main([rp])
             self.assertEqual(rc, 1)
 
+    def test_required_lemmas_enforced_for_protocol_and_unlinkability(self):
+        # Missing Cover-ACK / Introducer lemmas in pqchat_protocol.pv must fail
+        incomplete_proto = "\n".join([
+            "=== MODEL: pqchat_protocol.pv ===",
+            "RESULT not attacker(secret_master_key[]) is true.",
+        ])
+        ev_proto = vl.evaluate_models(vl.parse_proverif_report_by_model(incomplete_proto))
+        self.assertEqual(ev_proto["overall_status"], "FAIL")
+
+        # Missing Observational equivalence in pqchat_unlinkability.pv must fail
+        incomplete_unlink = "\n".join([
+            "=== MODEL: pqchat_unlinkability.pv ===",
+            "RESULT not attacker(secret_master_key[]) is true.",
+        ])
+        ev_unlink = vl.evaluate_models(vl.parse_proverif_report_by_model(incomplete_unlink))
+        self.assertEqual(ev_unlink["overall_status"], "FAIL")
+
+        # Complete required lemmas pass
+        complete_report = "\n".join([
+            "=== MODEL: pqchat_protocol.pv ===",
+            "RESULT not attacker(secret_read_bitmap[]) is true.",
+            "RESULT not attacker(secret_read_base_seq[]) is true.",
+            "RESULT inj-event(AliceRecvReadReceipt(t,s,b,r)) ==> inj-event(BobSentReadReceipt(t,s,b,r)) is true.",
+            "RESULT not attacker(secret_introducer_card[]) is true.",
+            "RESULT not attacker(secret_introducer_seed_C[]) is true.",
+            "RESULT inj-event(AliceAcceptedIntroducer(a,ck,cx,sc)) ==> inj-event(BobIntroducedContact(a,ck,cx,sc)) is true.",
+            "=== MODEL: pqchat_unlinkability.pv ===",
+            "RESULT Observational equivalence is true.",
+        ])
+        ev_ok = vl.evaluate_models(vl.parse_proverif_report_by_model(complete_report))
+        self.assertEqual(ev_ok["overall_status"], "PASS")
+        self.assertEqual(ev_ok["models_count"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

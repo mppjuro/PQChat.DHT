@@ -1,12 +1,16 @@
 (* ==================================================================== *)
-(* PQChat.DHT Protocol Formal Verification: (d) Target Unlinkability     *)
-(* and 900-byte Tombstone / Cover Traffic Indistinguishability           *)
+(* PQChat.DHT Protocol Formal Verification: (d) Target Unlinkability,    *)
+(* 900-byte Tombstone / Cover / Blind Republish Indistinguishability    *)
 (*                                                                      *)
 (* Proves via ProVerif Observational Equivalence (Diff-Equivalence):     *)
 (* 1. Ephemeral key hopping targets Target_i = SHA-1(pk_i) cannot be    *)
 (*    linked to communicating identities (Metadata-Free Rendezvous).    *)
-(* 2. A 900-byte safe tombstone overwrite is indistinguishable from      *)
-(*    a valid ciphertext frame and cover traffic dummy (PRP/Noise).      *)
+(* 2. Ephemeral leaf myNodeId rotation across Wi-Fi / LTE / Tor leaks   *)
+(*    no cross-session linkability.                                     *)
+(* 3. Under an active Dolev-Yao adversary (chosen-plaintext input +     *)
+(*    BEP-44 signature verification), real message packets, Poisson     *)
+(*    cover traffic packets, Blind Republish packets, and 900-byte      *)
+(*    safe tombstones are pairwise observationally indistinguishable.   *)
 (* ==================================================================== *)
 
 type id_t.
@@ -17,14 +21,20 @@ type frame_t.
 (* --- Ed25519 Ephemeral Signature & Key Derivation --- *)
 fun ed_pk(ed_skey): ed_pkey.
 fun ed_derive_sk(bitstring): ed_skey.
+fun ed_sign(ed_skey, bitstring): bitstring.
+reduc forall sk: ed_skey, m: bitstring; ed_verify(ed_pk(sk), m, ed_sign(sk, m)) = true.
 
-(* --- Cryptographic Hash & KDF --- *)
+(* --- Cryptographic Hash, KDF & 900-byte IND$-CPA AEAD --- *)
 fun sha1(ed_pkey): bitstring.
 fun hkdf_expand(bitstring, bitstring): bitstring.
 fun get_ed_seed(bitstring): bitstring.
 fun get_next_chain(bitstring): bitstring.
 
-(* --- Frame Representations (900 Bytes Constant Size) --- *)
+fun aead_enc(bitstring, bitstring, bitstring, bitstring): bitstring.
+reduc forall k: bitstring, iv: bitstring, pt: bitstring, aad: bitstring;
+  aead_dec(k, iv, aead_enc(k, iv, pt, aad), aad) = pt.
+
+(* --- Legacy Frame Constructors (900 Bytes Constant Size) --- *)
 fun enc_frame(bitstring, bitstring, bitstring): frame_t.
 fun tombstone_frame(bitstring): frame_t.
 fun cover_frame(bitstring): frame_t.
@@ -32,9 +42,14 @@ fun cover_frame(bitstring): frame_t.
 (* --- Protocol Constants --- *)
 const TAG_STEP_0: bitstring.
 const TAG_STEP_1: bitstring.
+const TAG_A2B: bitstring.
+const TAG_COVER: bitstring.
+const TAG_TOMBSTONE: bitstring.
+const SEQ_1: bitstring.
+const SEQ_2: bitstring.
 
 (* --- Channels --- *)
-free c_pub: channel.             (* Public DHT network *)
+free c_pub: channel.             (* Public DHT network (Active Dolev-Yao adversary) *)
 
 (* --- Identities --- *)
 free Alice: id_t.
@@ -45,41 +60,43 @@ free Dave: id_t.
 (* ==================================================================== *)
 (* Observational Equivalence Process:                                   *)
 (* 1. Target emitted in Session(Alice, Bob) vs Session(Charlie, Dave)   *)
-(* 2. Frame emitted: Valid Ciphertext vs 900-byte Safe Tombstone vs Dummy*)
+(* 2. Ephemeral leaf myNodeId rotation across Wi-Fi / LTE / Tor         *)
+(* 3. Pairwise BEP-44 wire packet indistinguishability:                 *)
+(*    Real Message vs Cover Traffic vs Blind Republish vs Tombstone     *)
 (* ==================================================================== *)
 
 process
   (* Session 1: Alice & Bob share private chain key *)
   new chain_key_AB: bitstring;
-  
+
   (* Session 2: Charlie & Dave share independent private chain key *)
   new chain_key_CD: bitstring;
-  
+
   (* Step 0: Target derivation for Session AB *)
   let entropy_AB_0 = hkdf_expand(chain_key_AB, TAG_STEP_0) in
   let ed_seed_AB_0 = get_ed_seed(entropy_AB_0) in
   let target_AB_0 = sha1(ed_pk(ed_derive_sk(ed_seed_AB_0))) in
   let next_chain_AB = get_next_chain(entropy_AB_0) in
-  
+
   (* Step 0: Target derivation for Session CD *)
   let entropy_CD_0 = hkdf_expand(chain_key_CD, TAG_STEP_0) in
   let ed_seed_CD_0 = get_ed_seed(entropy_CD_0) in
   let target_CD_0 = sha1(ed_pk(ed_derive_sk(ed_seed_CD_0))) in
   let next_chain_CD = get_next_chain(entropy_CD_0) in
-  
+
   (* Step 1: Subsequent target derivation for Session AB *)
   let entropy_AB_1 = hkdf_expand(next_chain_AB, TAG_STEP_1) in
   let ed_seed_AB_1 = get_ed_seed(entropy_AB_1) in
   let target_AB_1 = sha1(ed_pk(ed_derive_sk(ed_seed_AB_1))) in
-  
+
   (* Step 1: Subsequent target derivation for Session CD *)
   let entropy_CD_1 = hkdf_expand(next_chain_CD, TAG_STEP_1) in
   let ed_seed_CD_1 = get_ed_seed(entropy_CD_1) in
   let target_CD_1 = sha1(ed_pk(ed_derive_sk(ed_seed_CD_1))) in
-  
+
   (* Attacker knows participants' identities Alice, Bob, Charlie, Dave *)
   out(c_pub, (Alice, Bob, Charlie, Dave));
-  
+
   (* Public DHT observer sees targets emitted by choice[Session_AB, Session_CD] *)
   out(c_pub, choice[target_AB_0, target_CD_0]);
   out(c_pub, choice[target_AB_1, target_CD_1]);
@@ -95,16 +112,104 @@ process
   out(c_pub, choice[nid_AB_lte, nid_CD_lte]);
   out(c_pub, choice[nid_AB_tor, nid_CD_tor]);
 
-  (* Indistinguishability of 900-byte Tombstone vs Encrypted Frame & Cover Traffic *)
-  new k_payload: bitstring;
-  new iv_frame: bitstring;
-  new secret_payload: bitstring;
+  (* Active Dolev-Yao adversary supplies chosen plaintexts for real packets *)
+  in(c_pub, adv_pt_1: bitstring);
+  in(c_pub, adv_pt_2: bitstring);
+
+  (* Pair 1: Real 900-byte BEP-44 message packet vs Poisson Cover Traffic packet *)
+  new ed_seed_real_1: bitstring;
+  new k_real_1: bitstring;
+  new iv_real_1: bitstring;
+  let sk_real_1 = ed_derive_sk(ed_seed_real_1) in
+  let pk_real_1 = ed_pk(sk_real_1) in
+  let target_real_1 = sha1(pk_real_1) in
+  let v_real_1 = aead_enc(k_real_1, iv_real_1, adv_pt_1, (target_real_1, TAG_A2B)) in
+  let sig_real_1 = ed_sign(sk_real_1, (v_real_1, SEQ_1)) in
+  let real_pkt_1 = (target_real_1, pk_real_1, SEQ_1, v_real_1, sig_real_1) in
+
+  new ed_seed_cov_1: bitstring;
+  new k_cov_1: bitstring;
+  new iv_cov_1: bitstring;
+  new r_cover_1: bitstring;
+  let sk_cov_1 = ed_derive_sk(ed_seed_cov_1) in
+  let pk_cov_1 = ed_pk(sk_cov_1) in
+  let target_cov_1 = sha1(pk_cov_1) in
+  let v_cov_1 = aead_enc(k_cov_1, iv_cov_1, r_cover_1, (target_cov_1, TAG_COVER)) in
+  let sig_cov_1 = ed_sign(sk_cov_1, (v_cov_1, SEQ_1)) in
+  let cover_pkt_1 = (target_cov_1, pk_cov_1, SEQ_1, v_cov_1, sig_cov_1) in
+
+  (* Pair 2: Real 900-byte BEP-44 message packet vs Blind Cooperative Republish packet *)
+  new ed_seed_real_2: bitstring;
+  new k_real_2: bitstring;
+  new iv_real_2: bitstring;
+  let sk_real_2 = ed_derive_sk(ed_seed_real_2) in
+  let pk_real_2 = ed_pk(sk_real_2) in
+  let target_real_2 = sha1(pk_real_2) in
+  let v_real_2 = aead_enc(k_real_2, iv_real_2, adv_pt_2, (target_real_2, TAG_A2B)) in
+  let sig_real_2 = ed_sign(sk_real_2, (v_real_2, SEQ_1)) in
+  let real_pkt_2 = (target_real_2, pk_real_2, SEQ_1, v_real_2, sig_real_2) in
+
+  new ed_seed_cd_2: bitstring;
+  new k_cd_2: bitstring;
+  new iv_cd_2: bitstring;
+  new secret_msg_CD_2: bitstring;
+  let sk_cd_2 = ed_derive_sk(ed_seed_cd_2) in
+  let pk_cd_2 = ed_pk(sk_cd_2) in
+  let target_cd_2 = sha1(pk_cd_2) in
+  let v_cd_2 = aead_enc(k_cd_2, iv_cd_2, secret_msg_CD_2, (target_cd_2, TAG_A2B)) in
+  let sig_cd_2 = ed_sign(sk_cd_2, (v_cd_2, SEQ_1)) in
+  if ed_verify(pk_cd_2, (v_cd_2, SEQ_1), sig_cd_2) = true then
+  let repub_pkt_2 = (target_cd_2, pk_cd_2, SEQ_1, v_cd_2, sig_cd_2) in
+
+  (* Pair 3: Poisson Cover Traffic packet vs Blind Cooperative Republish packet *)
+  new ed_seed_cov_3: bitstring;
+  new k_cov_3: bitstring;
+  new iv_cov_3: bitstring;
+  new r_cover_3: bitstring;
+  let sk_cov_3 = ed_derive_sk(ed_seed_cov_3) in
+  let pk_cov_3 = ed_pk(sk_cov_3) in
+  let target_cov_3 = sha1(pk_cov_3) in
+  let v_cov_3 = aead_enc(k_cov_3, iv_cov_3, r_cover_3, (target_cov_3, TAG_COVER)) in
+  let sig_cov_3 = ed_sign(sk_cov_3, (v_cov_3, SEQ_1)) in
+  let cover_pkt_3 = (target_cov_3, pk_cov_3, SEQ_1, v_cov_3, sig_cov_3) in
+
+  new ed_seed_cd_3: bitstring;
+  new k_cd_3: bitstring;
+  new iv_cd_3: bitstring;
+  new secret_msg_CD_3: bitstring;
+  let sk_cd_3 = ed_derive_sk(ed_seed_cd_3) in
+  let pk_cd_3 = ed_pk(sk_cd_3) in
+  let target_cd_3 = sha1(pk_cd_3) in
+  let v_cd_3 = aead_enc(k_cd_3, iv_cd_3, secret_msg_CD_3, (target_cd_3, TAG_A2B)) in
+  let sig_cd_3 = ed_sign(sk_cd_3, (v_cd_3, SEQ_1)) in
+  if ed_verify(pk_cd_3, (v_cd_3, SEQ_1), sig_cd_3) = true then
+  let repub_pkt_3 = (target_cd_3, pk_cd_3, SEQ_1, v_cd_3, sig_cd_3) in
+
+  (* Pair 4: 900-byte Safe Tombstone overwrite vs Cover Traffic at SEQ_2 *)
+  new ed_seed_tomb: bitstring;
+  new k_tomb: bitstring;
+  new iv_tomb: bitstring;
   new r_tombstone: bitstring;
-  new r_cover: bitstring;
-  
-  let valid_frame = enc_frame(k_payload, iv_frame, secret_payload) in
-  let tombstone_slot = tombstone_frame(r_tombstone) in
-  let cover_slot = cover_frame(r_cover) in
-  
-  out(c_pub, choice[valid_frame, tombstone_slot]);
-  out(c_pub, choice[tombstone_slot, cover_slot])
+  let sk_tomb = ed_derive_sk(ed_seed_tomb) in
+  let pk_tomb = ed_pk(sk_tomb) in
+  let target_tomb = sha1(pk_tomb) in
+  let v_tomb = aead_enc(k_tomb, iv_tomb, r_tombstone, (target_tomb, TAG_TOMBSTONE)) in
+  let sig_tomb = ed_sign(sk_tomb, (v_tomb, SEQ_2)) in
+  let tomb_pkt = (target_tomb, pk_tomb, SEQ_2, v_tomb, sig_tomb) in
+
+  new ed_seed_cov2: bitstring;
+  new k_cov2: bitstring;
+  new iv_cov2: bitstring;
+  new r_cover2: bitstring;
+  let sk_cov2 = ed_derive_sk(ed_seed_cov2) in
+  let pk_cov2 = ed_pk(sk_cov2) in
+  let target_cov2 = sha1(pk_cov2) in
+  let v_cov2 = aead_enc(k_cov2, iv_cov2, r_cover2, (target_cov2, TAG_COVER)) in
+  let sig_cov2 = ed_sign(sk_cov2, (v_cov2, SEQ_2)) in
+  let cover_tomb_pkt = (target_cov2, pk_cov2, SEQ_2, v_cov2, sig_cov2) in
+
+  (* Pairwise Observational Equivalence on the public DHT network *)
+  out(c_pub, choice[real_pkt_1, cover_pkt_1]);
+  out(c_pub, choice[real_pkt_2, repub_pkt_2]);
+  out(c_pub, choice[cover_pkt_3, repub_pkt_3]);
+  out(c_pub, choice[tomb_pkt, cover_tomb_pkt])

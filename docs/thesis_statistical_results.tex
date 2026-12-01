@@ -1,0 +1,152 @@
+% ============================================================================
+% Auto-generated Thesis Statistical Results & Formal Verification Summary
+% Source script: scripts/generate_docs_tables.py
+% Requires \usepackage{booktabs,threeparttable,amsmath} in LaTeX preamble
+% ============================================================================
+
+% --- Summary Macros (ASCII-letter names only) ---
+\newcommand{\pqchatProverifTotalModels}{10}
+\newcommand{\pqchatProverifTotalLemmas}{62}
+\newcommand{\pqchatProverifPassedLemmas}{62}
+\newcommand{\pqchatProverifFailedLemmas}{0}
+\newcommand{\pqchatKsPoissonN}{250}
+\newcommand{\pqchatKsPoissonMeanSec}{494.71}
+\newcommand{\pqchatKsPoissonCv}{1.108}
+\newcommand{\pqchatKsPoissonD}{0.0565}
+\newcommand{\pqchatKsPoissonP}{0.2056}
+\newcommand{\pqchatKsPeriodicD}{0.6303}
+\newcommand{\pqchatKsPeriodicP}{0.0020}
+\newcommand{\pqchatKsLoopbackN}{297}
+\newcommand{\pqchatKsLoopbackD}{0.4876}
+\newcommand{\pqchatKsLoopbackP}{0.0020}
+\newcommand{\pqchatBepDeliveryMeanMs}{6937.8}
+\newcommand{\pqchatBepDeliveryCiLowMs}{6711.8}
+\newcommand{\pqchatBepDeliveryCiHighMs}{7163.0}
+\newcommand{\pqchatLibpDeliveryMeanMs}{299.9}
+\newcommand{\pqchatLibpDeliveryCiLowMs}{278.7}
+\newcommand{\pqchatLibpDeliveryCiHighMs}{321.5}
+\newcommand{\pqchatMwuDeliveryU}{0.0}
+\newcommand{\pqchatMwuDeliveryP}{1.4858e-31}
+\newcommand{\pqchatMwuDeliveryEffectR}{1.000}
+\newcommand{\pqchatBepRetentionMeanPct}{83.0}
+\newcommand{\pqchatBepRetentionCiLowPct}{75.0}
+\newcommand{\pqchatBepRetentionCiHighPct}{90.0}
+\newcommand{\pqchatLibpRetentionMeanPct}{61.0}
+\newcommand{\pqchatLibpRetentionCiLowPct}{52.0}
+\newcommand{\pqchatLibpRetentionCiHighPct}{71.0}
+\newcommand{\pqchatMwuRetentionU}{3900.0}
+\newcommand{\pqchatMwuRetentionP}{5.5146e-04}
+\newcommand{\pqchatMwuRetentionEffectR}{0.220}
+\newcommand{\pqchatRepubControlDelivPct}{15.8}
+\newcommand{\pqchatRepubAdaptiveDelivPct}{63.3}
+\newcommand{\pqchatMwuRepubDelivU}{3780.0}
+\newcommand{\pqchatMwuRepubDelivP}{6.0513e-14}
+\newcommand{\pqchatMwuRepubLatU}{408.0}
+\newcommand{\pqchatMwuRepubLatP}{0.0035}
+\newcommand{\pqchatRocAucBaseline}{1.000}
+\newcommand{\pqchatRocAucBaselineCiLow}{1.000}
+\newcommand{\pqchatRocAucBaselineCiHigh}{1.000}
+\newcommand{\pqchatRocAucFullDefense}{0.947}
+\newcommand{\pqchatRocAucFullDefenseCiLow}{0.943}
+\newcommand{\pqchatRocAucFullDefenseCiHigh}{0.957}
+\newcommand{\pqchatRocAucFullDefenseTor}{0.947}
+\newcommand{\pqchatRocAucFullDefenseTorCiLow}{0.943}
+\newcommand{\pqchatRocAucFullDefenseTorCiHigh}{0.957}
+
+% --- Table 1: Formal Protocol Verification Summary (ProVerif 2.05) ---
+\begin{table}[htbp]
+\centering\small
+\begin{threeparttable}
+\caption{Automated ProVerif 2.05 formal verification results across all PQChat.DHT symbolic models}
+\label{tab:proverif_formal_verification}
+\begin{tabular}{llcc}
+\toprule
+\textbf{Model File} & \textbf{Verified Security Properties} & \textbf{Lemmas} & \textbf{Verdict} \\
+\midrule
+\texttt{pqchat\_protocol.pv} & Unified Protocol (Hybrid KEM, SAS, CoverAckProtocol, Introducer 0x0C, Resync 0x0E) & 25/25 & \textbf{PASS} \\
+\texttt{pqchat\_forward\_secrecy.pv} & Forward Secrecy upon Chain Compromise & 2/2 & \textbf{PASS} \\
+\texttt{pqchat\_post\_compromise.pv} & Post-Compromise Security (PCS) via 50-Message Hybrid KEM Rekey & 2/2 & \textbf{PASS} \\
+\texttt{pqchat\_replay.pv} & Anti-Replay Injective Agreement & 2/2 & \textbf{PASS} \\
+\texttt{pqchat\_group\_protocol.pv} & Group Chat Protocol (0x06), AAD Binding \& Key Rotation & 4/4 & \textbf{PASS} \\
+\texttt{pqchat\_duress\_wipe.pv} & Duress Wipe \& Row-Bound V2 Storage Integrity & 12/12 & \textbf{PASS} \\
+\texttt{pqchat\_secrecy.pv} & Secrecy \& Key Confirmation (Dual Ratchet Chains) & 5/5 & \textbf{PASS} \\
+\texttt{pqchat\_unlinkability.pv} & Target Unlinkability \& 900B Real/Cover/Blind-Republish/Tombstone Indistinguishability & 1/1 & \textbf{PASS} \\
+\texttt{pqchat\_dht\_public\_ops\_and\_reachability.pv} & Public BEP-44 GET/PUT, Target/Value/Seq Equality, Groups, Resync 0x0E \& Reachability & 8/8 & \textbf{PASS} \\
+\texttt{pqchat\_control\_weakened\_assumption.pv} & Negative Control Model (Weakened pk Equality Check $\rightarrow$ Expected Falsification) & 1/1 & \textbf{PASS} \\
+\midrule
+\textbf{Total (10 models)} & Symbolic Dolev-Yao + Diff-Equivalence & \textbf{62/62} & \textbf{PASS} \\
+\bottomrule
+\end{tabular}
+\begin{tablenotes}\footnotesize
+\item \texttt{pqchat\_unlinkability.pv} verifies pairwise Observational Equivalence between real messages, Poisson cover traffic, Blind Republish packets, and 900-byte tombstones. \texttt{pqchat\_protocol.pv} includes Cover-ACK read receipts and Trusted Contact Introducer (\texttt{0x0C}).
+\end{tablenotes}
+\end{threeparttable}
+\end{table}
+
+% --- Table 2: Kolmogorov-Smirnov Exponential Goodness-of-Fit Hypothesis Tests ---
+\begin{table}[htbp]
+\centering\small
+\begin{threeparttable}
+\caption{Lilliefors-calibrated Kolmogorov-Smirnov (KS) hypothesis tests for exponential inter-packet intervals}
+\label{tab:ks_exponential_hypothesis}
+\begin{tabular}{lrrrrrl}
+\toprule
+\textbf{Traffic Regime} & \textbf{$n$} & \textbf{Mean [s] (95\% Boot. CI)} & \textbf{CV} & \textbf{$D_{\text{KS}}$} & \textbf{$p$-value} & \textbf{Decision ($\alpha=0.05$)} \\
+\midrule
+Poisson Shaping ($\lambda = 1/480\,\text{s}^{-1}$) & 250 & $494.71$ [431.10, 564.82] & $1.108$ & $0.0565$ & $0.2056$ & Fail to reject $H_0$ \\
+Periodic Baseline ($\Delta t \approx 10\,\text{s}$) & 100 & $10.05$ [10.04, 10.06] & $0.004$ & $0.6303$ & $0.0020$ & Reject $H_0$ \\
+Measured Loopback Probes (\texttt{loopback\_all.csv}) & 297 & $6.59$ [6.47, 6.72] & $0.165$ & $0.4876$ & $0.0020$ & Reject $H_0$ \\
+\bottomrule
+\end{tabular}
+\begin{tablenotes}\footnotesize
+\item $H_0$: inter-packet intervals follow $\mathrm{Exp}(\hat{\lambda})$ with $\hat{\lambda}=1/\bar{x}$ (Lilliefors Monte Carlo / Stephens calibration). Periodic probe traffic is rejected ($p < 0.05$), whereas Poisson-shaped traffic satisfies $H_0$ ($p > 0.05$, $\mathrm{CV} \approx 1.0$).
+\end{tablenotes}
+\end{threeparttable}
+\end{table}
+
+% --- Table 3: Mainline BEP-44 vs libp2p & Republishing (Mann-Whitney U + 95% Bootstrap CI) ---
+\begin{table}[htbp]
+\centering\small
+\begin{threeparttable}
+\caption{Non-parametric Mann-Whitney U tests and 95\% Bootstrap CIs (2000 resamples): Mainline BEP-44 vs \texttt{libp2p} [REFERENCE PROFILE] and Cooperative Republishing [MEASURED]}
+\label{tab:transport_mwu_bootstrap}
+\begin{tabular}{lccccc}
+\toprule
+\textbf{Comparison / Metric} & \textbf{Group A (95\% Boot. CI)} & \textbf{Group B (95\% Boot. CI)} & \textbf{Mann-Whitney $U$} & \textbf{$p$-value} & \textbf{Effect ($r_{\text{rb}}$)} \\
+\midrule
+Delivery RTT [ms] (BEP-44 Wi-Fi vs \texttt{libp2p}) & $6937.8$ [6711.8, 7163.0] & $299.9$ [278.7, 321.5] & $0.0$ & $< 0.0001$ & $1.000$ \\
+24h Retention [\%] (BEP-44 vs \texttt{libp2p}) & $83.0$ [75.0, 90.0] & $61.0$ [52.0, 71.0] & $3900.0$ & $0.0006$ & $0.220$ \\
+\midrule
+Delivery Rate [\%] (Adaptive vs Control) & $63.3$ [55.0, 71.7] & $15.8$ [9.2, 23.3] & $3780.0$ & $< 0.0001$ & $0.475$ \\
+Delivery RTT [ms] (Control vs Adaptive) & $509.7$ [450.4, 578.3] & $716.0$ [645.7, 794.6] & $408.0$ & $0.0035$ & $0.435$ \\
+\bottomrule
+\end{tabular}
+\begin{tablenotes}\footnotesize
+\item Mainline BEP-44 delivery ($n=74$) and 24h retention ($n=100$) are sourced directly from \texttt{loopback\_all.csv} and \texttt{retention\_measured.csv}. The \texttt{libp2p} comparison row uses reference profile samples. Republishing rows compare \texttt{ADAPTIVE\_HYBRID} vs \texttt{CONTROL\_NO\_REPUBLISH} from \texttt{republish\_observations.csv}.
+\end{tablenotes}
+\end{threeparttable}
+\end{table}
+
+% --- Table 4: Adversary Classifier ROC Curve & AUC Across Defense Postures ---
+\begin{table}[htbp]
+\centering\small
+\begin{threeparttable}
+\caption{Adversary traffic-correlation classifier ROC AUC (95\% Bootstrap CI) and operating metrics across defense postures ($N=20$ Monte Carlo runs, 25 pairs)}
+\label{tab:adversary_roc_auc}
+\begin{tabular}{lccccc}
+\toprule
+\textbf{Defense Posture} & \textbf{ROC AUC (95\% Boot. CI)} & \textbf{Youden $J$} & \textbf{TPR @ FPR=5\%} & \textbf{Top-1 Acc. [\%]} & \textbf{Anonymity [\%]} \\
+\midrule
+Baseline (No Defenses) & $1.000$ [1.000, 1.000] & $1.000$ & $100.0\%$ & $100.0 \pm 0.0$ & $0.7$ \\
++ Polling Jitter (+-30\%) & $1.000$ [1.000, 1.000] & $1.000$ & $100.0\%$ & $100.0 \pm 0.0$ & $0.7$ \\
++ Decoy GETs (Ratio 1.5) & $0.989$ [0.987, 0.992] & $0.918$ & $96.1\%$ & $47.7 \pm 1.2$ & $49.2$ \\
++ Delayed PUTs (5s) \& Decoy Slots & $0.931$ [0.925, 0.942] & $0.819$ & $40.7\%$ & $5.3 \pm 0.4$ & $50.9$ \\
+Full Defense (All + Poisson 1/480s) & $0.947$ [0.943, 0.957] & $0.850$ & $52.5\%$ & $9.8 \pm 0.6$ & $45.9$ \\
+Full Defense + VPN/Tor & $0.947$ [0.943, 0.957] & $0.850$ & $52.5\%$ & $8.2 \pm 0.6$ & $67.2$ \\
+\bottomrule
+\end{tabular}
+\begin{tablenotes}\footnotesize
+\item ROC curve evaluates pairwise receiver identification scores from \texttt{tools/threat\_sim/threat\_simulator.py} across $N_{\text{pairs}}=25$ pairs (random baseline Top-1 = $4.0\%$, random classifier $\mathrm{AUC}=0.500$).
+\end{tablenotes}
+\end{threeparttable}
+\end{table}

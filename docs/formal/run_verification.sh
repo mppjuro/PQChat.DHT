@@ -142,11 +142,11 @@ Summary of Verified Security Lemmas:
     - Lemma 1.11: Authenticity and AAD Binding of Reaction (Type 0x07)
     - Lemma 1.12: Authenticity and AAD Binding of Location Pin (Type 0x08)
     - Lemma 1.13: Secrecy of Compressed Micro-Doc Payload (Type 0x0C)
-    - Lemma 1.14: Secrecy of Trusted Contact Introducer Card (Type 0x0C)
-    - Lemma 1.15: Secrecy of Cover-ACK Zero-Overhead Read Receipt Bitmap
+    - Lemma 1.14: Secrecy of Trusted Contact Introducer Card & Seed (Type 0x0C)
+    - Lemma 1.15: Secrecy of Cover-ACK Read Receipt BaseSeq & Bitmap
     - Lemma 1.16: Authenticity and AAD Binding of Compressed Micro-Doc (Type 0x0C)
-    - Lemma 1.17: Authenticity and AAD Binding of Contact Introducer (Type 0x0C)
-    - Lemma 1.18: Integrity and Authenticity of Cover-ACK Read Receipt
+    - Lemma 1.17: Authenticity and Injective Contact Authentication of Introducer (Type 0x0C)
+    - Lemma 1.18: Confidentiality, Integrity, and Signature Authenticity of Cover-ACK Read Receipt
     - Lemma 1.19: Secrecy of Ratchet Resync Counter Payload (Type 0x0E)
     - Lemma 1.20: Secrecy of Micro-Reply Reference Header (0x5250)
     - Lemma 1.21: Authenticity and AAD Binding of Ratchet Resync Beacon (Type 0x0E)
@@ -166,8 +166,8 @@ Summary of Verified Security Lemmas:
 (5) pqchat_replay.pv (Anti-Replay Injective Agreement Model):
     - Lemma 5.1: Injective Handshake Agreement (Type 0x01)
     - Lemma 5.2: Injective Message Delivery (Type 0x02)
-(6) pqchat_unlinkability.pv (Target, NodeID & 900B Tombstone Indistinguishability):
-    - Lemma 6.1: Observational Equivalence of Ephemeral Targets, Rotated NodeIDs & 900B Tombstones
+(6) pqchat_unlinkability.pv (Target, NodeID & Real/Cover/Blind-Republish/Tombstone Indistinguishability):
+    - Lemma 6.1: Observational Equivalence of Ephemeral Targets, Rotated NodeIDs, Real/Cover/Blind-Republish Packets & 900B Tombstones
 (7) pqchat_group_protocol.pv (Group Chat Protocol & Key Rotation Model):
     - Lemma 7.1: Secrecy of senderGroupChainKey (Type 0x06 over 1-on-1 Hybrid Channel)
     - Lemma 7.2: Authenticity of Group Messages with AAD Binding
@@ -229,10 +229,11 @@ echo "==========================================================================
 OUT_REPLAY="$(run_model "pqchat_replay.pv" 2>&1)"
 echo "${OUT_REPLAY}" >> "${REPORT_FILE}"
 
-echo "[*] 6/8 Verifying Target Unlinkability & 900B Tombstones (pqchat_unlinkability.pv)..."
+echo "[*] 6/10 Verifying Target Unlinkability & Real/Cover/Blind-Republish Equivalence (pqchat_unlinkability.pv)..."
 echo "" >> "${REPORT_FILE}"
 echo "==============================================================================" >> "${REPORT_FILE}"
-echo "6. Target Unlinkability & Tombstone Indistinguishability (pqchat_unlinkability.pv)" >> "${REPORT_FILE}"
+echo "=== MODEL: pqchat_unlinkability.pv ===" >> "${REPORT_FILE}"
+echo "6. Target Unlinkability & Real/Cover/Blind-Republish Indistinguishability Model (pqchat_unlinkability.pv)" >> "${REPORT_FILE}"
 echo "==============================================================================" >> "${REPORT_FILE}"
 OUT_UNLINK="$(run_model "pqchat_unlinkability.pv" 2>&1)"
 echo "${OUT_UNLINK}" >> "${REPORT_FILE}"

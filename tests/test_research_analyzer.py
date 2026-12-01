@@ -232,6 +232,78 @@ class TestResearchAnalyzer(unittest.TestCase):
             self.assertEqual(rc3, 0)
             self.assertTrue(os.path.exists(os.path.join(out_good, "research_summary.json")))
 
+    def test_ks_hypothesis_test_mann_whitney_bootstrap_and_roc_auc(self):
+        """Tests KS exponential hypothesis test, Mann-Whitney U, Bootstrap 95% CIs, and ROC/AUC."""
+        rng = random.Random(42)
+        exp_samples = [rng.expovariate(1.0 / 480.0) for _ in range(200)]
+        ks_exp = ra.run_ks_exponential_hypothesis_test(exp_samples, alpha=0.05, lilliefors_sims=400, seed=42)
+        self.assertFalse(ks_exp["reject_h0"])
+        self.assertGreater(ks_exp["p_value"], 0.05)
+        self.assertLessEqual(ks_exp["mean_bootstrap_ci95"]["ci95_low"], ks_exp["mean"])
+        self.assertGreaterEqual(ks_exp["mean_bootstrap_ci95"]["ci95_high"], ks_exp["mean"])
+
+        periodic = [10.0] * 80
+        ks_per = ra.run_ks_exponential_hypothesis_test(periodic, alpha=0.05, lilliefors_sims=400, seed=42)
+        self.assertTrue(ks_per["reject_h0"])
+        self.assertLess(ks_per["p_value"], 0.01)
+
+        # Mann-Whitney U + Bootstrap diff CI
+        grp_a = [100.0, 110.0, 120.0, 130.0, 140.0, 150.0, 160.0]
+        grp_b = [500.0, 520.0, 540.0, 560.0, 580.0, 600.0, 620.0]
+        mwu = ra.compute_mann_whitney_u(grp_a, grp_b)
+        self.assertEqual(mwu["u_stat"], 0.0)
+        self.assertTrue(mwu["reject_h0"])
+        self.assertLess(mwu["p_value"], 0.01)
+        self.assertAlmostEqual(mwu["rank_biserial_r"], 1.0, places=6)
+
+        diff_ci = ra.compute_bootstrap_diff_ci95(grp_b, grp_a, n_bootstrap=500, seed=7)
+        self.assertGreater(diff_ci["ci95_low"], 0.0)
+        self.assertLessEqual(diff_ci["ci95_low"], diff_ci["diff_estimate"])
+        self.assertGreaterEqual(diff_ci["ci95_high"], diff_ci["diff_estimate"])
+
+        # Tied Mann-Whitney U (binary retention rates)
+        mwu_ties = ra.compute_mann_whitney_u([100.0] * 83 + [0.0] * 17, [100.0] * 61 + [0.0] * 39)
+        self.assertTrue(mwu_ties["reject_h0"])
+        self.assertLess(mwu_ties["p_value"], 0.005)
+
+        # ROC / AUC
+        y_true = [1] * 30 + [0] * 30
+        y_scores_perfect = [0.9] * 30 + [0.1] * 30
+        roc_perf = ra.compute_roc_auc(y_true, y_scores_perfect, n_bootstrap=100, seed=42)
+        self.assertAlmostEqual(roc_perf["auc"], 1.0, places=6)
+        self.assertAlmostEqual(roc_perf["youden_j"], 1.0, places=6)
+
+        y_scores_chance = [0.5] * 60
+        roc_chance = ra.compute_roc_auc(y_true, y_scores_chance, n_bootstrap=100, seed=42)
+        self.assertAlmostEqual(roc_chance["auc"], 0.5, places=6)
+
+    def test_analyze_transport_comparison_and_thesis_tex_generation(self):
+        """Verifies ResearchAnalyzer.analyze_transport_comparison and thesis LaTeX generation."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ds = ra.ResearchDataset()
+            analyzer = ra.ResearchAnalyzer(ds, tmpdir)
+            cmp_res = analyzer.analyze_transport_comparison(
+                bep44_delivery_ms=[6000.0, 6200.0, 6400.0, 6600.0, 6800.0],
+                libp2p_delivery_ms=[250.0, 270.0, 290.0, 310.0, 330.0],
+                bep44_retention_pct=[100.0] * 83 + [0.0] * 17,
+                libp2p_retention_pct=[100.0] * 61 + [0.0] * 39,
+                n_bootstrap=300,
+                seed=42,
+            )
+            self.assertTrue(cmp_res["delivery_ms"]["mann_whitney_u"]["reject_h0"])
+            self.assertTrue(cmp_res["retention_pct"]["mann_whitney_u"]["reject_h0"])
+
+            from scripts.generate_docs_tables import generate_thesis_statistical_results
+            repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+            out_tex = os.path.join(tmpdir, "thesis_statistical_results.tex")
+            tex = generate_thesis_statistical_results(repo_root, out_tex, threat_runs=3)
+            self.assertTrue(os.path.isfile(out_tex))
+            self.assertIn("\\toprule", tex)
+            self.assertIn("\\bottomrule", tex)
+            self.assertIn("\\pqchatProverifTotalLemmas", tex)
+            self.assertIn("\\pqchatMwuDeliveryU", tex)
+            self.assertIn("\\pqchatRocAucFullDefense", tex)
+
 
 if __name__ == "__main__":
     unittest.main()

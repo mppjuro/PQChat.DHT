@@ -367,6 +367,392 @@ def compute_session_bootstrap_ci95(
     }
 
 
+def _median_sorted(sorted_vals: List[float]) -> float:
+    n = len(sorted_vals)
+    if n == 0:
+        return 0.0
+    mid = n // 2
+    if n % 2 == 1:
+        return sorted_vals[mid]
+    return 0.5 * (sorted_vals[mid - 1] + sorted_vals[mid])
+
+
+def compute_bootstrap_ci95(
+    values: List[float],
+    n_bootstrap: int = 2000,
+    seed: int = 42,
+    stat_fn: Optional[Callable[[List[float]], float]] = None,
+) -> Dict[str, Any]:
+    """Computes a deterministic percentile 95% bootstrap confidence interval."""
+    clean = [float(v) for v in values if math.isfinite(v)]
+    n = len(clean)
+    if stat_fn is None:
+        stat_fn = lambda xs: (sum(xs) / len(xs)) if xs else 0.0
+    if n == 0:
+        return {
+            "count": 0,
+            "estimate": 0.0,
+            "se": 0.0,
+            "ci95_low": 0.0,
+            "ci95_high": 0.0,
+            "ci95_half": 0.0,
+            "bootstrap_replicates": 0,
+        }
+    point_est = float(stat_fn(clean))
+    if n == 1 or n_bootstrap <= 0:
+        return {
+            "count": n,
+            "estimate": point_est,
+            "se": 0.0,
+            "ci95_low": point_est,
+            "ci95_high": point_est,
+            "ci95_half": 0.0,
+            "bootstrap_replicates": 0,
+        }
+    rng = random.Random(seed)
+    replicates: List[float] = []
+    for _ in range(n_bootstrap):
+        sample = [clean[rng.randrange(n)] for _ in range(n)]
+        replicates.append(float(stat_fn(sample)))
+    replicates.sort()
+    low_idx = max(0, min(len(replicates) - 1, int(0.025 * len(replicates))))
+    high_idx = max(0, min(len(replicates) - 1, int(0.975 * len(replicates))))
+    ci_low = replicates[low_idx]
+    ci_high = replicates[high_idx]
+    b_mean = sum(replicates) / len(replicates)
+    b_var = sum((r - b_mean) ** 2 for r in replicates) / max(1, len(replicates) - 1)
+    return {
+        "count": n,
+        "estimate": point_est,
+        "se": math.sqrt(b_var),
+        "ci95_low": ci_low,
+        "ci95_high": ci_high,
+        "ci95_half": (ci_high - ci_low) / 2.0,
+        "bootstrap_replicates": len(replicates),
+    }
+
+
+def compute_bootstrap_diff_ci95(
+    sample_a: List[float],
+    sample_b: List[float],
+    n_bootstrap: int = 2000,
+    seed: int = 42,
+    stat_fn: Optional[Callable[[List[float]], float]] = None,
+) -> Dict[str, Any]:
+    """Computes a 95% bootstrap confidence interval for the difference stat(A) - stat(B)."""
+    clean_a = [float(v) for v in sample_a if math.isfinite(v)]
+    clean_b = [float(v) for v in sample_b if math.isfinite(v)]
+    na = len(clean_a)
+    nb = len(clean_b)
+    if stat_fn is None:
+        stat_fn = lambda xs: (sum(xs) / len(xs)) if xs else 0.0
+    if na == 0 or nb == 0:
+        return {
+            "n_a": na,
+            "n_b": nb,
+            "diff_estimate": 0.0,
+            "se": 0.0,
+            "ci95_low": 0.0,
+            "ci95_high": 0.0,
+            "ci95_half": 0.0,
+            "bootstrap_replicates": 0,
+        }
+    est_diff = float(stat_fn(clean_a)) - float(stat_fn(clean_b))
+    if (na < 2 and nb < 2) or n_bootstrap <= 0:
+        return {
+            "n_a": na,
+            "n_b": nb,
+            "diff_estimate": est_diff,
+            "se": 0.0,
+            "ci95_low": est_diff,
+            "ci95_high": est_diff,
+            "ci95_half": 0.0,
+            "bootstrap_replicates": 0,
+        }
+    rng = random.Random(seed)
+    diffs: List[float] = []
+    for _ in range(n_bootstrap):
+        draw_a = [clean_a[rng.randrange(na)] for _ in range(na)]
+        draw_b = [clean_b[rng.randrange(nb)] for _ in range(nb)]
+        diffs.append(float(stat_fn(draw_a)) - float(stat_fn(draw_b)))
+    diffs.sort()
+    low_idx = max(0, min(len(diffs) - 1, int(0.025 * len(diffs))))
+    high_idx = max(0, min(len(diffs) - 1, int(0.975 * len(diffs))))
+    ci_low = diffs[low_idx]
+    ci_high = diffs[high_idx]
+    d_mean = sum(diffs) / len(diffs)
+    d_var = sum((d - d_mean) ** 2 for d in diffs) / max(1, len(diffs) - 1)
+    return {
+        "n_a": na,
+        "n_b": nb,
+        "diff_estimate": est_diff,
+        "se": math.sqrt(d_var),
+        "ci95_low": ci_low,
+        "ci95_high": ci_high,
+        "ci95_half": (ci_high - ci_low) / 2.0,
+        "bootstrap_replicates": len(diffs),
+    }
+
+
+def compute_mann_whitney_u(
+    sample_a: List[float],
+    sample_b: List[float],
+    alpha: float = 0.05,
+) -> Dict[str, Any]:
+    """
+    Computes the two-sided non-parametric Mann-Whitney U test with exact average-rank
+    tie handling, tie-corrected variance, continuity correction, normal-approximation
+    p-value, rank-biserial correlation r, and Cliff's delta effect size.
+    """
+    clean_a = sorted(float(v) for v in sample_a if math.isfinite(v))
+    clean_b = sorted(float(v) for v in sample_b if math.isfinite(v))
+    n1 = len(clean_a)
+    n2 = len(clean_b)
+    if n1 == 0 or n2 == 0:
+        return {
+            "n_a": n1,
+            "n_b": n2,
+            "u_stat": 0.0,
+            "u_a": 0.0,
+            "u_b": 0.0,
+            "z_score": 0.0,
+            "p_value": 1.0,
+            "rank_biserial_r": 0.0,
+            "cliffs_delta": 0.0,
+            "alpha": alpha,
+            "reject_h0": False,
+            "median_a": _median_sorted(clean_a),
+            "median_b": _median_sorted(clean_b),
+        }
+
+    combined = [(v, 0) for v in clean_a] + [(v, 1) for v in clean_b]
+    combined.sort(key=lambda item: item[0])
+    n = n1 + n2
+    rank_sum_a = 0.0
+    tie_term = 0.0
+    i = 0
+    while i < n:
+        j = i + 1
+        while j < n and combined[j][0] == combined[i][0]:
+            j += 1
+        t_size = j - i
+        if t_size > 1:
+            tie_term += float(t_size ** 3 - t_size)
+        avg_rank = 0.5 * ((i + 1) + j)
+        a_count = sum(1 for k in range(i, j) if combined[k][1] == 0)
+        rank_sum_a += a_count * avg_rank
+        i = j
+
+    u_a = rank_sum_a - (n1 * (n1 + 1)) / 2.0
+    u_b = (n1 * n2) - u_a
+    u_stat = min(u_a, u_b)
+    mu_u = (n1 * n2) / 2.0
+
+    denom_ties = n * (n - 1)
+    tie_corr = (tie_term / denom_ties) if denom_ties > 0 else 0.0
+    var_u = (n1 * n2 / 12.0) * max(0.0, (n + 1.0) - tie_corr)
+    if var_u <= 0.0:
+        z_score = 0.0
+        p_value = 1.0
+    else:
+        sigma_u = math.sqrt(var_u)
+        diff = abs(u_a - mu_u)
+        z_mag = max(0.0, diff - 0.5) / sigma_u
+        z_score = z_mag if u_a >= mu_u else -z_mag
+        p_value = max(0.0, min(1.0, math.erfc(z_mag / math.sqrt(2.0))))
+
+    rank_biserial_r = 1.0 - (2.0 * u_stat) / (n1 * n2)
+    cliffs_delta = (u_a - u_b) / (n1 * n2)
+    return {
+        "n_a": n1,
+        "n_b": n2,
+        "u_stat": u_stat,
+        "u_a": u_a,
+        "u_b": u_b,
+        "z_score": z_score,
+        "p_value": p_value,
+        "rank_biserial_r": rank_biserial_r,
+        "cliffs_delta": cliffs_delta,
+        "alpha": alpha,
+        "reject_h0": bool(p_value < alpha),
+        "median_a": _median_sorted(clean_a),
+        "median_b": _median_sorted(clean_b),
+    }
+
+
+def run_ks_exponential_hypothesis_test(
+    samples: List[float],
+    reference_lambda: Optional[float] = None,
+    alpha: float = 0.05,
+    lilliefors_sims: int = 500,
+    seed: int = 42,
+) -> Dict[str, Any]:
+    """
+    Runs a structured Kolmogorov-Smirnov goodness-of-fit hypothesis test for
+    inter-packet intervals against Exp(lambda), with Lilliefors calibration when
+    lambda is sample-estimated, plus a 95% bootstrap CI on the mean interval.
+    """
+    clean = [float(x) for x in samples if math.isfinite(x) and x >= 0.0]
+    mean_v, var_v, cv_v, d_stat, p_val = compute_ks_exponential(
+        clean,
+        reference_lambda=reference_lambda,
+        lilliefors_sims=lilliefors_sims,
+        seed=seed,
+    )
+    estimated = reference_lambda is None or reference_lambda <= 0.0 or not math.isfinite(reference_lambda)
+    lam_hat = (1.0 / mean_v) if mean_v > 0.0 else 0.0
+    reject_h0 = bool(len(clean) >= 2 and p_val < alpha)
+    decision = (
+        "Reject H0 (deviates from Exp(lambda))"
+        if reject_h0
+        else "Fail to reject H0 (consistent with Exp(lambda))"
+    )
+    return {
+        "n": len(clean),
+        "mean": mean_v,
+        "variance": var_v,
+        "cv": cv_v,
+        "lambda_hat": lam_hat,
+        "reference_lambda": None if estimated else float(reference_lambda),
+        "d_statistic": d_stat,
+        "p_value": p_val,
+        "alpha": alpha,
+        "calibration": "lilliefors_estimated_lambda" if estimated else "asymptotic_known_lambda",
+        "reject_h0": reject_h0,
+        "decision": decision,
+        "mean_bootstrap_ci95": compute_bootstrap_ci95(clean, n_bootstrap=1000, seed=seed),
+    }
+
+
+def compute_roc_auc(
+    y_true: List[int],
+    y_scores: List[float],
+    n_bootstrap: int = 300,
+    seed: int = 42,
+) -> Dict[str, Any]:
+    """
+    Computes exact tie-aware ROC curve (FPR, TPR, thresholds), trapezoidal AUC,
+    Youden's J statistic, TPR at FPR=5%/10%, and stratified 95% bootstrap CI for AUC.
+    """
+    if len(y_true) != len(y_scores):
+        raise ValueError("y_true and y_scores must have identical length")
+    n_pos = sum(1 for y in y_true if y == 1)
+    n_neg = len(y_true) - n_pos
+    if n_pos == 0 or n_neg == 0:
+        return {
+            "n_samples": len(y_true),
+            "n_pos": n_pos,
+            "n_neg": n_neg,
+            "fpr": [0.0, 1.0],
+            "tpr": [0.0, 1.0],
+            "thresholds": [float("inf"), 0.0],
+            "auc": 0.5,
+            "auc_ci95_low": 0.5,
+            "auc_ci95_high": 0.5,
+            "auc_ci95_half": 0.0,
+            "youden_j": 0.0,
+            "optimal_threshold": 0.5,
+            "tpr_at_fpr_05": 0.05,
+            "tpr_at_fpr_10": 0.10,
+        }
+
+    paired = sorted(zip(y_scores, y_true), key=lambda x: x[0], reverse=True)
+    fpr: List[float] = [0.0]
+    tpr: List[float] = [0.0]
+    thresholds: List[float] = [float("inf")]
+    tp = 0
+    fp = 0
+    idx = 0
+    n = len(paired)
+    while idx < n:
+        cur_score = paired[idx][0]
+        while idx < n and paired[idx][0] == cur_score:
+            if paired[idx][1] == 1:
+                tp += 1
+            else:
+                fp += 1
+            idx += 1
+        fpr.append(fp / n_neg)
+        tpr.append(tp / n_pos)
+        thresholds.append(float(cur_score))
+
+    auc = 0.0
+    for k in range(1, len(fpr)):
+        auc += (fpr[k] - fpr[k - 1]) * (tpr[k] + tpr[k - 1]) * 0.5
+    auc = max(0.0, min(1.0, auc))
+
+    best_j = -1.0
+    best_thresh = thresholds[0]
+    for f_val, t_val, th_val in zip(fpr, tpr, thresholds):
+        j_val = t_val - f_val
+        if j_val > best_j:
+            best_j = j_val
+            best_thresh = th_val
+
+    def _interp_tpr(target_fpr: float) -> float:
+        for k in range(1, len(fpr)):
+            if fpr[k] >= target_fpr:
+                if fpr[k] == fpr[k - 1]:
+                    return tpr[k]
+                frac = (target_fpr - fpr[k - 1]) / (fpr[k] - fpr[k - 1])
+                return tpr[k - 1] + frac * (tpr[k] - tpr[k - 1])
+        return tpr[-1]
+
+    def _auc_rank(pos_s: List[float], neg_s: List[float]) -> float:
+        comb = [(s, 1) for s in pos_s] + [(s, 0) for s in neg_s]
+        comb.sort(key=lambda item: item[0])
+        m = len(comb)
+        r_sum = 0.0
+        p_i = 0
+        while p_i < m:
+            p_j = p_i + 1
+            while p_j < m and comb[p_j][0] == comb[p_i][0]:
+                p_j += 1
+            avg_r = 0.5 * ((p_i + 1) + p_j)
+            r_sum += sum(comb[kk][1] for kk in range(p_i, p_j)) * avg_r
+            p_i = p_j
+        u_p = r_sum - (len(pos_s) * (len(pos_s) + 1)) / 2.0
+        return max(0.0, min(1.0, u_p / (len(pos_s) * len(neg_s))))
+
+    pos_scores = [s for y, s in zip(y_true, y_scores) if y == 1]
+    neg_scores = [s for y, s in zip(y_true, y_scores) if y == 0]
+    ci_low = auc
+    ci_high = auc
+    if n_bootstrap > 0 and n_pos >= 2 and n_neg >= 2:
+        rng = random.Random(seed)
+        b_pos = pos_scores if n_pos <= 600 else rng.sample(pos_scores, 600)
+        b_neg = neg_scores if n_neg <= 2400 else rng.sample(neg_scores, 2400)
+        mp = len(b_pos)
+        mn = len(b_neg)
+        b_aucs = [
+            _auc_rank(
+                [b_pos[rng.randrange(mp)] for _ in range(mp)],
+                [b_neg[rng.randrange(mn)] for _ in range(mn)],
+            )
+            for _ in range(n_bootstrap)
+        ]
+        b_aucs.sort()
+        ci_low = b_aucs[max(0, min(len(b_aucs) - 1, int(0.025 * len(b_aucs))))]
+        ci_high = b_aucs[max(0, min(len(b_aucs) - 1, int(0.975 * len(b_aucs))))]
+
+    return {
+        "n_samples": len(y_true),
+        "n_pos": n_pos,
+        "n_neg": n_neg,
+        "fpr": fpr,
+        "tpr": tpr,
+        "thresholds": thresholds,
+        "auc": auc,
+        "auc_ci95_low": ci_low,
+        "auc_ci95_high": ci_high,
+        "auc_ci95_half": (ci_high - ci_low) / 2.0,
+        "youden_j": max(0.0, best_j),
+        "optimal_threshold": best_thresh,
+        "tpr_at_fpr_05": _interp_tpr(0.05),
+        "tpr_at_fpr_10": _interp_tpr(0.10),
+    }
+
+
 def compute_kl_divergence_exponential(
     samples: List[float],
     reference_lambda: Optional[float] = None,
@@ -896,6 +1282,7 @@ class ResearchDataset:
         self.loopback_rows: List[Dict[str, Any]] = []
         self.testbed_correlation_rows: List[Dict[str, Any]] = []
         self.adversarial_sim_rows: List[Dict[str, Any]] = []
+        self.transport_benchmarks: List[Dict[str, Any]] = []
         self.manifest: Optional[Dict[str, Any]] = None
         self.manifests: List[Dict[str, Any]] = []
         self.chunk_manifests: List[Dict[str, Any]] = []
@@ -1277,6 +1664,14 @@ class ResearchDataset:
                 if key not in self._seen_keys["adversarial_sim_rows"]:
                     self._seen_keys["adversarial_sim_rows"].add(key)
                     self.adversarial_sim_rows.append(row)
+        elif "transport_benchmark" in filename or "dual_stack" in filename:
+            for idx, row in enumerate(reader):
+                self._append_unique("transport_benchmarks", self.transport_benchmarks, row, ("event_id", "eventId"))
+                if not (row.get("event_id") or row.get("eventId")):
+                    key = f"{row.get('transportBackend') or row.get('transport_backend', '')}|{row.get('operation', '')}|{row.get('timestampEpochMs') or row.get('timestamp_epoch_ms') or idx}"
+                    if key not in self._seen_keys["transport_benchmarks"]:
+                        self._seen_keys["transport_benchmarks"].add(key)
+                        self.transport_benchmarks.append(row)
         elif "master" in filename:
             for row in reader:
                 rec_type = row.get("record_type", "")
@@ -1501,6 +1896,10 @@ class ResearchAnalyzer:
             "kolmogorov_smirnov_d": ks_d,
             "kolmogorov_smirnov_p_value": ks_p,
             "ks_calibrated_for_estimated_lambda": True,
+            "hypothesis_test_ks": run_ks_exponential_hypothesis_test(
+                intervals_sec,
+                reference_lambda=avg_cfg_lambda,
+            ),
             "kl_divergence_nats": kl_nats,
             "kl_divergence_configured_nats": kl_cfg_nats,
             "anderson_darling_a2": ad_a2,
@@ -1626,6 +2025,83 @@ class ResearchAnalyzer:
                     by_network[net].append(rtt)
 
         return {net: compute_percentiles(rtts) for net, rtts in by_network.items()}
+
+    def analyze_transport_comparison(
+        self,
+        bep44_delivery_ms: Optional[List[float]] = None,
+        libp2p_delivery_ms: Optional[List[float]] = None,
+        bep44_retention_pct: Optional[List[float]] = None,
+        libp2p_retention_pct: Optional[List[float]] = None,
+        n_bootstrap: int = 2000,
+        seed: int = 42,
+    ) -> Dict[str, Any]:
+        """
+        Compares BitTorrent Mainline DHT (BEP-44) vs libp2p Kademlia on delivery latency
+        and retention using the non-parametric Mann-Whitney U test and 95% Bootstrap CIs.
+        """
+        bep_del = list(bep44_delivery_ms) if bep44_delivery_ms is not None else []
+        lib_del = list(libp2p_delivery_ms) if libp2p_delivery_ms is not None else []
+        bep_ret = list(bep44_retention_pct) if bep44_retention_pct is not None else []
+        lib_ret = list(libp2p_retention_pct) if libp2p_retention_pct is not None else []
+
+        if (not bep_del or not lib_del) and self.dataset.transport_benchmarks:
+            for row in self.dataset.transport_benchmarks:
+                backend = str(row.get("transportBackend") or row.get("transport_backend") or "").upper()
+                rtt = _safe_float(row.get("rttMs") or row.get("rtt_ms"), 0.0)
+                succ = _parse_bool(row.get("success"), True)
+                if rtt > 0.0 and succ:
+                    if "MAINLINE" in backend or "BEP44" in backend or "BEP_44" in backend:
+                        bep_del.append(rtt)
+                    elif "LIBP2P" in backend:
+                        lib_del.append(rtt)
+                ret_v = row.get("retentionPct") or row.get("retention_pct") or row.get("survival_rate_percent")
+                if ret_v not in (None, ""):
+                    rv = _safe_float(ret_v, -1.0)
+                    if rv >= 0.0:
+                        if "MAINLINE" in backend or "BEP44" in backend or "BEP_44" in backend:
+                            bep_ret.append(rv)
+                        elif "LIBP2P" in backend:
+                            lib_ret.append(rv)
+
+        if not bep_del and self.dataset.loopback_rows:
+            for row in self.dataset.loopback_rows:
+                if row.get("data_source", "MEASURED").upper() == "MEASURED" and _parse_bool(row.get("delivery_success"), False):
+                    rtt = _safe_float(row.get("rtt_total_ms"), 0.0)
+                    if rtt > 0.0:
+                        bep_del.append(rtt)
+
+        del_mwu = compute_mann_whitney_u(bep_del, lib_del)
+        del_bep_ci = compute_bootstrap_ci95(bep_del, n_bootstrap=n_bootstrap, seed=seed)
+        del_lib_ci = compute_bootstrap_ci95(lib_del, n_bootstrap=n_bootstrap, seed=seed + 1)
+        del_diff_ci = compute_bootstrap_diff_ci95(bep_del, lib_del, n_bootstrap=n_bootstrap, seed=seed + 2)
+
+        ret_mwu = compute_mann_whitney_u(bep_ret, lib_ret)
+        ret_bep_ci = compute_bootstrap_ci95(bep_ret, n_bootstrap=n_bootstrap, seed=seed + 3)
+        ret_lib_ci = compute_bootstrap_ci95(lib_ret, n_bootstrap=n_bootstrap, seed=seed + 4)
+        ret_diff_ci = compute_bootstrap_diff_ci95(bep_ret, lib_ret, n_bootstrap=n_bootstrap, seed=seed + 5)
+
+        return {
+            "delivery_ms": {
+                "bep44_bootstrap_ci95": del_bep_ci,
+                "libp2p_bootstrap_ci95": del_lib_ci,
+                "diff_bep44_minus_libp2p_ci95": del_diff_ci,
+                "mann_whitney_u": del_mwu,
+            },
+            "retention_pct": {
+                "bep44_bootstrap_ci95": ret_bep_ci,
+                "libp2p_bootstrap_ci95": ret_lib_ci,
+                "diff_bep44_minus_libp2p_ci95": ret_diff_ci,
+                "mann_whitney_u": ret_mwu,
+            },
+        }
+
+    def analyze_adversary_roc(self, num_runs: int = 20, base_seed: int = 1000) -> List[Dict[str, Any]]:
+        """Computes adversary classifier ROC curves and AUC metrics via threat_simulator."""
+        repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+        if repo_root not in sys.path:
+            sys.path.insert(0, repo_root)
+        from tools.threat_sim.threat_simulator import evaluate_posture_roc_auc
+        return evaluate_posture_roc_auc(num_runs=num_runs, base_seed=base_seed)
 
     def _parse_ttl_samples(self) -> List[Dict[str, Any]]:
         """Normalizes raw TTL sample rows across current and legacy CSV/JSON formats."""
@@ -2629,6 +3105,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--download-dir", type=str, default=None, help="Optional directory to save downloaded Firebase JSON/ZIP bundles")
     parser.add_argument("--latex", action="store_true", default=True, help="Generate LaTeX booktabs tables")
     parser.add_argument("--no-latex", action="store_false", dest="latex", help="Skip LaTeX table generation")
+    parser.add_argument("--thesis-tex", type=str, default=None, help="Optional path to generate unified thesis statistical results .tex")
     parser.add_argument("--plots", action="store_true", default=True, help="Generate PDF and PNG publication plots")
     parser.add_argument("--no-plots", action="store_false", dest="plots", help="Skip plot generation")
     args = parser.parse_args(argv)
@@ -2676,9 +3153,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     convergence = analyzer.analyze_kademlia_convergence()
     adversarial = analyzer.analyze_adversarial_threats()
     hardware = analyzer.analyze_hardware_battery()
+    transport_cmp = analyzer.analyze_transport_comparison()
 
     if args.latex:
         analyzer.generate_latex_tables(traffic, network, retention, group, convergence, adversarial, hardware)
+
+    if args.thesis_tex:
+        repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+        if repo_root not in sys.path:
+            sys.path.insert(0, repo_root)
+        from scripts.generate_docs_tables import generate_thesis_statistical_results
+        generate_thesis_statistical_results(repo_root, args.thesis_tex)
 
     plot_files: List[str] = []
     if args.plots:
@@ -2699,6 +3184,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "convergence": convergence,
                 "adversarial": adversarial,
                 "hardware": hardware,
+                "transport_comparison": transport_cmp,
                 "generated_plots": plot_files,
                 "ci_benchmarks": {
                     "loopback_rows": len(dataset.loopback_rows),

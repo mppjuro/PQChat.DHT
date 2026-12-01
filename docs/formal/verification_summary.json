@@ -1,0 +1,230 @@
+{
+  "overall_status": "PASS",
+  "models_count": 10,
+  "total_lemmas": 62,
+  "passed_lemmas": 62,
+  "failed_lemmas": 0,
+  "models": [
+    {
+      "model": "pqchat_protocol.pv",
+      "title": "Unified Protocol (Hybrid KEM, SAS, CoverAckProtocol, Introducer 0x0C, Resync 0x0E)",
+      "status": "PASS",
+      "total_lemmas": 25,
+      "passed_lemmas": 25,
+      "failed_lemmas": 0,
+      "reachability_checks_passed": 0,
+      "control_falsifications_passed": 0,
+      "kotlin_functions": [
+        "HybridKemEngine.kt::encapsulate/decapsulate",
+        "HandshakeManager.kt::deriveSasCode",
+        "CoverAckProtocol.kt::createAckPayload/parseAckPayload",
+        "BinaryFrameCodec.kt::packIntroducerQrPayload/unpackIntroducerQrPayload",
+        "ChatRepository.kt::handleResyncBeacon0x0E"
+      ],
+      "jvm_tests": [
+        "HandshakeVerificationTest",
+        "CryptoEngineTest",
+        "CoverTrafficAckTest",
+        "ChatRepositoryRekeyIntegrationTest"
+      ],
+      "observer_assumptions": "Active Dolev-Yao network adversary on public DHT; out-of-band SAS and Bob<->Charlie QR channels; symbolic timing abstraction.",
+      "timing_experiment": "docs/measurements/blinded_private_dht_experiment.md",
+      "failures": []
+    },
+    {
+      "model": "pqchat_forward_secrecy.pv",
+      "title": "Forward Secrecy upon Chain Compromise",
+      "status": "PASS",
+      "total_lemmas": 2,
+      "passed_lemmas": 2,
+      "failed_lemmas": 0,
+      "reachability_checks_passed": 0,
+      "control_falsifications_passed": 0,
+      "kotlin_functions": [
+        "RatchetChain.kt::advanceChainAndZeroize",
+        "CryptoUtils.kt::wipe"
+      ],
+      "jvm_tests": [
+        "CryptoEngineTest",
+        "ChatRepositoryRekeyIntegrationTest"
+      ],
+      "observer_assumptions": "Adversary compromises future chain state after step 0 memory zeroization.",
+      "timing_experiment": "docs/measurements/blinded_private_dht_experiment.md",
+      "failures": []
+    },
+    {
+      "model": "pqchat_post_compromise.pv",
+      "title": "Post-Compromise Security (PCS) via 50-Message Hybrid KEM Rekey",
+      "status": "PASS",
+      "total_lemmas": 2,
+      "passed_lemmas": 2,
+      "failed_lemmas": 0,
+      "reachability_checks_passed": 0,
+      "control_falsifications_passed": 0,
+      "kotlin_functions": [
+        "RekeyCoordinator.kt::initiateRekey/processRekeyOffer",
+        "HybridKemEngine.kt::encapsulate"
+      ],
+      "jvm_tests": [
+        "ChatRepositoryRekeyIntegrationTest"
+      ],
+      "observer_assumptions": "Adversary compromised prior ratchet state but cannot forge fresh ephemeral X25519+ML-KEM-512 randomness.",
+      "timing_experiment": "docs/measurements/blinded_private_dht_experiment.md",
+      "failures": []
+    },
+    {
+      "model": "pqchat_replay.pv",
+      "title": "Anti-Replay Injective Agreement",
+      "status": "PASS",
+      "total_lemmas": 2,
+      "passed_lemmas": 2,
+      "failed_lemmas": 0,
+      "reachability_checks_passed": 0,
+      "control_falsifications_passed": 0,
+      "kotlin_functions": [
+        "SlidingWindowBitmap.kt::markAndCheck",
+        "DhtLeafNode.kt::verifySequenceMonotonicity"
+      ],
+      "jvm_tests": [
+        "ChunkTransferResumptionTest",
+        "AdversarialDhtSecurityTest"
+      ],
+      "observer_assumptions": "Active Dolev-Yao adversary replaying or reordering BEP-44 records.",
+      "timing_experiment": "docs/measurements/blinded_private_dht_experiment.md",
+      "failures": []
+    },
+    {
+      "model": "pqchat_group_protocol.pv",
+      "title": "Group Chat Protocol (0x06), AAD Binding & Key Rotation",
+      "status": "PASS",
+      "total_lemmas": 4,
+      "passed_lemmas": 4,
+      "failed_lemmas": 0,
+      "reachability_checks_passed": 0,
+      "control_falsifications_passed": 0,
+      "kotlin_functions": [
+        "BinaryFrameCodec.kt::encodeGroupFrame",
+        "ChatRepository.kt::deriveGroupRecipientSlot",
+        "ChatRepository.kt::rotateGroupSenderKey"
+      ],
+      "jvm_tests": [
+        "ThreeNodeGroupTest",
+        "GroupChatRepositoryTest",
+        "GroupChatCryptoTest"
+      ],
+      "observer_assumptions": "Active DHT adversary plus revoked/departed group member after epoch rotation.",
+      "timing_experiment": "docs/measurements/blinded_private_dht_experiment.md",
+      "failures": []
+    },
+    {
+      "model": "pqchat_duress_wipe.pv",
+      "title": "Duress Wipe & Row-Bound V2 Storage Integrity",
+      "status": "PASS",
+      "total_lemmas": 12,
+      "passed_lemmas": 12,
+      "failed_lemmas": 0,
+      "reachability_checks_passed": 0,
+      "control_falsifications_passed": 0,
+      "kotlin_functions": [
+        "KeystoreCrypto.kt::encryptRowBoundV2",
+        "KeystoreCrypto.kt::deleteMasterKey"
+      ],
+      "jvm_tests": [
+        "DuressPinKeystoreTest"
+      ],
+      "observer_assumptions": "Physical device seizure after Duress PIN entry; attacker can inspect/swap SQLite rows.",
+      "timing_experiment": "N/A (at-rest storage model)",
+      "failures": []
+    },
+    {
+      "model": "pqchat_secrecy.pv",
+      "title": "Secrecy & Key Confirmation (Dual Ratchet Chains)",
+      "status": "PASS",
+      "total_lemmas": 5,
+      "passed_lemmas": 5,
+      "failed_lemmas": 0,
+      "reachability_checks_passed": 0,
+      "control_falsifications_passed": 0,
+      "kotlin_functions": [
+        "RatchetChain.kt::deriveStep",
+        "HandshakeManager.kt::deriveInitialChains"
+      ],
+      "jvm_tests": [
+        "CryptoEngineTest",
+        "MlKemKatAndUniquenessTest"
+      ],
+      "observer_assumptions": "Dolev-Yao passive/active network observer; uncompromised endpoint key material.",
+      "timing_experiment": "docs/measurements/blinded_private_dht_experiment.md",
+      "failures": []
+    },
+    {
+      "model": "pqchat_unlinkability.pv",
+      "title": "Target Unlinkability & 900B Real/Cover/Blind-Republish/Tombstone Indistinguishability",
+      "status": "PASS",
+      "total_lemmas": 1,
+      "passed_lemmas": 1,
+      "failed_lemmas": 0,
+      "reachability_checks_passed": 0,
+      "control_falsifications_passed": 0,
+      "kotlin_functions": [
+        "RatchetChain.kt::deriveEphemeralEd25519Target",
+        "BinaryFrameCodec.kt::padTo900Bytes",
+        "BlindRepublishPool.kt::verifyAndAdd/sampleRandomEntry",
+        "DhtLeafNode.kt::writeTombstone"
+      ],
+      "jvm_tests": [
+        "StrictPoissonTrafficShapingTest",
+        "CoverTrafficAckTest",
+        "RepublishAndKeepaliveTest",
+        "AdversarialDhtSecurityTest"
+      ],
+      "observer_assumptions": "Symbolic Dolev-Yao equivalence over 900B BEP-44 packets (real, cover, Blind Republish, tombstone) and SHA-1(pk_i) targets only; wall-clock timing, burstiness, and Doze window alignment are evaluated empirically in docs/measurements/blinded_private_dht_experiment.md.",
+      "timing_experiment": "docs/measurements/blinded_private_dht_experiment.md",
+      "failures": []
+    },
+    {
+      "model": "pqchat_dht_public_ops_and_reachability.pv",
+      "title": "Public BEP-44 GET/PUT, Target/Value/Seq Equality, Groups, Resync 0x0E & Reachability",
+      "status": "PASS",
+      "total_lemmas": 8,
+      "passed_lemmas": 8,
+      "failed_lemmas": 0,
+      "reachability_checks_passed": 3,
+      "control_falsifications_passed": 0,
+      "kotlin_functions": [
+        "DhtLeafNode.kt::putMutable/getMutable",
+        "BinaryFrameCodec.kt::encodeGroupFrame",
+        "ChatRepository.kt::handleResyncBeacon0x0E"
+      ],
+      "jvm_tests": [
+        "DhtLeafNodePutLookupTest",
+        "AdversarialDhtSecurityTest",
+        "ThreeNodeGroupTest"
+      ],
+      "observer_assumptions": "Active Dolev-Yao adversary on public DHT channel; includes reachability sanity queries proving authentication events are reachable.",
+      "timing_experiment": "docs/measurements/blinded_private_dht_experiment.md",
+      "failures": []
+    },
+    {
+      "model": "pqchat_control_weakened_assumption.pv",
+      "title": "Negative Control Model (Weakened pk Equality Check -> Expected Falsification)",
+      "status": "PASS",
+      "total_lemmas": 1,
+      "passed_lemmas": 1,
+      "failed_lemmas": 0,
+      "reachability_checks_passed": 0,
+      "control_falsifications_passed": 1,
+      "kotlin_functions": [
+        "DhtLeafNode.kt::verifyBep44SignatureAndKey",
+        "dht_retention_cli.py::verify_bep44_probe_response"
+      ],
+      "jvm_tests": [
+        "AdversarialDhtSecurityTest",
+        "tests/test_dht_retention_cli.py"
+      ],
+      "observer_assumptions": "Control check: deliberately drops pk == expected_pk; ProVerif MUST falsify authentication to prove model non-vacuity.",
+      "timing_experiment": "N/A (control falsification model)",
+      "failures": []
+    }
+  ]
+}

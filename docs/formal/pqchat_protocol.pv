@@ -103,6 +103,9 @@ const TAG_ACK_RATCHET_KEY: bitstring.
 const TAG_SLOT_ED_SEED: bitstring.
 const TAG_ACK: bitstring.
 const TAG_ACK_AES: bitstring.
+const ACK_MAGIC: bitstring.
+const READ_RECEIPT_MAGIC: bitstring.
+const MICRO_DOC_SUBTYPE_INTRODUCER: bitstring.
 
 (* One direction of the persisted contact row: local ID, direction, counter,
    epoch, and separately bound chain/root blobs with their nonces. *)
@@ -115,6 +118,7 @@ table room_message_slot(bitstring, bitstring, bitstring, bitstring, bitstring).
 (* --- Channels --- *)
 free c_dht: channel.             (* Public untrusted DHT transport (Dolev-Yao attacker) *)
 free c_qr: channel [private].    (* Visual QR Code channel (Authentic out-of-band scan) *)
+free c_qr_BC: channel [private]. (* Authentic out-of-band Bob <-> Charlie QR channel *)
 free alice_keystore: bitstring [private].
 free bob_keystore: bitstring [private].
 
@@ -128,6 +132,8 @@ free secret_reaction_emoji: bitstring [private].
 free secret_location_pin: bitstring [private].
 free secret_micro_doc: bitstring [private].
 free secret_introducer_card: bitstring [private].
+free secret_introducer_seed_C: bitstring [private].
+free secret_read_base_seq: bitstring [private].
 free secret_read_bitmap: bitstring [private].
 free secret_resync_counter: bitstring [private].
 free secret_reply_ref: bitstring [private].
@@ -148,8 +154,10 @@ event AliceSentMicroDoc(bitstring, bitstring, bitstring).
 event BobRecvMicroDoc(bitstring, bitstring, bitstring).
 event BobSentIntroducer(bitstring, bitstring, bitstring).
 event AliceRecvIntroducer(bitstring, bitstring, bitstring).
-event BobSentReadReceipt(bitstring, bitstring, bitstring).
-event AliceRecvReadReceipt(bitstring, bitstring, bitstring).
+event BobIntroducedContact(kem_pkey, kem_pkey, x_pkey, bitstring).
+event AliceAcceptedIntroducer(kem_pkey, kem_pkey, x_pkey, bitstring).
+event BobSentReadReceipt(bitstring, bitstring, bitstring, bitstring).
+event AliceRecvReadReceipt(bitstring, bitstring, bitstring, bitstring).
 event AliceSentResyncBeacon(bitstring, bitstring, bitstring).
 event BobRecvResyncBeacon(bitstring, bitstring, bitstring).
 event AliceSentMicroReply(bitstring, bitstring, bitstring, bitstring).
@@ -169,6 +177,8 @@ query attacker(secret_reaction_emoji).
 query attacker(secret_location_pin).
 query attacker(secret_micro_doc).
 query attacker(secret_introducer_card).
+query attacker(secret_introducer_seed_C).
+query attacker(secret_read_base_seq).
 query attacker(secret_read_bitmap).
 query attacker(secret_resync_counter).
 query attacker(secret_reply_ref).
@@ -198,8 +208,13 @@ query target: bitstring, seq: bitstring, doc: bitstring;
 query target: bitstring, seq: bitstring, card: bitstring;
   inj-event(AliceRecvIntroducer(target, seq, card)) ==> inj-event(BobSentIntroducer(target, seq, card)).
 
-query ackTarget: bitstring, seq: bitstring, rbm: bitstring;
-  inj-event(AliceRecvReadReceipt(ackTarget, seq, rbm)) ==> inj-event(BobSentReadReceipt(ackTarget, seq, rbm)).
+query pkA: kem_pkey, pkC_kem: kem_pkey, pkC_x: x_pkey, seedC: bitstring;
+  inj-event(AliceAcceptedIntroducer(pkA, pkC_kem, pkC_x, seedC)) ==>
+  inj-event(BobIntroducedContact(pkA, pkC_kem, pkC_x, seedC)).
+
+query ackTarget: bitstring, seq: bitstring, baseSeq: bitstring, rbm: bitstring;
+  inj-event(AliceRecvReadReceipt(ackTarget, seq, baseSeq, rbm)) ==>
+  inj-event(BobSentReadReceipt(ackTarget, seq, baseSeq, rbm)).
 
 query rTarget: bitstring, epoch: bitstring, cnt: bitstring;
   inj-event(BobRecvResyncBeacon(rTarget, epoch, cnt)) ==> inj-event(AliceSentResyncBeacon(rTarget, epoch, cnt)).
@@ -328,8 +343,11 @@ let processAlice =
     let target_B3 = sha1(ed_pk_B2) in
     in(c_dht, (=target_B3, ciphertext_B2: bitstring, iv_B2: bitstring, sig_B2: bitstring));
     if ed_verify(ed_pk_B2, (target_B3, ciphertext_B2), sig_B2) = true then
-    let (=MSG_TYPE_INTRODUCER, recv_card: bitstring) = aead_dec(msg_key_B2, iv_B2, ciphertext_B2, (target_B3, TAG_B2A)) in
-    event AliceRecvIntroducer(target_B3, TAG_STEP_2, recv_card)
+    let (=MSG_TYPE_INTRODUCER, =MICRO_DOC_SUBTYPE_INTRODUCER, recv_card: bitstring,
+         recv_pk_kem_C: kem_pkey, recv_pk_x_C: x_pkey, recv_seed_C: bitstring) =
+      aead_dec(msg_key_B2, iv_B2, ciphertext_B2, (target_B3, TAG_B2A)) in
+    event AliceRecvIntroducer(target_B3, TAG_STEP_2, recv_card);
+    event AliceAcceptedIntroducer(pk_kem_A, recv_pk_kem_C, recv_pk_x_C, recv_seed_C)
   ) | (
     (* 13. Alice verifies Zero-Overhead Cover-ACK Read Receipt emitted inside Cover-ACK for Seq = 2 *)
     let msg_key_2 = get_msg_key(entropy_2) in
@@ -344,11 +362,14 @@ let processAlice =
     get room_message_slot(=message_row, ack_nonce, saved_ack_key, ed_nonce, saved_ed_seed) in
     let ack_ratchet_key = aead_dec(alice_keystore, ack_nonce, saved_ack_key,
                                    (TAG_ROOM_MESSAGES, message_row, TAG_ACK_RATCHET_KEY)) in
-    let ack_target_2 = sha1(ed_pk(ed_derive_sk(hmac(ack_ratchet_key, (TAG_ACK, TAG_STEP_2))))) in
+    let ack_ed_pk_2 = ed_pk(ed_derive_sk(hmac(ack_ratchet_key, (TAG_ACK, TAG_STEP_2)))) in
+    let ack_target_2 = sha1(ack_ed_pk_2) in
     let ack_aes_2 = hmac(ack_ratchet_key, (TAG_ACK_AES, TAG_STEP_2)) in
-    in(c_dht, (=ack_target_2, ack_ct_2: bitstring, ack_iv_2: bitstring));
-    let (=TAG_STEP_2, recv_rbm: bitstring) = aead_dec(ack_aes_2, ack_iv_2, ack_ct_2, (ack_target_2, TAG_ACK)) in
-    event AliceRecvReadReceipt(ack_target_2, TAG_STEP_2, recv_rbm)
+    in(c_dht, (=ack_target_2, ack_ct_2: bitstring, ack_iv_2: bitstring, ack_sig_2: bitstring));
+    if ed_verify(ack_ed_pk_2, (ack_target_2, ack_ct_2), ack_sig_2) = true then
+    let (=ACK_MAGIC, =TAG_STEP_2, =READ_RECEIPT_MAGIC, recv_base_seq: bitstring, recv_rbm: bitstring) =
+      aead_dec(ack_aes_2, ack_iv_2, ack_ct_2, (ack_target_2, TAG_ACK)) in
+    event AliceRecvReadReceipt(ack_target_2, TAG_STEP_2, recv_base_seq, recv_rbm)
   ) | (
     (* 14. Alice publishes Type 0x0E Ratchet Resync Beacon at deterministic Epoch-0 Rendezvous Slot *)
     new iv_room_chain_out: bitstring;
@@ -496,21 +517,31 @@ let processBob =
     get room_message_slot(=message_row, ack_nonce, saved_ack_key, ed_nonce, saved_ed_seed) in
     let ack_ratchet_key = aead_dec(bob_keystore, ack_nonce, saved_ack_key,
                                    (TAG_ROOM_MESSAGES, message_row, TAG_ACK_RATCHET_KEY)) in
-    let ack_target_2 = sha1(ed_pk(ed_derive_sk(hmac(ack_ratchet_key, (TAG_ACK, TAG_STEP_2))))) in
+    let ack_ed_sk_2 = ed_derive_sk(hmac(ack_ratchet_key, (TAG_ACK, TAG_STEP_2))) in
+    let ack_pk_2 = ed_pk(ack_ed_sk_2) in
+    let ack_target_2 = sha1(ack_pk_2) in
     let ack_aes_2 = hmac(ack_ratchet_key, (TAG_ACK_AES, TAG_STEP_2)) in
     new ack_iv_2: bitstring;
-    let ack_ct_2 = aead_enc(ack_aes_2, ack_iv_2, (TAG_STEP_2, secret_read_bitmap), (ack_target_2, TAG_ACK)) in
-    event BobSentReadReceipt(ack_target_2, TAG_STEP_2, secret_read_bitmap);
-    out(c_dht, (ack_target_2, ack_ct_2, ack_iv_2))
+    let ack_ct_2 = aead_enc(ack_aes_2, ack_iv_2,
+                            (ACK_MAGIC, TAG_STEP_2, READ_RECEIPT_MAGIC, secret_read_base_seq, secret_read_bitmap),
+                            (ack_target_2, TAG_ACK)) in
+    let ack_sig_2 = ed_sign(ack_ed_sk_2, (ack_target_2, ack_ct_2)) in
+    event BobSentReadReceipt(ack_target_2, TAG_STEP_2, secret_read_base_seq, secret_read_bitmap);
+    out(c_dht, (ack_target_2, ack_ct_2, ack_iv_2, ack_sig_2))
   ) | (
     (* 10. Bob sends Type 0x0C Trusted Contact Introducer on Track B -> A (Seq = 2) *)
+    in(c_qr_BC, (pk_kem_C: kem_pkey, pk_x_C: x_pkey, seed_C: bitstring));
     let msg_key_B2 = get_msg_key(entropy_B2) in
     let ed_sk_B2 = ed_derive_sk(get_ed_seed(entropy_B2)) in
     let target_B3 = sha1(ed_pk(ed_sk_B2)) in
     new iv_B2: bitstring;
-    let ciphertext_B2 = aead_enc(msg_key_B2, iv_B2, (MSG_TYPE_INTRODUCER, secret_introducer_card), (target_B3, TAG_B2A)) in
+    let ciphertext_B2 = aead_enc(msg_key_B2, iv_B2,
+                                 (MSG_TYPE_INTRODUCER, MICRO_DOC_SUBTYPE_INTRODUCER,
+                                  secret_introducer_card, pk_kem_C, pk_x_C, seed_C),
+                                 (target_B3, TAG_B2A)) in
     let sig_B2 = ed_sign(ed_sk_B2, (target_B3, ciphertext_B2)) in
     event BobSentIntroducer(target_B3, TAG_STEP_2, secret_introducer_card);
+    event BobIntroducedContact(pk_kem_A, pk_kem_C, pk_x_C, seed_C);
     out(c_dht, (target_B3, ciphertext_B2, iv_B2, sig_B2))
   ) | (
     (* 11. Bob verifies Type 0x0E Ratchet Resync Beacon at deterministic Epoch-0 Rendezvous Slot *)
@@ -548,5 +579,12 @@ let processBob =
     event BobRecvMicroReply(target_4, TAG_STEP_3, recv_reply_ref, recv_reply_msg)
   ).
 
+let processCharlieIntro =
+  new sk_kem_C: kem_skey;
+  let pk_kem_C = kem_pk(sk_kem_C) in
+  new sk_x_C: x_skey;
+  let pk_x_C = x_pk(sk_x_C) in
+  out(c_qr_BC, (pk_kem_C, pk_x_C, secret_introducer_seed_C)).
+
 process
-  (!processAlice) | (!processBob)
+  (!processAlice) | (!processBob) | (!processCharlieIntro)

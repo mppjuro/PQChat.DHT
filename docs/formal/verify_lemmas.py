@@ -20,19 +20,21 @@ from typing import Any, Dict, List, Optional, Tuple
 
 MODEL_TRACEABILITY: Dict[str, Dict[str, Any]] = {
     "pqchat_protocol.pv": {
-        "title": "Unified Protocol (Hybrid KEM, SAS, Micro-Payloads, Resync 0x0E)",
+        "title": "Unified Protocol (Hybrid KEM, SAS, CoverAckProtocol, Introducer 0x0C, Resync 0x0E)",
         "kotlin_functions": [
             "HybridKemEngine.kt::encapsulate/decapsulate",
             "HandshakeManager.kt::deriveSasCode",
-            "BinaryFrameCodec.kt::encode/decode",
+            "CoverAckProtocol.kt::createAckPayload/parseAckPayload",
+            "BinaryFrameCodec.kt::packIntroducerQrPayload/unpackIntroducerQrPayload",
             "ChatRepository.kt::handleResyncBeacon0x0E",
         ],
         "jvm_tests": [
             "HandshakeVerificationTest",
             "CryptoEngineTest",
+            "CoverTrafficAckTest",
             "ChatRepositoryRekeyIntegrationTest",
         ],
-        "observer_assumptions": "Active Dolev-Yao network adversary on public DHT; out-of-band SAS comparison; symbolic timing abstraction.",
+        "observer_assumptions": "Active Dolev-Yao network adversary on public DHT; out-of-band SAS and Bob<->Charlie QR channels; symbolic timing abstraction.",
         "timing_experiment": "docs/measurements/blinded_private_dht_experiment.md",
     },
     "pqchat_secrecy.pv": {
@@ -76,21 +78,23 @@ MODEL_TRACEABILITY: Dict[str, Dict[str, Any]] = {
         "timing_experiment": "docs/measurements/blinded_private_dht_experiment.md",
     },
     "pqchat_unlinkability.pv": {
-        "title": "Target Unlinkability & 900B Tombstone/Cover Indistinguishability",
+        "title": "Target Unlinkability & 900B Real/Cover/Blind-Republish/Tombstone Indistinguishability",
         "kotlin_functions": [
             "RatchetChain.kt::deriveEphemeralEd25519Target",
             "BinaryFrameCodec.kt::padTo900Bytes",
+            "BlindRepublishPool.kt::verifyAndAdd/sampleRandomEntry",
             "DhtLeafNode.kt::writeTombstone",
         ],
         "jvm_tests": [
             "StrictPoissonTrafficShapingTest",
             "CoverTrafficAckTest",
+            "RepublishAndKeepaliveTest",
             "AdversarialDhtSecurityTest",
         ],
         "observer_assumptions": (
-            "Symbolic Dolev-Yao equivalence over 900B frames and SHA-1(pk_i) targets only; "
-            "wall-clock timing, burstiness, and Doze window alignment are evaluated empirically in "
-            "docs/measurements/blinded_private_dht_experiment.md."
+            "Symbolic Dolev-Yao equivalence over 900B BEP-44 packets (real, cover, Blind Republish, tombstone) "
+            "and SHA-1(pk_i) targets only; wall-clock timing, burstiness, and Doze window alignment are evaluated "
+            "empirically in docs/measurements/blinded_private_dht_experiment.md."
         ),
         "timing_experiment": "docs/measurements/blinded_private_dht_experiment.md",
     },
@@ -142,6 +146,22 @@ MODEL_TRACEABILITY: Dict[str, Dict[str, Any]] = {
     },
 }
 
+REQUIRED_LEMMA_PATTERNS: Dict[str, List[str]] = {
+    "pqchat_protocol.pv": [
+        "secret_read_bitmap",
+        "secret_read_base_seq",
+        "AliceRecvReadReceipt",
+        "BobSentReadReceipt",
+        "secret_introducer_card",
+        "secret_introducer_seed_C",
+        "AliceAcceptedIntroducer",
+        "BobIntroducedContact",
+    ],
+    "pqchat_unlinkability.pv": [
+        "Observational equivalence",
+    ],
+}
+
 RESULT_LINE_RE = re.compile(r"^RESULT\s+(.+?)\s+is\s+(true|false|cannot be proved)\.$")
 MODEL_HEADER_RE = re.compile(r"===\s*MODEL:\s*([A-Za-z0-9_.\-]+\.pv)\s*===")
 LEGACY_SECTION_MAP = [
@@ -172,7 +192,13 @@ def parse_proverif_report_by_model(report_text: str) -> Dict[str, List[Tuple[str
             continue
 
         for token, model_name in LEGACY_SECTION_MAP:
-            if token in line and ("Running" in line or "Model" in line or line.startswith("---") or line.startswith("===")):
+            if token in line and (
+                f"({token})" in line
+                or "Running" in line
+                or "Model" in line
+                or line.startswith("---")
+                or line.startswith("===")
+            ):
                 current_model = model_name
                 by_model.setdefault(current_model, [])
                 break
@@ -216,11 +242,13 @@ def evaluate_models(by_model: Dict[str, List[Tuple[str, str]]]) -> Dict[str, Any
         control_falsified = 0
         failures: List[str] = []
 
+        passing_exprs: List[str] = []
         for expr, verdict in results:
             expected_false = is_expected_false_query(model_name, expr)
             ok = (verdict == "false") if expected_false else (verdict == "true")
             if ok:
                 passed += 1
+                passing_exprs.append(expr)
                 if expected_false and model_name == "pqchat_control_weakened_assumption.pv":
                     control_falsified += 1
                 elif expected_false and expr.startswith("not event("):
@@ -228,6 +256,11 @@ def evaluate_models(by_model: Dict[str, List[Tuple[str, str]]]) -> Dict[str, Any
             else:
                 failed += 1
                 failures.append(f"Expected {'false' if expected_false else 'true'}, got '{verdict}' for: {expr}")
+
+        for required_pat in REQUIRED_LEMMA_PATTERNS.get(model_name, []):
+            if not any(required_pat in expr for expr in passing_exprs):
+                failed += 1
+                failures.append(f"Missing required passing lemma matching '{required_pat}' in {model_name}")
 
         total_queries += len(results)
         total_passed += passed
