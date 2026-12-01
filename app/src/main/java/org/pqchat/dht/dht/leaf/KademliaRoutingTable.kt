@@ -615,7 +615,7 @@ class KademliaRoutingTable(
             return@withContext existing
         }
         val closest = iterativeFindClosestNodes(target, k = 8)
-        logInfo(DhtLeafNode.TAG, "[PQChat] Pre-warmed target ${CryptoUtils.toHex(target)} with ${closest.size} closest nodes in TargetRouteCache")
+        logInfo(DhtLeafNode.TAG, "[PQChat] Pre-warmed target with ${closest.size} closest nodes in TargetRouteCache")
         closest
     }
 

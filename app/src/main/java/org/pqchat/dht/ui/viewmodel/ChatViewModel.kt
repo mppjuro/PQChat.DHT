@@ -1081,8 +1081,6 @@ class ChatViewModel @JvmOverloads constructor(
         val aliceInit = HandshakeManager.aliceCreateHandshake()
         _aliceHandshakeState.value = aliceInit
         _isHandshaking.value = true
-        android.util.Log.i("AliceHandshake", "TARGET0=" + CryptoUtils.toHex(aliceInit.target0))
-        android.util.Log.i("AliceHandshake", "QR_PAYLOAD_B64=" + java.util.Base64.getEncoder().encodeToString(aliceInit.qrBytes))
         dhtLeafNode.preWarmTargetAsync(aliceInit.target0)
 
         aliceHandshakeJob?.cancel()
@@ -1116,11 +1114,8 @@ class ChatViewModel @JvmOverloads constructor(
                         )
 
                         org.pqchat.dht.debug.MessageDebugLogger.logIncomingAliceHandshakeFinalize(
-                            target = aliceInit.target0,
                             seq = item.seq,
-                            senderEdPublicKey = item.k,
-                            senderSignature = item.sig,
-                            frame = item.v,
+                            frameSize = item.v.size,
                             decapsulationSuccess = true
                         )
 
@@ -1210,9 +1205,8 @@ class ChatViewModel @JvmOverloads constructor(
                     dhtLeafNode.preWarmTarget(bobResult.target0)
 
                     org.pqchat.dht.debug.MessageDebugLogger.logOutgoingBobHandshake(
-                        target = bobResult.target0,
                         seq = DhtClient.DEFAULT_MUTABLE_SEQ,
-                        frame = bobResult.frame
+                        frameSize = bobResult.frame.size
                     )
 
                     setBobHandshakeStatus(BobHandshakeStatus.SENDING_DHT)
@@ -1226,7 +1220,7 @@ class ChatViewModel @JvmOverloads constructor(
                         skipLocalStore = true
                     )
                     val rttMs = System.currentTimeMillis() - tStart
-                    android.util.Log.i("BobHandshake", "PUT target=${CryptoUtils.toHex(bobResult.target0)} success=$success rtt=${rttMs}ms")
+                    android.util.Log.i("BobHandshake", "PUT success=$success rtt=${rttMs}ms")
                     researchTelemetry?.recordPacketEvent(
                         role = org.pqchat.dht.research.PacketRole.FIRST_SEND,
                         target = bobResult.target0,
@@ -1305,7 +1299,7 @@ class ChatViewModel @JvmOverloads constructor(
 
                     _bobHandshakeDetail.value = null
                     setBobHandshakeStatus(BobHandshakeStatus.PLACED_IN_DHT)
-                    android.util.Log.i("BobHandshake", "GET verified in DHT target=${CryptoUtils.toHex(bobResult.target0)} size=${verified.v.size}")
+                    android.util.Log.i("BobHandshake", "GET verified in DHT size=${verified.v.size}")
 
                     val newContactId = UUID.randomUUID().toString()
                     val newContact = ContactEntity(
@@ -1370,7 +1364,7 @@ class ChatViewModel @JvmOverloads constructor(
                     isBobHandshakeProcessing.set(false)
                     throw e
                 } catch (e: Exception) {
-                    android.util.Log.e("BobHandshake", "Bob handshake failed: ${e.message}")
+                    android.util.Log.e("BobHandshake", "Bob handshake failed (${e.javaClass.simpleName})")
                     _statusNotification.value = "Failed to process QR: ${e.message}"
                     setBobHandshakeStatus(BobHandshakeStatus.FAILED)
                     _isHandshaking.value = false

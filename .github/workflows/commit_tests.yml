@@ -115,6 +115,8 @@ jobs:
 
       - name: Smoke Check Multi-Emulator Orchestrator (3 & 4 Nodes Dry-Run)
         run: |
+          python3 -m pip install -r tools/requirements-e2e.txt
+          python3 -m unittest discover -s tools -p test_e2e_pairing_audit.py
           python3 tools/e2e_emulator_orchestrator.py --nodes 3 --dry-run --full --output-dir build/e2e-dryrun-3
           python3 tools/e2e_emulator_orchestrator.py --nodes 4 --dry-run --full --output-dir build/e2e-dryrun-4
 
@@ -580,6 +582,7 @@ jobs:
         run: |
           export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           export PATH="$ANDROID_HOME/platform-tools:$PATH"
+          python3 -m pip install -r tools/requirements-e2e.txt
 
           mkdir -p build/e2e-screenshots-${{ matrix.nodes }}nodes
           python3 tools/e2e_emulator_orchestrator.py \
@@ -590,11 +593,17 @@ jobs:
             --dave emulator-5560 \
             --apk app/build/outputs/apk/debug/app-debug.apk \
             --output-dir build/e2e-screenshots-${{ matrix.nodes }}nodes \
+            --emulator-logs-dir /tmp \
             --full \
             --e2e-fast-mode
 
-      - name: Publish Simulated E2E Summary to GitHub Job Summary
+      - name: Check pairing audit before publication
+        id: pairing_audit
         if: always()
+        run: test -f "build/e2e-screenshots-${{ matrix.nodes }}nodes/.pairing-audit-passed"
+
+      - name: Publish Simulated E2E Summary to GitHub Job Summary
+        if: always() && steps.pairing_audit.outcome == 'success'
         run: |
           REPORT_FILE="build/e2e-screenshots-${{ matrix.nodes }}nodes/report.md"
           echo "## 📱 Multi-Emulator Simulated DHT Results (${{ matrix.nodes }} Nodes)" >> $GITHUB_STEP_SUMMARY
@@ -608,13 +617,11 @@ jobs:
           fi
 
       - name: Upload E2E Screenshots & Trace Artifacts
-        if: always()
+        if: always() && steps.pairing_audit.outcome == 'success'
         uses: actions/upload-artifact@v7
         with:
           name: simulated-dht-e2e-trace-${{ matrix.nodes }}nodes
-          path: |
-            build/e2e-screenshots-${{ matrix.nodes }}nodes/
-            /tmp/emu_*.log
+          path: build/e2e-screenshots-${{ matrix.nodes }}nodes/
 
       - name: Stop Emulators
         if: always()

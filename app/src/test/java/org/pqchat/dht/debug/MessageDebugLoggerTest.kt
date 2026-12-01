@@ -52,11 +52,8 @@ class MessageDebugLoggerTest {
             )
 
             MessageDebugLogger.logIncomingAliceHandshakeFinalize(
-                target = slot.target,
                 seq = 1L,
-                senderEdPublicKey = slot.edPublicKey,
-                senderSignature = ByteArray(64),
-                frame = frame,
+                frameSize = frame.size,
                 decapsulationSuccess = true
             )
 

@@ -832,29 +832,21 @@ jobs:
           done
 
       - name: Run mobile handshake, Poisson delivery and polling with 30% reply loss
-        id: mobile_chaos
         if: matrix.mode == 'chaos'
         run: |
           # Publish only the measurements produced by this runner.
           : > docs/measurements/network_chaos_results.csv
           sudo apt-get install -y iproute2
+          python3 -m pip install -r tools/requirements-e2e.txt
           python3 tools/e2e_emulator_orchestrator.py --nodes 2 --network-profile 3g \
-            --packet-loss 30 --skip-debloat --output-dir build/e2e-chaos
-
-      - name: Upload network chaos measurements
-        if: always() && matrix.mode == 'chaos' && steps.mobile_chaos.outcome != 'skipped'
-        uses: actions/upload-artifact@v7
-        with:
-          name: network-chaos-measurements
-          path: |
-            docs/measurements/network_chaos_results.csv
-            build/e2e-chaos/report.md
+            --packet-loss 30 --skip-debloat --emulator-logs-dir /tmp --output-dir build/e2e-chaos
 
       - name: Run Multi-Emulator E2E
         if: matrix.mode != 'chaos'
         run: |
           export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           export PATH="$ANDROID_HOME/platform-tools:$PATH"
+          python3 -m pip install -r tools/requirements-e2e.txt
 
           if [ "${{ matrix.mode }}" = "real" ]; then
             DHT_ARGS="--real-dht --basic"
@@ -874,36 +866,49 @@ jobs:
             --dave emulator-5560 \
             --apk app/build/outputs/apk/debug/app-debug.apk \
             --output-dir "$OUTPUT_DIR" \
+            --emulator-logs-dir /tmp \
             --skip-debloat \
             --e2e-fast-mode \
             $([ "${{ matrix.mode }}" = "testbed" ] && echo "--full")
 
+      - name: Check pairing audit before publication
+        id: pairing_audit
+        if: always()
+        run: |
+          case "${{ matrix.mode }}" in
+            chaos) output_dir="build/e2e-chaos" ;;
+            real) output_dir="build/e2e-screenshots-real-dht-${{ matrix.nodes }}nodes" ;;
+            testbed) output_dir="build/e2e-screenshots-dht-testbed-${{ matrix.nodes }}nodes" ;;
+          esac
+          test -f "$output_dir/.pairing-audit-passed"
+          echo "output_dir=$output_dir" >> "$GITHUB_OUTPUT"
+
+      - name: Upload network chaos measurements
+        if: always() && matrix.mode == 'chaos' && steps.pairing_audit.outcome == 'success'
+        uses: actions/upload-artifact@v7
+        with:
+          name: network-chaos-measurements
+          path: |
+            docs/measurements/network_chaos_results.csv
+            ${{ steps.pairing_audit.outputs.output_dir }}/
+
       - name: Publish E2E Summary to GitHub Job Summary
-        if: always() && matrix.mode != 'chaos'
+        if: always() && steps.pairing_audit.outcome == 'success'
         run: |
           if [ "${{ matrix.mode }}" = "real" ]; then
-            REPORT_FILE="build/e2e-screenshots-real-dht-${{ matrix.nodes }}nodes/report.md"
             echo "## 📱 Multi-Emulator Real Mainline DHT Smoke Results (${{ matrix.nodes }} Nodes)" >> $GITHUB_STEP_SUMMARY
-          else
-            REPORT_FILE="build/e2e-screenshots-dht-testbed-${{ matrix.nodes }}nodes/report.md"
+          elif [ "${{ matrix.mode }}" = "testbed" ]; then
             echo "## 📱 Multi-Emulator DHT Testbed Results (${{ matrix.nodes }} Nodes)" >> $GITHUB_STEP_SUMMARY
           fi
-          echo "" >> $GITHUB_STEP_SUMMARY
-          if [ -f "$REPORT_FILE" ]; then
-            cat "$REPORT_FILE" >> $GITHUB_STEP_SUMMARY
-          else
-            echo "ℹ️ Report file $REPORT_FILE was not generated." >> $GITHUB_STEP_SUMMARY
-          fi
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          cat "${{ steps.pairing_audit.outputs.output_dir }}/report.md" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload E2E Screenshots & Trace Artifacts
-        if: always()
+        if: always() && matrix.mode != 'chaos' && steps.pairing_audit.outcome == 'success'
         uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.mode }}-dht-e2e-trace-${{ matrix.nodes }}nodes
-          path: |
-            build/e2e-screenshots-dht-testbed-${{ matrix.nodes }}nodes/
-            build/e2e-screenshots-real-dht-${{ matrix.nodes }}nodes/
-            /tmp/emu_*.log
+          path: ${{ steps.pairing_audit.outputs.output_dir }}/
 
       - name: Stop Emulators
         if: always()

@@ -233,17 +233,17 @@ class Bep44MutableStorage(
             if (localItem != null && (minSeq < 0L || localItem.seq > minSeq)) {
                 val metrics = DhtOpMetrics(nodesQueried = 1, nodesResponded = 1, lookupHops = 1, tokensReceived = 1, putNodesAttempted = 0, putNodesSucceeded = 0, dhtError = null)
                 lastOperationMetrics.set(metrics)
-                logInfo(DhtLeafNode.TAG, "[PQChat] Loopback GET target=$targetHex found=true")
+                logInfo(DhtLeafNode.TAG, "[PQChat] Loopback GET found=true")
                 return@withContext localItem.copy(nodesQueried = 1, nodesResponded = 1, lookupHops = 1)
             } else if (localItem != null && minSeq >= 0L && localItem.seq <= minSeq) {
                 val metrics = DhtOpMetrics(nodesQueried = 1, nodesResponded = 1, lookupHops = 1, tokensReceived = 1, putNodesAttempted = 0, putNodesSucceeded = 0, dhtError = null)
                 lastOperationMetrics.set(metrics)
-                logInfo(DhtLeafNode.TAG, "[PQChat] Loopback GET target=$targetHex found=false (stale seq ${localItem.seq} <= minSeq $minSeq)")
+                logInfo(DhtLeafNode.TAG, "[PQChat] Loopback GET found=false (stale seq ${localItem.seq} <= minSeq $minSeq)")
                 return@withContext null
             } else {
                 val metrics = DhtOpMetrics(nodesQueried = 0, nodesResponded = 0, lookupHops = 0, tokensReceived = 0, putNodesAttempted = 0, putNodesSucceeded = 0, dhtError = null)
                 lastOperationMetrics.set(metrics)
-                logInfo(DhtLeafNode.TAG, "[PQChat] Loopback GET target=$targetHex found=false")
+                logInfo(DhtLeafNode.TAG, "[PQChat] Loopback GET found=false")
                 return@withContext null
             }
         }
@@ -492,7 +492,7 @@ class Bep44MutableStorage(
                 val canFastTerminate = (hop >= minHops || !hasCloserUnqueried || unqueriedPeers.isEmpty())
 
                 if (canFastTerminate && allTopEmpty && !storedPending) {
-                    println("[PQChat] Fast Termination: $topCount closest nodes from pool returned no 'v', no closer candidates in queue (hop=$hop, minHops=$minHops) for target=$targetHex")
+                    println("[PQChat] Fast Termination: $topCount closest nodes from pool returned no 'v', no closer candidates in queue (hop=$hop, minHops=$minHops)")
                     break
                 }
             }
@@ -553,9 +553,9 @@ class Bep44MutableStorage(
 
         val vFoundSize = finalBestItem?.v?.size ?: 0
         val sigValid = finalBestItem != null
-        logInfo(DhtLeafNode.TAG, "[PQChat] getMutable target=$targetHex, skipLocal=$skipLocalStore, candidates=$totalQueried, responded=$totalResponded, hops=$hops, found=${finalBestItem != null}, vFoundSize=$vFoundSize, sigValid=$sigValid")
+        logInfo(DhtLeafNode.TAG, "[PQChat] getMutable skipLocal=$skipLocalStore, candidates=$totalQueried, responded=$totalResponded, hops=$hops, found=${finalBestItem != null}, vFoundSize=$vFoundSize, sigValid=$sigValid")
         if (finalBestItem != null && minSeq >= 0L && finalBestItem.seq <= minSeq) {
-            logInfo(DhtLeafNode.TAG, "[PQChat] getMutable target=$targetHex returning null because best seq ${finalBestItem.seq} <= minSeq $minSeq")
+            logInfo(DhtLeafNode.TAG, "[PQChat] getMutable returning null because best seq ${finalBestItem.seq} <= minSeq $minSeq")
             return@withContext null
         }
         finalBestItem
@@ -623,7 +623,7 @@ class Bep44MutableStorage(
                 localMutableStore[targetHex] = localItem
             }
             lastOperationMetrics.set(DhtOpMetrics(nodesQueried = 1, nodesResponded = 1, lookupHops = 1, tokensReceived = 1, putNodesAttempted = 1, putNodesSucceeded = 1, dhtError = null))
-            logInfo(DhtLeafNode.TAG, "[PQChat] Loopback PUT target=$targetHex success=true")
+            logInfo(DhtLeafNode.TAG, "[PQChat] Loopback PUT success=true")
             return@withContext true
         }
 
@@ -921,7 +921,7 @@ class Bep44MutableStorage(
                 lastDhtError.set(finalMetrics.dhtError)
             }
             val rttMs = System.currentTimeMillis() - tStart
-            logInfo(DhtLeafNode.TAG, "[PQChat] PUT target=$targetHex tokenMap empty (skipLocalStore=$skipLocalStore, queried=${queriesSent.get()}, responded=${responsesReceived.get()}) rtt=${rttMs}ms err=${finalMetrics.dhtError}")
+            logInfo(DhtLeafNode.TAG, "[PQChat] PUT tokenMap empty (skipLocalStore=$skipLocalStore, queried=${queriesSent.get()}, responded=${responsesReceived.get()}) rtt=${rttMs}ms err=${finalMetrics.dhtError}")
             return@withContext allowLocalStore
         }
 
@@ -1043,7 +1043,7 @@ class Bep44MutableStorage(
         }
 
         val rttMs = System.currentTimeMillis() - tStart
-        logInfo(DhtLeafNode.TAG, "[PQChat] PUT target=$targetHex success=$putSuccess rtt=${rttMs}ms queried=${queriesSent.get()} responded=${responsesReceived.get()} tokens=${tokenMap.size} putSent=$putNodesAttemptedCount putAck=$putOkCount err=${finalMetrics.dhtError}")
+        logInfo(DhtLeafNode.TAG, "[PQChat] PUT success=$putSuccess rtt=${rttMs}ms queried=${queriesSent.get()} responded=${responsesReceived.get()} tokens=${tokenMap.size} putSent=$putNodesAttemptedCount putAck=$putOkCount err=${finalMetrics.dhtError}")
 
         putSuccess
     }

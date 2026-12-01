@@ -265,56 +265,19 @@ object MessageDebugLogger {
     }
 
     fun logOutgoingBobHandshake(
-        target: ByteArray,
         seq: Long,
-        frame: ByteArray
+        frameSize: Int
     ) {
         if (!isEnabled) return
 
-        val now = System.currentTimeMillis()
-        val jsonMap = linkedMapOf<String, Any?>(
-            "event" to "MESSAGE_SENT_TO_DHT_SERVER",
-            "direction" to "OUTGOING",
-            "context" to "Bob -> Alice Handshake Finalize (Post-quantum tunnel initialization)",
-            "timestampIso" to formatIsoTimestamp(now),
-            "dhtServerNetwork" to linkedMapOf(
-                "targetHex" to CryptoUtils.toHex(target),
-                "bep44Seq" to seq
-            ),
-            "beforeEncryption_Metadata" to linkedMapOf(
-                "totalPlaintextSize" to "${BinaryFrameCodec.CIPHERTEXT_SIZE} bytes",
-                "header" to linkedMapOf(
-                    "messageType" to "0x01 (TYPE_HANDSHAKE_FINALIZE)",
-                    "seqNum" to 0,
-                    "ackNum" to 0
-                ),
-                "payload" to linkedMapOf(
-                    "type" to "HandshakeFinalize",
-                    "pqcCiphertext_Hybrid" to linkedMapOf(
-                        "algorithm" to "Hybrid (ML-KEM-512 + X25519)",
-                        "role" to "Hybrid KEM Ciphertext (ct_B)",
-                        "sizeBytes" to BinaryFrameCodec.T1_CIPHERTEXT_SIZE,
-                        "description" to "Hybrid encrypted shared secret SS_init using Alice's public key"
-                    ),
-                    "saltBytes" to BinaryFrameCodec.T1_SALT_SIZE,
-                    "paddingBytes" to BinaryFrameCodec.T1_PADDING_SIZE
-                )
-            ),
-            "afterEncryption_Structure" to buildEncryptedStructureMap(
-                frame = frame,
-                pqcLayerInfo = linkedMapOf(
-                    "isDirectPqcCiphertextInPayload" to true,
-                    "pqcAlgorithm" to "Hybrid (ML-KEM-512 + X25519)",
-                    "pqcCiphertextSize" to BinaryFrameCodec.T1_CIPHERTEXT_SIZE,
-                    "description" to "DIRECT HYBRID ENCRYPTION: Hybrid ciphertext (800 B) wrapped in symmetric AES-256-GCM frame."
-                ),
-                dhtTarget = target,
-                dhtSeq = seq,
-                edPublicKey = null
+        emitLog(
+            "SENT POST-QUANTUM HANDSHAKE FINALIZE TO DHT (BOB -> ALICE)",
+            linkedMapOf(
+                "timestampIso" to formatIsoTimestamp(System.currentTimeMillis()),
+                "bep44Seq" to seq,
+                "frameSizeBytes" to frameSize
             )
         )
-
-        emitLog("SENT POST-QUANTUM HANDSHAKE FINALIZE TO DHT (BOB -> ALICE)", jsonMap)
     }
 
     // ==========================================
@@ -569,64 +532,21 @@ object MessageDebugLogger {
     }
 
     fun logIncomingAliceHandshakeFinalize(
-        target: ByteArray,
         seq: Long,
-        senderEdPublicKey: ByteArray?,
-        senderSignature: ByteArray?,
-        frame: ByteArray,
+        frameSize: Int,
         decapsulationSuccess: Boolean
     ) {
         if (!isEnabled) return
 
-        val now = System.currentTimeMillis()
-        val jsonMap = linkedMapOf<String, Any?>(
-            "event" to "MESSAGE_RECEIVED_FROM_DHT_SERVER",
-            "direction" to "INCOMING",
-            "context" to "Alice receives Handshake Finalize (from Bob via Target_0)",
-            "timestampIso" to formatIsoTimestamp(now),
-            "dhtServerNetwork" to linkedMapOf(
-                "targetHex" to CryptoUtils.toHex(target),
+        emitLog(
+            "RECEIVED POST-QUANTUM HANDSHAKE (ALICE <- BOB)",
+            linkedMapOf(
+                "timestampIso" to formatIsoTimestamp(System.currentTimeMillis()),
                 "bep44Seq" to seq,
-                "senderEd25519PublicKeyHex" to (senderEdPublicKey?.let { CryptoUtils.toHex(it) } ?: "unknown"),
-                "hasSignature" to (senderSignature != null)
-            ),
-            "beforeDecryption_EncryptedStructure" to linkedMapOf(
-                "totalFrameSize" to "${frame.size} bytes (raw data fetched from Target_0)",
-                "layer1_Symmetric_AES_GCM" to linkedMapOf(
-                    "algorithm" to "AES-256-GCM (NIST SP 800-38D)",
-                    "symmetricKeyRole" to "kHs (key derived from seedInit)",
-                    "ivSizeBytes" to BinaryFrameCodec.IV_SIZE,
-                    "authenticationTagSizeBytes" to BinaryFrameCodec.TAG_SIZE,
-                    "ciphertextSizeBytes" to BinaryFrameCodec.CIPHERTEXT_SIZE
-                )
-            ),
-            "afterDecryption_Metadata" to linkedMapOf(
-                "decryptionStatus" to "SUCCESS (Decrypted frame with kHs key)",
-                "header" to linkedMapOf(
-                    "messageType" to "0x01 (TYPE_HANDSHAKE_FINALIZE)",
-                    "seqNum" to 0,
-                    "ackNum" to 0
-                ),
-                "payload" to linkedMapOf(
-                    "type" to "HandshakeFinalize",
-                    "pqcCiphertext_Hybrid" to linkedMapOf(
-                        "algorithm" to "Hybrid (ML-KEM-512 + X25519)",
-                        "sizeBytes" to BinaryFrameCodec.T1_CIPHERTEXT_SIZE,
-                        "description" to "Hybrid encrypted secret SS_init generated by Bob"
-                    ),
-                    "saltBytesCount" to BinaryFrameCodec.T1_SALT_SIZE
-                ),
-                "postQuantumAnalysis" to linkedMapOf(
-                    "isDirectPqcCiphertextInPayload" to true,
-                    "pqcAlgorithm" to "Hybrid (ML-KEM-512 + X25519)",
-                    "decapsulationStatus" to if (decapsulationSuccess)
-                        "SUCCESS: Decapsulated SS_init using Alice's private keys (ML-KEM-512 + X25519). Generated bidirectional ratchet chains!"
-                    else "ERROR: Decapsulation failed"
-                )
+                "frameSizeBytes" to frameSize,
+                "decapsulationSuccess" to decapsulationSuccess
             )
         )
-
-        emitLog("RECEIVED AND DECAPSULATED POST-QUANTUM HANDSHAKE (ALICE <- BOB)", jsonMap)
     }
 
     // ==========================================

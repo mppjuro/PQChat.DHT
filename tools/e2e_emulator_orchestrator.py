@@ -11,8 +11,8 @@ Coordinates 2, 3, or 4 Android emulators simultaneously:
 
 Performs physical screen interactions via ADB:
   - Fresh installations (pm clear, install APK, grant permissions)
-  - Full PQC Handshake (X25519 + ML-KEM-512) via QR screenshot / clipboard transfer
-  - Decodes 864 bytes hybrid key via ZXing QRCodeReader / system clipboard
+  - Full PQC handshake (X25519 + ML-KEM-512) via a private QR image transfer
+  - Decodes the pairing image through the Android gallery scanner
   - Encapsulates and publishes BEP 44 TYPE_HANDSHAKE_FINALIZE (900 B)
   - Obtains SAS identity match on both sides and enters Chat
   - Creates decentralized Group Conversation with participants
@@ -24,16 +24,22 @@ import argparse
 import csv
 from contextlib import ExitStack
 import datetime
+import io
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
+import uuid
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
+
+from e2e_pairing_audit import AUDIT_MARKER, PairingAudit, pairing_payloads
 
 if hasattr(sys.stdout, "reconfigure"):
     try:
@@ -178,10 +184,11 @@ class AdbDevice:
         self._cached_ui: Optional[ET.Element] = None
         self._last_dump_time: float = 0.0
         self._is_debloated: bool = False
+        self.allow_artifact_screenshots: bool = True
         self._detect_screen_size()
 
     def get_app_start_flags(self) -> str:
-        flags = []
+        flags = ["--ez e2e_qr_image_capture true"]
         if self.real_dht:
             flags.append("--ez use_real_dht true --ez is_local_testbed false")
         else:
@@ -225,7 +232,7 @@ class AdbDevice:
     def checked(self, *args: str) -> str:
         code, out, err = self.run_cmd(list(args))
         if code or any(line.startswith("KO") for line in (out + err).splitlines()):
-            raise RuntimeError(f"{self.name}: {' '.join(args)} failed: {out} {err}")
+            raise RuntimeError(f"{self.name}: ADB {args[0]} failed (exit code {code})")
         return out
 
     def apply_network_profile(self, profile: str, cleanup: ExitStack):
@@ -438,6 +445,8 @@ logcat -c
         self.invalidate_ui_cache()
 
     def screencap(self, filename: str) -> Optional[Path]:
+        if not self.allow_artifact_screenshots:
+            return None
         filepath = self.output_dir / f"{filename}.png"
         print(f"[{self.name}] Capturing screenshot -> {filepath.name}", flush=True)
         if self.dry_run:
@@ -454,6 +463,24 @@ logcat -c
             self.shell(f"rm -f {remote_tmp}")
         return None
 
+    def capture_pairing_image(self, image_path: Path) -> bool:
+        """Capture the QR card to a private location outside the artifact directory."""
+        from PIL import Image, ImageOps
+
+        bounds = self.find_node(test_tag="handshake_qr_code_card")
+        if not bounds:
+            return False
+        result = subprocess.run(
+            ["adb", "-s", self.serial, "exec-out", "screencap", "-p"],
+            capture_output=True, timeout=15, check=False
+        )
+        if result.returncode != 0:
+            return False
+        with Image.open(io.BytesIO(result.stdout)) as screenshot:
+            qr = screenshot.crop(bounds).convert("RGB")
+            ImageOps.expand(qr, border=16, fill="white").save(image_path)
+        return True
+
     def dump_logcat(self, filename: str) -> Optional[Path]:
         log_path = self.output_dir / f"{filename}.txt"
         print(f"[{self.name}] Dumping logcat -> {log_path.name}", flush=True)
@@ -461,11 +488,13 @@ logcat -c
             return log_path
         try:
             code, out, _ = self.shell("logcat -d -v threadtime")
+            if code != 0:
+                return None
             with open(log_path, "w", encoding="utf-8", errors="replace") as f:
                 f.write(out)
             return log_path
-        except Exception as e:
-            print(f"[{self.name}] Logcat dump failed: {e}", flush=True)
+        except OSError:
+            print(f"[{self.name}] Logcat dump failed at {log_path.name}", flush=True)
             return None
 
     def wake_and_unlock(self):
@@ -495,56 +524,16 @@ logcat -c
         if code != 0:
             self.shell(f"uiautomator dump {dump_path}", timeout=dump_timeout)
 
-        code, out, _ = self.shell(f"cat {dump_path}", timeout=cat_timeout)
+        code, out, _ = self.shell(f"cat {dump_path}; status=$?; rm -f {dump_path}; exit $status", timeout=cat_timeout)
         if code == 0 and out.strip().startswith("<?xml"):
             try:
                 root = ET.fromstring(out)
                 self._cached_ui = root
                 self._last_dump_time = time.time()
                 return root
-            except Exception as e:
-                print(f"[{self.name}] XML parse error: {e}", flush=True)
+            except ET.ParseError:
+                print(f"[{self.name}] UI XML could not be parsed", flush=True)
 
-        return None
-
-    def import_current_handshake(self, payload: Optional[str]) -> bool:
-        if not payload or not re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", payload):
-            return False
-        self.close_keyboard()
-        if not self.click_element(test_tag="handshake_toggle_manual_paste"):
-            return False
-        if not self.click_element(test_tag="handshake_manual_payload_input"):
-            return False
-        # Pass the public invitation through stdin so command logs contain no QR data.
-        subprocess.run(["adb", "-s", self.serial, "shell", "-T", 'input text "$(cat)"'],
-                       input=payload, text=True, check=True, timeout=60)
-        self.close_keyboard()
-        # Collapse the input before scrolling to the validation status and action button.
-        self.click_element(test_tag="handshake_toggle_manual_paste")
-        return self.wait_for_element(text="Valid Hybrid Handshake", timeout=15)
-
-    def extract_alice_qr_b64(self) -> Optional[str]:
-        """Extracts Alice's generated QR Base64 payload from logcat."""
-        if self.dry_run:
-            return "TEST_BASE64_PAYLOAD_864_BYTES_DUMMY"
-        try:
-            code, out, _ = self.shell("logcat -d -s AliceHandshake")
-            if code == 0 and out:
-                for line in reversed(out.splitlines()):
-                    if "QR_PAYLOAD_B64=" in line:
-                        payload = line.split("QR_PAYLOAD_B64=")[-1].strip()
-                        if payload and len(payload) >= 1000:
-                            return payload
-            # Fallback scan without tag filter if needed
-            code2, out2, _ = self.shell("logcat -d")
-            if code2 == 0 and out2:
-                for line in reversed(out2.splitlines()):
-                    if "QR_PAYLOAD_B64=" in line:
-                        payload = line.split("QR_PAYLOAD_B64=")[-1].strip()
-                        if payload and len(payload) >= 1000:
-                            return payload
-        except Exception as e:
-            print(f"[{self.name}] Failed to extract Alice QR payload: {e}", flush=True)
         return None
 
     @staticmethod
@@ -1033,12 +1022,38 @@ logcat -c
 
     def push_file(self, local_path: Path, remote_path: str):
         print(f"[{self.name}] Pushing {local_path.name} -> {remote_path}", flush=True)
-        self.run_cmd(["push", str(local_path), remote_path])
+        self.checked("push", str(local_path), remote_path)
 
     def broadcast_media_scan(self, file_path: str):
         print(f"[{self.name}] Broadcasting media scan for {file_path}", flush=True)
         self.shell(f"am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d file://{file_path}")
-        self.shell(f"content insert --uri content://media/external/images/media --bind _data:s:{file_path} --bind mime_type:s:image/png")
+
+    def scan_pairing_image(self, image_path: Path) -> bool:
+        """Pass an image to the app's Android QR gallery decoder and remove the staged image."""
+        filename = f"pqchat-e2e-{uuid.uuid4().hex}.png"
+        remote_path = f"/sdcard/Pictures/{filename}"
+        try:
+            self.checked("shell", "mkdir -p /sdcard/Pictures")
+            self.push_file(image_path, remote_path)
+            self.broadcast_media_scan(remote_path)
+            self.sleep(1.0)
+            if not self.click_element(test_tag="handshake_gallery_button", text="Scan QR"):
+                return False
+            self.sleep(2.0)
+            thumbnail = (
+                self.find_node(text=filename)
+                or self.find_node(content_desc=filename)
+                or self.find_node(resource_id="icon_thumbnail")
+                or self.find_node(resource_id="thumbnail")
+            )
+            if not thumbnail:
+                return False
+            left, top, right, bottom = thumbnail
+            self.tap((left + right) // 2, (top + bottom) // 2)
+            return self.wait_for_element(text="Valid Hybrid Handshake", timeout=15)
+        finally:
+            self.shell(f"rm -f {remote_path}")
+            self.broadcast_media_scan(remote_path)
 
     def clear_data(self, package: str = "org.pqchat.dht"):
         print(f"[{self.name}] Clearing data for {package}", flush=True)
@@ -1079,6 +1094,9 @@ class MultiEmulatorOrchestrator:
         self.output_dir = Path(args.output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.report_path = self.output_dir / "report.md"
+        self.pairing_audit = PairingAudit()
+        self.audit_marker = self.output_dir / AUDIT_MARKER
+        self.audit_marker.unlink(missing_ok=True)
         self.nodes_count = args.nodes
         self.dry_run = getattr(args, "dry_run", False)
 
@@ -1168,69 +1186,86 @@ class MultiEmulatorOrchestrator:
         with open(self.report_path, "w", encoding="utf-8") as f:
             f.write(report_text)
 
-        step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
-        if step_summary:
-            try:
-                with open(step_summary, "a", encoding="utf-8") as sf:
-                    sf.write("\n" + report_text)
-                print(f"[Orchestrator] Wrote execution summary to $GITHUB_STEP_SUMMARY ({step_summary})", flush=True)
-            except Exception as se:
-                print(f"[Orchestrator] Failed writing to $GITHUB_STEP_SUMMARY: {se}", flush=True)
+    def audit_publication(self) -> bool:
+        """Scan current device logs and immutable artifact snapshots before permitting upload."""
+        if self.dry_run:
+            return True
+        logs = [dev.dump_logcat(f"{dev.name.lower()}_logcat") for dev in self.active_devices]
+        all_logs_collected = None not in logs
+        if not all_logs_collected:
+            print("[Pairing audit] Could not collect logcat from every device", flush=True)
+        try:
+            if getattr(self.args, "emulator_logs_dir", None):
+                for dev in self.active_devices:
+                    port = dev.serial.removeprefix("emulator-")
+                    source = Path(self.args.emulator_logs_dir) / f"emu_{port}.log"
+                    shutil.copyfile(source, self.output_dir / f"{dev.name.lower()}_emulator.log")
+            paths = [path for path in self.output_dir.rglob("*") if path.is_file()]
+            if getattr(self.args, "network_profile", None):
+                paths.append(Path("docs/measurements/network_chaos_results.csv"))
+            leaks = self.pairing_audit.find_leaks(paths)
+            for path in leaks:
+                print(f"[Pairing audit] Found pairing data in {path}", flush=True)
+            complete = self.pairing_audit.registered_invitations == self.pairing_audit.expected_invitations
+            print(f"[Pairing audit] Scanned {len(paths)} files; {len(leaks)} with pairing data; "
+                  f"{self.pairing_audit.registered_invitations}/"
+                  f"{self.pairing_audit.expected_invitations} invitations recorded", flush=True)
+            if leaks or not complete or not all_logs_collected:
+                return False
+            self.audit_marker.touch()
+            return True
+        except Exception as error:
+            print(f"[Pairing audit] Could not finish ({type(error).__name__})", flush=True)
+            return False
 
     def run(self) -> bool:
         print("=" * 70, flush=True)
         print(f"STARTING MULTI-EMULATOR E2E TEST ORCHESTRATION ({self.nodes_count} NODES)", flush=True)
         print("=" * 70, flush=True)
 
+        scenario_passed = False
         try:
             self.dht_cluster.start()
-            if getattr(self.args, "network_profile", None):
-                return self.run_network_chaos()
-            self._phase_0_init_and_health_check()
-            ok_phase1 = self._phase_1_handshakes()
-            if not ok_phase1:
-                print("[Orchestrator] Fail-Fast: Pairwise handshakes failed. Aborting further phases.", flush=True)
-                for dev in self.active_devices:
-                    dev.dump_logcat(f"{dev.name.lower()}_logcat")
-                self.generate_report()
-                return False
-            self._phase_2_direct_messaging_and_rekey()
-            if self.args.basic and self.nodes_count < 3:
-                print("[Orchestrator] Basic two-node chat mode: skipping group phases.", flush=True)
-            else:
-                self._phase_3_create_group()
-                self._phase_4_join_group_on_participants()
-                self._phase_5_group_multi_turn_messaging()
-                if not self.args.basic and self.nodes_count >= 3:
-                    self._phase_6_group_polls()
-                    self._phase_7_group_voice_notes()
-                    self._phase_8_group_50_message_auto_rekey()
-
-            if getattr(self.args, "full", False) and not self.args.basic:
-                self._phase_optional_diagnostics()
-
-            for dev in self.active_devices:
-                dev.dump_logcat(f"{dev.name.lower()}_logcat")
-
-            all_passed = all(e["status"] in ("PASS", "WARN") for e in self.report_entries)
-            self.generate_report()
-            print("=" * 70, flush=True)
-            print(f"E2E ORCHESTRATION FINISHED: {'SUCCESS' if all_passed else 'FAILURE'}", flush=True)
-            print(f"Detailed report generated at: {self.report_path}", flush=True)
-            print("=" * 70, flush=True)
-            return all_passed
-        except Exception as e:
-            for dev in self.active_devices:
-                try:
-                    dev.screencap(f"fatal_err_{dev.name.lower()}")
-                except Exception:
-                    pass
-            self.log_step("FATAL_ERROR", "FAIL", str(e))
-            self.generate_report()
-            print(f"Exception during orchestration: {e}", flush=True)
-            return False
+            scenario_passed = self.run_scenario()
+        except Exception as error:
+            self.log_step("FATAL_ERROR", "FAIL", f"Orchestration failed ({type(error).__name__})")
         finally:
-            self.dht_cluster.stop()
+            try:
+                self.dht_cluster.stop()
+                self.generate_report()
+            finally:
+                audit_passed = self.audit_publication()
+
+        all_passed = scenario_passed and audit_passed
+        print("=" * 70, flush=True)
+        print(f"E2E ORCHESTRATION FINISHED: {'SUCCESS' if all_passed else 'FAILURE'}", flush=True)
+        print(f"Detailed report generated at: {self.report_path}", flush=True)
+        print("=" * 70, flush=True)
+        return all_passed
+
+    def run_scenario(self) -> bool:
+        """Run the selected test phases before the common report and audit step."""
+        if getattr(self.args, "network_profile", None):
+            return self.run_network_chaos()
+        self._phase_0_init_and_health_check()
+        if not self._phase_1_handshakes():
+            print("[Orchestrator] Pairwise handshakes failed. Aborting further phases.", flush=True)
+            return False
+        self._phase_2_direct_messaging_and_rekey()
+        if self.args.basic and self.nodes_count < 3:
+            print("[Orchestrator] Basic two-node chat mode: skipping group phases.", flush=True)
+        else:
+            self._phase_3_create_group()
+            self._phase_4_join_group_on_participants()
+            self._phase_5_group_multi_turn_messaging()
+            if not self.args.basic and self.nodes_count >= 3:
+                self._phase_6_group_polls()
+                self._phase_7_group_voice_notes()
+                self._phase_8_group_50_message_auto_rekey()
+
+        if getattr(self.args, "full", False) and not self.args.basic:
+            self._phase_optional_diagnostics()
+        return all(entry["status"] in ("PASS", "WARN") for entry in self.report_entries)
 
     def run_network_chaos(self) -> bool:
         profile = self.args.network_profile
@@ -1238,7 +1273,7 @@ class MultiEmulatorOrchestrator:
         row = dict(profile=profile, configured_loss_pct=loss, handshake_ok=False,
                    scheduled_sends=0, foreground_polls=0, delivered=False,
                    dropped_replies=0, elapsed_s=0, passed=False,
-                   handshake_input="current_qr_payload")
+                   handshake_input="android_gallery_qr")
         start = time.monotonic()
         try:
             with ExitStack() as cleanup:
@@ -1255,7 +1290,8 @@ class MultiEmulatorOrchestrator:
                         for device, peer in ((self.alice, "Bob"), (self.bob, "Alice")):
                             if not device.click_element(test_tag=f"contact_item_{peer}", text=peer):
                                 raise RuntimeError(f"Missing chat with {peer}")
-                            device.checked("shell", "logcat -c")
+                        scheduled_start = self.alice.checked("logcat", "-d", "-s", "ChaosProbe:I").count("scheduled-send")
+                        polling_start = self.bob.checked("logcat", "-d", "-s", "ChaosProbe:I").count("foreground-poll")
                         if not self.alice.click_element(test_tag="chat_message_input"):
                             raise RuntimeError("Missing message input")
                         probe = "Mobile_network_delivery_probe"
@@ -1267,12 +1303,12 @@ class MultiEmulatorOrchestrator:
                         deadline = time.monotonic() + 90
                         while True:
                             logs = self.bob.checked("logcat", "-d", "-s", "ChaosProbe:I")
-                            row["foreground_polls"] = logs.count("foreground-poll")
+                            row["foreground_polls"] = logs.count("foreground-poll") - polling_start
                             if row["foreground_polls"] >= 2 or time.monotonic() >= deadline:
                                 break
                             time.sleep(2)
                         logs = self.alice.checked("logcat", "-d", "-s", "ChaosProbe:I")
-                        row["scheduled_sends"] = logs.count("scheduled-send")
+                        row["scheduled_sends"] = logs.count("scheduled-send") - scheduled_start
                 finally:
                     row["dropped_replies"] = dropped_replies()
             row["passed"] = (row["delivered"] and row["scheduled_sends"] > 0 and
@@ -1288,7 +1324,6 @@ class MultiEmulatorOrchestrator:
                     writer.writeheader()
                 writer.writerow(row)
             self.log_step("Network chaos", "PASS" if row["passed"] else "FAIL", str(row))
-            self.generate_report()
 
     def _enable_strict_poisson_for_probe(self):
         if not self.alice.click_element(test_tag="contact_list_settings_button", auto_scroll=False):
@@ -1338,14 +1373,14 @@ class MultiEmulatorOrchestrator:
             if self.args.real_dht:
                 peers = dev.wait_for_dht_peers(min_peers=4, timeout=20.0)
                 peer_info = f" (DHT peers={peers})"
-            dev.shell("logcat -G 16M && logcat -c")
+            dev.shell("logcat -G 16M")
             sc = dev.screencap(f"00_{dev.name.lower()}_started")
             if ready:
                 self.log_step(f"Init {dev.name}", "PASS", f"{dev.name} clean install & launch verified{peer_info}", sc)
             else:
                 self.log_step(f"Init {dev.name}", "WARN", f"{dev.name} launch timed out waiting for ContactListScreen{peer_info}", sc)
 
-    def _perform_pair_handshake(self, initiator: AdbDevice, responder: AdbDevice, step_num: str, pair_label: str, is_retryable: bool = False) -> bool:
+    def _perform_pair_handshake(self, initiator: AdbDevice, responder: AdbDevice, pair_label: str, is_retryable: bool = False) -> bool:
         print(f"\n--- PAIR HANDSHAKE: {initiator.name} & {responder.name} ({pair_label}) ---", flush=True)
         fail_status = "WARN" if is_retryable else "FAIL"
         retry_note = " (will retry)" if is_retryable else ""
@@ -1382,41 +1417,16 @@ class MultiEmulatorOrchestrator:
             self.sleep(0.5)
 
             # Initiator: Tap "Generate ML-KEM-512 QR Code"
-            initiator.click_element(test_tag="handshake_generate_qr_button", text="Generate ML-KEM-512", auto_scroll=False)
-            qr_gen_ok = (
-                initiator.wait_for_element(test_tag="handshake_qr_code_card", timeout=20)
-                or initiator.wait_for_element(text="Rendezvous Target_0", timeout=5)
-            )
-            self.sleep(0.5)
-            qr_sc = initiator.screencap(f"{step_num}_{pair_label}_qr")
-
-            # Immediately extract Alice's generated QR Base64 payload from logcat
-            b64_payload = initiator.extract_alice_qr_b64()
-            if b64_payload:
-                print(f"[{initiator.name}] Successfully extracted Alice QR payload ({len(b64_payload)} B Base64)", flush=True)
-                qr_gen_ok = True
+            clicked = initiator.click_element(test_tag="handshake_generate_qr_button", text="Generate ML-KEM-512", auto_scroll=False)
+            if clicked and not self.dry_run:
+                self.pairing_audit.expected_invitations += 1
+            qr_gen_ok = clicked and initiator.wait_for_element(test_tag="handshake_qr_code_card", timeout=20)
 
             if qr_gen_ok:
-                self.log_step(f"{initiator.name} QR Generated ({pair_label})", "PASS", f"{initiator.name} generated hybrid ML-KEM-512 QR (864 B)", qr_sc)
+                self.log_step(f"{initiator.name} QR Generated ({pair_label})", "PASS", f"{initiator.name} generated a synthetic pairing QR")
             else:
-                self.log_step(f"{initiator.name} QR Generated ({pair_label})", fail_status, f"Failed to generate QR code on {initiator.name} within timeout{retry_note}", qr_sc)
+                self.log_step(f"{initiator.name} QR Generated ({pair_label})", fail_status, f"Failed to generate QR code on {initiator.name} within timeout{retry_note}")
                 return False
-
-            chaos = bool(getattr(self.args, "network_profile", None))
-            if not chaos:
-                # 2. Push key material to responder
-                # Clean any old images or text files in /sdcard/ and /sdcard/Pictures/ to ensure PhotoPicker only shows the fresh QR
-                responder.shell("rm -f /sdcard/*.png /sdcard/Pictures/*.png /sdcard/Pictures/*.txt")
-                if b64_payload:
-                    escaped_b64 = b64_payload.replace('"', '\\"')
-                    responder.shell(f'cmd clipboard set-text "{escaped_b64}"')
-                    responder.shell(f'echo "{escaped_b64}" > /sdcard/Pictures/{pair_label}_b64.txt')
-
-                if qr_sc and qr_sc.exists():
-                    remote_qr = f"/sdcard/Pictures/{pair_label}_qr.png"
-                    responder.push_file(qr_sc, remote_qr)
-                    responder.broadcast_media_scan(remote_qr)
-                    self.sleep(1.0)
 
             # 3. Responder: Ensure awake and open Join Chat tab
             responder.wake_and_unlock()
@@ -1445,57 +1455,12 @@ class MultiEmulatorOrchestrator:
             self.sleep(0.5)
             responder.close_keyboard()
 
-            # Responder: Prioritize gallery QR scan (fast and 100% reliable on API 34)
-            if chaos:
-                # The photo picker may retain thumbnails from previous runs on the same AVD.
-                valid_qr = responder.import_current_handshake(b64_payload)
-            else:
-                valid_qr = False
-                print(f"[{responder.name}] Scanning QR code from gallery image...", flush=True)
-                responder.click_element(test_tag="handshake_gallery_button", text="Scan QR")
-                self.sleep(2.0)
+            valid_qr = self._transfer_pairing_image(initiator, responder)
 
-                # In PhotoPicker: tap thumbnail or first grid item
-                thumb_bounds = (
-                    responder.find_node(resource_id="icon_thumbnail")
-                    or responder.find_node(content_desc="Photo")
-                    or responder.find_node(resource_id="thumbnail")
-                )
-                if thumb_bounds:
-                    cx = (thumb_bounds[0] + thumb_bounds[2]) // 2
-                    cy = (thumb_bounds[1] + thumb_bounds[3]) // 2
-                    responder.tap(cx, cy)
-                    self.sleep(1.5)
-                else:
-                    if not responder.find_node(test_tag="handshake_bob_name_input"):
-                        responder.back()
-                        self.sleep(1.0)
-
-                valid_qr = responder.wait_for_element(text="Valid Hybrid Handshake", timeout=5)
-
-                # Fallback 1: Clipboard paste if gallery did not validate immediately
-                if not valid_qr:
-                    print(f"[{responder.name}] Gallery scan unconfirmed, trying clipboard paste...", flush=True)
-                    if responder.click_element(test_tag="handshake_paste_clipboard_button", text="Paste Hybrid Key"):
-                        self.sleep(1.0)
-                        valid_qr = responder.wait_for_element(text="Valid Hybrid Handshake", timeout=3)
-
-                # Fallback 2: Manual paste toggle
-                if not valid_qr and b64_payload:
-                    print(f"[{responder.name}] Falling back to manual paste toggle...", flush=True)
-                    responder.close_keyboard()
-                    responder.scroll_down()
-                    responder.click_element(test_tag="handshake_toggle_manual_paste", text="paste Base64")
-                    self.sleep(0.5)
-                    responder.click_element(test_tag="handshake_paste_clipboard_button")
-                    self.sleep(0.5)
-                    valid_qr = responder.wait_for_element(text="Valid Hybrid Handshake", timeout=5)
-
-            sc_resp_verified = responder.screencap(f"{step_num}_{pair_label}_verified")
             if valid_qr:
-                self.log_step(f"{responder.name} Verified QR ({pair_label})", "PASS", f"Decoded 864 bytes hybrid key for {pair_label}", sc_resp_verified)
+                self.log_step(f"{responder.name} Verified QR ({pair_label})", "PASS", "Android decoded the synthetic pairing image")
             else:
-                self.log_step(f"{responder.name} Verified QR ({pair_label})", fail_status, f"Failed to decode or validate 864 bytes hybrid key for {pair_label}{retry_note}", sc_resp_verified)
+                self.log_step(f"{responder.name} Verified QR ({pair_label})", fail_status, f"Failed to decode or validate the pairing image{retry_note}")
                 return False
 
             # Close keyboard and scroll to make Encapsulate button visible
@@ -1552,12 +1517,11 @@ class MultiEmulatorOrchestrator:
 
                 self.sleep(2.0)
 
-            sc_sas = initiator.screencap(f"{step_num}_{pair_label}_sas")
             if init_sas and resp_sas:
-                self.log_step(f"SAS Verified ({pair_label})", "PASS", f"SAS verification completed on {initiator.name} and {responder.name}", sc_sas)
+                self.log_step(f"SAS Verified ({pair_label})", "PASS", f"SAS verification completed on {initiator.name} and {responder.name}")
                 handshake_ok = True
             else:
-                self.log_step(f"SAS Verified ({pair_label})", fail_status, f"SAS verification not reached within timeout (initiator={init_sas}, responder={resp_sas}){retry_note}", sc_sas)
+                self.log_step(f"SAS Verified ({pair_label})", fail_status, f"SAS verification not reached within timeout (initiator={init_sas}, responder={resp_sas}){retry_note}")
                 handshake_ok = False
 
         finally:
@@ -1575,25 +1539,38 @@ class MultiEmulatorOrchestrator:
                     print(f"[{dev.name}] Cleanup exception: {e}", flush=True)
 
         if handshake_ok:
-            sc_init_contacts = initiator.screencap(f"{step_num}_{pair_label}_{initiator.name.lower()}_contacts")
-            sc_resp_contacts = responder.screencap(f"{step_num}_{pair_label}_{responder.name.lower()}_contacts")
-            self.log_step(f"Handshake Complete ({pair_label})", "PASS", f"Cryptographic pairwise handshake verified between {initiator.name} and {responder.name}", sc_init_contacts)
+            self.log_step(f"Handshake Complete ({pair_label})", "PASS", f"Cryptographic pairwise handshake verified between {initiator.name} and {responder.name}")
             return True
         else:
             self.log_step(f"Handshake Complete ({pair_label})", fail_status, f"Pairwise handshake failed between {initiator.name} and {responder.name}{retry_note}")
             return False
 
+    def _transfer_pairing_image(self, initiator: AdbDevice, responder: AdbDevice) -> bool:
+        if self.dry_run:
+            return True
+        with tempfile.TemporaryDirectory(prefix="pqchat-pairing-") as temporary_dir:
+            image_path = Path(temporary_dir) / "pairing.png"
+            if not initiator.capture_pairing_image(image_path):
+                return False
+            payloads = pairing_payloads(image_path)
+            if len(payloads) != 1:
+                return False
+            self.pairing_audit.register_invitation(payloads[0])
+            return responder.scan_pairing_image(image_path)
+
     def _phase_1_handshakes(self) -> bool:
         print("\n--- PHASE 1: PAIRWISE HANDSHAKES ---", flush=True)
+        for dev in self.active_devices:
+            dev.allow_artifact_screenshots = False
 
         # 1. Alice <-> Bob (with 1 retry attempt if initial attempt fails)
-        ok_ab = self._perform_pair_handshake(self.alice, self.bob, "01", "alice_bob", is_retryable=True)
+        ok_ab = self._perform_pair_handshake(self.alice, self.bob, "alice_bob", is_retryable=True)
         if not ok_ab:
             print("[Orchestrator] Alice-Bob handshake attempt 1 failed. Resetting screens to ContactListScreen and retrying (attempt 2)...", flush=True)
             self.alice.navigate_to_contact_list()
             self.bob.navigate_to_contact_list()
             self.sleep(2.0)
-            ok_ab = self._perform_pair_handshake(self.alice, self.bob, "01b", "alice_bob_retry", is_retryable=False)
+            ok_ab = self._perform_pair_handshake(self.alice, self.bob, "alice_bob_retry", is_retryable=False)
 
         if not ok_ab:
             print("[Orchestrator] ERROR: Alice-Bob handshake failed after retry. Stopping pairwise handshakes.", flush=True)
@@ -1601,28 +1578,33 @@ class MultiEmulatorOrchestrator:
 
         # 2. Alice <-> Charlie (if nodes >= 3)
         if self.charlie:
-            ok_ac = self._perform_pair_handshake(self.alice, self.charlie, "02", "alice_charlie", is_retryable=True)
+            ok_ac = self._perform_pair_handshake(self.alice, self.charlie, "alice_charlie", is_retryable=True)
             if not ok_ac:
                 print("[Orchestrator] Alice-Charlie handshake attempt 1 failed. Retrying (attempt 2)...", flush=True)
                 self.alice.navigate_to_contact_list()
                 self.charlie.navigate_to_contact_list()
                 self.sleep(2.0)
-                ok_ac = self._perform_pair_handshake(self.alice, self.charlie, "02b", "alice_charlie_retry", is_retryable=False)
+                ok_ac = self._perform_pair_handshake(self.alice, self.charlie, "alice_charlie_retry", is_retryable=False)
             if not ok_ac:
                 return False
 
         # 3. Alice <-> Dave (if nodes >= 4)
         if self.dave:
-            ok_ad = self._perform_pair_handshake(self.alice, self.dave, "03", "alice_dave", is_retryable=True)
+            ok_ad = self._perform_pair_handshake(self.alice, self.dave, "alice_dave", is_retryable=True)
             if not ok_ad:
                 print("[Orchestrator] Alice-Dave handshake attempt 1 failed. Retrying (attempt 2)...", flush=True)
                 self.alice.navigate_to_contact_list()
                 self.dave.navigate_to_contact_list()
                 self.sleep(2.0)
-                ok_ad = self._perform_pair_handshake(self.alice, self.dave, "03b", "alice_dave_retry", is_retryable=False)
+                ok_ad = self._perform_pair_handshake(self.alice, self.dave, "alice_dave_retry", is_retryable=False)
             if not ok_ad:
                 return False
 
+        for dev in self.active_devices:
+            if not dev.navigate_to_contact_list():
+                return False
+        for dev in self.active_devices:
+            dev.allow_artifact_screenshots = True
         return True
 
     def _phase_2_direct_messaging_and_rekey(self):
@@ -2577,6 +2559,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--nodes", type=int, default=3, choices=[2, 3, 4], help="Number of emulator nodes to test (2, 3, or 4)")
     parser.add_argument("--apk", default="app/build/outputs/apk/debug/app-debug.apk", help="Path to app-debug.apk")
     parser.add_argument("--output-dir", default="build/e2e-screenshots", help="Directory to save screenshots and report")
+    parser.add_argument("--emulator-logs-dir", help="Directory containing emulator process logs to snapshot and audit")
     parser.add_argument("--skip-install", action="store_true", help="Skip APK install if already deployed")
     parser.add_argument("--full", action="store_true", help="Run additional optional phases (reactions, diagnostics)")
     parser.add_argument("--basic", action="store_true", help="Run a reduced smoke test: direct chat for 2 nodes, two-turn group chat for 3/4 nodes")
