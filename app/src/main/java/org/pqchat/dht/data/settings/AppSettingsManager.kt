@@ -216,18 +216,48 @@ class AppSettingsManager(
     )
     val isDuressActive: StateFlow<Boolean> = _isDuressActive.asStateFlow()
 
-    // Master's thesis anonymous research telemetry (default FALSE, explicitly opt-in)
+    // Master's thesis anonymous research telemetry — 3 independent consents, ALL default FALSE
+    // 1. Remote upload consent (optional receiver such as Firebase)
     private val _isAnonymousStatsEnabled = MutableStateFlow(
         prefs?.getBoolean(KEY_ANONYMOUS_STATS, false) ?: false
     )
     val isAnonymousStatsEnabled: StateFlow<Boolean> = _isAnonymousStatsEnabled.asStateFlow()
 
+    // 2. Local passive measurement consent (device-only traces & local export)
     private val _localResearchEnabled = MutableStateFlow(prefs?.getBoolean(KEY_LOCAL_RESEARCH, false) ?: false)
     val localResearchEnabled: StateFlow<Boolean> = _localResearchEnabled.asStateFlow()
+
+    // 3. Active DHT retention probes consent (separate from passive local measurement & upload)
+    private val _activeProbesEnabled = MutableStateFlow(prefs?.getBoolean(KEY_ACTIVE_PROBES, false) ?: false)
+    val activeProbesEnabled: StateFlow<Boolean> = _activeProbesEnabled.asStateFlow()
+
+    // Bounded retention window for local raw traces (default 7 days, clamped 1h..30d)
+    private val _localTraceRetentionMs = MutableStateFlow(
+        prefs?.getLong(KEY_LOCAL_TRACE_RETENTION_MS, DEFAULT_LOCAL_TRACE_RETENTION_MS)
+            ?: DEFAULT_LOCAL_TRACE_RETENTION_MS
+    )
+    val localTraceRetentionMs: StateFlow<Long> = _localTraceRetentionMs.asStateFlow()
 
     fun setLocalResearchEnabled(enabled: Boolean) {
         prefs?.edit()?.putBoolean(KEY_LOCAL_RESEARCH, enabled)?.apply()
         _localResearchEnabled.value = enabled
+    }
+
+    fun setActiveProbesEnabled(enabled: Boolean) {
+        prefs?.edit()?.putBoolean(KEY_ACTIVE_PROBES, enabled)?.apply()
+        _activeProbesEnabled.value = enabled
+    }
+
+    fun setLocalTraceRetentionMs(millis: Long) {
+        val bounded = millis.coerceIn(MIN_LOCAL_TRACE_RETENTION_MS, MAX_LOCAL_TRACE_RETENTION_MS)
+        prefs?.edit()?.putLong(KEY_LOCAL_TRACE_RETENTION_MS, bounded)?.apply()
+        _localTraceRetentionMs.value = bounded
+    }
+
+    fun revokeAllResearchConsent() {
+        setAnonymousStatsEnabled(false)
+        setActiveProbesEnabled(false)
+        setLocalResearchEnabled(false)
     }
 
     private val _statsProbeIntervalMs = MutableStateFlow(
@@ -774,7 +804,12 @@ class AppSettingsManager(
         private const val KEY_IS_DURESS_ACTIVE = "is_duress_active"
         private const val KEY_ANONYMOUS_STATS = "anonymous_stats_enabled"
         private const val KEY_LOCAL_RESEARCH = "local_research_enabled"
+        private const val KEY_ACTIVE_PROBES = "research_active_probes_enabled"
+        private const val KEY_LOCAL_TRACE_RETENTION_MS = "research_local_trace_retention_ms"
         private const val KEY_STATS_PROBE_INTERVAL = "stats_probe_interval"
+        const val MIN_LOCAL_TRACE_RETENTION_MS = 60L * 60L * 1000L // 1 hour
+        const val DEFAULT_LOCAL_TRACE_RETENTION_MS = 7L * 24L * 60L * 60L * 1000L // 7 days
+        const val MAX_LOCAL_TRACE_RETENTION_MS = 30L * 24L * 60L * 60L * 1000L // 30 days
         private const val KEY_STRICT_POISSON_SHAPING = "strict_poisson_shaping_enabled"
         private const val KEY_READ_RECEIPTS_ENABLED = "read_receipts_enabled"
         private const val KEY_DEAD_MAN_SWITCH_ENABLED = "dead_man_switch_enabled"

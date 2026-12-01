@@ -60,6 +60,24 @@ class LocalEncryptedResearchStore(private val directory: File) {
         }
     }
 
+    /**
+     * Deletes local raw trace CSV files older than [retentionMs] to enforce bounded local storage.
+     * Returns the number of expired files removed.
+     */
+    @Synchronized
+    fun purgeExpiredRawTraces(retentionMs: Long, nowMs: Long = System.currentTimeMillis()): Int {
+        if (!directory.exists() || retentionMs <= 0L) return 0
+        val cutoffMs = nowMs - retentionMs
+        var deleted = 0
+        for (table in Table.entries) {
+            val file = File(directory, table.filename)
+            if (file.exists() && file.lastModified() in 1L..cutoffMs) {
+                if (file.delete()) deleted++
+            }
+        }
+        return deleted
+    }
+
     /** Writes a consistent AES-256 ZIP snapshot without staging a plaintext archive. */
     @Synchronized
     fun export(cache: File, password: CharArray): File {

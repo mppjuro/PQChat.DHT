@@ -436,10 +436,19 @@ class FirebaseResearchSync(
     override suspend fun syncResearchSessionChunks(
         sessionId: String,
         payloads: List<Pair<Map<String, Any>, Map<String, Any>>>,
-        isManual: Boolean
+        isManual: Boolean,
+        isConsentStillValid: () -> Boolean
     ): Boolean = withContext(Dispatchers.IO) {
+        if (!isConsentStillValid()) {
+            _syncStatus.value = "Upload cancelled: consent revoked"
+            return@withContext false
+        }
         if (payloads.isEmpty()) return@withContext false
         if (payloads.size == 1) {
+            if (!isConsentStillValid()) {
+                _syncStatus.value = "Upload cancelled: consent revoked"
+                return@withContext false
+            }
             return@withContext syncResearchSession(
                 sessionId = sessionId,
                 deviceInfo = payloads[0].first,
@@ -483,6 +492,10 @@ class FirebaseResearchSync(
             docData
         }
 
+        if (!isConsentStillValid()) {
+            _syncStatus.value = "Upload cancelled: consent revoked"
+            return@withContext false
+        }
         if (!ensureAuthenticated()) {
             return@withContext false
         }
@@ -490,6 +503,10 @@ class FirebaseResearchSync(
         val baseDocId = if (!hasSynced && !hasSessionSynced(sessionId)) sessionId else "${sessionId}_${now}"
         val total = preparedDocs.size
         for ((idx, docData) in preparedDocs.withIndex()) {
+            if (!isConsentStillValid()) {
+                _syncStatus.value = "Upload cancelled: consent revoked"
+                return@withContext false
+            }
             val partNum = idx + 1
             val docId = if (partNum == 1) baseDocId else "${baseDocId}_part${partNum}_of_${total}"
             _syncStatus.value = "Saving chunk $partNum/$total to Cloud Firestore..."

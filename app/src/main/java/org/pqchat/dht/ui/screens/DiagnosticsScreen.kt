@@ -3,7 +3,9 @@ package org.pqchat.dht.ui.screens
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.*
@@ -413,22 +415,70 @@ fun DiagnosticsScreen(
 private fun OpenScienceExport(viewModel: ChatViewModel) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val enabled by viewModel.settingsManager.localResearchEnabled.collectAsState()
+    val localEnabled by viewModel.settingsManager.localResearchEnabled.collectAsState()
+    val activeProbesEnabled by viewModel.settingsManager.activeProbesEnabled.collectAsState()
+    val remoteUploadEnabled by viewModel.settingsManager.isAnonymousStatsEnabled.collectAsState()
     val writeFailed = viewModel.researchTelemetry?.localWriteFailed?.collectAsState()?.value == true
     var showConsent by remember { mutableStateOf(false) }
+    var showPreview by remember { mutableStateOf(false) }
+    var previewJson by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     SectionCard(stringResource(R.string.open_science_title)) {
-        Text("Record packet and Poisson timing samples on this device and probe the DHT to measure retention. Firebase sharing has a separate consent setting.")
+        Text("All research telemetry is disabled by default. Enable each consent independently. Full chat and local export work without Google services.")
         Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-            Text("Record local samples", modifier = Modifier.weight(1f))
-            Switch(checked = enabled, onCheckedChange = viewModel.settingsManager::setLocalResearchEnabled)
+            Text("1. Local passive measurement", modifier = Modifier.weight(1f))
+            Switch(checked = localEnabled, onCheckedChange = viewModel.settingsManager::setLocalResearchEnabled)
+        }
+        Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+            Text("2. Active DHT retention probes", modifier = Modifier.weight(1f))
+            Switch(checked = activeProbesEnabled, onCheckedChange = viewModel.settingsManager::setActiveProbesEnabled)
+        }
+        Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+            Text("3. Upload aggregated results (optional Firebase)", modifier = Modifier.weight(1f))
+            Switch(
+                checked = remoteUploadEnabled,
+                onCheckedChange = { enabled ->
+                    viewModel.settingsManager.setAnonymousStatsEnabled(enabled)
+                    if (!enabled) viewModel.researchTelemetry?.cancelActiveUpload("Consent revoked in UI")
+                }
+            )
         }
         if (writeFailed) {
             Text("Some samples could not be saved. Check available device storage.")
         }
-        OutlinedButton(onClick = { showConsent = true }, enabled = !busy) {
-            Text(if (busy) "Preparing archive…" else "Share encrypted samples")
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(
+                onClick = {
+                    val preview = viewModel.researchTelemetry?.previewPrivacyPreservingExport()
+                    previewJson = preview?.jsonPreview ?: "No research telemetry available."
+                    showPreview = true
+                },
+                enabled = !busy
+            ) {
+                Text("Preview export")
+            }
+            OutlinedButton(onClick = { showConsent = true }, enabled = !busy) {
+                Text(if (busy) "Preparing archive…" else "Share encrypted samples")
+            }
         }
+    }
+    if (showPreview) {
+        AlertDialog(
+            onDismissRequest = { showPreview = false },
+            title = { Text("Privacy-Preserving Export Preview") },
+            text = {
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                    Text(
+                        text = previewJson,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showPreview = false }) { Text("Close") }
+            }
+        )
     }
     if (showConsent) {
         val password = remember { TextFieldState() }
