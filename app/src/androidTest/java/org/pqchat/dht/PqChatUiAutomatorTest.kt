@@ -1,6 +1,12 @@
 package org.pqchat.dht
 
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
 import android.os.Build
+import android.util.DisplayMetrics
 import android.view.WindowManager
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.input.key.Key
@@ -717,6 +723,157 @@ class PqChatUiAutomatorTest {
         composeTestRule.waitForIdle()
     }
 
+    /**
+     * Reads the active Android [DisplayMetrics] for dynamic pixel-coordinate calculation.
+     */
+    private fun currentDisplayMetrics(): DisplayMetrics {
+        val metrics = InstrumentationRegistry.getInstrumentation().targetContext.resources.displayMetrics
+        return DisplayMetrics().apply {
+            setTo(metrics)
+            if (widthPixels <= 0) widthPixels = uiDevice.displayWidth
+            if (heightPixels <= 0) heightPixels = uiDevice.displayHeight
+        }
+    }
+
+    /**
+     * Dynamically computes clamped physical pixel coordinates `(x, y)` from normalized ratios.
+     */
+    private fun computeDisplayCoordinate(ratioX: Float, ratioY: Float): Pair<Int, Int> {
+        val metrics = currentDisplayMetrics()
+        val width = metrics.widthPixels.coerceAtLeast(uiDevice.displayWidth).coerceAtLeast(4)
+        val height = metrics.heightPixels.coerceAtLeast(uiDevice.displayHeight).coerceAtLeast(4)
+        val px = (width * ratioX).toInt().coerceIn(1, width - 2)
+        val py = (height * ratioY).toInt().coerceIn(1, height - 2)
+        return px to py
+    }
+
+    /**
+     * Dispatches a physical screen tap at normalized display ratios computed from [DisplayMetrics].
+     */
+    private fun tapDisplayRatioPhysical(ratioX: Float, ratioY: Float) {
+        val (px, py) = computeDisplayCoordinate(ratioX, ratioY)
+        clickRawScreenCoordinates(px, py)
+    }
+
+    /**
+     * Dispatches a physical screen swipe gesture between normalized display ratios.
+     */
+    private fun swipeDisplayRatioPhysical(
+        startRx: Float,
+        startRy: Float,
+        endRx: Float,
+        endRy: Float,
+        steps: Int = 20
+    ) {
+        dismissKeyboardAndWait()
+        val (x1, y1) = computeDisplayCoordinate(startRx, startRy)
+        val (x2, y2) = computeDisplayCoordinate(endRx, endRy)
+        uiDevice.swipe(x1, y1, x2, y2, steps)
+        runCatching { uiDevice.waitForIdle(300L) }
+        composeTestRule.waitForIdle()
+    }
+
+    /**
+     * Performs a physical long-press touch-and-hold gesture at the center of the matched Compose node
+     * using [UiDevice.swipe] with identical start and end coordinates across [holdSteps].
+     */
+    private fun longPressBoundsInScreenPhysical(
+        matcher: SemanticsMatcher,
+        holdSteps: Int = 35,
+        timeoutMillis: Long = 15_000,
+        scrollIntoView: Boolean = true
+    ): Rect {
+        dismissKeyboardAndWait()
+        composeTestRule.waitUntil(timeoutMillis = timeoutMillis) {
+            composeTestRule.onAllNodes(matcher, useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
+        }
+        val nodeInteraction = composeTestRule.onAllNodes(matcher, useUnmergedTree = true).onFirst()
+        if (scrollIntoView) {
+            runCatching {
+                nodeInteraction.performScrollTo()
+                dismissKeyboardAndWait()
+            }
+        }
+        composeTestRule.waitForIdle()
+        val bounds = nodeInteraction.fetchSemanticsNode().boundsInScreen
+        assertTrue("Expected positive screen bounds for $matcher, got $bounds", bounds.width > 0f && bounds.height > 0f)
+        val centerX = (bounds.left + bounds.width / 2f).toInt().coerceIn(1, uiDevice.displayWidth - 2)
+        val centerY = (bounds.top + bounds.height / 2f).toInt().coerceIn(1, uiDevice.displayHeight - 2)
+        val pressed = uiDevice.swipe(centerX, centerY, centerX, centerY, holdSteps.coerceAtLeast(10))
+        assertTrue("Physical long-press failed at ($centerX, $centerY)", pressed)
+        runCatching { uiDevice.waitForIdle(300L) }
+        Thread.sleep(80)
+        composeTestRule.waitForIdle()
+        return bounds
+    }
+
+    /**
+     * Captures a thesis screenshot into app-private external storage (`thesis_screenshots/`).
+     * When [redactTestTag] is set (for example `handshake_qr_code_card`), overlays an opaque
+     * placeholder over that node's bounds so no live pairing QR payload is written unredacted.
+     */
+    private fun captureThesisScreenshot(fileName: String, redactTestTag: String? = null): File? {
+        return runCatching {
+            val context = InstrumentationRegistry.getInstrumentation().targetContext
+            val outDir = context.getExternalFilesDir("thesis_screenshots")
+                ?: File(context.filesDir, "thesis_screenshots")
+            outDir.mkdirs()
+            val outFile = File(outDir, fileName)
+            var redactBounds: Rect? = null
+            if (redactTestTag != null) {
+                val nodes = composeTestRule.onAllNodesWithTag(redactTestTag, useUnmergedTree = true)
+                    .fetchSemanticsNodes()
+                if (nodes.isEmpty()) {
+                    return null
+                }
+                redactBounds = nodes.first().boundsInScreen
+            }
+            if (!uiDevice.takeScreenshot(outFile) || !outFile.exists()) {
+                return null
+            }
+            if (redactBounds != null) {
+                val decoded = BitmapFactory.decodeFile(outFile.absolutePath) ?: run {
+                    outFile.delete()
+                    return null
+                }
+                val mutable = decoded.copy(Bitmap.Config.ARGB_8888, true)
+                decoded.recycle()
+                val canvas = Canvas(mutable)
+                val bgPaint = Paint().apply {
+                    color = Color.rgb(18, 24, 34)
+                    style = Paint.Style.FILL
+                }
+                val borderPaint = Paint().apply {
+                    color = Color.rgb(0, 200, 120)
+                    style = Paint.Style.STROKE
+                    strokeWidth = 6f
+                }
+                val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.WHITE
+                    textSize = 36f
+                    textAlign = Paint.Align.CENTER
+                }
+                val left = redactBounds.left.coerceIn(0f, mutable.width.toFloat())
+                val top = redactBounds.top.coerceIn(0f, mutable.height.toFloat())
+                val right = redactBounds.right.coerceIn(left, mutable.width.toFloat())
+                val bottom = redactBounds.bottom.coerceIn(top, mutable.height.toFloat())
+                canvas.drawRect(left, top, right, bottom, bgPaint)
+                canvas.drawRect(left, top, right, bottom, borderPaint)
+                canvas.drawText(
+                    "REDACTED PAIRING QR",
+                    (left + right) / 2f,
+                    (top + bottom) / 2f,
+                    textPaint
+                )
+                outFile.outputStream().use { stream ->
+                    mutable.compress(Bitmap.CompressFormat.PNG, 100, stream)
+                }
+                mutable.recycle()
+            }
+            outFile
+        }.getOrNull()
+    }
+
     // =========================================================================
     // 1. CONTACT LIST SCREEN VERIFICATION & PHYSICAL CLICKS
     // =========================================================================
@@ -743,9 +900,20 @@ class PqChatUiAutomatorTest {
         // Raw coordinate click on safe non-navigating title area
         clickRawScreenCoordinates(chipBounds.left.toInt() + 10, chipBounds.top.toInt() + 10)
 
-        // Verify physical swipe gestures
+        // Dynamic DisplayMetrics coordinate calculation & normalized ratio swipes
+        val metrics = currentDisplayMetrics()
+        assertTrue("DisplayMetrics widthPixels must be positive", metrics.widthPixels > 0)
+        assertTrue("DisplayMetrics heightPixels must be positive", metrics.heightPixels > 0)
+        val (midX, midY) = computeDisplayCoordinate(0.5f, 0.5f)
+        assertTrue("Computed DisplayMetrics X must be inside screen", midX in 1 until metrics.widthPixels.coerceAtLeast(uiDevice.displayWidth))
+        assertTrue("Computed DisplayMetrics Y must be inside screen", midY in 1 until metrics.heightPixels.coerceAtLeast(uiDevice.displayHeight))
+        tapDisplayRatioPhysical(0.5f, 0.12f)
+
+        // Verify physical swipe gestures via both pixel and ratio helpers
         swipeUpPhysical(steps = 25)
         swipeDownPhysical(steps = 25)
+        swipeDisplayRatioPhysical(0.5f, 0.72f, 0.5f, 0.28f, steps = 20)
+        swipeDisplayRatioPhysical(0.5f, 0.28f, 0.5f, 0.72f, steps = 20)
     }
 
     // =========================================================================
@@ -783,8 +951,9 @@ class PqChatUiAutomatorTest {
         }
         composeTestRule.onNodeWithTag("handshake_qr_code_card").assertIsDisplayed()
 
-        // Verify rendezvous text
+        // Verify rendezvous text and capture QR-redacted thesis screenshot
         composeTestRule.onNodeWithText("Rendezvous Target_0 (SHA-1):").assertIsDisplayed()
+        captureThesisScreenshot("ui_01_handshake_qr.png", redactTestTag = "handshake_qr_code_card")
 
         // Physically click 'New QR Code' button to regenerate
         clickTagByPixelCoordinates("handshake_new_qr_button")

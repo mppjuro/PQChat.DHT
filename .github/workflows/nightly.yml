@@ -913,6 +913,33 @@ jobs:
           test -f "$output_dir/.pairing-audit-passed"
           echo "output_dir=$output_dir" >> "$GITHUB_OUTPUT"
 
+      - name: Package Thesis UI Screenshots Archive
+        if: always() && matrix.mode == 'testbed' && steps.pairing_audit.outcome == 'success'
+        run: |
+          THESIS_DIR="${{ steps.pairing_audit.outputs.output_dir }}/thesis_screenshots"
+          mkdir -p build
+          python3 - "$THESIS_DIR" << 'EOF'
+          import pathlib, sys, zipfile
+
+          src_dir = pathlib.Path(sys.argv[1])
+          pngs = sorted(src_dir.glob("*.png")) if src_dir.is_dir() else []
+          if not pngs:
+              raise SystemExit(f"Expected numbered thesis screenshots in {src_dir}")
+          zip_path = pathlib.Path("build/thesis-ui-screenshots.zip")
+          with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+              for png in pngs:
+                  zf.write(png, png.name)
+          print(f"Packaged {len(pngs)} thesis screenshots into {zip_path}")
+          EOF
+
+      - name: Upload Thesis UI Screenshots Archive
+        if: always() && matrix.mode == 'testbed' && steps.pairing_audit.outcome == 'success'
+        uses: actions/upload-artifact@v7
+        with:
+          name: thesis-ui-screenshots.zip
+          path: build/thesis-ui-screenshots.zip
+          if-no-files-found: error
+
       - name: Upload network chaos measurements
         if: always() && matrix.mode == 'chaos' && steps.pairing_audit.outcome == 'success'
         uses: actions/upload-artifact@v7
@@ -941,6 +968,7 @@ jobs:
             ${{ steps.pairing_audit.outputs.output_dir }}/junit-e2e.xml
             ${{ steps.pairing_audit.outputs.output_dir }}/report.md
             ${{ steps.pairing_audit.outputs.output_dir }}/anonymized_screenshots/
+            ${{ steps.pairing_audit.outputs.output_dir }}/thesis_screenshots/
             ${{ steps.pairing_audit.outputs.output_dir }}/*_emulator.log
           if-no-files-found: ignore
 

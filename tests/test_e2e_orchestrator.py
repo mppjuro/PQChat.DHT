@@ -35,6 +35,19 @@ class TestE2eOrchestratorAndWorkflows(unittest.TestCase):
             tree = ET.parse(junit_path)
             self.assertEqual(tree.getroot().attrib.get("failures"), "0")
             self.assertTrue((Path(tmpdir) / "anonymized_screenshots").is_dir())
+            expected_thesis = [
+                "01_handshake_qr.png",
+                "02_sas_verification.png",
+                "03_pqc_chat.png",
+                "04_poll_and_voice.png",
+                "05_diagnostics.png",
+                "06_decoy_notes.png",
+            ]
+            for png_name in expected_thesis:
+                self.assertTrue(
+                    (Path(tmpdir) / "thesis_screenshots" / png_name).is_file(),
+                    f"Missing thesis screenshot {png_name}",
+                )
 
     def test_missing_required_assertion_fails_orchestration(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -67,6 +80,7 @@ class TestE2eOrchestratorAndWorkflows(unittest.TestCase):
         self.assertIn("--no-fast-mode --no-manual-sync", nightly)
         self.assertIn("junit-e2e.xml", nightly)
         self.assertIn("anonymized_screenshots/", nightly)
+        self.assertIn("thesis-ui-screenshots.zip", nightly)
 
         self.assertIn('branches: [ "**" ]', commit_wf)
         self.assertIn("pull_request:", commit_wf)

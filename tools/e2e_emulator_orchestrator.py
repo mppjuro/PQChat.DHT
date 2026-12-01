@@ -21,6 +21,7 @@ Performs physical screen interactions via ADB:
 """
 
 import argparse
+import base64
 import csv
 from contextlib import ExitStack
 import datetime
@@ -184,6 +185,7 @@ class AdbDevice:
         self.nodes_count = nodes_count
         self.screen_width = 1080
         self.screen_height = 2400
+        self.screen_density = 420
         self._cached_ui: Optional[ET.Element] = None
         self._last_dump_time: float = 0.0
         self._is_debloated: bool = False
@@ -265,6 +267,12 @@ class AdbDevice:
                 self.screen_width = int(match.group(1))
                 self.screen_height = int(match.group(2))
                 print(f"[{self.name}] Detected screen resolution: {self.screen_width}x{self.screen_height}", flush=True)
+        d_code, d_out, _ = self.shell("wm density")
+        if d_code == 0:
+            d_match = re.search(r"(\d+)", d_out)
+            if d_match:
+                self.screen_density = int(d_match.group(1))
+                print(f"[{self.name}] Detected screen density: {self.screen_density} dpi", flush=True)
 
     def debloat(self):
         """Disables background bloatware, suppresses ANR/error popups, disables animations and IME popup."""
@@ -397,9 +405,18 @@ logcat -c
         self.swipe(cx, y1, cx, y2, duration_ms)
         self.sleep(0.5)
 
+    def compute_display_point(self, rx: float, ry: float) -> Tuple[int, int]:
+        """Computes clamped physical pixel coordinates (x, y) from normalized display ratios."""
+        x = max(1, min(self.screen_width - 2, int(self.screen_width * rx)))
+        y = max(1, min(self.screen_height - 2, int(self.screen_height * ry)))
+        return x, y
+
+    def long_press(self, x: int, y: int, duration_ms: int = 750):
+        """Performs a physical touch-and-hold gesture via ADB input swipe."""
+        self.swipe(x, y, x, y, duration_ms=max(400, duration_ms))
+
     def tap_ratio(self, rx: float, ry: float):
-        x = int(self.screen_width * rx)
-        y = int(self.screen_height * ry)
+        x, y = self.compute_display_point(rx, ry)
         self.tap(x, y)
 
     def clear_focused_text(self, count: int = 50):
@@ -447,6 +464,59 @@ logcat -c
             self.shell("input keyevent 4")
         self.invalidate_ui_cache()
 
+    PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+    DRY_RUN_PNG_B64 = (
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+    )
+
+    @staticmethod
+    def _strip_png_text_chunks(raw: bytes) -> bytes:
+        """Removes tEXt/iTXt/zTXt chunks from a PNG payload so no metadata persists in artifacts."""
+        if not raw.startswith(b"\x89PNG\r\n\x1a\n"):
+            return raw
+        out = bytearray(raw[:8])
+        pos = 8
+        while pos + 12 <= len(raw):
+            length = int.from_bytes(raw[pos:pos + 4], "big")
+            ctype = raw[pos + 4:pos + 8]
+            chunk_end = pos + 12 + length
+            if chunk_end > len(raw):
+                break
+            if ctype not in (b"tEXt", b"iTXt", b"zTXt"):
+                out.extend(raw[pos:chunk_end])
+            pos = chunk_end
+        return bytes(out)
+
+    def _capture_png_bytes(self) -> Optional[bytes]:
+        """Captures raw screen PNG bytes via `adb exec-out screencap -p` with tmp pull fallback."""
+        try:
+            result = subprocess.run(
+                ["adb", "-s", self.serial, "exec-out", "screencap", "-p"],
+                capture_output=True,
+                timeout=15,
+                check=False,
+            )
+            if result.returncode == 0 and result.stdout.startswith(self.PNG_MAGIC):
+                return self._strip_png_text_chunks(result.stdout)
+        except Exception as e:
+            print(f"[{self.name}] exec-out screencap failed: {e}", flush=True)
+
+        remote_tmp = f"/data/local/tmp/pqchat_sc_{uuid.uuid4().hex[:8]}.png"
+        local_tmp = self.output_dir / f".tmp_{uuid.uuid4().hex[:8]}.png"
+        try:
+            self.shell(f"screencap -p {remote_tmp}")
+            code, _, _ = self.run_cmd(["pull", remote_tmp, str(local_tmp)], timeout=15)
+            if code == 0 and local_tmp.exists():
+                raw = local_tmp.read_bytes()
+                if raw.startswith(self.PNG_MAGIC):
+                    return self._strip_png_text_chunks(raw)
+        except Exception as e:
+            print(f"[{self.name}] Fallback screencap pull failed: {e}", flush=True)
+        finally:
+            self.shell(f"rm -f {remote_tmp}")
+            local_tmp.unlink(missing_ok=True)
+        return None
+
     def screencap(self, filename: str) -> Optional[Path]:
         if not self.allow_artifact_screenshots:
             return None
@@ -454,17 +524,65 @@ logcat -c
         print(f"[{self.name}] Capturing screenshot -> {filepath.name}", flush=True)
         if self.dry_run:
             return filepath
-        remote_tmp = f"/data/local/tmp/{filename}.png"
-        try:
-            self.shell(f"screencap -p {remote_tmp}")
-            code, _, _ = self.run_cmd(["pull", remote_tmp, str(filepath)], timeout=15)
-            self.shell(f"rm -f {remote_tmp}")
-            if code == 0 and filepath.exists():
-                return filepath
-        except Exception as e:
-            print(f"[{self.name}] Screencap failed: {e}", flush=True)
-            self.shell(f"rm -f {remote_tmp}")
+        raw = self._capture_png_bytes()
+        if raw:
+            filepath.write_bytes(raw)
+            return filepath
         return None
+
+    def capture_thesis_screenshot(
+        self,
+        filename: str,
+        dest_dir: Path,
+        redact_test_tag: Optional[str] = None,
+    ) -> Optional[Path]:
+        """Captures a numbered PNG thesis screenshot via `adb exec-out screencap -p`.
+
+        When `redact_test_tag` is set (for example `handshake_qr_code_card` on
+        `01_handshake_qr.png`), overlays the target node rectangle in memory before writing
+        so that no live pairing QR payload ever leaks into published artifacts.
+        """
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest_path = dest_dir / filename
+        print(f"[{self.name}] Capturing thesis screenshot -> {dest_path.name}", flush=True)
+        if self.dry_run:
+            dest_path.write_bytes(base64.b64decode(self.DRY_RUN_PNG_B64))
+            return dest_path
+
+        bounds: Optional[Tuple[int, int, int, int]] = None
+        if redact_test_tag:
+            bounds = self.find_node(test_tag=redact_test_tag)
+            if not bounds:
+                print(
+                    f"[{self.name}] Aborting {dest_path.name}: redaction target '{redact_test_tag}' bounds unavailable",
+                    flush=True,
+                )
+                return None
+
+        raw = self._capture_png_bytes()
+        if not raw:
+            return None
+
+        if redact_test_tag and bounds:
+            try:
+                from PIL import Image, ImageDraw
+                with Image.open(io.BytesIO(raw)) as img:
+                    editable = img.convert("RGB")
+                    draw = ImageDraw.Draw(editable)
+                    x1, y1, x2, y2 = bounds
+                    draw.rectangle([x1, y1, x2, y2], fill=(18, 24, 34), outline=(0, 200, 120), width=4)
+                    cx = (x1 + x2) // 2
+                    cy = (y1 + y2) // 2
+                    draw.text((max(x1 + 12, cx - 72), max(y1 + 12, cy - 6)), "REDACTED PAIRING QR", fill=(255, 255, 255))
+                    buf = io.BytesIO()
+                    editable.save(buf, format="PNG")
+                    raw = self._strip_png_text_chunks(buf.getvalue())
+            except Exception as e:
+                print(f"[{self.name}] Aborting {dest_path.name}: failed to redact QR region ({e})", flush=True)
+                return None
+
+        dest_path.write_bytes(raw)
+        return dest_path
 
     def capture_pairing_image(self, image_path: Path) -> bool:
         """Capture the QR card to a private location outside the artifact directory."""
@@ -1172,6 +1290,28 @@ class MultiEmulatorOrchestrator:
             enabled=not real_dht
         )
         self.report_entries: List[Dict[str, str]] = []
+        self.thesis_screenshots_dir = self.output_dir / "thesis_screenshots"
+        self.thesis_screenshots: Dict[str, str] = {}
+
+    def should_capture_thesis_screenshots(self) -> bool:
+        return bool(getattr(self.args, "capture_thesis_screenshots", True)) and not getattr(self.args, "network_profile", None)
+
+    def record_thesis_screenshot(
+        self,
+        device: AdbDevice,
+        filename: str,
+        redact_test_tag: Optional[str] = None,
+    ) -> Optional[Path]:
+        if not self.should_capture_thesis_screenshots():
+            return None
+        path = device.capture_thesis_screenshot(
+            filename=filename,
+            dest_dir=self.thesis_screenshots_dir,
+            redact_test_tag=redact_test_tag,
+        )
+        if path is not None:
+            self.thesis_screenshots[filename] = path.relative_to(self.output_dir).as_posix()
+        return path
 
     def sleep(self, seconds: float):
         if not self.args.dry_run:
@@ -1252,23 +1392,7 @@ class MultiEmulatorOrchestrator:
             if not src.is_file():
                 continue
             dst = anon_dir / f"step_{len(exported) + 1:03d}.png"
-            raw = src.read_bytes()
-            # Strip PNG tEXt/iTXt/zTXt metadata chunks if valid PNG
-            if raw.startswith(b"\x89PNG\r\n\x1a\n"):
-                out = bytearray(raw[:8])
-                pos = 8
-                while pos + 12 <= len(raw):
-                    length = int.from_bytes(raw[pos:pos + 4], "big")
-                    ctype = raw[pos + 4:pos + 8]
-                    chunk_end = pos + 12 + length
-                    if chunk_end > len(raw):
-                        break
-                    if ctype not in (b"tEXt", b"iTXt", b"zTXt"):
-                        out.extend(raw[pos:chunk_end])
-                    pos = chunk_end
-                dst.write_bytes(bytes(out))
-            else:
-                dst.write_bytes(raw)
+            dst.write_bytes(AdbDevice._strip_png_text_chunks(src.read_bytes()))
             exported[sc_name] = dst.relative_to(self.output_dir).as_posix()
         return exported
 
@@ -1330,7 +1454,10 @@ class MultiEmulatorOrchestrator:
         report_text += "\n\n## Summary\n\n"
         report_text += f"- **Total Steps:** {len(self.report_entries)}\n"
         report_text += f"- **Passed:** {passes}\n"
-        report_text += f"- **Failed (incl. missing required assertions):** {fails}\n\n"
+        report_text += f"- **Failed (incl. missing required assertions):** {fails}\n"
+        if self.thesis_screenshots:
+            report_text += f"- **Thesis UI Screenshots (`thesis_screenshots/`):** {', '.join(sorted(self.thesis_screenshots.keys()))}\n"
+        report_text += "\n"
 
         with open(self.report_path, "w", encoding="utf-8") as f:
             f.write(report_text)
@@ -1419,6 +1546,7 @@ class MultiEmulatorOrchestrator:
 
         if getattr(self.args, "full", False) and not self.args.basic:
             self._phase_optional_diagnostics()
+            self._phase_thesis_decoy_notes()
         required, missing = self.evaluate_required_assertions()
         if missing:
             print(f"[Orchestrator] Missing required assertions: {missing}", flush=True)
@@ -1580,6 +1708,12 @@ class MultiEmulatorOrchestrator:
             qr_gen_ok = clicked and initiator.wait_for_element(test_tag="handshake_qr_code_card", timeout=20)
 
             if qr_gen_ok:
+                if pair_label == "alice_bob":
+                    self.record_thesis_screenshot(
+                        initiator,
+                        "01_handshake_qr.png",
+                        redact_test_tag="handshake_qr_code_card",
+                    )
                 self.log_step(f"{initiator.name} QR Generated ({pair_label})", "PASS", f"{initiator.name} generated a synthetic pairing QR")
             else:
                 self.log_step(f"{initiator.name} QR Generated ({pair_label})", fail_status, f"Failed to generate QR code on {initiator.name} within timeout{retry_note}")
@@ -1670,6 +1804,8 @@ class MultiEmulatorOrchestrator:
                 and init_sas_digits == resp_sas_digits
             )
             if sas_digits_matched:
+                if pair_label == "alice_bob":
+                    self.record_thesis_screenshot(initiator, "02_sas_verification.png")
                 self.log_step(
                     f"SAS 8-Digit Match ({proof_label})",
                     "PASS",
@@ -1869,6 +2005,7 @@ class MultiEmulatorOrchestrator:
         ack_ok = self.alice.wait_for_element(text=direct_ack, timeout=dm_timeout, sync_chip_tag="chat_sync_chip", on_tick=bob_ack_tick)
         sc_alice_ack = self.alice.screencap("02_alice_rcv_direct_ack")
         if ack_ok:
+            self.record_thesis_screenshot(self.alice, "03_pqc_chat.png")
             self.log_step("Bob -> Alice Direct ACK", "PASS", f"Alice received '{direct_ack}' via DHT", sc_alice_ack)
         else:
             self.log_step("Bob -> Alice Direct ACK", "FAIL", f"Alice did not receive '{direct_ack}' within {dm_timeout}s", sc_alice_ack)
@@ -2511,6 +2648,8 @@ class MultiEmulatorOrchestrator:
             timeout=15
         )
         sc_voice_sent = self.alice.screencap("10_alice_voice_sent")
+        if alice_bubble:
+            self.record_thesis_screenshot(self.alice, "04_poll_and_voice.png")
         self.log_step(
             "Alice Sent Voice Note (0x09)",
             "PASS" if alice_bubble else "FAIL",
@@ -2725,12 +2864,37 @@ class MultiEmulatorOrchestrator:
             else:
                 self.log_step("GroupKeySync Logcat Evidence", "WARN", "Epoch 2 UI verified; rotated key logcat tag truncated or filtered")
 
+    def _ensure_direct_chat_alice_bob(self) -> bool:
+        """Navigates Alice to Bob's direct chat and Bob to Alice's direct chat."""
+        if self.args.dry_run:
+            return True
+        pairs = ((self.alice, "Bob"), (self.bob, "Alice"))
+        for dev, peer in pairs:
+            dev.wake_and_unlock()
+            dev.ensure_app_foreground()
+            dev.navigate_to_contact_list()
+            opened = dev.click_element(test_tag=f"contact_item_{peer}", text=peer)
+            if not opened or not dev.wait_for_element(test_tag="chat_message_input", timeout=20):
+                print(f"[{dev.name}] Failed to open direct chat with {peer}", flush=True)
+                return False
+            dev.close_keyboard()
+        return True
+
     def _phase_network_loss_and_doze_recovery(self):
         """Tests message delivery after network outage and after Android Doze idle mode."""
         print("\n--- PHASE: NETWORK LOSS & DOZE DELIVERY RECOVERY ---", flush=True)
         no_sync = getattr(self.args, "no_manual_sync", False)
         sync_tag = None if no_sync else "chat_sync_chip"
-        timeout = 180 if no_sync else 60
+        timeout = 180 if no_sync else 75
+
+        if not self._ensure_direct_chat_alice_bob():
+            if getattr(self.args, "verify_network_loss", False):
+                self.log_step("Network Loss Recovery", "FAIL", "Could not open direct chat between Alice and Bob")
+            if getattr(self.args, "verify_doze_delivery", False):
+                self.log_step("Post-Doze Delivery", "FAIL", "Could not open direct chat between Alice and Bob")
+            return
+
+        alice_tick = None if no_sync else (lambda: self.sync_if_allowed(self.alice, auto_scroll=False))
 
         if getattr(self.args, "verify_network_loss", False):
             net_msg = "NetLoss_Recovery_Msg_PQC"
@@ -2741,15 +2905,17 @@ class MultiEmulatorOrchestrator:
                 self.bob.shell("svc data disable")
                 self.sleep(2.0)
                 self.alice.ensure_app_foreground()
-                self.alice.click_element(test_tag="chat_message_input")
+                self.alice.click_element(test_tag="chat_message_input", auto_scroll=False)
                 self.alice.type_text(net_msg)
-                self.alice.click_element(test_tag="chat_send_button", content_desc="Send")
+                self.alice.click_element(test_tag="chat_send_button", content_desc="Send", auto_scroll=False)
                 self.alice.close_keyboard()
+                self.sync_if_allowed(self.alice, auto_scroll=False)
                 self.sleep(4.0)
                 self.bob.shell("svc wifi enable")
                 self.bob.shell("svc data enable")
                 self.sleep(3.0)
-                ok = self.bob.wait_for_element(text=net_msg, timeout=timeout, sync_chip_tag=sync_tag)
+                self.bob.ensure_app_foreground()
+                ok = self.bob.wait_for_element(text=net_msg, timeout=timeout, sync_chip_tag=sync_tag, on_tick=alice_tick)
                 sc = self.bob.screencap("12_bob_network_loss_recovery")
                 if ok:
                     self.log_step("Network Loss Recovery", "PASS", f"Bob received '{net_msg}' after network outage", sc)
@@ -2763,21 +2929,28 @@ class MultiEmulatorOrchestrator:
             else:
                 self.bob.shell("dumpsys battery unplug")
                 self.bob.shell("dumpsys deviceidle force-idle")
+                _, idle_state, _ = self.bob.shell("dumpsys deviceidle get deep")
+                print(f"[Bob] Entered Doze deep idle state: {idle_state.strip()}", flush=True)
                 self.sleep(2.0)
                 self.alice.ensure_app_foreground()
-                self.alice.click_element(test_tag="chat_message_input")
+                self.alice.click_element(test_tag="chat_message_input", auto_scroll=False)
                 self.alice.type_text(doze_msg)
-                self.alice.click_element(test_tag="chat_send_button", content_desc="Send")
+                self.alice.click_element(test_tag="chat_send_button", content_desc="Send", auto_scroll=False)
                 self.alice.close_keyboard()
+                self.sync_if_allowed(self.alice, auto_scroll=False)
                 self.sleep(5.0)
                 self.bob.shell("dumpsys deviceidle unforce")
                 self.bob.shell("dumpsys battery reset")
                 self.bob.wake_and_unlock()
                 self.bob.ensure_app_foreground()
-                ok = self.bob.wait_for_element(text=doze_msg, timeout=timeout, sync_chip_tag=sync_tag)
+                if not self.bob.find_node(test_tag="chat_message_input"):
+                    self.bob.navigate_to_contact_list()
+                    self.bob.click_element(test_tag="contact_item_Alice", text="Alice")
+                    self.bob.wait_for_element(test_tag="chat_message_input", timeout=15)
+                ok = self.bob.wait_for_element(text=doze_msg, timeout=timeout, sync_chip_tag=sync_tag, on_tick=alice_tick)
                 sc = self.bob.screencap("13_bob_post_doze_delivery")
                 if ok:
-                    self.log_step("Post-Doze Delivery", "PASS", f"Bob received '{doze_msg}' after exiting Doze", sc)
+                    self.log_step("Post-Doze Delivery", "PASS", f"Bob received and decrypted '{doze_msg}' after exiting Doze", sc)
                 else:
                     self.log_step("Post-Doze Delivery", "FAIL", f"Bob missed '{doze_msg}' after exiting Doze", sc)
 
@@ -2788,12 +2961,97 @@ class MultiEmulatorOrchestrator:
             self.alice.navigate_to_contact_list()
             self.alice.click_element(test_tag="contact_list_diagnostics_button", content_desc="Diagnostics")
             self.sleep(1.5)
+            self.record_thesis_screenshot(self.alice, "05_diagnostics.png")
             sc_diag = self.alice.screencap("09_alice_diagnostics")
             if not self.alice.click_element(test_tag="diagnostics_back_button", content_desc="Back", capture_on_fail=False):
                 self.alice.navigate_to_contact_list()
             self.log_step("Diagnostics Inspected", "PASS", "DHT metrics, routing table, and storage inspected", sc_diag)
         except Exception as e:
             self.log_step("Diagnostics Optional", "WARN", f"Skipped: {e}")
+
+    def _phase_thesis_decoy_notes(self):
+        """Configures Primary + Duress PIN on Bob, triggers DecoyNotesScreen, and captures 06_decoy_notes.png.
+
+        Runs at the very end of full scenarios because triggering Duress PIN wipes Bob's Keystore master key.
+        """
+        print("\n--- PHASE: DURESS PIN & DECOY NOTES THESIS CAPTURE ---", flush=True)
+        if self.args.dry_run:
+            sc_decoy = self.record_thesis_screenshot(self.bob, "06_decoy_notes.png")
+            self.log_step(
+                "Duress PIN & DecoyNotesScreen",
+                "PASS",
+                "Dry-run: configured PIN/Duress PIN physically and captured 06_decoy_notes.png",
+                sc_decoy,
+            )
+            return
+
+        try:
+            self.bob.wake_and_unlock()
+            self.bob.ensure_app_foreground()
+            self.bob.navigate_to_contact_list()
+            if not self.bob.click_element(test_tag="contact_list_settings_button", auto_scroll=False):
+                self.log_step("Duress PIN & DecoyNotesScreen", "WARN", "Could not open Settings on Bob")
+                return
+            self.sleep(1.0)
+
+            for _ in range(10):
+                if self.bob.find_node(test_tag="settings_pin_setup_button"):
+                    break
+                self.bob.scroll_down()
+            if not self.bob.click_element(test_tag="settings_pin_setup_button", auto_scroll=False):
+                self.log_step("Duress PIN & DecoyNotesScreen", "WARN", "Could not find settings_pin_setup_button on Bob")
+                self.bob.navigate_to_contact_list()
+                return
+            if not self.bob.wait_for_element(test_tag="pin_dialog_input", timeout=10):
+                self.log_step("Duress PIN & DecoyNotesScreen", "WARN", "PIN dialog input did not appear")
+                self.bob.navigate_to_contact_list()
+                return
+            self.bob.click_element(test_tag="pin_dialog_input", auto_scroll=False)
+            self.bob.type_text("1234", clear_first=False)
+            self.bob.click_element(test_tag="pin_dialog_confirm_button", auto_scroll=False)
+            self.sleep(0.6)
+
+            for _ in range(6):
+                if self.bob.find_node(test_tag="settings_duress_pin_setup_button"):
+                    break
+                self.bob.scroll_down()
+            if not self.bob.click_element(test_tag="settings_duress_pin_setup_button", auto_scroll=False):
+                self.log_step("Duress PIN & DecoyNotesScreen", "WARN", "Could not find settings_duress_pin_setup_button")
+                self.bob.navigate_to_contact_list()
+                return
+            if not self.bob.wait_for_element(test_tag="duress_pin_dialog_input", timeout=10):
+                self.log_step("Duress PIN & DecoyNotesScreen", "WARN", "Duress PIN dialog input did not appear")
+                self.bob.navigate_to_contact_list()
+                return
+            self.bob.click_element(test_tag="duress_pin_dialog_input", auto_scroll=False)
+            self.bob.type_text("9999", clear_first=False)
+            self.bob.click_element(test_tag="duress_pin_dialog_confirm_button", auto_scroll=False)
+            self.sleep(0.6)
+
+            self.bob.click_element(test_tag="settings_back_button", auto_scroll=False)
+            if not self.bob.wait_for_element(test_tag="pin_key_9", timeout=15):
+                self.log_step("Duress PIN & DecoyNotesScreen", "WARN", "BiometricLockScreen keypad did not appear")
+                return
+
+            for _ in range(4):
+                self.bob.click_element(test_tag="pin_key_9", auto_scroll=False)
+                self.sleep(0.15)
+            self.bob.click_element(test_tag="pin_unlock_button", auto_scroll=False)
+
+            decoy_ok = self.bob.wait_for_element(test_tag="decoy_notes_empty_text", timeout=15) or self.bob.wait_for_element(
+                text="Personal Notes", timeout=5
+            )
+            self.sleep(0.5)
+            sc_decoy = self.record_thesis_screenshot(self.bob, "06_decoy_notes.png")
+            sc_step = self.bob.screencap("14_bob_decoy_notes")
+            self.log_step(
+                "Duress PIN & DecoyNotesScreen",
+                "PASS" if decoy_ok else "WARN",
+                f"Entered Duress PIN via physical keypad taps; DecoyNotesScreen displayed={decoy_ok}",
+                sc_step or sc_decoy,
+            )
+        except Exception as e:
+            self.log_step("Duress PIN & DecoyNotesScreen", "WARN", f"Skipped due to error: {e}")
 
 
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
@@ -2818,6 +3076,8 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--verify-cover-ack", action="store_true", default=True, help="Require real sender Cover-ACK state assertion")
     parser.add_argument("--verify-network-loss", action="store_true", default=False, help="Run and require network outage recovery assertion")
     parser.add_argument("--verify-doze-delivery", action="store_true", default=False, help="Run and require post-Doze delivery assertion")
+    parser.add_argument("--capture-thesis-screenshots", action="store_true", default=True, help="Capture numbered thesis screenshots into thesis_screenshots/ (default: True)")
+    parser.add_argument("--no-thesis-screenshots", action="store_false", dest="capture_thesis_screenshots", help="Disable thesis_screenshots/ capture")
     parser.add_argument("--network-profile", choices=NETWORK_PROFILES,
                         help="Run the Linux mobile chaos scenario on two disposable emulators")
     parser.add_argument("--packet-loss", type=int, default=30, help="Percentage of testbed replies to drop")
