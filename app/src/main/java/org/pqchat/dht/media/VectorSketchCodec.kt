@@ -250,7 +250,7 @@ object VectorSketchCodec {
             }
         }
 
-        val finalBytes = chosenBytes!!
+        val finalBytes = chosenBytes
         val wireText = buildWireText(finalBytes)
         val wireTextBytes = wireText.toByteArray(Charsets.UTF_8).size
         val preview = decodeBinary(finalBytes, sketch.canvasWidth, sketch.canvasHeight)

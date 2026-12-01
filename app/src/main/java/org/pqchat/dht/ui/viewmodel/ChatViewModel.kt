@@ -144,8 +144,7 @@ class ChatViewModel @JvmOverloads constructor(
         note: String = "Compromised device revoked"
     ) {
         viewModelScope.launch(Dispatchers.IO) {
-            val masterSeed = settingsManager?.getOrCreateMasterIdentitySeed()
-                ?: CryptoUtils.secureRandomBytes(32)
+            val masterSeed = settingsManager.getOrCreateMasterIdentitySeed()
             val offlineKp = KeyRevocationManager.deriveOfflineMasterKeyPair(masterSeed)
             try {
                 repository.sendKeyRevocationFrame(
@@ -168,8 +167,7 @@ class ChatViewModel @JvmOverloads constructor(
         note: String = "Group member compromised"
     ) {
         viewModelScope.launch(Dispatchers.IO) {
-            val masterSeed = settingsManager?.getOrCreateMasterIdentitySeed()
-                ?: CryptoUtils.secureRandomBytes(32)
+            val masterSeed = settingsManager.getOrCreateMasterIdentitySeed()
             val offlineKp = KeyRevocationManager.deriveOfflineMasterKeyPair(masterSeed)
             try {
                 repository.broadcastGroupKeyRevocation(

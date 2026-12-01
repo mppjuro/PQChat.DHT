@@ -4,6 +4,7 @@
 import os
 import tempfile
 import unittest
+from unittest.mock import patch
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -95,6 +96,70 @@ class TestE2eOrchestratorAndWorkflows(unittest.TestCase):
         self.assertIn("pull_request:", commit_wf)
         self.assertIn("junit-e2e.xml", commit_wf)
         self.assertIn("scripts/audit_logcat_security.py", commit_wf)
+
+    def test_find_gallery_image_node_supports_photopicker_and_documentsui(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dev = e2e.AdbDevice("emulator-5556", "Bob", Path(tmpdir), dry_run=True)
+
+            # Android 14 PhotoPicker photo tile ("Photo taken on ...")
+            photopicker_xml = ET.fromstring(
+                '<hierarchy>'
+                '<node package="com.google.android.providers.media.module" class="android.widget.ImageView" '
+                'content-desc="Photo taken on Dec 1, 2026" bounds="[36,520][356,840]" clickable="true" />'
+                '</hierarchy>'
+            )
+            with patch.object(dev, "dump_ui", return_value=photopicker_xml):
+                self.assertEqual(dev._find_gallery_image_node("pqchat-e2e-abc.png"), (36, 520, 356, 840))
+
+            # Android PhotoPicker unlabeled grid tile fallback
+            grid_tile_xml = ET.fromstring(
+                '<hierarchy>'
+                '<node package="com.google.android.providers.media.module" class="android.widget.ImageView" '
+                'bounds="[400,520][720,840]" clickable="true" />'
+                '</hierarchy>'
+            )
+            with patch.object(dev, "dump_ui", return_value=grid_tile_xml):
+                self.assertEqual(dev._find_gallery_image_node("pqchat-e2e-abc.png"), (400, 520, 720, 840))
+
+            # DocumentsUI icon_thumbnail resource-id
+            docs_xml = ET.fromstring(
+                '<hierarchy>'
+                '<node package="com.android.documentsui" resource-id="com.android.documentsui:id/icon_thumbnail" '
+                'bounds="[48,400][288,640]" />'
+                '</hierarchy>'
+            )
+            with patch.object(dev, "dump_ui", return_value=docs_xml):
+                self.assertEqual(dev._find_gallery_image_node("pqchat-e2e-abc.png"), (48, 400, 288, 640))
+
+    def test_scan_pairing_image_uses_mediastore_call_and_dismisses_picker_on_failure(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            img = Path(tmpdir) / "pairing.png"
+            img.write_bytes(b"png")
+            dev = e2e.AdbDevice("emulator-5556", "Bob", Path(tmpdir), dry_run=True)
+            dev.dry_run = False
+            shell_cmds = []
+
+            def fake_shell(cmd, timeout=30):
+                shell_cmds.append(cmd)
+                return 0, "", ""
+
+            monotonic_values = iter([0.0, 19.0, 20.0, 31.0])
+            with (
+                patch.object(dev, "checked", return_value=""),
+                patch.object(dev, "push_file"),
+                patch.object(dev, "shell", side_effect=fake_shell),
+                patch.object(dev, "sleep"),
+                patch.object(dev, "click_element", return_value=True),
+                patch.object(dev, "_find_gallery_image_node", return_value=None),
+                patch.object(dev, "_dismiss_external_picker") as dismiss_mock,
+                patch("tools.e2e_emulator_orchestrator.time.monotonic", side_effect=lambda: next(monotonic_values, 99.0)),
+            ):
+                ok = dev.scan_pairing_image(img)
+
+            self.assertFalse(ok)
+            self.assertGreaterEqual(dismiss_mock.call_count, 2)
+            self.assertTrue(any("content call --uri content://media --method scan_file --arg /sdcard/Pictures/" in c for c in shell_cmds))
+            self.assertTrue(any(c.startswith("rm -f /sdcard/Pictures/pqchat-e2e-") for c in shell_cmds))
 
 
 if __name__ == "__main__":

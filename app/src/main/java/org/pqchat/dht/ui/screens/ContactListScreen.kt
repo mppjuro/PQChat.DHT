@@ -495,7 +495,6 @@ fun ContactListScreen(
 
                 items(restoredPeers, key = { "restored_${it.backupContactId}" }) { peer ->
                     ListItem(
-                        headlineContent = { Text(peer.displayName) },
                         supportingContent = { Text("Pair again before sending messages") },
                         trailingContent = {
                             TextButton(onClick = {
@@ -503,7 +502,9 @@ fun ContactListScreen(
                                 onNewChatClick()
                             }) { Text("Pair again") }
                         }
-                    )
+                    ) {
+                        Text(peer.displayName)
+                    }
                 }
 
                 if (peerContacts.isEmpty() && restoredPeers.isEmpty()) {

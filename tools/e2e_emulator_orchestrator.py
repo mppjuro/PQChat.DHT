@@ -355,6 +355,22 @@ logcat -c
         focus_info = f"{out} {out2}"
 
         if package not in focus_info:
+            external_picker_tokens = (
+                "com.google.android.providers.media.module",
+                "com.android.documentsui",
+                "com.google.android.documentsui",
+                "PopupWindow",
+            )
+            if any(tok in focus_info for tok in external_picker_tokens):
+                for _ in range(2):
+                    self.back()
+                    self.sleep(0.5)
+                    code, out, _ = self.shell("dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'")
+                    code2, out2, _ = self.shell("dumpsys activity activities | grep ResumedActivity")
+                    focus_info = f"{out} {out2}"
+                    if package in focus_info:
+                        self.invalidate_ui_cache()
+                        return True
             flags = self.get_app_start_flags()
             print(f"[{self.name}] App {package} not in foreground (Current: {focus_info.strip()[:100]}). Restoring with flags: {flags}...", flush=True)
             self.shell("am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS")
@@ -1189,8 +1205,77 @@ logcat -c
         self.checked("push", str(local_path), remote_path)
 
     def broadcast_media_scan(self, file_path: str):
-        print(f"[{self.name}] Broadcasting media scan for {file_path}", flush=True)
+        print(f"[{self.name}] Indexing and broadcasting media scan for {file_path}", flush=True)
+        self.shell(f"content call --uri content://media --method scan_file --arg {file_path}")
         self.shell(f"am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d file://{file_path}")
+
+    def _find_gallery_image_node(self, filename: str) -> Optional[Tuple[int, int, int, int]]:
+        """Finds the staged pairing image tile across Android DocumentsUI and PhotoPicker."""
+        direct = (
+            self.find_node(text=filename)
+            or self.find_node(content_desc=filename)
+            or self.find_node(resource_id="icon_thumbnail")
+            or self.find_node(resource_id="thumbnail")
+            or self.find_node(resource_id="icon_mime_lg")
+        )
+        if direct:
+            return direct
+
+        root = self.dump_ui()
+        if root is None:
+            return None
+        picker_pkgs = {
+            "com.google.android.providers.media.module",
+            "com.android.providers.media.module",
+            "com.android.documentsui",
+            "com.google.android.documentsui",
+        }
+        for node in root.iter("node"):
+            pkg = node.attrib.get("package", "")
+            if pkg not in picker_pkgs:
+                continue
+            desc = (node.attrib.get("content-desc") or "").strip()
+            text = (node.attrib.get("text") or "").strip()
+            desc_lower = desc.lower()
+            if filename.lower() in desc_lower or filename.lower() in text.lower() or any(
+                tok in desc_lower for tok in ("photo taken", "image", ".png")
+            ):
+                bounds = self.parse_bounds(node.attrib.get("bounds", ""))
+                if bounds and (bounds[2] - bounds[0]) >= 80 and (bounds[3] - bounds[1]) >= 80:
+                    return bounds
+
+        for node in root.iter("node"):
+            pkg = node.attrib.get("package", "")
+            if pkg not in picker_pkgs:
+                continue
+            cls = node.attrib.get("class", "")
+            clickable = node.attrib.get("clickable", "") == "true"
+            if cls in ("android.widget.ImageView", "android.widget.FrameLayout") or clickable:
+                bounds = self.parse_bounds(node.attrib.get("bounds", ""))
+                if not bounds:
+                    continue
+                w = bounds[2] - bounds[0]
+                h = bounds[3] - bounds[1]
+                if (
+                    80 <= w < int(self.screen_width * 0.9)
+                    and 80 <= h < int(self.screen_height * 0.6)
+                    and bounds[1] >= 150
+                    and bounds[3] <= self.screen_height - 100
+                ):
+                    return bounds
+        return None
+
+    def _dismiss_external_picker(self, package: str = "org.pqchat.dht"):
+        """Presses Back until any modal system PhotoPicker/DocumentsUI overlay closes back to the app."""
+        if self.dry_run:
+            return
+        for _ in range(3):
+            if self.is_app_in_foreground(package):
+                return
+            self.back()
+            self.sleep(0.5)
+            self.invalidate_ui_cache()
+        self.ensure_app_foreground(package)
 
     def scan_pairing_image(self, image_path: Path) -> bool:
         """Pass an image to the app's Android QR gallery decoder and remove the staged image."""
@@ -1203,19 +1288,54 @@ logcat -c
             self.sleep(1.0)
             if not self.click_element(test_tag="handshake_gallery_button", text="Scan QR"):
                 return False
-            self.sleep(2.0)
-            thumbnail = (
-                self.find_node(text=filename)
-                or self.find_node(content_desc=filename)
-                or self.find_node(resource_id="icon_thumbnail")
-                or self.find_node(resource_id="thumbnail")
-            )
+
+            thumbnail: Optional[Tuple[int, int, int, int]] = None
+            first_deadline = time.monotonic() + 18.0
+            while time.monotonic() < first_deadline:
+                self.invalidate_ui_cache()
+                thumbnail = self._find_gallery_image_node(filename)
+                if thumbnail:
+                    break
+                self.sleep(1.0)
+
+            if not thumbnail:
+                print(f"[{self.name}] Gallery thumbnail not yet visible; re-indexing MediaStore and reopening picker...", flush=True)
+                self._dismiss_external_picker()
+                self.broadcast_media_scan(remote_path)
+                self.sleep(1.0)
+                if not self.click_element(test_tag="handshake_gallery_button", text="Scan QR"):
+                    return False
+                second_deadline = time.monotonic() + 10.0
+                while time.monotonic() < second_deadline:
+                    self.invalidate_ui_cache()
+                    thumbnail = self._find_gallery_image_node(filename)
+                    if thumbnail:
+                        break
+                    self.sleep(1.0)
+
             if not thumbnail:
                 return False
             left, top, right, bottom = thumbnail
             self.tap((left + right) // 2, (top + bottom) // 2)
+            self.sleep(0.6)
+            if not self.is_app_in_foreground("org.pqchat.dht"):
+                root = self.dump_ui()
+                if root is not None:
+                    for node in root.iter("node"):
+                        if node.attrib.get("package", "") == "org.pqchat.dht":
+                            continue
+                        btn_text = (node.attrib.get("text") or "").strip()
+                        if btn_text in ("Add", "Done", "Select") or btn_text.startswith("Add ("):
+                            confirm_bounds = self.parse_bounds(node.attrib.get("bounds", ""))
+                            if confirm_bounds:
+                                self.tap(
+                                    (confirm_bounds[0] + confirm_bounds[2]) // 2,
+                                    (confirm_bounds[1] + confirm_bounds[3]) // 2,
+                                )
+                                break
             return self.wait_for_element(text="Valid Hybrid Handshake", timeout=15)
         finally:
+            self._dismiss_external_picker()
             self.shell(f"rm -f {remote_path}")
             self.broadcast_media_scan(remote_path)
 

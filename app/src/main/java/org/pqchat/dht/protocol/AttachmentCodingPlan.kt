@@ -6,6 +6,7 @@ import org.pqchat.dht.data.settings.AttachmentCoding
  * Counts logical record PUT attempts, including an independently budgeted refresh.
  * The transport's replica fan-out is separate from this bound.
  */
+@ConsistentCopyVisibility
 data class AttachmentCodingPlan private constructor(
     val payloadBytes: Int,
     val dataShards: Int,

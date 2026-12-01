@@ -1453,7 +1453,7 @@ fun ChatScreen(
                                                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                                                     )
                                                 }
-                                            } else if (member.memberId != group?.myMemberId) {
+                                            } else if (member.memberId != group.myMemberId) {
                                                 Spacer(modifier = Modifier.width(6.dp))
                                                 TextButton(
                                                     onClick = {

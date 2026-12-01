@@ -76,7 +76,8 @@ class AuditLogcatSecurityTest(unittest.TestCase):
                 categories,
                 {"PLAINTEXT_MESSAGE_LEAK", "CRYPTO_AEAD_EXCEPTION", "STRICT_MODE_VIOLATION"},
             )
-            self.assertEqual(auditor.main(["--input", str(log_file)]), 1)
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(auditor.main(["--input", str(log_file)]), 1)
 
     def test_appends_markdown_summary_without_leaking_values(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -84,7 +85,7 @@ class AuditLogcatSecurityTest(unittest.TestCase):
             summary_file = Path(tmpdir) / "step_summary.md"
             custom_secret = "Sensitive_Canary_Plaintext_Probe"
             log_file.write_text(f"D/Leak: {custom_secret}\n", encoding="utf-8")
-            with patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary_file)}):
+            with patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary_file)}), redirect_stdout(io.StringIO()):
                 rc = auditor.main([
                     "--input", str(log_file),
                     "--forbidden-text", custom_secret,

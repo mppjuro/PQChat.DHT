@@ -269,28 +269,51 @@ fun SettingsScreen(
                 val setCoding = viewModel.settingsManager::setAttachmentCoding
 
                 Text("Data shards (K)  $dataShards", style = MaterialTheme.typography.bodyMedium)
-                Slider(
+                val rsKSliderState = rememberSliderState(
                     value = dataShards.toFloat(),
+                    steps = maxData - 2,
+                    trackRange = 1f..maxData.toFloat()
+                )
+                LaunchedEffect(dataShards) {
+                    val target = dataShards.toFloat()
+                    if (rsKSliderState.value != target) {
+                        rsKSliderState.value = target
+                    }
+                }
+                Slider(
+                    state = rsKSliderState,
                     onValueChange = { value ->
+                        rsKSliderState.value = value
                         val k = value.roundToInt()
                         val n = if (k == 1) 1 else totalShards.coerceIn(k + 1, maxTotal)
                         setCoding(AttachmentCoding(k, n))
                     },
-                    valueRange = 1f..maxData.toFloat(),
-                    steps = maxData - 2,
                     modifier = Modifier.testTag("settings_rs_k_slider")
                 )
                 Text("Total shards (N)  $totalShards", style = MaterialTheme.typography.bodyMedium)
+                val rsNSliderState = key(minTotal) {
+                    rememberSliderState(
+                        value = totalShards.toFloat().coerceIn(minTotal.toFloat(), maxTotal.toFloat()),
+                        steps = (maxTotal - minTotal - 1).coerceAtLeast(0),
+                        trackRange = minTotal.toFloat()..maxTotal.toFloat()
+                    )
+                }
+                LaunchedEffect(totalShards, minTotal) {
+                    val target = totalShards.toFloat().coerceIn(minTotal.toFloat(), maxTotal.toFloat())
+                    if (rsNSliderState.value != target) {
+                        rsNSliderState.value = target
+                    }
+                }
                 Slider(
-                    value = totalShards.toFloat(),
+                    state = rsNSliderState,
                     onValueChange = { value ->
                         if (canChangeTotal) {
-                            setCoding(AttachmentCoding(dataShards, value.roundToInt().coerceIn(dataShards + 1, maxTotal)))
+                            val clamped = value.roundToInt().coerceIn(dataShards + 1, maxTotal)
+                            rsNSliderState.value = clamped.toFloat()
+                            setCoding(AttachmentCoding(dataShards, clamped))
                         }
                     },
                     enabled = canChangeTotal,
-                    valueRange = minTotal.toFloat()..maxTotal.toFloat(),
-                    steps = (maxTotal - minTotal - 1).coerceAtLeast(0),
                     modifier = Modifier.testTag("settings_rs_n_slider")
                 )
                 Text(
