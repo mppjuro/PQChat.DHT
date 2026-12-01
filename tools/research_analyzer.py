@@ -37,6 +37,7 @@ import io
 import json
 import math
 import os
+import random
 import shutil
 import subprocess
 import sys
@@ -156,10 +157,109 @@ def compute_wilson_ci95(successes: int, total: int) -> Dict[str, float]:
     }
 
 
-def compute_ks_exponential(samples: List[float]) -> Tuple[float, float, float, float, float]:
+def _ks_asymptotic_pvalue(d_stat: float, n: int) -> float:
+    """Computes standard asymptotic Kolmogorov-Smirnov p-value for a known (non-estimated) distribution."""
+    if n <= 0 or d_stat <= 0.0:
+        return 1.0
+    sqrt_n = math.sqrt(n)
+    z = (sqrt_n + 0.12 + 0.11 / sqrt_n) * d_stat
+    if z <= 0.0:
+        return 1.0
+    if z >= 3.0:
+        return 0.0
+    p_sum = 0.0
+    for k in range(1, 16):
+        sign = 1.0 if (k % 2 == 1) else -1.0
+        p_sum += sign * math.exp(-2.0 * k * k * z * z)
+    return max(0.0, min(1.0, 2.0 * p_sum))
+
+
+def _ks_d_exponential_estimated(samples: List[float]) -> float:
+    """Computes KS D statistic against Exp(lambda_hat) where lambda_hat = 1 / mean(samples)."""
+    n = len(samples)
+    if n < 2:
+        return 0.0
+    mean_val = sum(samples) / n
+    if mean_val <= 0.0:
+        return 0.0
+    rate_hat = 1.0 / mean_val
+    sorted_samples = sorted(samples)
+    max_d = 0.0
+    for i, x in enumerate(sorted_samples):
+        f_theo = 1.0 - math.exp(-rate_hat * x)
+        d_plus = abs((i + 1) / n - f_theo)
+        d_minus = abs(f_theo - i / n)
+        if d_plus > max_d:
+            max_d = d_plus
+        if d_minus > max_d:
+            max_d = d_minus
+    return max_d
+
+
+def compute_lilliefors_exp_pvalue(
+    d_obs: float,
+    n: int,
+    n_sim: int = 500,
+    seed: int = 42,
+) -> float:
+    """
+    Computes Lilliefors-calibrated p-value for the exponential KS test when lambda
+    is estimated from the sample (lambda_hat = 1 / sample_mean).
+
+    Uses deterministic parametric Monte Carlo calibration for n <= 400 and
+    Stephens' modified exponential critical-value interpolation for larger n.
+    """
+    if n < 2 or d_obs <= 0.0:
+        return 1.0
+    if n <= 400:
+        rng = random.Random(seed + n)
+        exceed = 0
+        for _ in range(n_sim):
+            draw = [rng.expovariate(1.0) for _ in range(n)]
+            if _ks_d_exponential_estimated(draw) >= d_obs:
+                exceed += 1
+        return (exceed + 1.0) / (n_sim + 1.0)
+
+    # Stephens (1974) modified statistic for Exp(lambda_hat) with estimated rate
+    d_star = (d_obs - 0.2 / n) * (math.sqrt(n) + 0.26 + 0.5 / math.sqrt(n))
+    # Table of (D*, p) for Exponential with estimated rate (Stephens 1974, Table 1A)
+    table = [
+        (0.0, 1.0),
+        (0.736, 0.25),
+        (0.816, 0.15),
+        (0.860, 0.10),
+        (0.926, 0.05),
+        (0.990, 0.025),
+        (1.094, 0.01),
+        (1.257, 0.002),
+        (1.308, 0.001),
+    ]
+    if d_star <= table[1][0]:
+        # Smooth upper-tail interpolation between 0 and 0.736
+        return max(0.25, min(1.0, 1.0 - 0.75 * (d_star / table[1][0]) ** 2))
+    for i in range(1, len(table) - 1):
+        x0, p0 = table[i]
+        x1, p1 = table[i + 1]
+        if x0 <= d_star <= x1:
+            t = (d_star - x0) / (x1 - x0)
+            return math.exp(math.log(p0) * (1.0 - t) + math.log(p1) * t)
+    # Exponential tail beyond D* = 1.308
+    return max(0.0, min(0.001, 0.001 * math.exp(-5.0 * (d_star - 1.308))))
+
+
+def compute_ks_exponential(
+    samples: List[float],
+    reference_lambda: Optional[float] = None,
+    lilliefors_sims: int = 500,
+    seed: int = 42,
+) -> Tuple[float, float, float, float, float]:
     """
     Computes empirical mean, variance, CV, Kolmogorov-Smirnov D statistic,
-    and asymptotic p-value against an exponential distribution F(x) = 1 - exp(-lambda * x).
+    and p-value against an exponential distribution F(x) = 1 - exp(-lambda * x).
+
+    When reference_lambda is None (lambda estimated from the sample as 1 / mean),
+    the p-value is Lilliefors-calibrated for estimated lambda rather than using
+    the uncalibrated known-parameter KS formula.
     """
     n = len(samples)
     if n == 0:
@@ -172,7 +272,8 @@ def compute_ks_exponential(samples: List[float]) -> Tuple[float, float, float, f
     std_val = math.sqrt(var_val)
     cv = std_val / mean_val if mean_val > 0.0 else 0.0
 
-    rate_hat = 1.0 / mean_val
+    estimated_lambda = reference_lambda is None or reference_lambda <= 0.0 or not math.isfinite(reference_lambda)
+    rate_hat = (1.0 / mean_val) if estimated_lambda else float(reference_lambda)
     sorted_samples = sorted(samples)
 
     max_d = 0.0
@@ -184,21 +285,86 @@ def compute_ks_exponential(samples: List[float]) -> Tuple[float, float, float, f
         d_minus = abs(f_theo - fn_lower)
         max_d = max(max_d, d_plus, d_minus)
 
-    sqrt_n = math.sqrt(n)
-    z = (sqrt_n + 0.12 + 0.11 / sqrt_n) * max_d
-    if z <= 0.0:
-        p_val = 1.0
-    elif z >= 3.0:
-        p_val = 0.0
+    if estimated_lambda:
+        p_val = compute_lilliefors_exp_pvalue(max_d, n, n_sim=lilliefors_sims, seed=seed)
     else:
-        p_sum = 0.0
-        for k in range(1, 16):
-            sign = 1.0 if (k % 2 == 1) else -1.0
-            term = sign * math.exp(-2.0 * k * k * z * z)
-            p_sum += term
-        p_val = max(0.0, min(1.0, 2.0 * p_sum))
+        p_val = _ks_asymptotic_pvalue(max_d, n)
 
     return mean_val, var_val, cv, max_d, p_val
+
+
+def compute_session_bootstrap_ci95(
+    session_samples: Dict[str, List[float]],
+    n_bootstrap: int = 1000,
+    seed: int = 42,
+    stat_fn: Optional[Callable[[List[float]], float]] = None,
+) -> Dict[str, Any]:
+    """
+    Computes a cluster bootstrap 95% confidence interval by resampling whole sessions
+    with replacement (respecting within-session dependence).
+    """
+    non_empty = {sid: vals for sid, vals in session_samples.items() if vals}
+    session_ids = sorted(non_empty.keys())
+    k_sessions = len(session_ids)
+    all_vals = [v for sid in session_ids for v in non_empty[sid]]
+
+    if stat_fn is None:
+        stat_fn = lambda xs: (sum(xs) / len(xs)) if xs else 0.0
+
+    if not all_vals:
+        return {
+            "session_count": 0,
+            "sample_count": 0,
+            "estimate": 0.0,
+            "se": 0.0,
+            "ci95_low": 0.0,
+            "ci95_high": 0.0,
+            "ci95_half": 0.0,
+            "bootstrap_replicates": 0,
+            "bootstrap_degenerate": True,
+        }
+
+    point_est = stat_fn(all_vals)
+    if k_sessions < 2:
+        return {
+            "session_count": k_sessions,
+            "sample_count": len(all_vals),
+            "estimate": point_est,
+            "se": 0.0,
+            "ci95_low": point_est,
+            "ci95_high": point_est,
+            "ci95_half": 0.0,
+            "bootstrap_replicates": 0,
+            "bootstrap_degenerate": True,
+        }
+
+    rng = random.Random(seed)
+    replicates: List[float] = []
+    for _ in range(n_bootstrap):
+        sampled_vals: List[float] = []
+        for _ in range(k_sessions):
+            chosen_sid = session_ids[rng.randrange(k_sessions)]
+            sampled_vals.extend(non_empty[chosen_sid])
+        replicates.append(stat_fn(sampled_vals))
+
+    replicates.sort()
+    low_idx = max(0, min(len(replicates) - 1, int(0.025 * len(replicates))))
+    high_idx = max(0, min(len(replicates) - 1, int(0.975 * len(replicates))))
+    ci_low = replicates[low_idx]
+    ci_high = replicates[high_idx]
+    boot_mean = sum(replicates) / len(replicates)
+    boot_var = sum((r - boot_mean) ** 2 for r in replicates) / max(1, len(replicates) - 1)
+    return {
+        "session_count": k_sessions,
+        "sample_count": len(all_vals),
+        "estimate": point_est,
+        "se": math.sqrt(boot_var),
+        "ci95_low": ci_low,
+        "ci95_high": ci_high,
+        "ci95_half": (ci_high - ci_low) / 2.0,
+        "bootstrap_replicates": len(replicates),
+        "bootstrap_degenerate": False,
+    }
 
 
 def compute_kl_divergence_exponential(
@@ -647,6 +813,63 @@ class LocalArchiveError(ValueError):
     """An encrypted input could not be authenticated or read."""
 
 
+class DatasetIntegrityError(ValueError):
+    """Raised when manifest consistency or SHA-256 checksum verification fails."""
+
+
+OBSERVATION_TYPES = ("SCHEDULED_TICK", "PUT_EMISSION", "KRPC_DATAGRAM")
+PUT_EMISSION_ROLES = {
+    "FIRST_SEND",
+    "GROUP_FAN_OUT",
+    "OWN_REPUBLISH",
+    "CROWD_REPUBLISH",
+    "TOMBSTONE_SENT",
+    "COVER_ACK_SENT",
+    "COVER_DUMMY_SENT",
+}
+KRPC_DATAGRAM_ROLES = {
+    "KRPC_DATAGRAM",
+    "KRPC_FIND_NODE",
+    "KRPC_GET",
+    "KRPC_PUT",
+    "POLL_BATCH_REAL",
+    "POLL_BATCH_DECOY",
+    "DECOY_GET",
+}
+SCHEDULED_TICK_ROLES = {
+    "SCHEDULED_TICK",
+    "POISSON_TICK",
+    "PLANNED_TICK",
+}
+
+
+def classify_observation_type(row: Dict[str, Any]) -> Optional[str]:
+    """Classifies a packet/event row into SCHEDULED_TICK, PUT_EMISSION, or KRPC_DATAGRAM."""
+    explicit = (
+        row.get("observation_type")
+        or row.get("observationType")
+        or row.get("layer")
+        or ""
+    ).strip().upper()
+    if explicit in OBSERVATION_TYPES:
+        return explicit
+    if explicit in ("PLANNED_TICK", "POISSON_TICK", "TICK"):
+        return "SCHEDULED_TICK"
+    if explicit in ("PUT", "EMISSION", "BEP44_PUT"):
+        return "PUT_EMISSION"
+    if explicit in ("KRPC", "UDP_DATAGRAM", "DATAGRAM"):
+        return "KRPC_DATAGRAM"
+
+    role = (row.get("role") or row.get("packet_role") or "").strip().upper()
+    if role in SCHEDULED_TICK_ROLES:
+        return "SCHEDULED_TICK"
+    if role in PUT_EMISSION_ROLES:
+        return "PUT_EMISSION"
+    if role in KRPC_DATAGRAM_ROLES:
+        return "KRPC_DATAGRAM"
+    return None
+
+
 def read_archive_password(path: str) -> bytes:
     """Read a ZIP password from the environment or prompt without echoing it."""
     password = os.environ.get("PQCHAT_ARCHIVE_PASSWORD")
@@ -679,7 +902,9 @@ class ResearchDataset:
         self.firebase_metrics: Optional[Dict[str, Any]] = None
         self.firebase_sessions: List[Dict[str, Any]] = []
         self.checksum_failures: List[str] = []
+        self.integrity_errors: List[str] = []
         self._seen_keys: Dict[str, set] = defaultdict(set)
+        self._raw_file_hashes: Dict[str, str] = {}
 
     def load_from_directory_or_zip(self, path: str):
         """Loads telemetry from a .zip archive, .json document, .csv file, or directory tree."""
@@ -745,11 +970,20 @@ class ResearchDataset:
             expected_total = max(p[1] for p in parts)
             seen_indices = {p[0] for p in parts}
             if len(seen_indices) < expected_total:
+                msg = f"Incomplete chunked bundle '{group_id}': got {len(seen_indices)}/{expected_total} chunks"
                 incomplete_groups.append(f"{group_id} ({len(seen_indices)}/{expected_total})")
+                self.integrity_errors.append(msg)
 
             for chunk_idx, total_chunks, doc in parts:
                 b64 = doc["metrics"]["bundleZipBase64"]
                 zip_bytes = base64.b64decode(b64)
+                expected_zip_sha = doc["metrics"].get("bundleSha256") or doc["metrics"].get("sha256")
+                if expected_zip_sha:
+                    actual_zip_sha = hashlib.sha256(zip_bytes).hexdigest()
+                    if actual_zip_sha.lower() != str(expected_zip_sha).lower():
+                        err = f"bundle '{group_id}' chunk {chunk_idx}: expected {expected_zip_sha}, got {actual_zip_sha}"
+                        self.checksum_failures.append(err)
+                        self.integrity_errors.append(f"SHA-256 mismatch for {err}")
                 if download_dir:
                     zip_name = (
                         f"pqchat_research_{group_id}.zip"
@@ -796,20 +1030,60 @@ class ResearchDataset:
         for name in names:
             raw_map[name] = z.read(name)
 
-        # Verify chunk_manifest.json checksums if present
+        # Verify chunk_manifest.json checksums and structure if present
+        chunk_session_id: Optional[str] = None
         if "chunk_manifest.json" in raw_map:
             try:
                 cm = json.loads(raw_map["chunk_manifest.json"].decode("utf-8"))
+                if not isinstance(cm, dict):
+                    raise ValueError("chunk_manifest.json root must be a JSON object")
                 self.chunk_manifests.append(cm)
-                for entry_name, expected_sha in (cm.get("entryChecksums") or {}).items():
-                    if entry_name in raw_map and expected_sha:
-                        actual = hashlib.sha256(raw_map[entry_name]).hexdigest()
-                        if actual != expected_sha:
-                            self.checksum_failures.append(f"{entry_name}: expected {expected_sha}, got {actual}")
-            except Exception:
-                pass
+                chunk_session_id = cm.get("sessionId") or cm.get("session_id")
+                entry_checksums = cm.get("entryChecksums")
+                if isinstance(entry_checksums, dict):
+                    for entry_name, expected_sha in entry_checksums.items():
+                        if entry_name not in raw_map:
+                            err = f"chunk_manifest.json references missing entry '{entry_name}'"
+                            self.integrity_errors.append(err)
+                            continue
+                        if expected_sha:
+                            actual = hashlib.sha256(raw_map[entry_name]).hexdigest()
+                            if actual.lower() != str(expected_sha).lower():
+                                err = f"{entry_name}: expected {expected_sha}, got {actual}"
+                                self.checksum_failures.append(err)
+                                self.integrity_errors.append(f"SHA-256 mismatch for {err}")
+            except Exception as exc:
+                self.integrity_errors.append(f"Invalid chunk_manifest.json: {exc}")
+
+        if "session_manifest.json" in raw_map:
+            try:
+                sm = json.loads(raw_map["session_manifest.json"].decode("utf-8"))
+                if not isinstance(sm, dict):
+                    raise ValueError("session_manifest.json root must be a JSON object")
+                sm_session_id = sm.get("sessionId") or sm.get("session_id")
+                if chunk_session_id and sm_session_id and str(chunk_session_id) != str(sm_session_id):
+                    self.integrity_errors.append(
+                        f"Manifest sessionId mismatch: chunk_manifest={chunk_session_id}, session_manifest={sm_session_id}"
+                    )
+                sm_checksums = sm.get("entryChecksums") or sm.get("fileChecksums") or sm.get("checksums")
+                if isinstance(sm_checksums, dict):
+                    for entry_name, expected_sha in sm_checksums.items():
+                        if entry_name not in raw_map:
+                            self.integrity_errors.append(
+                                f"session_manifest.json references missing entry '{entry_name}'"
+                            )
+                            continue
+                        if expected_sha:
+                            actual = hashlib.sha256(raw_map[entry_name]).hexdigest()
+                            if actual.lower() != str(expected_sha).lower():
+                                err = f"{entry_name}: expected {expected_sha}, got {actual}"
+                                self.checksum_failures.append(err)
+                                self.integrity_errors.append(f"SHA-256 mismatch for {err}")
+            except Exception as exc:
+                self.integrity_errors.append(f"Invalid session_manifest.json: {exc}")
 
         for name, data_bytes in raw_map.items():
+            self._raw_file_hashes[os.path.basename(name)] = hashlib.sha256(data_bytes).hexdigest()
             if name == "chunk_manifest.json":
                 continue
             content = data_bytes.decode("utf-8", errors="replace")
@@ -848,9 +1122,10 @@ class ResearchDataset:
                     elif file.endswith(".json"):
                         self._load_from_json_file(file_path)
                     elif file.endswith(".csv"):
-                        with open(file_path, "r", encoding="utf-8", errors="replace") as f:
-                            content = f.read()
-                        self._parse_file_content(file, content)
+                        with open(file_path, "rb") as fb:
+                            raw_bytes = fb.read()
+                        self._raw_file_hashes[file] = hashlib.sha256(raw_bytes).hexdigest()
+                        self._parse_file_content(file, raw_bytes.decode("utf-8", errors="replace"))
                 except LocalArchiveError:
                     raise
                 except Exception as e:
@@ -871,14 +1146,76 @@ class ResearchDataset:
             self._seen_keys[table_name].add(key_str)
             target_list.append(row)
 
+    def validate_integrity(self) -> None:
+        """
+        Validates manifest consistency and SHA-256 checksums across all loaded files.
+        Raises DatasetIntegrityError on any checksum mismatch or manifest inconsistency.
+        """
+        errors = list(self.integrity_errors)
+        if self.checksum_failures:
+            for fail in self.checksum_failures:
+                msg = f"SHA-256 verification failure: {fail}"
+                if msg not in errors:
+                    errors.append(msg)
+
+        for m in self.manifests:
+            if not isinstance(m, dict):
+                errors.append("Malformed session manifest: expected JSON object")
+                continue
+            # Check file checksums declared in standalone session_manifest.json loaded from directory
+            file_checksums = m.get("entryChecksums") or m.get("fileChecksums") or m.get("checksums")
+            if isinstance(file_checksums, dict):
+                for entry_name, expected_sha in file_checksums.items():
+                    base = os.path.basename(entry_name)
+                    if base not in self._raw_file_hashes:
+                        msg = f"Manifest references missing file '{entry_name}'"
+                        if msg not in errors:
+                            errors.append(msg)
+                    elif expected_sha and self._raw_file_hashes[base].lower() != str(expected_sha).lower():
+                        msg = (
+                            f"SHA-256 mismatch for '{entry_name}': "
+                            f"expected {expected_sha}, got {self._raw_file_hashes[base]}"
+                        )
+                        if msg not in errors:
+                            errors.append(msg)
+
+            # Check declared event counts if a single manifest covers the dataset
+            if len(self.manifests) == 1:
+                if "packetEventsCount" in m and m["packetEventsCount"] is not None:
+                    expected_pkts = _safe_int(m["packetEventsCount"], -1)
+                    if expected_pkts >= 0 and len(self.packet_events) != expected_pkts:
+                        errors.append(
+                            f"Manifest packetEventsCount mismatch: expected {expected_pkts}, got {len(self.packet_events)}"
+                        )
+                if "totalEvents" in m and m["totalEvents"] is not None:
+                    expected_total = _safe_int(m["totalEvents"], -1)
+                    actual_total = (
+                        len(self.packet_events)
+                        + len(self.ttl_samples)
+                        + len(self.group_events)
+                        + len(self.traffic_intervals)
+                        + len(self.kademlia_convergence)
+                        + len(self.adversarial_events)
+                    )
+                    if expected_total >= 0 and actual_total != expected_total:
+                        errors.append(
+                            f"Manifest totalEvents mismatch: expected {expected_total}, got {actual_total}"
+                        )
+
+        if errors:
+            raise DatasetIntegrityError("; ".join(errors))
+
     def _parse_file_content(self, filename: str, content: str):
         if filename == "session_manifest.json":
             try:
                 m = json.loads(content)
-                self.manifest = m
-                self.manifests.append(m)
-            except Exception:
-                pass
+                if not isinstance(m, dict):
+                    self.integrity_errors.append("session_manifest.json must be a JSON object")
+                else:
+                    self.manifest = m
+                    self.manifests.append(m)
+            except Exception as exc:
+                self.integrity_errors.append(f"Invalid session_manifest.json: {exc}")
             return
 
         lines = content.strip().splitlines()
@@ -960,39 +1297,66 @@ class ResearchAnalyzer:
         os.makedirs(output_dir, exist_ok=True)
 
     def analyze_traffic_shaping(self) -> Dict[str, Any]:
-        """Analyzes inter-packet intervals, D_KL, Anderson-Darling, KS goodness-of-fit, jitter, and entropies."""
-        outbound_roles = {
-            "FIRST_SEND", "GROUP_FAN_OUT", "OWN_REPUBLISH", "CROWD_REPUBLISH",
-            "TOMBSTONE_SENT", "COVER_ACK_SENT", "COVER_DUMMY_SENT",
-            "POLL_BATCH_REAL", "POLL_BATCH_DECOY", "DECOY_GET"
-        }
+        """
+        Analyzes inter-packet intervals separately per (session_id, device_id, lambda_epoch, observation_type),
+        strictly separating SCHEDULED_TICK, PUT_EMISSION, and KRPC_DATAGRAM layers.
 
-        outbound = []
+        Computes Lilliefors-calibrated KS goodness-of-fit for sample-estimated lambda,
+        Anderson-Darling, D_KL, session-level cluster bootstrap 95% CIs, jitter, and entropies.
+        """
         role_counts: Dict[str, int] = defaultdict(int)
-        configured_lambdas = []
+        configured_lambdas: List[float] = []
+        prefixes: List[str] = []
+
+        # Map (session_id, device_id, lambda_epoch, observation_type) -> list of timestamps (ms)
+        timestamps_by_stratum: Dict[Tuple[str, str, str, str], List[int]] = defaultdict(list)
+        # Map (session_id, device_id, lambda_epoch, observation_type) -> list of direct interval durations (sec)
+        direct_intervals_by_stratum: Dict[Tuple[str, str, str, str], List[float]] = defaultdict(list)
+
+        def _extract_stratum(row: Dict[str, Any], obs_type: str) -> Tuple[str, str, str, str]:
+            sid = str(
+                row.get("session_id")
+                or row.get("sessionId")
+                or row.get("session_label")
+                or "default_session"
+            ).strip()
+            did = str(
+                row.get("device_id")
+                or row.get("deviceId")
+                or row.get("device_hash")
+                or row.get("deviceHash")
+                or "default_device"
+            ).strip()
+            raw_epoch = row.get("lambda_epoch") or row.get("lambdaEpoch")
+            lam = _safe_float(row.get("poissonLambda") or row.get("poisson_lambda"), 0.0)
+            if raw_epoch not in (None, ""):
+                lam_epoch = str(raw_epoch).strip()
+            elif lam > 0.0:
+                lam_epoch = f"lambda_{lam:.6g}"
+            else:
+                lam_epoch = "lambda_default"
+            return (sid, did, lam_epoch, obs_type)
+
         for p in self.dataset.packet_events:
-            role = p.get("role") or p.get("packet_role") or ""
-            if role in outbound_roles:
-                role_counts[role] += 1
-                ts = _safe_int(p.get("timestampEpochMs") or p.get("timestamp_epoch_ms"), -1)
-                if ts >= 0:
-                    prefix = p.get("targetPrefix") or p.get("target_prefix") or ""
-                    outbound.append((ts, role, prefix))
-                lam = _safe_float(p.get("poissonLambda") or p.get("poisson_lambda"), 0.0)
-                if lam > 0.0:
-                    configured_lambdas.append(lam)
+            obs_type = classify_observation_type(p)
+            if obs_type is None:
+                continue
+            role = (p.get("role") or p.get("packet_role") or obs_type).strip()
+            role_counts[role] += 1
+            ts = _safe_int(p.get("timestampEpochMs") or p.get("timestamp_epoch_ms"), -1)
+            lam = _safe_float(p.get("poissonLambda") or p.get("poisson_lambda"), 0.0)
+            if lam > 0.0:
+                configured_lambdas.append(lam)
+            prefix = p.get("targetPrefix") or p.get("target_prefix") or ""
+            if prefix:
+                prefixes.append(prefix)
+            if ts >= 0:
+                key = _extract_stratum(p, obs_type)
+                timestamps_by_stratum[key].append(ts)
 
-        outbound.sort(key=lambda x: x[0])
-
-        intervals_ms = []
-        for i in range(1, len(outbound)):
-            dt = outbound[i][0] - outbound[i - 1][0]
-            if dt >= 0:
-                intervals_ms.append(float(dt))
-
-        jitters = []
-        sched_intervals = []
-        act_intervals = []
+        jitters: List[float] = []
+        sched_intervals: List[float] = []
+        act_intervals: List[float] = []
         jitter_by_state: Dict[str, List[float]] = defaultdict(list)
         for ti in self.dataset.traffic_intervals:
             j = _safe_float(ti.get("wakeUpJitterMs") or ti.get("wake_up_jitter_ms"), -1.0)
@@ -1007,54 +1371,146 @@ class ResearchAnalyzer:
                 jitter_by_state[st].append(j)
             if s >= 0.0:
                 sched_intervals.append(s)
+                direct_intervals_by_stratum[_extract_stratum(ti, "SCHEDULED_TICK")].append(s / 1000.0)
             if a >= 0.0:
                 act_intervals.append(a)
+                direct_intervals_by_stratum[_extract_stratum(ti, "PUT_EMISSION")].append(a / 1000.0)
 
-        if not intervals_ms and act_intervals:
-            intervals_ms = list(act_intervals)
+        # Compute within-stratum intervals ONLY (never crossing session, device, lambda epoch, or layer)
+        intervals_by_stratum: Dict[Tuple[str, str, str, str], List[float]] = {}
+        all_strata_keys = sorted(set(timestamps_by_stratum.keys()) | set(direct_intervals_by_stratum.keys()))
+        for key in all_strata_keys:
+            ts_list = sorted(timestamps_by_stratum.get(key, []))
+            if len(ts_list) >= 2:
+                stratum_dts = [
+                    float(ts_list[i] - ts_list[i - 1]) / 1000.0
+                    for i in range(1, len(ts_list))
+                    if ts_list[i] >= ts_list[i - 1]
+                ]
+            else:
+                stratum_dts = []
+            if not stratum_dts and key in direct_intervals_by_stratum:
+                stratum_dts = list(direct_intervals_by_stratum[key])
+            intervals_by_stratum[key] = stratum_dts
 
-        intervals_sec = [x / 1000.0 for x in intervals_ms]
-        mean_sec, var_sec, cv, ks_d, ks_p = compute_ks_exponential(intervals_sec)
+        def _summarize_layer(obs_type: str) -> Dict[str, Any]:
+            layer_intervals: List[float] = []
+            session_map: Dict[str, List[float]] = defaultdict(list)
+            strata_entries: List[Dict[str, Any]] = []
+            for key, dts in intervals_by_stratum.items():
+                if key[3] != obs_type:
+                    continue
+                sid, did, lam_ep, _ = key
+                layer_intervals.extend(dts)
+                session_map[sid].extend(dts)
+                s_mean, s_var, s_cv, s_ks_d, s_ks_p = compute_ks_exponential(dts)
+                strata_entries.append(
+                    {
+                        "session_id": sid,
+                        "device_id": did,
+                        "lambda_epoch": lam_ep,
+                        "observation_type": obs_type,
+                        "sample_count": len(dts),
+                        "mean_interval_sec": s_mean,
+                        "variance_interval_sec": s_var,
+                        "cv": s_cv,
+                        "kolmogorov_smirnov_d": s_ks_d,
+                        "kolmogorov_smirnov_p_value": s_ks_p,
+                    }
+                )
+            mean_s, var_s, cv_s, ks_d_s, ks_p_s = compute_ks_exponential(layer_intervals)
+            ad_a2_s, ad_a2_star_s, ad_p_s = compute_anderson_darling_exponential(layer_intervals)
+            kl_s = compute_kl_divergence_exponential(layer_intervals)
+            boot_ci = compute_session_bootstrap_ci95(session_map)
+            return {
+                "observation_type": obs_type,
+                "sample_intervals_count": len(layer_intervals),
+                "strata_count": len(strata_entries),
+                "mean_interval_sec": mean_s,
+                "variance_interval_sec": var_s,
+                "cv": cv_s,
+                "kolmogorov_smirnov_d": ks_d_s,
+                "kolmogorov_smirnov_p_value": ks_p_s,
+                "ks_calibrated_for_estimated_lambda": True,
+                "kl_divergence_nats": kl_s,
+                "anderson_darling_a2": ad_a2_s,
+                "anderson_darling_a2_star": ad_a2_star_s,
+                "anderson_darling_p_value": ad_p_s,
+                "session_bootstrap_ci95": boot_ci,
+                "strata": strata_entries,
+                "intervals_sec": layer_intervals,
+            }
+
+        by_observation_type = {obs: _summarize_layer(obs) for obs in OBSERVATION_TYPES}
+        by_stratum = [
+            entry
+            for obs in OBSERVATION_TYPES
+            for entry in by_observation_type[obs]["strata"]
+        ]
+
+        # Primary layer for top-level Poisson summary: PUT_EMISSION -> SCHEDULED_TICK -> KRPC_DATAGRAM
+        primary_obs = "PUT_EMISSION"
+        if by_observation_type["PUT_EMISSION"]["sample_intervals_count"] == 0:
+            if by_observation_type["SCHEDULED_TICK"]["sample_intervals_count"] > 0:
+                primary_obs = "SCHEDULED_TICK"
+            elif by_observation_type["KRPC_DATAGRAM"]["sample_intervals_count"] > 0:
+                primary_obs = "KRPC_DATAGRAM"
+
+        primary = by_observation_type[primary_obs]
+        intervals_sec = list(primary["intervals_sec"])
+        mean_sec = primary["mean_interval_sec"]
+        var_sec = primary["variance_interval_sec"]
+        cv = primary["cv"]
+        ks_d = primary["kolmogorov_smirnov_d"]
+        ks_p = primary["kolmogorov_smirnov_p_value"]
         interval_ci = compute_mean_ci95(intervals_sec)
+        session_boot_ci = primary["session_bootstrap_ci95"]
 
         avg_cfg_lambda = (sum(configured_lambdas) / len(configured_lambdas)) if configured_lambdas else None
-        kl_nats = compute_kl_divergence_exponential(intervals_sec)
+        kl_nats = primary["kl_divergence_nats"]
         kl_cfg_nats = (
             compute_kl_divergence_exponential(intervals_sec, reference_lambda=avg_cfg_lambda)
-            if avg_cfg_lambda is not None and sched_intervals
+            if avg_cfg_lambda is not None and intervals_sec
             else kl_nats
         )
-        ad_a2, ad_a2_star, ad_p = compute_anderson_darling_exponential(intervals_sec)
+        ad_a2 = primary["anderson_darling_a2"]
+        ad_a2_star = primary["anderson_darling_a2_star"]
+        ad_p = primary["anderson_darling_p_value"]
 
         total_out = sum(role_counts.values())
-
         mix_pct = {
             role: (count / total_out * 100.0) if total_out > 0 else 0.0
             for role, count in role_counts.items()
         }
-
         role_entropy = compute_shannon_entropy_from_counts(role_counts, total_out)
 
-        prefixes = [x[2] for x in outbound if x[2]]
         entropy_bits, entropy_norm = compute_shannon_entropy_prefixes(prefixes)
         nibble_bits, nibble_norm = compute_shannon_entropy_nibbles(prefixes)
         unique_prefixes = len(set(prefixes))
         unique_ratio = (unique_prefixes / len(prefixes)) if prefixes else 0.0
 
         return {
+            "primary_observation_type": primary_obs,
             "total_outbound": total_out,
-            "sample_intervals_count": len(intervals_ms),
+            "sample_intervals_count": len(intervals_sec),
             "mean_interval_sec": mean_sec,
             "interval_ci95": interval_ci,
+            "session_bootstrap_ci95": session_boot_ci,
             "variance_interval_sec": var_sec,
             "cv": cv,
             "kolmogorov_smirnov_d": ks_d,
             "kolmogorov_smirnov_p_value": ks_p,
+            "ks_calibrated_for_estimated_lambda": True,
             "kl_divergence_nats": kl_nats,
             "kl_divergence_configured_nats": kl_cfg_nats,
             "anderson_darling_a2": ad_a2,
             "anderson_darling_a2_star": ad_a2_star,
             "anderson_darling_p_value": ad_p,
+            "by_observation_type": {
+                obs: {k: v for k, v in data.items() if k != "intervals_sec"}
+                for obs, data in by_observation_type.items()
+            },
+            "by_stratum": by_stratum,
             "wake_up_jitter": compute_percentiles(jitters),
             "jitter_by_state": {st: compute_percentiles(j_list) for st, j_list in jitter_by_state.items()},
             "scheduled_vs_actual": {
@@ -2205,8 +2661,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     for inp in inputs:
         dataset.load_from_directory_or_zip(inp)
 
-    if dataset.checksum_failures:
-        print(f"Warning: SHA-256 verification mismatches: {dataset.checksum_failures}", file=sys.stderr)
+    try:
+        dataset.validate_integrity()
+    except DatasetIntegrityError as exc:
+        print(f"ERROR: Dataset integrity check failed; aborting result generation: {exc}", file=sys.stderr)
+        return 1
 
     analyzer = ResearchAnalyzer(dataset, args.output_dir)
     traffic = analyzer.analyze_traffic_shaping()
