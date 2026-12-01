@@ -412,10 +412,14 @@ class VectorSketchTest {
         assertTrue(VectorSketchCodec.isVectorSketchWireText(receivedDirect))
         assertNotNull(VectorSketchCodec.parseWireText(receivedDirect))
 
-        // 3-node group test (Alice -> Bob & Charlie): strictly 1 DHT record per active recipient (2 puts total)
+        // 3-node group test (Alice -> Bob & Charlie): strictly 1 DHT record per recipient (2 puts total)
         val group = aliceRepo.createGroup("DesignSync", listOf("bob", "charlie"))
-        assertTrue(bobRepo.pollContactIncoming("alice"))
-        assertTrue(charlieRepo.pollContactIncoming("alice"))
+        // Poll pairwise channels; Bob's async lookahead from the 1-on-1 sketch may already have
+        // ingested the slot-1 group invite before this explicit poll acquires the contact mutex.
+        bobRepo.pollContactIncoming("alice")
+        charlieRepo.pollContactIncoming("alice")
+        assertNotNull("Bob must have received group invite from Alice", bobRepo.getGroup(group.groupId))
+        assertNotNull("Charlie must have received group invite from Alice", charlieRepo.getGroup(group.groupId))
 
         val putsBeforeGroup = fakeDht.putCalls.get()
         assertTrue(aliceRepo.sendGroupVectorSketch(group.groupId, sketch))
