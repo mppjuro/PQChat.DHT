@@ -1129,7 +1129,9 @@ class ChatViewModel @JvmOverloads constructor(
                             counterIn = session.counterIn,
                             isInitiator = true,
                             sas = session.sas,
-                            fingerprint = session.fingerprint
+                            fingerprint = session.fingerprint,
+                            resyncRootKeyOut = session.resyncRootKeyOut,
+                            resyncRootKeyIn = session.resyncRootKeyIn
                         )
 
                         repository.addContact(newContact)
@@ -1311,7 +1313,9 @@ class ChatViewModel @JvmOverloads constructor(
                         counterIn = 0,
                         isInitiator = false,
                         sas = bobResult.sas,
-                        fingerprint = bobResult.fingerprint
+                        fingerprint = bobResult.fingerprint,
+                        resyncRootKeyOut = bobResult.resyncRootBtoA,
+                        resyncRootKeyIn = bobResult.resyncRootAtoB
                     )
 
                     repository.addContact(newContact)
@@ -1455,7 +1459,9 @@ class ChatViewModel @JvmOverloads constructor(
                             counterIn = 0,
                             isInitiator = false,
                             sas = bobResult.sas,
-                            fingerprint = bobResult.fingerprint
+                            fingerprint = bobResult.fingerprint,
+                            resyncRootKeyOut = bobResult.resyncRootBtoA,
+                            resyncRootKeyIn = bobResult.resyncRootAtoB
                         )
                         repository.addContact(newContact)
                         _isHandshaking.value = false

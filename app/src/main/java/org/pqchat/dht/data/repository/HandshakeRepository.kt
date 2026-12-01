@@ -1,5 +1,6 @@
 package org.pqchat.dht.data.repository
 
+import androidx.room.withTransaction
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
@@ -253,19 +254,12 @@ internal class HandshakeRepository(
             direction = currentContact.outboundDirection
         )
 
+        var chainToWipe: ByteArray? = null
         val putOk = try {
-            val rekeyedChainIn = RatchetChain.injectRekeySecret(slot.nextChainKey, ssRekey)
+            val rekeyedChainIn = RatchetChain.injectRekeySecret(slot.nextChainKey, ssRekey).also { chainToWipe = it }
             if (ctx.isStrictPoissonShaping()) {
                 withContext(NonCancellable) {
-                    ctx.contactDao.updateIncomingStateAndEpochWithBitmap(
-                        id = contactId,
-                        counterIn = slot.counter + 1,
-                        chainKeyIn = rekeyedChainIn,
-                        rekeyEpoch = offerPayload.rekeyEpoch,
-                        bitmapBase = bitmap.windowBase,
-                        bitmap = bitmap.toByteArray()
-                    )
-                    ctx.contactDao.updateResyncRootKeyIn(contactId, rekeyedChainIn)
+                    persistIncomingRekey(currentContact, slot.counter + 1, rekeyedChainIn, offerPayload.rekeyEpoch, bitmap, outSlot, ssRekey)
                     ctx.preWarmNextIncomingTarget(rekeyedChainIn, slot.counter + 1)
 
                     MessageDebugLogger.logOutgoingRekeyResponse(
@@ -277,7 +271,6 @@ internal class HandshakeRepository(
                         frame = respFrame
                     )
 
-                    ctx.contactDao.updateOutgoingState(contactId, currentContact.counterOut + 1, outSlot.nextChainKey)
                     ctx.outboundPoissonQueue.enqueue(
                         OutboundPoissonFrame(
                             target = outSlot.target,
@@ -318,15 +311,7 @@ internal class HandshakeRepository(
 
                     if (sent) {
                         ctx.decoyTargetPool.registerPopulatedTarget(outSlot.target)
-                        ctx.contactDao.updateIncomingStateAndEpochWithBitmap(
-                            id = contactId,
-                            counterIn = slot.counter + 1,
-                            chainKeyIn = rekeyedChainIn,
-                            rekeyEpoch = offerPayload.rekeyEpoch,
-                            bitmapBase = bitmap.windowBase,
-                            bitmap = bitmap.toByteArray()
-                        )
-                        ctx.contactDao.updateResyncRootKeyIn(contactId, rekeyedChainIn)
+                        persistIncomingRekey(currentContact, slot.counter + 1, rekeyedChainIn, offerPayload.rekeyEpoch, bitmap, outSlot, ssRekey)
                         ctx.preWarmNextIncomingTarget(rekeyedChainIn, slot.counter + 1)
 
                         MessageDebugLogger.logOutgoingRekeyResponse(
@@ -338,7 +323,6 @@ internal class HandshakeRepository(
                             frame = respFrame
                         )
 
-                        ctx.contactDao.updateOutgoingState(contactId, currentContact.counterOut + 1, outSlot.nextChainKey)
                     }
                 }
                 if (sent && ctx.isFastTestMode && !isSelf) {
@@ -366,6 +350,10 @@ internal class HandshakeRepository(
             }
         } finally {
             ssRekey.fill(0)
+            chainToWipe?.fill(0)
+            outSlot.msgKey.fill(0)
+            outSlot.edPrivateKeySeed.fill(0)
+            outSlot.nextChainKey.fill(0)
         }
         return putOk
     }
@@ -391,19 +379,23 @@ internal class HandshakeRepository(
                 val ssRekey = RekeyCoordinator.processResponse(respPayload, pendingOffer)
                 try {
                     pendingOfferEntity.destroy()
-                    ctx.pendingRekeyOfferDao.deletePendingOffer(contactId)
-                    ctx.pendingRekeyOfferFrames.remove(contactId)?.edSeed?.fill(0)
-                    ctx.rekeyInProgressContactsFlow.value = ctx.rekeyInProgressContactsFlow.value - contactId
-
                     val latestContact = ctx.contactDao.getContactById(contactId) ?: contact
                     val rekeyedChainOut = RatchetChain.injectRekeySecret(latestContact.chainKeyOut, ssRekey)
-                    ctx.contactDao.updateOutgoingStateAndEpoch(
-                        contactId,
-                        latestContact.counterOut,
-                        rekeyedChainOut,
-                        respPayload.rekeyEpoch
-                    )
-                    ctx.contactDao.updateResyncRootKeyOut(contactId, rekeyedChainOut)
+                    val root = RatchetChain.deriveRekeyResyncRoot(ssRekey, latestContact.outboundDirection, respPayload.rekeyEpoch)
+                    try {
+                        updateContactState {
+                            ctx.contactDao.updateOutgoingStateAndEpoch(
+                                contactId, latestContact.counterOut, persistedBytes(rekeyedChainOut), respPayload.rekeyEpoch
+                            )
+                            ctx.contactDao.updateResyncRootKeyOut(contactId, persistedBytes(root))
+                            ctx.pendingRekeyOfferDao.deletePendingOffer(contactId)
+                        }
+                    } finally {
+                        rekeyedChainOut.fill(0)
+                        root.fill(0)
+                    }
+                    ctx.pendingRekeyOfferFrames.remove(contactId)?.edSeed?.fill(0)
+                    ctx.rekeyInProgressContactsFlow.value = ctx.rekeyInProgressContactsFlow.value - contactId
                 } finally {
                     ssRekey.fill(0)
                 }
@@ -462,7 +454,12 @@ internal class HandshakeRepository(
         if (contactId == ChatRepository.SELF_CONTACT_ID) return@withContext false
         ctx.getContactMutex(contactId).withLock {
             val contact = ctx.contactDao.getContactById(contactId) ?: return@withLock false
-            val resyncSlot = RatchetChain.deriveResyncSlot(contact.effectiveResyncRootKeyOut, contact.rekeyEpoch)
+            val root = contact.rawResyncRootKeyOut ?: return@withLock false
+            val resyncSlot = try {
+                RatchetChain.deriveResyncSlot(root, contact.outboundDirection, contact.rekeyEpoch)
+            } finally {
+                if (ctx.database != null) root.fill(0)
+            }
             var plaintext: ByteArray? = null
             try {
                 var hybridPk: ByteArray? = null
@@ -589,7 +586,12 @@ internal class HandshakeRepository(
     internal suspend fun pollRatchetResyncFallbackInternal(contactId: String): Boolean {
         if (contactId == ChatRepository.SELF_CONTACT_ID) return false
         val contact = ctx.contactDao.getContactById(contactId) ?: return false
-        val resyncSlot = RatchetChain.deriveResyncSlot(contact.effectiveResyncRootKeyIn, contact.rekeyEpoch)
+        val root = contact.rawResyncRootKeyIn ?: return false
+        val resyncSlot = try {
+            RatchetChain.deriveResyncSlot(root, contact.inboundDirection, contact.rekeyEpoch)
+        } finally {
+            if (ctx.database != null) root.fill(0)
+        }
         try {
             val item = ctx.dhtLeafNode.getMutable(resyncSlot.target, skipLocalStore = false) ?: return false
             val frameMsg = try {
@@ -714,21 +716,8 @@ internal class HandshakeRepository(
                         val rekeyedChainIn = RatchetChain.injectRekeySecret(fastForwardedChainIn, ssRekey)
                         if (ctx.isStrictPoissonShaping()) {
                             withContext(NonCancellable) {
-                                ctx.contactDao.updateIncomingStateAndEpochWithBitmap(
-                                    id = contactId,
-                                    counterIn = targetCounter,
-                                    chainKeyIn = rekeyedChainIn,
-                                    rekeyEpoch = newEpoch,
-                                    bitmapBase = bitmap.windowBase,
-                                    bitmap = bitmap.toByteArray()
-                                )
-                                ctx.contactDao.updateResyncRootKeyIn(contactId, rekeyedChainIn)
+                                persistIncomingRekey(latestContact, targetCounter, rekeyedChainIn, newEpoch, bitmap, outSlot, ssRekey)
                                 ctx.preWarmNextIncomingTarget(rekeyedChainIn, targetCounter)
-                                ctx.contactDao.updateOutgoingState(
-                                    id = contactId,
-                                    counterOut = latestContact.counterOut + 1,
-                                    chainKeyOut = outSlot.nextChainKey
-                                )
                                 ctx.outboundPoissonQueue.enqueue(
                                     OutboundPoissonFrame(
                                         target = outSlot.target,
@@ -770,21 +759,8 @@ internal class HandshakeRepository(
                                 }
                                 if (sent) {
                                     ctx.decoyTargetPool.registerPopulatedTarget(outSlot.target)
-                                    ctx.contactDao.updateIncomingStateAndEpochWithBitmap(
-                                        id = contactId,
-                                        counterIn = targetCounter,
-                                        chainKeyIn = rekeyedChainIn,
-                                        rekeyEpoch = newEpoch,
-                                        bitmapBase = bitmap.windowBase,
-                                        bitmap = bitmap.toByteArray()
-                                    )
-                                    ctx.contactDao.updateResyncRootKeyIn(contactId, rekeyedChainIn)
+                                    persistIncomingRekey(latestContact, targetCounter, rekeyedChainIn, newEpoch, bitmap, outSlot, ssRekey)
                                     ctx.preWarmNextIncomingTarget(rekeyedChainIn, targetCounter)
-                                    ctx.contactDao.updateOutgoingState(
-                                        id = contactId,
-                                        counterOut = latestContact.counterOut + 1,
-                                        chainKeyOut = outSlot.nextChainKey
-                                    )
                                 } else if (delta > 0) {
                                     ctx.contactDao.updateIncomingStateWithBitmap(
                                         id = contactId,
@@ -814,4 +790,35 @@ internal class HandshakeRepository(
             resyncSlot.edPrivateKeySeed.fill(0)
         }
     }
+
+    private suspend fun persistIncomingRekey(
+        contact: ContactEntity,
+        counterIn: Int,
+        chainKeyIn: ByteArray,
+        epoch: Long,
+        bitmap: SlidingWindowBitmap,
+        responseSlot: RatchetChain.SlotParameters,
+        sharedSecret: ByteArray
+    ) {
+        val root = RatchetChain.deriveRekeyResyncRoot(sharedSecret, contact.inboundDirection, epoch)
+        try {
+            updateContactState {
+                ctx.contactDao.updateIncomingStateAndEpochWithBitmap(
+                    contact.id, counterIn, persistedBytes(chainKeyIn), epoch, bitmap.windowBase, bitmap.toByteArray()
+                )
+                ctx.contactDao.updateResyncRootKeyIn(contact.id, persistedBytes(root))
+                ctx.contactDao.updateOutgoingState(contact.id, contact.counterOut + 1, persistedBytes(responseSlot.nextChainKey))
+            }
+        } finally {
+            root.fill(0)
+        }
+    }
+
+    private suspend fun updateContactState(write: suspend () -> Unit) {
+        val database = ctx.database
+        if (database == null) write() else database.withTransaction(write)
+    }
+
+    // In-memory DAOs retain object references, unlike Room's serialized database rows.
+    private fun persistedBytes(bytes: ByteArray): ByteArray = if (ctx.database == null) bytes.copyOf() else bytes
 }

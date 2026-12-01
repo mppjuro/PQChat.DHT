@@ -31,6 +31,8 @@ object HandshakeManager {
         val edPrivateKeySeed: ByteArray,
         val chainKeyAtoB: ByteArray,
         val chainKeyBtoA: ByteArray,
+        val resyncRootAtoB: ByteArray,
+        val resyncRootBtoA: ByteArray,
         val sas: String = "",
         val fingerprint: String = ""
     ) {
@@ -41,12 +43,16 @@ object HandshakeManager {
             Arrays.fill(edPrivateKeySeed, 0.toByte())
             Arrays.fill(chainKeyAtoB, 0.toByte())
             Arrays.fill(chainKeyBtoA, 0.toByte())
+            resyncRootAtoB.fill(0)
+            resyncRootBtoA.fill(0)
         }
     }
 
     data class EstablishedSession(
         val chainKeyOut: ByteArray, // 64 bytes
         val chainKeyIn: ByteArray,  // 64 bytes
+        val resyncRootKeyOut: ByteArray,
+        val resyncRootKeyIn: ByteArray,
         val counterOut: Int = 0,
         val counterIn: Int = 0,
         val sas: String = "",
@@ -253,6 +259,8 @@ object HandshakeManager {
                 edPrivateKeySeed = edSeed,
                 chainKeyAtoB = chainAtoB,
                 chainKeyBtoA = chainBtoA,
+                resyncRootAtoB = RatchetChain.deriveHandshakeResyncRoot(masterKey, "AliceToBob"),
+                resyncRootBtoA = RatchetChain.deriveHandshakeResyncRoot(masterKey, "BobToAlice"),
                 sas = sas,
                 fingerprint = fingerprint
             )
@@ -352,6 +360,8 @@ object HandshakeManager {
             return EstablishedSession(
                 chainKeyOut = chainAtoB,
                 chainKeyIn = chainBtoA,
+                resyncRootKeyOut = RatchetChain.deriveHandshakeResyncRoot(masterKey, "AliceToBob"),
+                resyncRootKeyIn = RatchetChain.deriveHandshakeResyncRoot(masterKey, "BobToAlice"),
                 counterOut = 0,
                 counterIn = 0,
                 sas = sas,

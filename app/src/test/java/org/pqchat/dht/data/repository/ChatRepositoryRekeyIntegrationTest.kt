@@ -393,6 +393,10 @@ class ChatRepositoryRekeyIntegrationTest {
         assertTrue("Alice should process rekey response", aliceProcessedResp)
         assertEquals(1L, aliceRepo.getContact("bob")!!.rekeyEpoch)
         assertNull("Pending rekey offer should be removed", aliceRekeyDao.getPendingOffer("bob"))
+        val aliceRekeyed = aliceRepo.getContact("bob")!!
+        val bobRekeyed = bobRepo.getContact("alice")!!
+        assertArrayEquals(aliceRekeyed.rawResyncRootKeyOut, bobRekeyed.rawResyncRootKeyIn)
+        assertFalse(bobRekeyed.rawChainKeyIn.contentEquals(bobRekeyed.rawResyncRootKeyIn!!))
 
         // Bob polls incoming: receives drained messages
         bobRepo.pollContactIncoming("alice")

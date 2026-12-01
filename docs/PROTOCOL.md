@@ -228,6 +228,20 @@ When $Counter_{out} > 0$ and $Counter_{out} \equiv 0 \pmod{50}$:
   $$ChainKey_{out} \leftarrow \text{HKDF-Extract}(ChainKey_{out}, SS_{rekey})$$
 * Destroys $sk_{new}$ (zeroing ML-KEM and X25519 private key memory) and deletes the entity from the database.
 
+### 6.4. Type 0x0E: Ratchet Resynchronization
+
+Each direction has a separate 64-byte resync root. During pairing, both peers use `HKDF-Expand` with the handshake master key and purpose `HandshakeRoot`. A hybrid rekey replaces that direction's root using `HKDF-Extract` with a zero salt and the fresh hybrid secret, then `HKDF-Expand` with purpose `RekeyRoot`. The message chain is updated separately.
+
+The HKDF info is the UTF-8 string `PQChat.ResyncV2.<purpose>.<direction>` followed by the eight-byte big-endian epoch. The direction is `AliceToBob` or `BobToAlice`. Type `0x0E` uses purpose `Slot` with the stored resync root and current epoch. The first 32 output bytes encrypt the beacon and the last 32 derive its Ed25519 rendezvous key.
+
+Room persists `resyncRootKeyOut` and `resyncRootKeyIn` separately from the message chain fields, each encrypted with the contact row and column as AAD. Migration applies purpose `LegacyRoot` to existing stored rendezvous roots and leaves missing roots null. A direction with a missing root continues ordinary messages and acquires a root at its next successful hybrid rekey. An already desynchronized contact without a shared root requires a fresh pairing. Older clients use a different rendezvous address. If a direction rekeys while its peers run different versions, it re-establishes the shared resync root through a successful hybrid rekey after both peers upgrade.
+
+### 6.5. Local Lifetime of ACK and Retry Material
+
+Skipped direct-message slots have a 72-hour expiry and a limit of 100 stored keys per contact. The default republishing deadline for pending messages is 48 hours. The durable outbox stores signed values and public signature material with explicit deadlines. It does not need the signing seeds to retry its records.
+
+Ordinary direct-message rows also retain the original frame AES key as `ackRatchetKey` and the slot signing seed as `slotEdSeed`, both as row- and column-bound ciphertext. Delivery and read status changes stop retrying the message. These transitions do not erase the stored fields. An incoming read receipt may still use the key of a recent message, and a delivery or expiry tombstone can require the signing seed. Ephemeral deletion removes the message row and preserves only any independently signed retry records needed to complete expiry. Forward-secrecy claims for rolling chain compromise do not cover disclosure of retained message keys or compromise of the Android Keystore master key.
+
 ---
 
 ## 7. Binary Frame Format for DHT Records (BEP 44 Value)

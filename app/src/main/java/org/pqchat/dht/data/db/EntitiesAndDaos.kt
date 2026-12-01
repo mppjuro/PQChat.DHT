@@ -41,8 +41,8 @@ data class ContactEntity(
         sas: String = "",
         fingerprint: String = "",
         isVerified: Boolean = false,
-        resyncRootKeyOut: ByteArray? = chainKeyOut.copyOf(),
-        resyncRootKeyIn: ByteArray? = chainKeyIn.copyOf()
+        resyncRootKeyOut: ByteArray? = null,
+        resyncRootKeyIn: ByteArray? = null
     ) : this(
         id = id,
         name = EncryptedText(name, "contacts", id, "name"),
@@ -103,12 +103,12 @@ data class ContactEntity(
             if ((it.boundTable == null && it.boundId == null && it.boundColumn == null) ||
                 (it.boundTable == "contacts" && it.boundId == id && it.boundColumn == null)
             ) EncryptedBlob(it.raw, "contacts", id, "resyncRootKeyOut") else it
-        } ?: EncryptedBlob(chainKeyOut.raw.copyOf(), "contacts", id, "resyncRootKeyOut"),
+        },
         resyncRootKeyIn = resyncRootKeyIn?.let {
             if ((it.boundTable == null && it.boundId == null && it.boundColumn == null) ||
                 (it.boundTable == "contacts" && it.boundId == id && it.boundColumn == null)
             ) EncryptedBlob(it.raw, "contacts", id, "resyncRootKeyIn") else it
-        } ?: EncryptedBlob(chainKeyIn.raw.copyOf(), "contacts", id, "resyncRootKeyIn")
+        }
     )
 
     init {
@@ -132,8 +132,6 @@ data class ContactEntity(
     val rawChainKeyIn: ByteArray get() = chainKeyIn.raw
     val rawResyncRootKeyOut: ByteArray? get() = resyncRootKeyOut?.raw
     val rawResyncRootKeyIn: ByteArray? get() = resyncRootKeyIn?.raw
-    val effectiveResyncRootKeyOut: ByteArray get() = resyncRootKeyOut?.raw ?: chainKeyOut.raw
-    val effectiveResyncRootKeyIn: ByteArray get() = resyncRootKeyIn?.raw ?: chainKeyIn.raw
 
     /**
      * Zeroes all in-memory cryptographic ratchet key buffers held by this contact entity.

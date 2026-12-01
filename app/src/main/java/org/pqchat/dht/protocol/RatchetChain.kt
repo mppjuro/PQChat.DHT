@@ -23,6 +23,7 @@ object RatchetChain {
     const val ED_SEED_SIZE = 32
     const val TOTAL_ENTROPY_SIZE = 128
     const val MAX_RESYNC_FAST_FORWARD_STEPS = 512
+    const val RESYNC_ROOT_SIZE = 64
 
     data class ResyncSlotParameters(
         val rekeyEpoch: Long,
@@ -158,22 +159,31 @@ object RatchetChain {
         return HkdfSha512.extract(currentChainKey, ssRekey)
     }
 
-    /**
-     * Derives the deterministic Rendezvous Fallback Target slot for `TYPE_RATCHET_RESYNC` (`0x0E`):
-     * `Target_resync(epoch) = SHA-1(Ed25519_PK(HKDF-Expand(ChainKeyRoot, "resync" || epoch)))`
-     * where `ChainKeyRoot` is the epoch's initial chain key (or handshake initial chain key for epoch 0).
-     */
-    fun deriveResyncSlot(chainKeyRoot: ByteArray, rekeyEpoch: Long): ResyncSlotParameters {
-        require(chainKeyRoot.size == CHAIN_KEY_SIZE) {
-            "Invalid ChainKeyRoot size: ${chainKeyRoot.size}, expected $CHAIN_KEY_SIZE"
-        }
-        require(rekeyEpoch >= 0L) { "rekeyEpoch must be non-negative, got $rekeyEpoch" }
+    private fun resyncInfo(purpose: String, direction: String, epoch: Long): ByteArray {
+        require(direction == "AliceToBob" || direction == "BobToAlice")
+        require(epoch >= 0L)
+        val label = "PQChat.ResyncV2.$purpose.$direction".toByteArray(Charsets.UTF_8)
+        return ByteBuffer.allocate(label.size + Long.SIZE_BYTES).put(label).putLong(epoch).array()
+    }
 
-        val info = ByteBuffer.allocate(14).order(ByteOrder.BIG_ENDIAN)
-            .put("resync".toByteArray(Charsets.UTF_8))
-            .putLong(rekeyEpoch)
-            .array()
-        val entropy = HkdfSha512.expand(chainKeyRoot, info, 64)
+    /** Derives the resync root independently from both message chains at handshake time. */
+    fun deriveHandshakeResyncRoot(masterKey: ByteArray, direction: String): ByteArray =
+        HkdfSha512.expand(masterKey, resyncInfo("HandshakeRoot", direction, 0), RESYNC_ROOT_SIZE)
+
+    /** Derives a replacement resync root from fresh hybrid KEM output. */
+    fun deriveRekeyResyncRoot(sharedSecret: ByteArray, direction: String, epoch: Long): ByteArray =
+        HkdfSha512.derive(null, sharedSecret, resyncInfo("RekeyRoot", direction, epoch), RESYNC_ROOT_SIZE)
+
+    /** Separates a previously persisted rendezvous root from its legacy message-chain value. */
+    fun migrateLegacyResyncRoot(legacyRoot: ByteArray, direction: String, epoch: Long): ByteArray {
+        require(legacyRoot.size == RESYNC_ROOT_SIZE)
+        return HkdfSha512.expand(legacyRoot, resyncInfo("LegacyRoot", direction, epoch), RESYNC_ROOT_SIZE)
+    }
+
+    /** Derives the Type 0x0E rendezvous slot from the separate root for this direction and epoch. */
+    fun deriveResyncSlot(root: ByteArray, direction: String, rekeyEpoch: Long): ResyncSlotParameters {
+        require(root.size == RESYNC_ROOT_SIZE)
+        val entropy = HkdfSha512.expand(root, resyncInfo("Slot", direction, rekeyEpoch), MSG_KEY_SIZE + ED_SEED_SIZE)
         var edKeyPair: Ed25519Engine.KeyPair? = null
         return try {
             val msgKey = entropy.copyOfRange(0, 32)
@@ -192,11 +202,6 @@ object RatchetChain {
             edKeyPair?.seed?.fill(0)
         }
     }
-
-    fun deriveResyncSlot(
-        chainKeyRoot: org.pqchat.dht.data.db.EncryptedBlob,
-        rekeyEpoch: Long
-    ): ResyncSlotParameters = deriveResyncSlot(chainKeyRoot.raw, rekeyEpoch)
 
     /**
      * Advances a unidirectional KDF chain forward from [currentCounter] to [targetCounter],

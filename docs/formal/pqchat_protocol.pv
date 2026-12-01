@@ -88,14 +88,35 @@ const MSG_TYPE_RATCHET_RESYNC: bitstring.
 const MAGIC_REPLY: bitstring.
 const TAG_STEP_2: bitstring.
 const TAG_STEP_3: bitstring.
-const TAG_RESYNC: bitstring.
+const TAG_RESYNC_HANDSHAKE_ROOT: bitstring.
+const TAG_RESYNC_SLOT: bitstring.
 const TAG_EPOCH_0: bitstring.
+const TAG_ROOM_CONTACTS: bitstring.
+const TAG_CHAIN_OUT: bitstring.
+const TAG_CHAIN_IN: bitstring.
+const TAG_RESYNC_ROOT_OUT: bitstring.
+const TAG_RESYNC_ROOT_IN: bitstring.
+const TAG_ROOM_MESSAGES: bitstring.
+const TAG_OUTGOING_ROW: bitstring.
+const TAG_INCOMING_ROW: bitstring.
+const TAG_ACK_RATCHET_KEY: bitstring.
+const TAG_SLOT_ED_SEED: bitstring.
 const TAG_ACK: bitstring.
 const TAG_ACK_AES: bitstring.
+
+(* One direction of the persisted contact row: local ID, direction, counter,
+   epoch, and separately bound chain/root blobs with their nonces. *)
+table room_contact_direction(bitstring, bitstring, bitstring, bitstring,
+                             bitstring, bitstring, bitstring, bitstring).
+(* The current messages table retains the frame AES key and signing seed,
+   each separately encrypted and bound to the message row and column. *)
+table room_message_slot(bitstring, bitstring, bitstring, bitstring, bitstring).
 
 (* --- Channels --- *)
 free c_dht: channel.             (* Public untrusted DHT transport (Dolev-Yao attacker) *)
 free c_qr: channel [private].    (* Visual QR Code channel (Authentic out-of-band scan) *)
+free alice_keystore: bitstring [private].
+free bob_keystore: bitstring [private].
 
 (* --- Secret Terms to Prove Confidential --- *)
 free secret_master_key: bitstring [private].
@@ -192,6 +213,7 @@ query target: bitstring, seq: bitstring, rref: bitstring, msg: bitstring;
 
 let processAlice =
   (* 1. Alice generates Hybrid keypair (ML-KEM-512 + X25519) and Seed_init *)
+  new alice_contact_row: bitstring;
   new sk_kem_A: kem_skey;
   let pk_kem_A = kem_pk(sk_kem_A) in
   new sk_x_A: x_skey;
@@ -311,21 +333,47 @@ let processAlice =
   ) | (
     (* 13. Alice verifies Zero-Overhead Cover-ACK Read Receipt emitted inside Cover-ACK for Seq = 2 *)
     let msg_key_2 = get_msg_key(entropy_2) in
-    let ack_target_2 = sha1(ed_pk(ed_derive_sk(hmac(msg_key_2, (TAG_ACK, TAG_STEP_2))))) in
-    let ack_aes_2 = hmac(msg_key_2, (TAG_ACK_AES, TAG_STEP_2)) in
+    new iv_ack_key: bitstring;
+    new iv_ed_seed: bitstring;
+    let message_row = (alice_contact_row, TAG_EPOCH_0, TAG_STEP_2, TAG_OUTGOING_ROW) in
+    let ack_key_blob = aead_enc(alice_keystore, iv_ack_key, msg_key_2,
+                                (TAG_ROOM_MESSAGES, message_row, TAG_ACK_RATCHET_KEY)) in
+    let ed_seed_blob = aead_enc(alice_keystore, iv_ed_seed, get_ed_seed(entropy_2),
+                                (TAG_ROOM_MESSAGES, message_row, TAG_SLOT_ED_SEED)) in
+    insert room_message_slot(message_row, iv_ack_key, ack_key_blob, iv_ed_seed, ed_seed_blob);
+    get room_message_slot(=message_row, ack_nonce, saved_ack_key, ed_nonce, saved_ed_seed) in
+    let ack_ratchet_key = aead_dec(alice_keystore, ack_nonce, saved_ack_key,
+                                   (TAG_ROOM_MESSAGES, message_row, TAG_ACK_RATCHET_KEY)) in
+    let ack_target_2 = sha1(ed_pk(ed_derive_sk(hmac(ack_ratchet_key, (TAG_ACK, TAG_STEP_2))))) in
+    let ack_aes_2 = hmac(ack_ratchet_key, (TAG_ACK_AES, TAG_STEP_2)) in
     in(c_dht, (=ack_target_2, ack_ct_2: bitstring, ack_iv_2: bitstring));
     let (=TAG_STEP_2, recv_rbm: bitstring) = aead_dec(ack_aes_2, ack_iv_2, ack_ct_2, (ack_target_2, TAG_ACK)) in
     event AliceRecvReadReceipt(ack_target_2, TAG_STEP_2, recv_rbm)
   ) | (
     (* 14. Alice publishes Type 0x0E Ratchet Resync Beacon at deterministic Epoch-0 Rendezvous Slot *)
-    let resync_entropy = hkdf_expand(chain_key_A2B, (TAG_RESYNC, TAG_EPOCH_0)) in
+    new iv_room_chain_out: bitstring;
+    new iv_room_root_out: bitstring;
+    let root = hkdf_expand(master_key, (TAG_RESYNC_HANDSHAKE_ROOT, TAG_A2B, TAG_EPOCH_0)) in
+    let chain_blob = aead_enc(alice_keystore, iv_room_chain_out, next_chain_A2B,
+                              (TAG_ROOM_CONTACTS, alice_contact_row, TAG_CHAIN_OUT)) in
+    let root_blob = aead_enc(alice_keystore, iv_room_root_out, root,
+                             (TAG_ROOM_CONTACTS, alice_contact_row, TAG_RESYNC_ROOT_OUT)) in
+    insert room_contact_direction(alice_contact_row, TAG_A2B, secret_resync_counter, TAG_EPOCH_0,
+                                  iv_room_chain_out, chain_blob, iv_room_root_out, root_blob);
+    get room_contact_direction(=alice_contact_row, =TAG_A2B, saved_counter, saved_epoch,
+                               chain_nonce, saved_chain, root_nonce, saved_root) in
+    let restored_chain = aead_dec(alice_keystore, chain_nonce, saved_chain,
+                                  (TAG_ROOM_CONTACTS, alice_contact_row, TAG_CHAIN_OUT)) in
+    let restored_root = aead_dec(alice_keystore, root_nonce, saved_root,
+                                 (TAG_ROOM_CONTACTS, alice_contact_row, TAG_RESYNC_ROOT_OUT)) in
+    let resync_entropy = hkdf_expand(restored_root, (TAG_RESYNC_SLOT, TAG_A2B, saved_epoch)) in
     let resync_key = get_msg_key(resync_entropy) in
     let resync_ed_sk = ed_derive_sk(get_ed_seed(resync_entropy)) in
     let target_resync = sha1(ed_pk(resync_ed_sk)) in
     new iv_resync: bitstring;
-    let ct_resync = aead_enc(resync_key, iv_resync, (MSG_TYPE_RATCHET_RESYNC, TAG_EPOCH_0, secret_resync_counter), (target_resync, TAG_A2B)) in
+    let ct_resync = aead_enc(resync_key, iv_resync, (MSG_TYPE_RATCHET_RESYNC, saved_epoch, saved_counter), (target_resync, TAG_A2B)) in
     let sig_resync = ed_sign(resync_ed_sk, (target_resync, ct_resync)) in
-    event AliceSentResyncBeacon(target_resync, TAG_EPOCH_0, secret_resync_counter);
+    event AliceSentResyncBeacon(target_resync, saved_epoch, saved_counter);
     out(c_dht, (target_resync, ct_resync, iv_resync, sig_resync))
   ) | (
     (* 15. Alice sends Text Message with 8-byte Micro-Reply Header (0x5250) on Track A -> B (Seq = 3) *)
@@ -341,6 +389,7 @@ let processAlice =
 
 let processBob =
   (* 1. Bob scans QR code *)
+  new bob_contact_row: bitstring;
   in(c_qr, (pk_kem_A: kem_pkey, pk_x_A: x_pkey, seed_init: bitstring));
   
   (* 2. Bob encapsulates Hybrid KEM shared secret *)
@@ -436,8 +485,19 @@ let processBob =
     let (=MSG_TYPE_MICRO_DOC, recv_doc: bitstring) = aead_dec(msg_key_2, iv_2, ciphertext_2, (target_3, TAG_A2B)) in
     event BobRecvMicroDoc(target_3, TAG_STEP_2, recv_doc);
 
-    let ack_target_2 = sha1(ed_pk(ed_derive_sk(hmac(msg_key_2, (TAG_ACK, TAG_STEP_2))))) in
-    let ack_aes_2 = hmac(msg_key_2, (TAG_ACK_AES, TAG_STEP_2)) in
+    new iv_ack_key: bitstring;
+    new iv_ed_seed: bitstring;
+    let message_row = (bob_contact_row, TAG_EPOCH_0, TAG_STEP_2, TAG_INCOMING_ROW) in
+    let ack_key_blob = aead_enc(bob_keystore, iv_ack_key, msg_key_2,
+                                (TAG_ROOM_MESSAGES, message_row, TAG_ACK_RATCHET_KEY)) in
+    let ed_seed_blob = aead_enc(bob_keystore, iv_ed_seed, get_ed_seed(entropy_2),
+                                (TAG_ROOM_MESSAGES, message_row, TAG_SLOT_ED_SEED)) in
+    insert room_message_slot(message_row, iv_ack_key, ack_key_blob, iv_ed_seed, ed_seed_blob);
+    get room_message_slot(=message_row, ack_nonce, saved_ack_key, ed_nonce, saved_ed_seed) in
+    let ack_ratchet_key = aead_dec(bob_keystore, ack_nonce, saved_ack_key,
+                                   (TAG_ROOM_MESSAGES, message_row, TAG_ACK_RATCHET_KEY)) in
+    let ack_target_2 = sha1(ed_pk(ed_derive_sk(hmac(ack_ratchet_key, (TAG_ACK, TAG_STEP_2))))) in
+    let ack_aes_2 = hmac(ack_ratchet_key, (TAG_ACK_AES, TAG_STEP_2)) in
     new ack_iv_2: bitstring;
     let ack_ct_2 = aead_enc(ack_aes_2, ack_iv_2, (TAG_STEP_2, secret_read_bitmap), (ack_target_2, TAG_ACK)) in
     event BobSentReadReceipt(ack_target_2, TAG_STEP_2, secret_read_bitmap);
@@ -454,14 +514,29 @@ let processBob =
     out(c_dht, (target_B3, ciphertext_B2, iv_B2, sig_B2))
   ) | (
     (* 11. Bob verifies Type 0x0E Ratchet Resync Beacon at deterministic Epoch-0 Rendezvous Slot *)
-    let resync_entropy = hkdf_expand(chain_key_A2B, (TAG_RESYNC, TAG_EPOCH_0)) in
+    new iv_room_chain_in: bitstring;
+    new iv_room_root_in: bitstring;
+    let root = hkdf_expand(master_key, (TAG_RESYNC_HANDSHAKE_ROOT, TAG_A2B, TAG_EPOCH_0)) in
+    let chain_blob = aead_enc(bob_keystore, iv_room_chain_in, chain_key_A2B,
+                              (TAG_ROOM_CONTACTS, bob_contact_row, TAG_CHAIN_IN)) in
+    let root_blob = aead_enc(bob_keystore, iv_room_root_in, root,
+                             (TAG_ROOM_CONTACTS, bob_contact_row, TAG_RESYNC_ROOT_IN)) in
+    insert room_contact_direction(bob_contact_row, TAG_A2B, TAG_STEP_0, TAG_EPOCH_0,
+                                  iv_room_chain_in, chain_blob, iv_room_root_in, root_blob);
+    get room_contact_direction(=bob_contact_row, =TAG_A2B, saved_counter, saved_epoch,
+                               chain_nonce, saved_chain, root_nonce, saved_root) in
+    let restored_chain = aead_dec(bob_keystore, chain_nonce, saved_chain,
+                                  (TAG_ROOM_CONTACTS, bob_contact_row, TAG_CHAIN_IN)) in
+    let restored_root = aead_dec(bob_keystore, root_nonce, saved_root,
+                                 (TAG_ROOM_CONTACTS, bob_contact_row, TAG_RESYNC_ROOT_IN)) in
+    let resync_entropy = hkdf_expand(restored_root, (TAG_RESYNC_SLOT, TAG_A2B, saved_epoch)) in
     let resync_key = get_msg_key(resync_entropy) in
     let resync_ed_pk = ed_pk(ed_derive_sk(get_ed_seed(resync_entropy))) in
     let target_resync = sha1(resync_ed_pk) in
     in(c_dht, (=target_resync, ct_resync: bitstring, iv_resync: bitstring, sig_resync: bitstring));
     if ed_verify(resync_ed_pk, (target_resync, ct_resync), sig_resync) = true then
-    let (=MSG_TYPE_RATCHET_RESYNC, =TAG_EPOCH_0, recv_resync_cnt: bitstring) = aead_dec(resync_key, iv_resync, ct_resync, (target_resync, TAG_A2B)) in
-    event BobRecvResyncBeacon(target_resync, TAG_EPOCH_0, recv_resync_cnt)
+    let (=MSG_TYPE_RATCHET_RESYNC, =saved_epoch, recv_resync_cnt: bitstring) = aead_dec(resync_key, iv_resync, ct_resync, (target_resync, TAG_A2B)) in
+    event BobRecvResyncBeacon(target_resync, saved_epoch, recv_resync_cnt)
   ) | (
     (* 12. Bob receives Text Message with 8-byte Micro-Reply Header (0x5250) on Track A -> B (Seq = 3) *)
     let msg_key_3 = get_msg_key(entropy_3) in

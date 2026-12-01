@@ -16,6 +16,7 @@ import org.pqchat.dht.crypto.HybridKemEngine
 import org.pqchat.dht.crypto.KeystoreCrypto
 import org.pqchat.dht.data.db.AppDatabase
 import org.pqchat.dht.data.db.ContactEntity
+import org.pqchat.dht.data.db.MigrationResyncKeys
 import org.pqchat.dht.data.repository.ChatRepository
 import org.pqchat.dht.dht.FakeDht
 import org.pqchat.dht.media.voice.VoiceCodec
@@ -81,7 +82,9 @@ class RatchetResyncAndMicroReplyTest {
 
     private suspend fun setupPairedContacts(
         chainKeyAB: ByteArray = CryptoUtils.secureRandomBytes(RatchetChain.CHAIN_KEY_SIZE),
-        chainKeyBA: ByteArray = CryptoUtils.secureRandomBytes(RatchetChain.CHAIN_KEY_SIZE)
+        chainKeyBA: ByteArray = CryptoUtils.secureRandomBytes(RatchetChain.CHAIN_KEY_SIZE),
+        rootAB: ByteArray? = CryptoUtils.secureRandomBytes(RatchetChain.RESYNC_ROOT_SIZE),
+        rootBA: ByteArray? = CryptoUtils.secureRandomBytes(RatchetChain.RESYNC_ROOT_SIZE)
     ) {
         aliceDb.contactDao().insertOrUpdate(
             ContactEntity(
@@ -95,7 +98,9 @@ class RatchetResyncAndMicroReplyTest {
                 isInitiator = true,
                 sas = "123456",
                 fingerprint = "FP_BOB",
-                isVerified = true
+                isVerified = true,
+                resyncRootKeyOut = rootAB?.copyOf(),
+                resyncRootKeyIn = rootBA?.copyOf()
             )
         )
         bobDb.contactDao().insertOrUpdate(
@@ -110,7 +115,9 @@ class RatchetResyncAndMicroReplyTest {
                 isInitiator = false,
                 sas = "123456",
                 fingerprint = "FP_ALICE",
-                isVerified = true
+                isVerified = true,
+                resyncRootKeyOut = rootBA?.copyOf(),
+                resyncRootKeyIn = rootAB?.copyOf()
             )
         )
     }
@@ -120,10 +127,13 @@ class RatchetResyncAndMicroReplyTest {
         val rootA = CryptoUtils.secureRandomBytes(RatchetChain.CHAIN_KEY_SIZE)
         val rootB = CryptoUtils.secureRandomBytes(RatchetChain.CHAIN_KEY_SIZE)
 
-        val slot0First = RatchetChain.deriveResyncSlot(rootA, 0L)
-        val slot0Second = RatchetChain.deriveResyncSlot(rootA, 0L)
-        val slot1 = RatchetChain.deriveResyncSlot(rootA, 1L)
-        val slotOtherRoot = RatchetChain.deriveResyncSlot(rootB, 0L)
+        val slot0First = RatchetChain.deriveResyncSlot(rootA, "AliceToBob", 0L)
+        val slot0Second = RatchetChain.deriveResyncSlot(rootA, "AliceToBob", 0L)
+        val slot1 = RatchetChain.deriveResyncSlot(rootA, "AliceToBob", 1L)
+        val slotOtherRoot = RatchetChain.deriveResyncSlot(rootB, "AliceToBob", 0L)
+        val slotOtherDirection = RatchetChain.deriveResyncSlot(rootA, "BobToAlice", 0L)
+        val handshakeRoot = RatchetChain.deriveHandshakeResyncRoot(rootA, "AliceToBob")
+        val migratedRoot = RatchetChain.migrateLegacyResyncRoot(rootA, "AliceToBob", 0L)
 
         assertEquals(20, slot0First.target.size)
         assertEquals(32, slot0First.msgKey.size)
@@ -133,6 +143,9 @@ class RatchetResyncAndMicroReplyTest {
         assertFalse(slot0First.target.contentEquals(slot1.target))
         assertFalse(slot0First.msgKey.contentEquals(slot1.msgKey))
         assertFalse(slot0First.target.contentEquals(slotOtherRoot.target))
+        assertFalse(slot0First.target.contentEquals(slotOtherDirection.target))
+        assertFalse(handshakeRoot.contentEquals(migratedRoot))
+        assertFalse(handshakeRoot.contentEquals(org.pqchat.dht.crypto.HkdfSha512.expand(rootA, "AliceToBob".toByteArray(), 64)))
 
         var manualCk = rootA.copyOf()
         for (c in 0 until 15) {
@@ -377,13 +390,25 @@ class RatchetResyncAndMicroReplyTest {
 
     @Test
     fun testRatchetResyncAutomaticDesyncRecoveryBeyondLookahead() = runBlocking {
-        setupPairedContacts()
+        val chainAB = CryptoUtils.secureRandomBytes(RatchetChain.CHAIN_KEY_SIZE)
+        val chainBA = CryptoUtils.secureRandomBytes(RatchetChain.CHAIN_KEY_SIZE)
+        setupPairedContacts(chainAB, chainBA, rootAB = chainAB, rootBA = chainBA)
 
         // Alice sends 20 messages whose DHT slots are dropped (far beyond 4-slot lookahead)
         for (i in 0 until 20) {
             assertTrue(aliceRepo.sendTextMessage("bob", "Dropped message $i"))
         }
         sharedDht.storage.clear()
+
+        // The peers have unequal rolling counters when their persisted legacy roots migrate.
+        MigrationResyncKeys.migrate(aliceDb.openHelper.writableDatabase)
+        MigrationResyncKeys.migrate(bobDb.openHelper.writableDatabase)
+        val aliceAfterMigration = aliceDb.contactDao().getContactById("bob")!!
+        val bobAfterMigration = bobDb.contactDao().getContactById("alice")!!
+        assertEquals(20, aliceAfterMigration.counterOut)
+        assertEquals(0, bobAfterMigration.counterIn)
+        assertArrayEquals(aliceAfterMigration.rawResyncRootKeyOut, bobAfterMigration.rawResyncRootKeyIn)
+        assertFalse(chainAB.contentEquals(aliceAfterMigration.rawResyncRootKeyOut!!))
 
         // Alice publishes a 0x0E resync beacon at Target_resync(0), then sends message #20
         assertTrue(aliceRepo.publishRatchetResyncBeacon("bob", includeRekeyOffer = false))
@@ -405,6 +430,25 @@ class RatchetResyncAndMicroReplyTest {
     }
 
     @Test
+    fun testLegacyContactsWithoutStoredResyncRootsKeepNormalConversations() = runBlocking {
+        setupPairedContacts(rootAB = null, rootBA = null)
+        MigrationResyncKeys.migrate(aliceDb.openHelper.writableDatabase)
+        MigrationResyncKeys.migrate(bobDb.openHelper.writableDatabase)
+
+        val aliceContact = aliceDb.contactDao().getContactById("bob")!!
+        val bobContact = bobDb.contactDao().getContactById("alice")!!
+        assertNull(aliceContact.rawResyncRootKeyOut)
+        assertNull(bobContact.rawResyncRootKeyIn)
+        assertFalse(aliceRepo.publishRatchetResyncBeacon("bob"))
+        assertFalse(bobRepo.pollRatchetResyncFallback("alice"))
+
+        assertTrue(aliceRepo.sendTextMessage("bob", "Normal chat after migration"))
+        assertTrue(bobRepo.pollContactIncoming("alice"))
+        val messages = bobDb.messageDao().getMessagesForContactFlow("alice").first()
+        assertEquals("Normal chat after migration", messages.single().rawTextContent)
+    }
+
+    @Test
     fun testRatchetResyncWithEmbeddedHybridKemRekeyRecovery() = runBlocking {
         setupPairedContacts()
 
@@ -423,14 +467,15 @@ class RatchetResyncAndMicroReplyTest {
         assertEquals(1L, bobAliceAfterResync.rekeyEpoch)
         assertEquals(12, bobAliceAfterResync.counterIn)
         assertEquals(1, bobAliceAfterResync.counterOut)
-        assertArrayEquals(bobAliceAfterResync.rawChainKeyIn, bobAliceAfterResync.effectiveResyncRootKeyIn)
+        assertFalse(bobAliceAfterResync.rawChainKeyIn.contentEquals(bobAliceAfterResync.rawResyncRootKeyIn!!))
 
         // Alice polls -> receives Bob's 0x04 RekeyResponse and advances to epoch 1
         assertTrue(aliceRepo.pollContactIncoming("bob"))
         val aliceBobAfterRekey = aliceDb.contactDao().getContactById("bob")!!
         assertEquals(1L, aliceBobAfterRekey.rekeyEpoch)
         assertEquals(12, aliceBobAfterRekey.counterOut)
-        assertArrayEquals(aliceBobAfterRekey.rawChainKeyOut, aliceBobAfterRekey.effectiveResyncRootKeyOut)
+        assertFalse(aliceBobAfterRekey.rawChainKeyOut.contentEquals(aliceBobAfterRekey.rawResyncRootKeyOut!!))
+        assertArrayEquals(aliceBobAfterRekey.rawResyncRootKeyOut, bobAliceAfterResync.rawResyncRootKeyIn)
         assertNull(aliceDb.pendingRekeyOfferDao().getPendingOffer("bob"))
 
         // Subsequent message under post-rekey chain succeeds cleanly
