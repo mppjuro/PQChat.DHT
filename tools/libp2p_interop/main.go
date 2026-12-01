@@ -314,7 +314,7 @@ func startGoLibp2pHost(ctx context.Context, listenPort int, bootstrapAddr string
 		ctx,
 		h,
 		dht.Mode(dht.ModeServer),
-		dht.ProtocolPrefix("/ipfs"),
+		dht.ProtocolPrefix("/pqchat"),
 		dht.Validator(validator),
 	)
 	if err != nil {
