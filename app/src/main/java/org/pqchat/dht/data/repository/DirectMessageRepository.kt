@@ -281,6 +281,29 @@ internal class DirectMessageRepository(
                 direction = contact.outboundDirection
             )
 
+            if (ctx.database != null) {
+                try {
+                    ctx.durableDirectDelivery.reserveText(
+                        contact, slot, frame, text, expiresAt, ephemeralTtlSeconds, replyToSeqEpoch, replyToSeqNum
+                    )
+                } finally {
+                    plaintext.fill(0)
+                    slot.msgKey.fill(0)
+                    slot.edPrivateKeySeed.fill(0)
+                    slot.nextChainKey.fill(0)
+                }
+                if (!ctx.isStrictPoissonShaping()) {
+                    if (ctx.delayedPutMaxMs > 0) {
+                        delay((CryptoUtils.secureRandom.nextDouble() * ctx.delayedPutMaxMs).toLong())
+                    }
+                    if (ctx.decoyPutSlotsCount > 0) {
+                        ctx.pollingCoordinator.publishDecoyPutSlots(ctx.decoyPutSlotsCount)
+                    }
+                }
+                ctx.outboxPublisher.pushDue()
+                return@withLock true
+            }
+
             MessageDebugLogger.logOutgoingTextMessage(
                 contactId = contactId,
                 textLength = text.toByteArray(Charsets.UTF_8).size,
@@ -973,6 +996,22 @@ internal class DirectMessageRepository(
                     target = slot.target,
                     direction = currentContact.outboundDirection
                 )
+                if (ctx.database != null && !isSelf) {
+                    try {
+                        ctx.durableDirectDelivery.reserveText(
+                            currentContact, slot, frame, msg.textContent.raw, msg.rawExpiresAtTimestamp,
+                            msg.rawEphemeralTtlSeconds, msg.rawReplyToSeqEpoch, msg.rawReplyToSeqNum, msg
+                        )
+                    } finally {
+                        plaintext.fill(0)
+                        slot.msgKey.fill(0)
+                        slot.edPrivateKeySeed.fill(0)
+                        slot.nextChainKey.fill(0)
+                    }
+                    ctx.outboxPublisher.pushDue()
+                    sentCount++
+                    continue
+                }
                 if (ctx.isStrictPoissonShaping()) {
                     ctx.messageDao.updateMessageStatusAndSeq(msg.id, "QUEUED_POISSON", currentContact.counterOut)
                     ctx.pendingAckQueue.removeForContact(contactId, currentContact.counterIn)
@@ -1093,6 +1132,17 @@ internal class DirectMessageRepository(
 
                 when (frameMsg.msgType) {
                     BinaryFrameCodec.TYPE_TEXT_MESSAGE -> {
+                        if (ctx.database != null && !isSelf) {
+                            val processed = ctx.durableDirectDelivery.storeIncomingText(
+                                contact, sk.slotIndex, sk.target, sk.rawMsgKey, sk.rawEdPrivateKeySeed,
+                                frameMsg, bitmap, nextChainKey = null, skipped = true
+                            )
+                            if (processed) {
+                                sk.destroy()
+                                anyProcessed = true
+                            }
+                            continue
+                        }
                         val textPayload = frameMsg.payload as BinaryFrameCodec.DecodedPayload.TextMessage
                         val seqEpoch = sk.slotIndex / 65536
                         if (!ctx.messageDao.existsMessageWithEpoch(contactId, seqEpoch, sk.slotIndex, false)) {
@@ -1733,6 +1783,14 @@ internal class DirectMessageRepository(
 
             when (frameMsg.msgType) {
                 BinaryFrameCodec.TYPE_TEXT_MESSAGE -> {
+                    if (ctx.database != null && !isSelf) {
+                        val processed = ctx.durableDirectDelivery.storeIncomingText(
+                            contact, slot.counter, slot.target, slot.msgKey, slot.edPrivateKeySeed,
+                            frameMsg, bitmap, nextChainKey = slot.nextChainKey, skipped = false
+                        )
+                        if (processed) ctx.preWarmNextIncomingTarget(slot.nextChainKey, slot.counter + 1)
+                        return@withContext processed
+                    }
                     val textPayload = frameMsg.payload as BinaryFrameCodec.DecodedPayload.TextMessage
                     bitmap.markReceived(slot.counter)
 

@@ -76,6 +76,7 @@ internal class ChatRepositoryContext(
     lateinit var mediaTransferRepo: MediaTransferRepository
     lateinit var pollingCoordinator: RepublishAndPollingCoordinator
     val outboxPublisher = DhtOutboxPublisher(this)
+    val durableDirectDelivery = DurableDirectDelivery(this)
     val codedAttachmentReceiver = CodedAttachmentReceiver(this)
 
     val repositoryScope = CoroutineScope(Dispatchers.IO + SupervisorJob())

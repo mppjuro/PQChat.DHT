@@ -712,6 +712,15 @@ internal class RepublishAndPollingCoordinator(
                     val bitmap = SlidingWindowBitmap(contact.receivedBitmapBase, 1024, contact.receivedBitmap)
                     when (frameMsg.msgType) {
                         BinaryFrameCodec.TYPE_TEXT_MESSAGE -> {
+                            if (ctx.database != null && !isSelf) {
+                                val processed = ctx.durableDirectDelivery.storeIncomingText(
+                                    contact, skippedKey.slotIndex, skippedKey.target, skippedKey.rawMsgKey,
+                                    skippedKey.rawEdPrivateKeySeed, frameMsg, bitmap,
+                                    nextChainKey = null, skipped = true
+                                )
+                                if (processed) skippedKey.destroy()
+                                return@withLock processed
+                            }
                             val textPayload = frameMsg.payload as BinaryFrameCodec.DecodedPayload.TextMessage
                             val seqEpoch = skippedKey.slotIndex / 65536
                             if (!ctx.messageDao.existsMessageWithEpoch(contactId, seqEpoch, skippedKey.slotIndex, false)) {

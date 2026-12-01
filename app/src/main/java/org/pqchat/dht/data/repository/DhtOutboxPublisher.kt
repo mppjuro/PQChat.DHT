@@ -31,6 +31,7 @@ internal class DhtOutboxPublisher(private val ctx: ChatRepositoryContext) {
                     sk = ByteArray(0),
                     messageId = record.messageId,
                     packetClass = PacketClass.valueOf(record.packetClass),
+                    isCoverAck = record.id.startsWith("direct-ack/"),
                     preSignedPublicKey = record.publicKey,
                     preSignedSig = record.signature,
                     beforeSend = {
@@ -39,7 +40,15 @@ internal class DhtOutboxPublisher(private val ctx: ChatRepositoryContext) {
                     },
                     onSent = { sent ->
                         try {
-                            if (sent) dao.delete(record.id)
+                            if (sent) {
+                                val groupData = record.id.startsWith("group-data/")
+                                if (groupData) record.messageId?.let { dao.markGroupPublished(it) }
+                                if (groupData || record.id.startsWith("direct-message/")) {
+                                    dao.defer(record.id, System.currentTimeMillis() + MESSAGE_REFRESH_MS)
+                                } else {
+                                    dao.delete(record.id)
+                                }
+                            }
                         } finally {
                             queuedIds.remove(record.id)
                             record.value.zeroSensitiveMemory()
@@ -69,5 +78,6 @@ internal class DhtOutboxPublisher(private val ctx: ChatRepositoryContext) {
     companion object {
         private const val MAX_PER_PASS = 128
         private const val RETRY_GAP_MS = 15_000L
+        private const val MESSAGE_REFRESH_MS = 90 * 60 * 1000L
     }
 }

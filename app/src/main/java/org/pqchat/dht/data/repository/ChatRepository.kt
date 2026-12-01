@@ -544,6 +544,7 @@ class ChatRepository(
     suspend fun preWarmAllContactsNextTargets() = pollingCoordinator.preWarmAllContactsNextTargets()
     suspend fun preWarmContactNextTarget(contactId: String) = pollingCoordinator.preWarmContactNextTarget(contactId)
     suspend fun flushOutboundPoissonQueue(): Int = pollingCoordinator.flushOutboundPoissonQueue()
+    internal suspend fun publishPendingDhtWrites() = ctx.outboxPublisher.pushDue()
 
     internal suspend fun flushOutboundPoissonQueueOnChanges(strictShapingEnabled: StateFlow<Boolean>) {
         combine(strictShapingEnabled, outboundPoissonQueue.enqueueCount) { enabled, _ -> enabled }

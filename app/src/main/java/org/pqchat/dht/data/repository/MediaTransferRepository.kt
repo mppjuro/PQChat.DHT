@@ -291,6 +291,12 @@ internal class MediaTransferRepository(
                 return@withLock false
             }
 
+            if (ctx.database != null && contact.id != ChatRepository.SELF_CONTACT_ID) {
+                val accepted = reservePersistedImage(contact, rawBytes, plan = null)
+                if (accepted) ctx.outboxPublisher.pushDue()
+                return@withLock accepted
+            }
+
             val slot = RatchetChain.deriveSlot(contact.chainKeyOut, contact.counterOut)
             val chunks = ChunkingEngine.splitData(
                 data = rawBytes,
@@ -477,7 +483,7 @@ internal class MediaTransferRepository(
         bytes: ByteArray,
         plan: AttachmentCodingPlan
     ): Boolean {
-        val database = ctx.database ?: return false
+        if (ctx.database == null) return false
         val accepted = ctx.getContactMutex(contactId).withLock {
             val contact = ctx.contactDao.getContactById(contactId) ?: return@withLock false
             if (ctx.pendingRekeyOfferDao?.getPendingOffer(contactId) != null ||
@@ -487,67 +493,94 @@ internal class MediaTransferRepository(
                 ctx.handshakeRepo.sendRekeyOfferInternal(contact)
                 return@withLock false
             }
-            val timestamp = System.currentTimeMillis()
-            val reservationId = "out/$contactId/${contact.counterOut}"
-            val slot = RatchetChain.deriveSlot(contact.chainKeyOut, contact.counterOut)
-            try {
-                database.withTransaction {
-                    val budget = database.attachmentBudgetDao()
-                    budget.purgeExpired(timestamp)
-                    if (budget.find(reservationId) != null ||
-                        budget.getReservedRecords(contactId, true, timestamp) >
-                        AttachmentCodingPlan.MAX_RECORDS_PER_RECIPIENT - plan.budgetedRecords
-                    ) return@withTransaction false
-                    val id = ctx.messageDao.insertMessage(MessageEntity(
-                        contactId = contactId,
-                        isOutgoing = true,
-                        seqEpoch = contact.counterOut / 65536,
-                        seqNum = contact.counterOut,
-                        ackNum = contact.counterIn,
-                        timestamp = timestamp,
-                        textContent = "[Image: ${bytes.size} B]",
-                        imageBytes = bytes,
-                        status = "PENDING_DELIVERY",
-                        ackTarget = CoverAckProtocol.computeAckTarget(slot.msgKey, "${contact.counterOut}"),
-                        ackRatchetKey = slot.msgKey
-                    ))
-                    val shards = ChunkingEngine.splitCoded(bytes, plan, slot, contact.counterIn, contact.outboundDirection)
-                    val deadline = timestamp + AttachmentCodingPlan.LAST_WRITE_AFTER_MS
-                    val records = try {
-                        shards.flatMap { shard ->
-                            List(AttachmentCodingPlan.PUBLISH_ROUNDS) { round ->
-                                DhtOutboxRecord.signed(
-                                    id = "$reservationId/${shard.chunkIndex}/$round",
-                                    messageId = id,
-                                    target = shard.target,
-                                    value = shard.frame,
-                                    seq = DhtClient.DEFAULT_MUTABLE_SEQ,
-                                    seed = shard.edPrivateKeySeed,
-                                    packetClass = PacketClass.IMAGE_CHUNK.name,
-                                    nextAttemptAt = timestamp + round * AttachmentCodingPlan.REFRESH_AFTER_MS,
-                                    deadline = deadline
-                                )
-                            }
-                        }
-                    } finally {
-                        shards.forEach { it.edPrivateKeySeed.fill(0) }
-                    }
-                    database.dhtOutboxDao().insertAll(records)
-                    budget.insert(AttachmentBudgetReservation(
-                        reservationId, contactId, true, plan.budgetedRecords,
-                        deadline + AttachmentCodingPlan.BUDGET_WINDOW_MS
-                    ))
-                    ctx.contactDao.updateOutgoingState(contactId, contact.counterOut + 1, slot.nextChainKey)
-                    true
-                }
-            } finally {
-                slot.msgKey.fill(0)
-                slot.edPrivateKeySeed.fill(0)
-                slot.nextChainKey.fill(0)
-            }
+            reservePersistedImage(contact, bytes, plan)
         }
         if (accepted) ctx.repositoryScope.launch { ctx.outboxPublisher.pushDue() }
         return accepted
+    }
+
+    private suspend fun reservePersistedImage(
+        contact: ContactEntity,
+        bytes: ByteArray,
+        plan: AttachmentCodingPlan?,
+        existing: MessageEntity? = null
+    ): Boolean {
+        val database = checkNotNull(ctx.database)
+        if (bytes.isEmpty() || bytes.size > ChunkingEngine.MAX_LEGACY_ATTACHMENT_BYTES) return false
+        val initialRecords = plan?.initialRecords ?: (1 + (bytes.size - 1) / ChunkingEngine.CHUNK_SIZE)
+        val reserved = initialRecords * AttachmentCodingPlan.PUBLISH_ROUNDS
+        if (reserved > AttachmentCodingPlan.MAX_RECORDS_PER_ATTACHMENT) return false
+        val now = System.currentTimeMillis()
+        val contactId = contact.id
+        val seq = contact.counterOut
+        val reservationId = "out/$contactId/$seq"
+        val slot = RatchetChain.deriveSlot(contact.chainKeyOut, seq)
+        try {
+            return database.withTransaction {
+                val budget = database.attachmentBudgetDao()
+                budget.purgeExpired(now)
+                if (budget.find(reservationId) != null ||
+                    budget.getReservedRecords(contactId, true, now) >
+                    AttachmentCodingPlan.MAX_RECORDS_PER_RECIPIENT - reserved
+                ) return@withTransaction false
+                val id = ctx.messageDao.insertMessage(MessageEntity(
+                    id = existing?.id ?: 0,
+                    contactId = contactId,
+                    isOutgoing = true,
+                    seqEpoch = seq / 65536,
+                    seqNum = seq,
+                    ackNum = contact.counterIn,
+                    timestamp = existing?.timestamp ?: now,
+                    textContent = "[Image: ${bytes.size} B]",
+                    imageBytes = bytes,
+                    status = "PENDING_DELIVERY",
+                    ackTarget = CoverAckProtocol.computeAckTarget(slot.msgKey, seq),
+                    ackRatchetKey = slot.msgKey
+                ))
+                val shards = if (plan != null) {
+                    ChunkingEngine.splitCoded(bytes, plan, slot, contact.counterIn, contact.outboundDirection)
+                } else {
+                    ChunkingEngine.splitData(
+                        bytes, slot.edPrivateKeySeed, slot.msgKey,
+                        seq and 0xFFFF, contact.counterIn and 0xFFFF, contact.outboundDirection
+                    )
+                }
+                val deadline = now + if (ctx.isStrictPoissonShaping()) {
+                    48 * 60 * 60 * 1000L
+                } else {
+                    AttachmentCodingPlan.LAST_WRITE_AFTER_MS
+                }
+                val records = try {
+                    shards.flatMap { shard ->
+                        List(AttachmentCodingPlan.PUBLISH_ROUNDS) { round ->
+                            DhtOutboxRecord.signed(
+                                id = "$reservationId/${shard.chunkIndex}/$round",
+                                messageId = id,
+                                target = shard.target,
+                                value = shard.frame,
+                                seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                                seed = shard.edPrivateKeySeed,
+                                packetClass = PacketClass.IMAGE_CHUNK.name,
+                                nextAttemptAt = now + round * AttachmentCodingPlan.REFRESH_AFTER_MS,
+                                deadline = deadline
+                            )
+                        }
+                    }
+                } finally {
+                    shards.forEach { it.edPrivateKeySeed.fill(0) }
+                }
+                database.dhtOutboxDao().insertAll(records)
+                budget.insert(AttachmentBudgetReservation(
+                    reservationId, contactId, true, reserved, deadline + AttachmentCodingPlan.BUDGET_WINDOW_MS
+                ))
+                ctx.contactDao.updateOutgoingState(contactId, seq + 1, slot.nextChainKey)
+                true
+            }
+        } finally {
+            slot.msgKey.fill(0)
+            slot.edPrivateKeySeed.fill(0)
+            slot.nextChainKey.fill(0)
+        }
     }
 
     internal suspend fun drainQueuedImageMessage(
@@ -557,6 +590,11 @@ internal class MediaTransferRepository(
         isSelf: Boolean
     ): Boolean {
         val rawBytes = msg.imageBytes?.raw ?: return false
+        if (ctx.database != null && !isSelf) {
+            val accepted = reservePersistedImage(currentContact, rawBytes, plan = null, existing = msg)
+            if (accepted) ctx.outboxPublisher.pushDue()
+            return accepted
+        }
         val slot = RatchetChain.deriveSlot(currentContact.chainKeyOut, currentContact.counterOut)
         val chunks = ChunkingEngine.splitData(
             data = rawBytes,

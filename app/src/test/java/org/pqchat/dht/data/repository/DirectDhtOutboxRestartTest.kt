@@ -1,0 +1,220 @@
+package org.pqchat.dht.data.repository
+
+import android.app.Application
+import android.content.Context
+import androidx.room.Room
+import androidx.sqlite.db.SimpleSQLiteQuery
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import org.junit.After
+import org.junit.Assert.*
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.pqchat.dht.crypto.CryptoUtils
+import org.pqchat.dht.crypto.KeystoreCrypto
+import org.pqchat.dht.data.db.AppDatabase
+import org.pqchat.dht.data.db.ContactEntity
+import org.pqchat.dht.data.db.DhtOutboxRecord
+import org.pqchat.dht.dht.FakeDht
+import org.pqchat.dht.dht.leaf.DhtClient
+import org.pqchat.dht.traffic.PoissonTrafficGenerator
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicReference
+import javax.crypto.spec.SecretKeySpec
+import kotlin.random.Random
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34], application = Application::class)
+class DirectDhtOutboxRestartTest {
+    private lateinit var context: Context
+    private lateinit var dht: FakeDht
+    private lateinit var alice: Peer
+    private lateinit var bob: Peer
+
+    private data class Peer(
+        val name: String,
+        val db: AppDatabase,
+        val repository: ChatRepository,
+        val transport: InterruptibleDht
+    )
+
+    private class InterruptibleDht(private val remote: FakeDht) : DhtClient by remote {
+        private val pause = AtomicReference<CompletableDeferred<Unit>?>(null)
+
+        fun pauseAfterNextAcceptedWrite(): CompletableDeferred<Unit> = CompletableDeferred<Unit>().also {
+            check(pause.compareAndSet(null, it))
+        }
+
+        override suspend fun putMutablePreSigned(
+            target: ByteArray,
+            v: ByteArray,
+            seq: Long,
+            salt: ByteArray?,
+            pk: ByteArray,
+            sig: ByteArray,
+            skipLocalStore: Boolean
+        ): Boolean {
+            val stored = remote.putMutablePreSigned(target, v, seq, salt, pk, sig, skipLocalStore)
+            val interrupted = if (stored) pause.getAndSet(null) else null
+            if (interrupted != null) {
+                interrupted.complete(Unit)
+                awaitCancellation()
+            }
+            return stored
+        }
+    }
+
+    @Before
+    fun setUp() {
+        context = RuntimeEnvironment.getApplication()
+        KeystoreCrypto.setTestSecretKey(SecretKeySpec(ByteArray(32) { (it + 37).toByte() }, "AES"))
+        dht = FakeDht().also { it.start() }
+        alice = openPeer("alice-${UUID.randomUUID()}.db")
+        bob = openPeer("bob-${UUID.randomUUID()}.db")
+    }
+
+    @After
+    fun tearDown() = runBlocking {
+        if (::alice.isInitialized) {
+            closePeer(alice)
+            context.deleteDatabase(alice.name)
+        }
+        if (::bob.isInitialized) {
+            closePeer(bob)
+            context.deleteDatabase(bob.name)
+        }
+        if (::dht.isInitialized) dht.close()
+        KeystoreCrypto.resetForTesting()
+    }
+
+    @Test
+    fun `signed direct text and ACK survive restarts before and after the network PUT`() = runBlocking {
+        val aToB = Random(21).nextBytes(64)
+        val bToA = Random(39).nextBytes(64)
+        alice.repository.addContact(ContactEntity("bob", "Bob", aToB, bToA, 0, 0))
+        bob.repository.addContact(ContactEntity("alice", "Alice", bToA, aToB, 0, 0, isInitiator = false))
+
+        assertTrue(alice.repository.sendTextMessage("bob", "A single durable message"))
+        val original = checkNotNull(outboxRecord(alice, "direct-message/bob/0"))
+        assertEquals(1, alice.repository.getContact("bob")?.counterOut)
+        assertTrue(dht.storage.isEmpty())
+        alice = restart(alice)
+
+        interruptAfterPut(alice)
+        assertStoredBytes(original)
+        alice = restart(alice)
+        retryNow(alice, original.id)
+        assertEquals(900, tick(alice).payloadSize)
+        assertStoredBytes(original)
+        assertTrue(hasOutboxRow(alice, original.id))
+        assertEquals(1, alice.repository.getContact("bob")?.counterOut)
+
+        assertTrue(bob.repository.pollContactIncoming("alice"))
+        assertSingleDelivery()
+        val ack = checkNotNull(outboxRecord(bob, "direct-ack/alice/0"))
+        assertNull(dht.storage[CryptoUtils.toHex(ack.target)])
+        bob = restart(bob)
+
+        interruptAfterPut(bob)
+        assertStoredBytes(ack)
+        bob = restart(bob)
+        retryNow(bob, ack.id)
+        assertEquals(900, tick(bob).payloadSize)
+        assertStoredBytes(ack)
+        bob.repository.pollContactIncoming("alice")
+        assertSingleDelivery()
+
+        assertEquals(1, alice.repository.checkPendingAcks("bob"))
+        assertFalse(hasOutboxRow(alice, original.id))
+        val sent = alice.db.messageDao().getMessagesForContactFlow("bob").first().single()
+        assertEquals(0, sent.seqNum)
+        assertEquals("DELIVERED", sent.status)
+        assertEquals(1, alice.repository.getContact("bob")?.counterOut)
+    }
+
+    private fun openPeer(name: String): Peer {
+        val database = Room.databaseBuilder(context, AppDatabase::class.java, name).build()
+        val transport = InterruptibleDht(dht)
+        val repository = ChatRepository(database, transport, isStrictPoissonShapingEnabled = true).apply {
+            enableDecoyGets = false
+            researchTelemetryProvider = { null }
+        }
+        return Peer(name, database, repository, transport)
+    }
+
+    private suspend fun closePeer(peer: Peer) {
+        peer.repository.closeAndJoin()
+        peer.db.close()
+    }
+
+    private suspend fun restart(peer: Peer): Peer {
+        closePeer(peer)
+        return openPeer(peer.name)
+    }
+
+    private suspend fun outboxRecord(peer: Peer, id: String): DhtOutboxRecord? =
+        peer.db.dhtOutboxDao().getDue(System.currentTimeMillis() + 2 * 60 * 60 * 1000L, 10).singleOrNull { it.id == id }
+
+    private fun hasOutboxRow(peer: Peer, id: String): Boolean =
+        peer.db.openHelper.readableDatabase.query(
+            SimpleSQLiteQuery("SELECT 1 FROM dht_outbox WHERE id = ?", arrayOf(id))
+        ).use { it.moveToFirst() }
+
+    private suspend fun retryNow(peer: Peer, id: String) {
+        assertNotNull(outboxRecord(peer, id))
+        peer.db.openHelper.writableDatabase.execSQL("UPDATE dht_outbox SET nextAttemptAt = 0 WHERE id = ?", arrayOf(id))
+    }
+
+    private fun generator(peer: Peer) = PoissonTrafficGenerator(
+        dhtLeafNode = peer.transport,
+        outboundPoissonQueue = peer.repository.outboundPoissonQueue,
+        researchTelemetryProvider = { null },
+        strictShapingEnabled = { true }
+    ).apply { isFastMode = true }
+
+    private suspend fun tick(peer: Peer): PoissonTrafficGenerator.CoverEvent {
+        peer.repository.publishPendingDhtWrites()
+        val before = dht.putCalls.get()
+        val event = generator(peer).use { it.processCoverTrafficTick() }
+        assertEquals(before + 1, dht.putCalls.get())
+        return event
+    }
+
+    private suspend fun interruptAfterPut(peer: Peer) = coroutineScope {
+        peer.repository.publishPendingDhtWrites()
+        val accepted = peer.transport.pauseAfterNextAcceptedWrite()
+        generator(peer).use { generator ->
+            val publication = launch { generator.processCoverTrafficTick() }
+            try {
+                withTimeout(5_000) { accepted.await() }
+            } finally {
+                publication.cancelAndJoin()
+            }
+        }
+    }
+
+    private fun assertStoredBytes(record: DhtOutboxRecord) {
+        val stored = checkNotNull(dht.storage[CryptoUtils.toHex(record.target)]?.item)
+        assertEquals(record.seq, stored.seq)
+        assertArrayEquals(record.value.raw, stored.v)
+        assertArrayEquals(record.publicKey, stored.k)
+        assertArrayEquals(record.signature, stored.sig)
+    }
+
+    private suspend fun assertSingleDelivery() {
+        val received = bob.db.messageDao().getMessagesForContactFlow("alice").first().single()
+        assertEquals("A single durable message", received.rawTextContent)
+        assertEquals(0, received.seqNum)
+        assertEquals(1, bob.repository.getContact("alice")?.counterIn)
+    }
+}
