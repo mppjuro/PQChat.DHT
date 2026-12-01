@@ -69,6 +69,10 @@ import androidx.compose.ui.window.DialogProperties
 import org.pqchat.dht.data.db.MessageEntity
 import org.pqchat.dht.data.db.GroupEntity
 import org.pqchat.dht.data.db.GroupMemberEntity
+import org.pqchat.dht.media.VectorSketchCodec
+import org.pqchat.dht.ui.components.VectorSketchCanvasView
+import org.pqchat.dht.ui.components.VectorSketchComposerDialog
+import org.pqchat.dht.ui.components.VectorSketchFullScreenDialog
 import org.pqchat.dht.ui.theme.*
 import org.pqchat.dht.ui.util.ImageGallerySaver
 import org.pqchat.dht.ui.viewmodel.ChatViewModel
@@ -131,6 +135,8 @@ fun ChatScreen(
     var showRevokeContactDialog by remember { mutableStateOf(false) }
     var revokeTargetMember by remember { mutableStateOf<GroupMemberEntity?>(null) }
     var revokeNoteInput by remember { mutableStateOf("") }
+    var showVectorSketchDialog by remember { mutableStateOf(false) }
+    var zoomVectorSketch by remember { mutableStateOf<VectorSketchCodec.VectorSketch?>(null) }
 
     var textInput by remember { mutableStateOf("") }
     fun submitMessage() {
@@ -557,6 +563,7 @@ fun ChatScreen(
                         val replyPreviewText = when {
                             replyTarget.rawVoiceBytes != null -> "Voice Note (${replyTarget.voiceDurationMs / 1000}s)"
                             replyTarget.rawImageBytes != null -> "Image"
+                            VectorSketchCodec.isVectorSketchWireText(replyTarget.rawTextContent) -> "Vector Sketch"
                             !replyTarget.rawTextContent.isNullOrBlank() -> replyTarget.rawTextContent!!
                             else -> "Message #${replyTarget.seqNum}"
                         }
@@ -876,6 +883,20 @@ fun ChatScreen(
                                 )
                             }
 
+                            // Single-frame Vector Sketch composer button (fits in 1 BEP-44 DHT record)
+                            IconButton(
+                                onClick = { showVectorSketchDialog = true },
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .testTag("chat_vector_sketch_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Brush,
+                                    contentDescription = "Hand-Drawn Vector Sketch",
+                                    tint = NeonCyan
+                                )
+                            }
+
                             OutlinedTextField(
                                 value = textInput,
                                 onValueChange = { textInput = it },
@@ -1134,7 +1155,8 @@ fun ChatScreen(
                         isPlayingVoice = (playingMessageId == msg.id),
                         voiceProgress = if (playingMessageId == msg.id) playbackProgress else 0f,
                         repliedToMessage = repliedToMsg,
-                        onReply = { target -> viewModel.setReplyingToMessage(target) }
+                        onReply = { target -> viewModel.setReplyingToMessage(target) },
+                        onVectorSketchClick = { sketch -> zoomVectorSketch = sketch }
                     )
                     Spacer(modifier = Modifier.height(8.dp))
                 }
@@ -1615,6 +1637,24 @@ fun ChatScreen(
                 }
             )
         }
+
+        if (showVectorSketchDialog) {
+            VectorSketchComposerDialog(
+                onDismiss = { showVectorSketchDialog = false },
+                onSend = { sketch ->
+                    viewModel.sendVectorSketch(sketch = sketch, targetContactId = contactId)
+                    showVectorSketchDialog = false
+                }
+            )
+        }
+
+        val zoomedSketch = zoomVectorSketch
+        if (zoomedSketch != null) {
+            VectorSketchFullScreenDialog(
+                sketch = zoomedSketch,
+                onDismiss = { zoomVectorSketch = null }
+            )
+        }
     }
 }
 
@@ -1630,7 +1670,8 @@ fun MessageBubble(
     isPlayingVoice: Boolean = false,
     voiceProgress: Float = 0f,
     repliedToMessage: MessageEntity? = null,
-    onReply: ((MessageEntity) -> Unit)? = null
+    onReply: ((MessageEntity) -> Unit)? = null,
+    onVectorSketchClick: ((VectorSketchCodec.VectorSketch) -> Unit)? = null
 ) {
     val context = LocalContext.current
     val appColors = LocalAppColors.current
@@ -1725,6 +1766,7 @@ fun MessageBubble(
                         repliedToMessage == null -> "Original message unavailable"
                         repliedToMessage.rawVoiceBytes != null -> "Voice Note (${repliedToMessage.voiceDurationMs / 1000}s)"
                         repliedToMessage.rawImageBytes != null -> "Image"
+                        VectorSketchCodec.isVectorSketchWireText(repliedToMessage.rawTextContent) -> "Vector Sketch"
                         !repliedToMessage.rawTextContent.isNullOrBlank() -> repliedToMessage.rawTextContent!!
                         else -> "Message #$replySeq"
                     }
@@ -2176,12 +2218,38 @@ fun MessageBubble(
                         }
                     }
                 } else {
-                    message.rawTextContent?.let { text ->
-                        Text(
-                            text = text,
-                            style = MaterialTheme.typography.bodyLarge,
-                            color = appColors.textPrimary
-                        )
+                    val rawText = message.rawTextContent
+                    val parsedSketch = remember(rawText) {
+                        if (VectorSketchCodec.isVectorSketchWireText(rawText)) {
+                            VectorSketchCodec.parseWireText(rawText)
+                        } else null
+                    }
+                    if (parsedSketch != null) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onVectorSketchClick?.invoke(parsedSketch) }
+                                .testTag("vector_sketch_card_${message.id}")
+                        ) {
+                            VectorSketchCanvasView(
+                                sketch = parsedSketch,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = "Vector Sketch • ${parsedSketch.strokes.size} strokes • 1 DHT Record",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = NeonCyan
+                            )
+                        }
+                    } else {
+                        rawText?.let { text ->
+                            Text(
+                                text = text,
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = appColors.textPrimary
+                            )
+                        }
                     }
                 }
 

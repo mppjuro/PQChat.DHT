@@ -428,6 +428,13 @@ class ChatRepository(
     ): Boolean = directMessageRepo.sendLocationPin(contactId, latitude, longitude, altitude, accuracy, note, ephemeralTtlSeconds)
     suspend fun sendCompressedMicroDoc(contactId: String, title: String, markdownBody: String, ephemeralTtlSeconds: Long = 0L): Boolean =
         directMessageRepo.sendCompressedMicroDoc(contactId, title, markdownBody, ephemeralTtlSeconds)
+    suspend fun sendVectorSketch(
+        contactId: String,
+        sketch: org.pqchat.dht.media.VectorSketchCodec.VectorSketch,
+        ephemeralTtlSeconds: Long = 0L,
+        replyToSeqEpoch: Int? = null,
+        replyToSeqNum: Int? = null
+    ): Boolean = directMessageRepo.sendVectorSketch(contactId, sketch, ephemeralTtlSeconds, replyToSeqEpoch, replyToSeqNum)
     suspend fun sendContactIntroducer(contactId: String, introducedName: String, qrPayload: ByteArray): Boolean =
         directMessageRepo.sendContactIntroducer(contactId, introducedName, qrPayload)
     suspend fun drainOutbox(contactId: String, force: Boolean = false): Int = directMessageRepo.drainOutbox(contactId, force)
@@ -519,6 +526,13 @@ class ChatRepository(
     ): Boolean = groupChatRepo.sendGroupLocationPin(groupId, latitude, longitude, altitude, accuracy, note, ephemeralTtlSeconds)
     suspend fun sendGroupCompressedMicroDoc(groupId: String, title: String, markdownBody: String, ephemeralTtlSeconds: Long = 0L): Boolean =
         groupChatRepo.sendGroupCompressedMicroDoc(groupId, title, markdownBody, ephemeralTtlSeconds)
+    suspend fun sendGroupVectorSketch(
+        groupId: String,
+        sketch: org.pqchat.dht.media.VectorSketchCodec.VectorSketch,
+        ephemeralTtlSeconds: Long = 0L,
+        replyToSeqEpoch: Int? = null,
+        replyToSeqNum: Int? = null
+    ): Boolean = groupChatRepo.sendGroupVectorSketch(groupId, sketch, ephemeralTtlSeconds, replyToSeqEpoch, replyToSeqNum)
     suspend fun sendGroupVoiceNote(
         groupId: String,
         pcm16Samples: ShortArray,

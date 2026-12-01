@@ -2051,6 +2051,24 @@ internal class GroupChatRepository(
         }
     }
 
+    suspend fun sendGroupVectorSketch(
+        groupId: String,
+        sketch: org.pqchat.dht.media.VectorSketchCodec.VectorSketch,
+        ephemeralTtlSeconds: Long = 0L,
+        replyToSeqEpoch: Int? = null,
+        replyToSeqNum: Int? = null
+    ): Boolean {
+        if (sketch.strokes.isEmpty()) return false
+        val encoded = org.pqchat.dht.media.VectorSketchCodec.simplifyAndEncodeToBudget(sketch)
+        return sendGroupMessage(
+            groupId = groupId,
+            text = encoded.wireText,
+            ephemeralTtlSeconds = ephemeralTtlSeconds,
+            replyToSeqEpoch = replyToSeqEpoch,
+            replyToSeqNum = replyToSeqNum
+        )
+    }
+
     suspend fun sendGroupMessage(
         groupId: String,
         text: String,

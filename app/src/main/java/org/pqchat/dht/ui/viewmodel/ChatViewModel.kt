@@ -925,6 +925,35 @@ class ChatViewModel @JvmOverloads constructor(
         }
     }
 
+    fun sendVectorSketch(
+        sketch: org.pqchat.dht.media.VectorSketchCodec.VectorSketch,
+        targetContactId: String? = null
+    ) {
+        val contactId = targetContactId ?: _selectedContactId.value ?: return
+        if (sketch.strokes.isEmpty()) return
+        val ttl = _ephemeralTtlSeconds.value
+        val replyTarget = _replyingToMessage.value
+        clearReplyingToMessage()
+        val replyEpoch = replyTarget?.seqEpoch
+        val replySeqNum = replyTarget?.seqNum
+        viewModelScope.launch(Dispatchers.IO) {
+            _statusNotification.value = "Encoding single-frame vector sketch..."
+            val group = repository.getGroup(contactId)
+            val success = runCatching {
+                if (group != null) {
+                    repository.sendGroupVectorSketch(contactId, sketch, ttl, replyEpoch, replySeqNum)
+                } else {
+                    repository.sendVectorSketch(contactId, sketch, ttl, replyEpoch, replySeqNum)
+                }
+            }.getOrDefault(false)
+            _statusNotification.value = if (success) {
+                "Vector sketch queued (1 DHT record per recipient)"
+            } else {
+                "Error: failed to send vector sketch"
+            }
+        }
+    }
+
     fun sendCompressedMicroDoc(
         title: String,
         markdownBody: String,

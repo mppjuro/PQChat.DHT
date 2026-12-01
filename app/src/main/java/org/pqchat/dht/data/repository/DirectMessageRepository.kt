@@ -354,6 +354,24 @@ internal class DirectMessageRepository(
         }
     }
 
+    suspend fun sendVectorSketch(
+        contactId: String,
+        sketch: org.pqchat.dht.media.VectorSketchCodec.VectorSketch,
+        ephemeralTtlSeconds: Long = 0L,
+        replyToSeqEpoch: Int? = null,
+        replyToSeqNum: Int? = null
+    ): Boolean {
+        if (sketch.strokes.isEmpty()) return false
+        val encoded = org.pqchat.dht.media.VectorSketchCodec.simplifyAndEncodeToBudget(sketch)
+        return sendTextMessage(
+            contactId = contactId,
+            text = encoded.wireText,
+            ephemeralTtlSeconds = ephemeralTtlSeconds,
+            replyToSeqEpoch = replyToSeqEpoch,
+            replyToSeqNum = replyToSeqNum
+        )
+    }
+
     suspend fun sendTextMessage(
         contactId: String,
         text: String,
@@ -1338,7 +1356,12 @@ internal class DirectMessageRepository(
                                     replyToSeqNum = textPayload.replyToSeqNum
                                 )
                             )
-                            ctx.onIncomingMessageDelivered?.invoke(contactId, textPayload.text, false)
+                            val notifPreview = if (org.pqchat.dht.media.VectorSketchCodec.isVectorSketchWireText(textPayload.text)) {
+                                "Vector Sketch"
+                            } else {
+                                textPayload.text
+                            }
+                            ctx.onIncomingMessageDelivered?.invoke(contactId, notifPreview, false)
                         }
                         bitmap.markReceived(sk.slotIndex)
                         ctx.contactDao.updateIncomingStateWithBitmap(
@@ -2000,7 +2023,12 @@ internal class DirectMessageRepository(
                                 bitmap = bitmap.toByteArray()
                             )
                             ctx.preWarmNextIncomingTarget(slot.nextChainKey, slot.counter + 1)
-                            ctx.onIncomingMessageDelivered?.invoke(contactId, textPayload.text, false)
+                            val notifPreview = if (org.pqchat.dht.media.VectorSketchCodec.isVectorSketchWireText(textPayload.text)) {
+                                "Vector Sketch"
+                            } else {
+                                textPayload.text
+                            }
+                            ctx.onIncomingMessageDelivered?.invoke(contactId, notifPreview, false)
 
                             if (!isSelf) {
                                 ctx.enqueueCoverAck(
