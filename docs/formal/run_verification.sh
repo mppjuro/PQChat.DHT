@@ -253,9 +253,27 @@ echo "==========================================================================
 OUT_DURESS="$(run_model "pqchat_duress_wipe.pv" 2>&1)"
 echo "${OUT_DURESS}" >> "${REPORT_FILE}"
 
-# Validation of all 50 lemmas
+echo "[*] 9/10 Verifying Public BEP-44 GET/PUT, Groups, Resync 0x0E & Reachability (pqchat_dht_public_ops_and_reachability.pv)..."
+echo "" >> "${REPORT_FILE}"
+echo "==============================================================================" >> "${REPORT_FILE}"
+echo "=== MODEL: pqchat_dht_public_ops_and_reachability.pv ===" >> "${REPORT_FILE}"
+echo "==============================================================================" >> "${REPORT_FILE}"
+OUT_PUB="$(run_model "pqchat_dht_public_ops_and_reachability.pv" 2>&1)"
+echo "${OUT_PUB}" >> "${REPORT_FILE}"
+
+echo "[*] 10/10 Verifying Negative Control Model (pqchat_control_weakened_assumption.pv)..."
+echo "" >> "${REPORT_FILE}"
+echo "==============================================================================" >> "${REPORT_FILE}"
+echo "=== MODEL: pqchat_control_weakened_assumption.pv ===" >> "${REPORT_FILE}"
+echo "==============================================================================" >> "${REPORT_FILE}"
+OUT_CTRL="$(run_model "pqchat_control_weakened_assumption.pv" 2>&1)"
+echo "${OUT_CTRL}" >> "${REPORT_FILE}"
+
+# Dynamic per-model validation and Markdown summary generation
 if command -v python3 >/dev/null 2>&1; then
-    python3 "${SCRIPT_DIR}/verify_lemmas.py" "${REPORT_FILE}"
+    python3 "${SCRIPT_DIR}/verify_lemmas.py" "${REPORT_FILE}" \
+        --summary-md "${SCRIPT_DIR}/verification_summary.md" \
+        --json "${SCRIPT_DIR}/verification_summary.json"
 else
     echo "[-] python3 not found, please install python3 for automated lemma verification."
     exit 1
