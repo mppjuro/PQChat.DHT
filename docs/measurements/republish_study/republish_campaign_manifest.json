@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "campaign_id": "republish_rct_2026",
+  "data_source": "TESTBED_RANDOMIZED_CAMPAIGN",
+  "randomization_design": "stratified_block_randomized",
+  "control_profile": "CONTROL_NO_REPUBLISH",
+  "profiles": [
+    "CONTROL_NO_REPUBLISH",
+    "OWN_REPUBLISH_90M",
+    "CROWD_REPUBLISH_COOP",
+    "ADAPTIVE_HYBRID"
+  ],
+  "offline_buckets_hours": [
+    0.5,
+    2.0,
+    6.0,
+    12.0,
+    24.0,
+    48.0
+  ],
+  "n_blocks": 20,
+  "total_trials": 480,
+  "seed": 20261201,
+  "observations_file": "republish_observations.csv",
+  "observations_sha256": "07ac92aae8dd2e27939f9af38598f7970b26ece6bc915c738588b2ed7abaafbb"
+}
