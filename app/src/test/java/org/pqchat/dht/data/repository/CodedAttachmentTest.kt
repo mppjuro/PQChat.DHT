@@ -105,4 +105,20 @@ class CodedAttachmentTest {
         assertTrue(aliceDb.messageDao().getMessagesForContactFlow("bob").first().isEmpty())
         assertTrue(dht.storage.isEmpty())
     }
+
+    @Test
+    fun supportsSliderCodingPresetsAndStoredValueRoundTrips() = runBlocking {
+        assertEquals("Off (1:1)", AttachmentCoding.OFF.label)
+        assertEquals(AttachmentCoding.OFF, AttachmentCoding.fromStoredValue(null))
+        assertEquals(AttachmentCoding.OFF, AttachmentCoding.fromStoredValue("OFF"))
+        assertEquals(AttachmentCoding.THREE_OF_FIVE, AttachmentCoding.fromStoredValue("THREE_OF_FIVE"))
+        assertEquals(AttachmentCoding(5, 8), AttachmentCoding.fromStoredValue("5:8"))
+        assertEquals(AttachmentCoding.OFF, AttachmentCoding.fromStoredValue("8:8"))
+
+        for (coding in listOf(AttachmentCoding(4, 6), AttachmentCoding(5, 8), AttachmentCoding(7, 8))) {
+            assertEquals("${coding.dataShards} of ${coding.totalShards}", coding.label)
+            val plan = checkNotNull(AttachmentCodingPlan.create(4_000, coding.dataShards, coding.totalShards))
+            assertTrue(plan.budgetedRecords <= AttachmentCodingPlan.MAX_RECORDS_PER_ATTACHMENT)
+        }
+    }
 }

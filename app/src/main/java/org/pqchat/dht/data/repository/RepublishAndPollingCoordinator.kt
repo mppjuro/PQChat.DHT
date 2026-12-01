@@ -155,6 +155,7 @@ internal class RepublishAndPollingCoordinator(
     }
 
     fun harvestUndecryptableItem(target: ByteArray, item: DhtLeafNode.MutableItem) {
+        if (item.k.size != 32 || item.sig.size != 64) return
         ctx.blindRepublishPool.verifyAndAdd(
             target = target,
             publicKey = item.k,
@@ -172,12 +173,11 @@ internal class RepublishAndPollingCoordinator(
     ): Boolean {
         val attempts = if (ctx.isFastTestMode) 5 else ChatRepository.GROUP_PUT_MAX_ATTEMPTS
         repeat(attempts) { attempt ->
-            if (ctx.dhtLeafNode.putMutable(
+            if (ctx.putCodedRecord(
                     target = target,
-                    v = frame,
+                    frame = frame,
                     seq = DhtClient.DEFAULT_MUTABLE_SEQ,
-                    salt = null,
-                    sk = signingKey,
+                    seed = signingKey,
                     skipLocalStore = true
                 )
             ) {
@@ -211,7 +211,12 @@ internal class RepublishAndPollingCoordinator(
         val checkBatch = targets.takeLast(3)
         for (record in checkBatch) {
             val isSelf = record.contactId == ChatRepository.SELF_CONTACT_ID
-            val ackItem = ctx.dhtLeafNode.getMutable(record.targetAck, skipLocalStore = isSelf) ?: continue
+            val ackSeed = CoverAckProtocol.deriveAckSeed(record.ackRatchetKey, "${record.seqNum}")
+            val ackItem = try {
+                ctx.getCodedRecord(record.targetAck, ackSeed, skipLocalStore = isSelf)
+            } finally {
+                ackSeed.fill(0)
+            } ?: continue
             val isValid = CoverAckProtocol.verifyAckPayload(
                 ratchetKey = record.ackRatchetKey,
                 frame = ackItem.v,
@@ -226,12 +231,10 @@ internal class RepublishAndPollingCoordinator(
                 ctx.researchTelemetry?.recordDeliveryAck(record.slotTarget)
 
                 try {
-                    val tombOk = ctx.dhtLeafNode.putMutable(
+                    val tombOk = ctx.putCodedTombstones(
                         target = record.slotTarget,
-                        v = BinaryFrameCodec.createTombstonePayload(),
                         seq = DhtClient.DEFAULT_MUTABLE_SEQ + 1,
-                        salt = null,
-                        sk = record.slotEdSeed,
+                        seed = record.slotEdSeed,
                         skipLocalStore = true
                     )
                     ctx.researchTelemetry?.recordPacketEvent(
@@ -267,7 +270,12 @@ internal class RepublishAndPollingCoordinator(
             val msgIdStr = "${msg.seqNum}"
             val isSelf = msg.contactId == ChatRepository.SELF_CONTACT_ID
 
-            val ackItem = ctx.dhtLeafNode.getMutable(targetAck, skipLocalStore = isSelf) ?: continue
+            val ackSeed = CoverAckProtocol.deriveAckSeed(ratchetKey, msgIdStr)
+            val ackItem = try {
+                ctx.getCodedRecord(targetAck, ackSeed, skipLocalStore = isSelf)
+            } finally {
+                ackSeed.fill(0)
+            } ?: continue
             val parsedAck = CoverAckProtocol.parseAckPayload(
                 ratchetKey = ratchetKey,
                 frame = ackItem.v,
@@ -305,12 +313,10 @@ internal class RepublishAndPollingCoordinator(
             val slotEdSeed = msg.slotEdSeed?.raw
             if (slotTarget != null && slotEdSeed != null) {
                 try {
-                    val tombOk = ctx.dhtLeafNode.putMutable(
+                    val tombOk = ctx.putCodedTombstones(
                         target = slotTarget,
-                        v = BinaryFrameCodec.createTombstonePayload(),
                         seq = DhtClient.DEFAULT_MUTABLE_SEQ + 1,
-                        salt = null,
-                        sk = slotEdSeed,
+                        seed = slotEdSeed,
                         skipLocalStore = true
                     )
                     ctx.researchTelemetry?.recordPacketEvent(
@@ -362,12 +368,10 @@ internal class RepublishAndPollingCoordinator(
                 val slotEdSeed = msg.slotEdSeed?.raw
                 if (slotTarget != null && slotEdSeed != null) {
                     try {
-                        val tombOk = ctx.dhtLeafNode.putMutable(
+                        val tombOk = ctx.putCodedTombstones(
                             target = slotTarget,
-                            v = BinaryFrameCodec.createTombstonePayload(),
                             seq = DhtClient.DEFAULT_MUTABLE_SEQ + 1,
-                            salt = null,
-                            sk = slotEdSeed,
+                            seed = slotEdSeed,
                             skipLocalStore = true
                         )
                         ctx.researchTelemetry?.recordPacketEvent(
@@ -587,6 +591,8 @@ internal class RepublishAndPollingCoordinator(
         val entityId: String
         val isFocused: Boolean
         val priorityWeight: Double
+        val signingSeed: ByteArray? get() = null
+        fun deriveSigningSeed(): ByteArray? = signingSeed?.copyOf()
         suspend fun execute(item: DhtLeafNode.MutableItem?): Boolean
     }
 
@@ -634,6 +640,7 @@ internal class RepublishAndPollingCoordinator(
         override val entityId: String get() = contactId
         override val priorityWeight: Double
             get() = if (lookaheadDistance == 0) 10.0 else 10.0 / (1.0 + lookaheadDistance)
+        override val signingSeed: ByteArray get() = slot.edPrivateKeySeed
 
         override suspend fun execute(item: DhtLeafNode.MutableItem?): Boolean {
             if (item == null) return false
@@ -697,6 +704,7 @@ internal class RepublishAndPollingCoordinator(
     ) : PollTask {
         override val entityId: String get() = contactId
         override val priorityWeight: Double = 12.0
+        override val signingSeed: ByteArray get() = skippedKey.rawEdPrivateKeySeed
 
         override suspend fun execute(item: DhtLeafNode.MutableItem?): Boolean {
             if (item == null) return false
@@ -1073,6 +1081,7 @@ internal class RepublishAndPollingCoordinator(
         override val entityId: String get() = "${groupId}_${member.memberId}"
         override val priorityWeight: Double
             get() = if (lookaheadDistance == 0) 10.0 else 10.0 / (1.0 + lookaheadDistance)
+        override val signingSeed: ByteArray get() = slot.edPrivateKeySeed
 
         override suspend fun execute(item: DhtLeafNode.MutableItem?): Boolean {
             if (item == null) return false
@@ -1165,12 +1174,10 @@ internal class RepublishAndPollingCoordinator(
                     if (ctx.isNetworkBackedDht) {
                         ctx.repositoryScope.launch {
                             try {
-                                ctx.dhtLeafNode.putMutable(
+                                ctx.putCodedTombstones(
                                     target = targetCopy,
-                                    v = BinaryFrameCodec.createTombstonePayload(),
                                     seq = tombSeq,
-                                    salt = null,
-                                    sk = edSeedCopy,
+                                    seed = edSeedCopy,
                                     skipLocalStore = true
                                 )
                             } catch (_: Exception) {
@@ -1180,12 +1187,10 @@ internal class RepublishAndPollingCoordinator(
                         }
                     } else {
                         try {
-                            ctx.dhtLeafNode.putMutable(
+                            ctx.putCodedTombstones(
                                 target = targetCopy,
-                                v = BinaryFrameCodec.createTombstonePayload(),
                                 seq = tombSeq,
-                                salt = null,
-                                sk = edSeedCopy,
+                                seed = edSeedCopy,
                                 skipLocalStore = true
                             )
                         } catch (_: Exception) {
@@ -1213,6 +1218,7 @@ internal class RepublishAndPollingCoordinator(
         override val entityId: String get() = contactId
         override val seqNum: Long = seqNumInt.toLong()
         override val priorityWeight: Double = 8.0
+        override fun deriveSigningSeed(): ByteArray = CoverAckProtocol.deriveAckSeed(ratchetKey, "$seqNumInt")
 
         override suspend fun execute(item: DhtLeafNode.MutableItem?): Boolean {
             if (item == null) return false
@@ -1246,6 +1252,7 @@ internal class RepublishAndPollingCoordinator(
         override val isSelf: Boolean = record.contactId == ChatRepository.SELF_CONTACT_ID
         override val seqNum: Long = record.seqNum.toLong()
         override val priorityWeight: Double = 8.0
+        override fun deriveSigningSeed(): ByteArray = CoverAckProtocol.deriveAckSeed(record.ackRatchetKey, "${record.seqNum}")
 
         override suspend fun execute(item: DhtLeafNode.MutableItem?): Boolean {
             if (item == null) return false
@@ -1261,12 +1268,10 @@ internal class RepublishAndPollingCoordinator(
                 ctx.onRepublishTaskUpdated?.invoke()
                 ctx.researchTelemetry?.recordDeliveryAck(record.slotTarget)
                 try {
-                    ctx.dhtLeafNode.putMutable(
+                    ctx.putCodedTombstones(
                         target = record.slotTarget,
-                        v = BinaryFrameCodec.createTombstonePayload(),
                         seq = DhtClient.DEFAULT_MUTABLE_SEQ + 1,
-                        salt = null,
-                        sk = record.slotEdSeed,
+                        seed = record.slotEdSeed,
                         skipLocalStore = true
                     )
                 } catch (_: Exception) {}
@@ -1705,8 +1710,17 @@ internal class RepublishAndPollingCoordinator(
                     val tStart = System.currentTimeMillis()
                     val taskTargetHex = CryptoUtils.toHex(task.target)
                     val minExpectedSeq = ctx.targetLastSeenSeq[taskTargetHex] ?: -1L
-                    val item = withTimeoutOrNull(taskTimeout) {
-                        ctx.dhtLeafNode.getMutable(task.target, skipLocalStore = task.isSelf, minSeq = minExpectedSeq)
+                    val seed = task.deriveSigningSeed()
+                    val item = try {
+                        withTimeoutOrNull(taskTimeout) {
+                            if (seed != null && seed.size == 32) {
+                                ctx.getCodedRecord(task.target, seed, skipLocalStore = task.isSelf, minSeq = minExpectedSeq)
+                            } else {
+                                ctx.dhtLeafNode.getMutable(task.target, skipLocalStore = task.isSelf, minSeq = minExpectedSeq)
+                            }
+                        }
+                    } finally {
+                        seed?.fill(0)
                     }
                     val rttMs = System.currentTimeMillis() - tStart
                     if (item != null) {

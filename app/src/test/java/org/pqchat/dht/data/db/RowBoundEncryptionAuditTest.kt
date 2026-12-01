@@ -80,7 +80,10 @@ class RowBoundEncryptionAuditTest {
             "groups",
             "group_members",
             "polls",
-            "poll_votes"
+            "poll_votes",
+            "dht_outbox",
+            "attachment_budgets",
+            "restored_peers"
         )
         assertEquals("Every AppDatabase table must be covered by the forensic audit", expectedTables, discoveredTables)
 
@@ -141,6 +144,12 @@ class RowBoundEncryptionAuditTest {
                 "memberName" to EncryptedText::class.java,
                 "selectedBitmask" to EncryptedLong::class.java,
                 "voteTimestamp" to EncryptedLong::class.java
+            ),
+            DhtOutboxRecord::class.java to mapOf(
+                "value" to EncryptedBlob::class.java
+            ),
+            RestoredPeer::class.java to mapOf(
+                "name" to EncryptedText::class.java
             )
         )
 
@@ -154,7 +163,9 @@ class RowBoundEncryptionAuditTest {
             GroupEntity::class.java to setOf("groupId", "myMemberId", "myCounterOut", "groupEpoch", "createdAt", "lastActive", "isActive"),
             GroupMemberEntity::class.java to setOf("groupId", "memberId", "contactId", "counterIn", "receivedBitmapBase", "receivedBitmap", "joinedAt", "isActive"),
             PollEntity::class.java to setOf("pollId", "groupId", "isMultiChoice", "expirationTimestamp", "createdAt", "isClosed"),
-            PollVoteEntity::class.java to setOf("pollId", "memberId")
+            PollVoteEntity::class.java to setOf("pollId", "memberId"),
+            DhtOutboxRecord::class.java to setOf("id", "messageId", "target", "seq", "publicKey", "signature", "packetClass", "nextAttemptAt", "deadline", "remainingAttempts"),
+            RestoredPeer::class.java to setOf("backupContactId")
         )
 
         val wrapperTypes = setOf(EncryptedBlob::class.java, EncryptedText::class.java, EncryptedLong::class.java)
@@ -588,7 +599,9 @@ class RowBoundEncryptionAuditTest {
             chainKeyOut = ByteArray(64) { 0x5A },
             chainKeyIn = ByteArray(64) { 0x6B },
             counterOut = 1,
-            counterIn = 2
+            counterIn = 2,
+            resyncRootKeyOut = ByteArray(64) { 0x3A },
+            resyncRootKeyIn = ByteArray(64) { 0x4B }
         )
         val message = MessageEntity(
             contactId = "c1",
@@ -720,9 +733,15 @@ class RowBoundEncryptionAuditTest {
             helper.writableDatabase.close()
             helper.close()
 
-            // Open with Room v18 and MIGRATION_16_17 + MIGRATION_17_18
+            // Open with Room v21 and MIGRATION_16_17..MIGRATION_20_21
             val migratedDb = Room.databaseBuilder(context, AppDatabase::class.java, migDbFile.absolutePath)
-                .addMigrations(AppDatabase.MIGRATION_16_17, AppDatabase.MIGRATION_17_18)
+                .addMigrations(
+                    AppDatabase.MIGRATION_16_17,
+                    AppDatabase.MIGRATION_17_18,
+                    AppDatabase.MIGRATION_18_19,
+                    MigrationResyncKeys,
+                    AppDatabase.MIGRATION_20_21
+                )
                 .allowMainThreadQueries()
                 .build()
             try {

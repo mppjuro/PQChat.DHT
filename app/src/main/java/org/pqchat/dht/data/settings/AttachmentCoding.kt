@@ -5,6 +5,9 @@ data class AttachmentCoding(val dataShards: Int, val totalShards: Int) {
         require(isSupported(dataShards, totalShards)) { "Invalid Reed–Solomon delivery dimensions" }
     }
 
+    val label: String
+        get() = if (this == OFF) "Off (1:1)" else "$dataShards of $totalShards"
+
     companion object {
         const val MAX_DATA_SHARDS = 7
         const val MAX_TOTAL_SHARDS = 8

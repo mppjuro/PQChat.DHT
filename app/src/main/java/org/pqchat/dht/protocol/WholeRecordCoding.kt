@@ -58,7 +58,11 @@ object WholeRecordCoding {
         val nodesQueried: Int,
         val nodesResponded: Int,
         val lookupHops: Int,
-        val originalItem: DhtLeafNode.MutableItem? = null
+        val originalItem: DhtLeafNode.MutableItem? = null,
+        val dataShards: Int = 1,
+        val totalShards: Int = 1,
+        val receivedShards: Int = 1,
+        val usedParity: Boolean = false
     )
 
     fun validProfile(dataShards: Int, totalShards: Int): Boolean =
@@ -185,16 +189,45 @@ object WholeRecordCoding {
             val matches = MessageDigest.isEqual(recoveredHash, reference.commitment)
             recoveredHash.fill(0)
             if (matches) {
+                val usedParity = (0 until reference.dataShards).any { req -> candidates.none { it.index == req } }
                 return LogicalRecord(
                     recovered, reference.seq,
                     candidates.maxOf { it.item.nodesQueried },
                     candidates.maxOf { it.item.nodesResponded },
-                    candidates.maxOf { it.item.lookupHops }
+                    candidates.maxOf { it.item.lookupHops },
+                    originalItem = null,
+                    dataShards = reference.dataShards,
+                    totalShards = reference.totalShards,
+                    receivedShards = candidates.size,
+                    usedParity = usedParity
                 )
             }
             recovered.fill(0)
         }
         return null
+    }
+
+    /** Generates independent 900-byte random tombstones for the base target and any alias shards. */
+    fun tombstones(
+        baseTarget: ByteArray,
+        baseSeed: ByteArray,
+        seq: Long,
+        totalShards: Int
+    ): List<WriteShard> {
+        require(seq >= 0 && totalShards in 1..MAX_SHARDS)
+        validateAddress(baseTarget, baseSeed)
+        require(publicTarget(baseSeed).contentEquals(baseTarget))
+        val output = ArrayList<WriteShard>(totalShards)
+        try {
+            for (index in 0 until totalShards) {
+                val (seed, target) = address(baseTarget, baseSeed, index)
+                output.add(WriteShard(index, target, BinaryFrameCodec.createTombstonePayload(), seq, seed))
+            }
+            return output
+        } catch (error: Throwable) {
+            output.forEach { it.close() }
+            throw error
+        }
     }
 
     /** Uses one normal GET on an ordinary hit, with opt-in bounded discovery on a miss. */
@@ -204,11 +237,12 @@ object WholeRecordCoding {
         baseSeed: ByteArray,
         discoveryEnabled: Boolean,
         timeoutMs: Long,
-        minSeq: Long = -1L
+        minSeq: Long = -1L,
+        skipLocalStore: Boolean = true
     ): LogicalRecord? {
         validateAddress(baseTarget, baseSeed)
         if (dht.torTransportMode == TorTransportMode.BLOCKED_ERROR) return null
-        val original = dht.getMutable(baseTarget, skipLocalStore = true, timeoutMs = timeoutMs, minSeq = minSeq)
+        val original = dht.getMutable(baseTarget, skipLocalStore = skipLocalStore, timeoutMs = timeoutMs, minSeq = minSeq)
         val root = original?.let { decodeAt(baseTarget, baseSeed, baseTarget, 0, it) }
         if (root == null && original != null) {
             return LogicalRecord(original.v, original.seq, original.nodesQueried, original.nodesResponded, original.lookupHops, original)
@@ -223,7 +257,7 @@ object WholeRecordCoding {
                     async {
                         val target = target(baseTarget, baseSeed, index)
                         try {
-                            val item = dht.getMutable(target, skipLocalStore = true, timeoutMs = timeoutMs, minSeq = minSeq)
+                            val item = dht.getMutable(target, skipLocalStore = skipLocalStore, timeoutMs = timeoutMs, minSeq = minSeq)
                             if (item != null) decodeAt(baseTarget, baseSeed, target, index, item)?.let(received::add)
                         } catch (error: CancellationException) {
                             throw error
@@ -247,13 +281,14 @@ object WholeRecordCoding {
         baseSeed: ByteArray,
         seq: Long,
         dataShards: Int,
-        totalShards: Int
+        totalShards: Int,
+        skipLocalStore: Boolean = true
     ): Boolean {
         require(frame.size == LOGICAL_BYTES && seq >= 0 && validProfile(dataShards, totalShards))
         validateAddress(baseTarget, baseSeed)
         if (dht.torTransportMode == TorTransportMode.BLOCKED_ERROR) return false
         if (dataShards == 1 && totalShards == 1) {
-            return dht.putMutable(baseTarget, frame, seq, sk = baseSeed, skipLocalStore = true)
+            return dht.putMutable(baseTarget, frame, seq, sk = baseSeed, skipLocalStore = skipLocalStore)
         }
         val shards = encode(frame, baseTarget, baseSeed, seq, dataShards, totalShards)
         return try {
@@ -261,7 +296,7 @@ object WholeRecordCoding {
                 shards.map { shard ->
                     async {
                         try {
-                            dht.putMutable(shard.target, shard.value, shard.seq, sk = shard.signingSeed, skipLocalStore = true)
+                            dht.putMutable(shard.target, shard.value, shard.seq, sk = shard.signingSeed, skipLocalStore = skipLocalStore)
                         } catch (error: CancellationException) {
                             throw error
                         } catch (_: Exception) {

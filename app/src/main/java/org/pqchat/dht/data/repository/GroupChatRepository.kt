@@ -105,12 +105,11 @@ internal class GroupChatRepository(
         var success = false
         for (attempt in 1..maxAttempts) {
             success = withTimeoutOrNull(attemptTimeoutMs) {
-                ctx.dhtLeafNode.putMutable(
+                ctx.putCodedRecord(
                     target = target,
-                    v = frame,
+                    frame = frame,
                     seq = DhtClient.DEFAULT_MUTABLE_SEQ,
-                    salt = null,
-                    sk = edPrivateKeySeed,
+                    seed = edPrivateKeySeed,
                     skipLocalStore = true
                 )
             } ?: false
@@ -119,12 +118,11 @@ internal class GroupChatRepository(
                 if (isLiveDht && putAcks in 1..2 && attempt < maxAttempts) {
                     delay(1000L * attempt)
                     withTimeoutOrNull(25_000L) {
-                        ctx.dhtLeafNode.putMutable(
+                        ctx.putCodedRecord(
                             target = target,
-                            v = frame,
+                            frame = frame,
                             seq = DhtClient.DEFAULT_MUTABLE_SEQ,
-                            salt = null,
-                            sk = edPrivateKeySeed,
+                            seed = edPrivateKeySeed,
                             skipLocalStore = true
                         )
                     }
@@ -156,12 +154,11 @@ internal class GroupChatRepository(
                     if (!ctx.pendingGroupControls.containsKey(controlTaskId)) break
                     try {
                         withTimeoutOrNull(20_000L) {
-                            ctx.dhtLeafNode.putMutable(
+                            ctx.putCodedRecord(
                                 target = targetCopy,
-                                v = frameCopy,
+                                frame = frameCopy,
                                 seq = DhtClient.DEFAULT_MUTABLE_SEQ,
-                                salt = null,
-                                sk = seedCopy,
+                                seed = seedCopy,
                                 skipLocalStore = true
                             )
                         }
@@ -182,12 +179,11 @@ internal class GroupChatRepository(
         for (task in previousTasks) {
             val retransmitSeq = DhtClient.DEFAULT_MUTABLE_SEQ + (task.currentAttempts + 1).toLong()
             val ok = if (ctx.isStrictPoissonShaping()) {
-                val outboundFrame = OutboundPoissonFrame(
+                ctx.enqueueCodedFrame(
                     target = task.slotTarget,
-                    payload = task.payload,
+                    frame = task.payload,
                     seq = retransmitSeq,
-                    salt = null,
-                    sk = task.slotEdSeed.copyOf(),
+                    seed = task.slotEdSeed,
                     skipLocalStore = true,
                     seqNum = task.seqNum,
                     contactId = task.contactId,
@@ -198,28 +194,25 @@ internal class GroupChatRepository(
                         }
                     }
                 )
-                ctx.outboundPoissonQueue.enqueue(outboundFrame)
                 true
             } else {
                 var success = withTimeoutOrNull(putTimeoutMs) {
-                    ctx.dhtLeafNode.putMutable(
+                    ctx.putCodedRecord(
                         target = task.slotTarget,
-                        v = task.payload,
+                        frame = task.payload,
                         seq = retransmitSeq,
-                        salt = null,
-                        sk = task.slotEdSeed,
+                        seed = task.slotEdSeed,
                         skipLocalStore = true
                     )
                 } ?: false
                 if (!success && isLiveDht) {
                     delay(1000L)
                     success = withTimeoutOrNull(putTimeoutMs) {
-                        ctx.dhtLeafNode.putMutable(
+                        ctx.putCodedRecord(
                             target = task.slotTarget,
-                            v = task.payload,
+                            frame = task.payload,
                             seq = retransmitSeq,
-                            salt = null,
-                            sk = task.slotEdSeed,
+                            seed = task.slotEdSeed,
                             skipLocalStore = true
                         )
                     } ?: false
@@ -417,7 +410,7 @@ internal class GroupChatRepository(
                 }.awaitAll()
             }
             if (inviteFrames.isNotEmpty()) {
-                ctx.outboundPoissonQueue.enqueueInterleaved(inviteFrames)
+                ctx.outboundPoissonQueue.enqueueInterleaved(ctx.expandCodedFramesForPoisson(inviteFrames))
             }
 
             group
@@ -618,7 +611,7 @@ internal class GroupChatRepository(
             if (outboundCollector != null) {
                 outboundCollector.add(outboundFrame)
             } else {
-                ctx.outboundPoissonQueue.enqueue(outboundFrame)
+                ctx.outboundPoissonQueue.enqueueInterleaved(ctx.expandCodedFramesForPoisson(listOf(outboundFrame)))
             }
             return true
         }
@@ -744,30 +737,26 @@ internal class GroupChatRepository(
                         chainKeyOut = slot.nextChainKey
                     )
                 }
-                ctx.outboundPoissonQueue.enqueue(
-                    OutboundPoissonFrame(
-                        target = slot.target,
-                        payload = frame,
-                        seq = DhtClient.DEFAULT_MUTABLE_SEQ,
-                        salt = null,
-                        sk = slot.edPrivateKeySeed.copyOf(),
-                        skipLocalStore = true,
-                        seqNum = contact.counterOut,
-                        contactId = contactId,
-                        packetClass = PacketClass.URGENT_CONTROL
-                    )
+                ctx.enqueueCodedFrame(
+                    target = slot.target,
+                    frame = frame,
+                    seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                    seed = slot.edPrivateKeySeed,
+                    skipLocalStore = true,
+                    seqNum = contact.counterOut,
+                    contactId = contactId,
+                    packetClass = PacketClass.URGENT_CONTROL
                 )
                 return@withContext true
             }
 
             val ok = withContext(NonCancellable) {
                 val putOk = withTimeoutOrNull(20_000L) {
-                    ctx.dhtLeafNode.putMutable(
+                    ctx.putCodedRecord(
                         target = slot.target,
-                        v = frame,
+                        frame = frame,
                         seq = DhtClient.DEFAULT_MUTABLE_SEQ,
-                        salt = null,
-                        sk = slot.edPrivateKeySeed,
+                        seed = slot.edPrivateKeySeed,
                         skipLocalStore = true
                     )
                 } ?: false
@@ -1035,7 +1024,7 @@ internal class GroupChatRepository(
             if (outboundCollector != null) {
                 outboundCollector.add(outboundFrame)
             } else {
-                ctx.outboundPoissonQueue.enqueue(outboundFrame)
+                ctx.outboundPoissonQueue.enqueueInterleaved(ctx.expandCodedFramesForPoisson(listOf(outboundFrame)))
             }
             return true
         }
@@ -1204,7 +1193,7 @@ internal class GroupChatRepository(
             if (outboundCollector != null) {
                 outboundCollector.add(outboundFrame)
             } else {
-                ctx.outboundPoissonQueue.enqueue(outboundFrame)
+                ctx.outboundPoissonQueue.enqueueInterleaved(ctx.expandCodedFramesForPoisson(listOf(outboundFrame)))
             }
             return true
         }
@@ -1331,12 +1320,11 @@ internal class GroupChatRepository(
             if (pendingOffer != null) {
                 ctx.pendingRekeyOfferFrames[contactId]?.let { offerFrame ->
                     try {
-                        val ok = ctx.dhtLeafNode.putMutable(
+                        val ok = ctx.putCodedRecord(
                             target = offerFrame.target,
-                            v = offerFrame.frame,
+                            frame = offerFrame.frame,
                             seq = DhtClient.DEFAULT_MUTABLE_SEQ,
-                            salt = null,
-                            sk = offerFrame.edSeed.copyOf(),
+                            seed = offerFrame.edSeed,
                             skipLocalStore = true
                         )
                         if (ok) retransmittedCount++
@@ -2071,12 +2059,12 @@ internal class GroupChatRepository(
             val now = System.currentTimeMillis()
             if (database != null) {
                 val deadline = minOf(message.rawExpiresAtTimestamp ?: Long.MAX_VALUE, now + GROUP_DELIVERY_WINDOW_MS)
-                database.dhtOutboxDao().insertAll(frames.mapIndexed { part, frame ->
-                    DhtOutboxRecord.signed(
-                        id = "group-data/${group.groupId}/${group.groupEpoch}/${message.seqNum}/$part",
+                database.dhtOutboxDao().insertAll(frames.flatMapIndexed { part, frame ->
+                    ctx.buildCodedOutboxRecords(
+                        baseId = "group-data/${group.groupId}/${group.groupEpoch}/${message.seqNum}/$part",
                         messageId = id,
                         target = frame.target,
-                        value = frame.frame,
+                        frame = frame.frame,
                         seq = DhtClient.DEFAULT_MUTABLE_SEQ,
                         seed = frame.signingKey,
                         packetClass = PacketClass.GROUP_MESSAGE.name,
@@ -2269,7 +2257,7 @@ internal class GroupChatRepository(
                         }
                     )
                 }
-                ctx.outboundPoissonQueue.enqueueInterleaved(outboundFrames)
+                ctx.outboundPoissonQueue.enqueueInterleaved(ctx.expandCodedFramesForPoisson(outboundFrames))
                 immediateReturn = true
                 return@withLock null
             }
@@ -2467,7 +2455,7 @@ internal class GroupChatRepository(
                         }
                     )
                 }
-                ctx.outboundPoissonQueue.enqueueInterleaved(outboundFrames)
+                ctx.outboundPoissonQueue.enqueueInterleaved(ctx.expandCodedFramesForPoisson(outboundFrames))
                 return@withLock true
             }
 
@@ -2484,12 +2472,11 @@ internal class GroupChatRepository(
                     groupId = groupIdBytes,
                     senderMemberId = myMemberIdBytes
                 )
-                val success = ctx.dhtLeafNode.putMutable(
+                val success = ctx.putCodedRecord(
                     target = slot.target,
-                    v = frame,
+                    frame = frame,
                     seq = DhtClient.DEFAULT_MUTABLE_SEQ,
-                    salt = null,
-                    sk = slot.edPrivateKeySeed,
+                    seed = slot.edPrivateKeySeed,
                     skipLocalStore = true
                 )
                 if (success) {
@@ -2620,7 +2607,7 @@ internal class GroupChatRepository(
                         }
                     )
                 }
-                ctx.outboundPoissonQueue.enqueueInterleaved(outboundFrames)
+                ctx.outboundPoissonQueue.enqueueInterleaved(ctx.expandCodedFramesForPoisson(outboundFrames))
                 return@withLock true
             }
 
@@ -2637,12 +2624,11 @@ internal class GroupChatRepository(
                     groupId = groupIdBytes,
                     senderMemberId = myMemberIdBytes
                 )
-                val success = ctx.dhtLeafNode.putMutable(
+                val success = ctx.putCodedRecord(
                     target = slot.target,
-                    v = frame,
+                    frame = frame,
                     seq = DhtClient.DEFAULT_MUTABLE_SEQ,
-                    salt = null,
-                    sk = slot.edPrivateKeySeed,
+                    seed = slot.edPrivateKeySeed,
                     skipLocalStore = true
                 )
                 if (success) {
@@ -2761,7 +2747,7 @@ internal class GroupChatRepository(
                         }
                     )
                 }
-                ctx.outboundPoissonQueue.enqueueInterleaved(outboundFrames)
+                ctx.outboundPoissonQueue.enqueueInterleaved(ctx.expandCodedFramesForPoisson(outboundFrames))
                 return@withLock true
             }
 
@@ -2778,12 +2764,11 @@ internal class GroupChatRepository(
                     groupId = groupIdBytes,
                     senderMemberId = myMemberIdBytes
                 )
-                val success = ctx.dhtLeafNode.putMutable(
+                val success = ctx.putCodedRecord(
                     target = slot.target,
-                    v = frame,
+                    frame = frame,
                     seq = DhtClient.DEFAULT_MUTABLE_SEQ,
-                    salt = null,
-                    sk = slot.edPrivateKeySeed,
+                    seed = slot.edPrivateKeySeed,
                     skipLocalStore = true
                 )
                 if (success) {
@@ -3000,7 +2985,7 @@ internal class GroupChatRepository(
                     )
                 }
                 ctx.outboundPoissonQueue.enqueueInterleaved(
-                    outboundFrames,
+                    ctx.expandCodedFramesForPoisson(outboundFrames),
                     dummyFactory = { OutboundPoissonQueue.createDummyFrame() }
                 )
                 return@withLock true
@@ -3013,12 +2998,11 @@ internal class GroupChatRepository(
                     val jitterMs = 40L + (CryptoUtils.secureRandomBytes(1)[0].toInt() and 0x7F)
                     delay(jitterMs)
                 }
-                val success = ctx.dhtLeafNode.putMutable(
+                val success = ctx.putCodedRecord(
                     target = slot.target,
-                    v = frame,
+                    frame = frame,
                     seq = DhtClient.DEFAULT_MUTABLE_SEQ,
-                    salt = null,
-                    sk = slot.edPrivateKeySeed,
+                    seed = slot.edPrivateKeySeed,
                     skipLocalStore = true
                 )
                 if (success) {
@@ -3165,18 +3149,17 @@ internal class GroupChatRepository(
 
             if (ctx.isStrictPoissonShaping()) {
                 ctx.outboundPoissonQueue.enqueueInterleaved(
-                    outboundFrames,
+                    ctx.expandCodedFramesForPoisson(outboundFrames),
                     dummyFactory = { OutboundPoissonQueue.createDummyFrame() }
                 )
             } else {
                 ctx.repositoryScope.launch {
                     outboundFrames.forEach { frame ->
-                        ctx.dhtLeafNode.putMutable(
+                        ctx.putCodedRecord(
                             target = frame.target,
-                            v = frame.payload,
+                            frame = frame.payload,
                             seq = frame.seq,
-                            salt = frame.salt,
-                            sk = frame.sk,
+                            seed = frame.sk,
                             skipLocalStore = true
                         )
                     }
@@ -3252,18 +3235,17 @@ internal class GroupChatRepository(
 
         if (ctx.isStrictPoissonShaping()) {
             ctx.outboundPoissonQueue.enqueueInterleaved(
-                outboundFrames,
+                ctx.expandCodedFramesForPoisson(outboundFrames),
                 dummyFactory = { OutboundPoissonQueue.createDummyFrame() }
             )
         } else {
             ctx.repositoryScope.launch {
                 outboundFrames.forEach { frame ->
-                    ctx.dhtLeafNode.putMutable(
+                    ctx.putCodedRecord(
                         target = frame.target,
-                        v = frame.payload,
+                        frame = frame.payload,
                         seq = frame.seq,
-                        salt = frame.salt,
-                        sk = frame.sk,
+                        seed = frame.sk,
                         skipLocalStore = true
                     )
                 }
@@ -3508,7 +3490,7 @@ internal class GroupChatRepository(
                     }
                 )
             }
-            ctx.outboundPoissonQueue.enqueueInterleaved(outbound)
+            ctx.outboundPoissonQueue.enqueueInterleaved(ctx.expandCodedFramesForPoisson(outbound))
             anySent = true
         } else {
             for ((slot, frame) in revocationFrames) {
@@ -3605,7 +3587,7 @@ internal class GroupChatRepository(
                 }.awaitAll()
             }
             if (rekeyFrames.isNotEmpty()) {
-                ctx.outboundPoissonQueue.enqueueInterleaved(rekeyFrames)
+                ctx.outboundPoissonQueue.enqueueInterleaved(ctx.expandCodedFramesForPoisson(rekeyFrames))
             }
         } finally {
             rekey.newChainKeyOut.fill(0)
@@ -3649,7 +3631,7 @@ internal class GroupChatRepository(
                 }.awaitAll()
             }
             if (leaveFrames.isNotEmpty()) {
-                ctx.outboundPoissonQueue.enqueueInterleaved(leaveFrames)
+                ctx.outboundPoissonQueue.enqueueInterleaved(ctx.expandCodedFramesForPoisson(leaveFrames))
             }
             true
         }
@@ -3992,7 +3974,7 @@ internal class GroupChatRepository(
                 )
             }
             ctx.outboundPoissonQueue.enqueueInterleaved(
-                outboundFrames,
+                ctx.expandCodedFramesForPoisson(outboundFrames),
                 dummyFactory = { OutboundPoissonQueue.createDummyFrame() }
             )
             return@withContext outboundFrames.size
@@ -4006,7 +3988,7 @@ internal class GroupChatRepository(
                     concurrencyLimit.withPermit {
                         val slotHex = CryptoUtils.toHex(item.target)
                         val remoteExisting = try {
-                            ctx.dhtLeafNode.getMutable(item.target, skipLocalStore = true, minSeq = 0L)
+                            ctx.getCodedRecord(item.target, item.signingKey, skipLocalStore = true, minSeq = 0L)
                         } catch (_: Exception) {
                             null
                         }
@@ -4108,7 +4090,7 @@ internal class GroupChatRepository(
 
             val slotHex = CryptoUtils.toHex(individualSlot.target)
             val minExpectedSeq = ctx.targetLastSeenSeq[slotHex] ?: -1L
-            val item = ctx.dhtLeafNode.getMutable(individualSlot.target, skipLocalStore = false, minSeq = minExpectedSeq) ?: break
+            val item = ctx.getCodedRecord(individualSlot.target, individualSlot.edPrivateKeySeed, skipLocalStore = false, minSeq = minExpectedSeq) ?: break
             val activeSlot = individualSlot
             val isIndividualSlot = true
 
@@ -4200,12 +4182,10 @@ internal class GroupChatRepository(
                 if (ctx.isNetworkBackedDht) {
                     ctx.repositoryScope.launch {
                         try {
-                            ctx.dhtLeafNode.putMutable(
+                            ctx.putCodedTombstones(
                                 target = targetCopy,
-                                v = BinaryFrameCodec.createTombstonePayload(),
                                 seq = tombSeq,
-                                salt = null,
-                                sk = edSeedCopy,
+                                seed = edSeedCopy,
                                 skipLocalStore = true
                             )
                         } catch (_: Exception) {
@@ -4215,12 +4195,10 @@ internal class GroupChatRepository(
                     }
                 } else {
                     try {
-                        ctx.dhtLeafNode.putMutable(
+                        ctx.putCodedTombstones(
                             target = targetCopy,
-                            v = BinaryFrameCodec.createTombstonePayload(),
                             seq = tombSeq,
-                            salt = null,
-                            sk = edSeedCopy,
+                            seed = edSeedCopy,
                             skipLocalStore = true
                         )
                     } catch (_: Exception) {

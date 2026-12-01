@@ -163,8 +163,11 @@ object HandshakeManager {
      * Deriving Bob's ephemeral Ed25519 keypair from Seed_init ensures Alice and Bob compute
      * the exact identical Target_0 which matches the BEP 44 storage hash on Mainline DHT nodes.
      */
+    fun computeTarget0Seed(seedInit: ByteArray): ByteArray =
+        HkdfSha512.derive(null, seedInit, HS_ED_INFO, 32)
+
     fun computeTarget0(seedInit: ByteArray): ByteArray {
-        val edSeed = HkdfSha512.derive(null, seedInit, HS_ED_INFO, 32)
+        val edSeed = computeTarget0Seed(seedInit)
         var edKeyPair: Ed25519Engine.KeyPair? = null
         return try {
             edKeyPair = Ed25519Engine.generateKeyPairFromSeed(edSeed)
@@ -207,7 +210,7 @@ object HandshakeManager {
 
             // 3. Derive symmetric encryption key and Ed25519 seed for the handshake frame
             kHs = HkdfSha512.derive(null, seedInit, HS_ENC_INFO, 32)
-            edSeed = HkdfSha512.derive(null, seedInit, HS_ED_INFO, 32)
+            edSeed = computeTarget0Seed(seedInit)
 
             // 4. Generate salt (24 B per T1_SALT_SIZE) and bind transcript: (pkA, ctB, seedInit, salt)
             val salt = CryptoUtils.secureRandomBytes(BinaryFrameCodec.T1_SALT_SIZE)

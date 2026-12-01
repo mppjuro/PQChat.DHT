@@ -1,5 +1,7 @@
 package org.pqchat.dht.protocol
 
+import org.pqchat.dht.data.settings.AttachmentCoding
+
 /**
  * Counts logical record PUT attempts, including an independently budgeted refresh.
  * The transport's replica fan-out is separate from this bound.
@@ -27,7 +29,7 @@ data class AttachmentCodingPlan private constructor(
     companion object {
         const val MAX_RECORDS_PER_ATTACHMENT = 256
         const val MAX_RECORDS_PER_RECIPIENT = 512
-        const val MAX_DISCOVERY_SHARDS = 5
+        const val MAX_DISCOVERY_SHARDS = AttachmentCoding.MAX_TOTAL_SHARDS
         const val PUBLISH_ROUNDS = 2
         const val REFRESH_AFTER_MS = 90 * 60 * 1000L
         const val LAST_WRITE_AFTER_MS = 3 * 60 * 60 * 1000L
@@ -35,7 +37,8 @@ data class AttachmentCodingPlan private constructor(
 
         fun create(payloadBytes: Int, k: Int, n: Int): AttachmentCodingPlan? {
             if (payloadBytes <= 0 ||
-                !((k == 2 && n == 3) || (k == 3 && n in 4..5))
+                k !in 2..AttachmentCoding.MAX_DATA_SHARDS ||
+                n !in (k + 1)..AttachmentCoding.MAX_TOTAL_SHARDS
             ) return null
 
             val stripeCapacity = k * ChunkingEngine.CHUNK_SIZE

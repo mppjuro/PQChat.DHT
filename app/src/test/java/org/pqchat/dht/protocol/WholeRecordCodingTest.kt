@@ -33,6 +33,10 @@ class WholeRecordCodingTest {
                 assertArrayEquals(ciphertext, record.v)
                 assertEquals(7L, record.seq)
                 assertNull(record.originalItem)
+                assertEquals(3, record.dataShards)
+                assertEquals(5, record.totalShards)
+                assertEquals(3, record.receivedShards)
+                assertTrue(record.usedParity)
                 assertNull(WholeRecordCoding.recover(listOf(shards[0], shards[0], shards[1])))
             } finally {
                 shards.forEach { it.close() }
@@ -84,8 +88,48 @@ class WholeRecordCodingTest {
             val protected = checkNotNull(WholeRecordCoding.get(dht, base, secret, true, 1_000))
             assertArrayEquals(ciphertext, protected.v)
             assertNull(protected.originalItem)
+            assertTrue(protected.usedParity)
             assertEquals(2 + WholeRecordCoding.MAX_SHARDS, dht.getCalls.get())
         }
+    }
+
+    @Test
+    fun `supports expanded slider dimensions and independent shard tombstones`() = runBlocking {
+        for ((k, n) in listOf(2 to 3, 3 to 5, 4 to 6, 7 to 8)) {
+            val writes = WholeRecordCoding.encode(ciphertext, base, secret, 11L, k, n)
+            try {
+                assertEquals(n, writes.size)
+                assertEquals(n, writes.map { CryptoUtils.toHex(it.target) }.toSet().size)
+                val subset = writes.drop(n - k).map {
+                    checkNotNull(WholeRecordCoding.decode(base, secret, it.index, signed(it)))
+                }
+                try {
+                    val record = checkNotNull(WholeRecordCoding.recover(subset))
+                    assertArrayEquals(ciphertext, record.v)
+                    assertEquals(k, record.dataShards)
+                    assertEquals(n, record.totalShards)
+                    assertEquals(k, record.receivedShards)
+                    assertEquals(n > k, record.usedParity)
+                } finally {
+                    subset.forEach { it.close() }
+                }
+            } finally {
+                writes.forEach { it.close() }
+            }
+        }
+
+        val tombs = WholeRecordCoding.tombstones(base, secret, 12L, 5)
+        try {
+            assertEquals(5, tombs.size)
+            assertTrue(tombs.all { it.value.size == 900 && it.seq == 12L })
+            assertEquals(5, tombs.map { CryptoUtils.toHex(it.value) }.toSet().size)
+            for (shard in tombs) {
+                assertArrayEquals(WholeRecordCoding.target(base, secret, shard.index), shard.target)
+            }
+        } finally {
+            tombs.forEach { it.close() }
+        }
+        assertTrue(tombs.all { tomb -> tomb.signingSeed.all { it == 0.toByte() } })
     }
 
     private fun signed(write: WholeRecordCoding.WriteShard): DhtLeafNode.MutableItem {

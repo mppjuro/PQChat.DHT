@@ -163,35 +163,31 @@ internal class MediaTransferRepository(
                 currentChainKey = slot.nextChainKey
 
                 if (ctx.isStrictPoissonShaping() && !isSelf) {
-                    ctx.outboundPoissonQueue.enqueue(
-                        OutboundPoissonFrame(
-                            target = slot.target,
-                            payload = frame,
-                            seq = DhtClient.DEFAULT_MUTABLE_SEQ,
-                            salt = null,
-                            sk = slot.edPrivateKeySeed.copyOf(),
-                            skipLocalStore = true,
-                            seqNum = currentCounter - 1,
-                            messageId = msgId,
-                            contactId = contactId,
-                            onSent = { success ->
-                                if (success) {
-                                    ctx.decoyTargetPool.registerPopulatedTarget(slot.target)
-                                    val newStatus = if (isSelf) "SENT_DHT" else "PENDING_DELIVERY"
-                                    ctx.messageDao.updateStatus(msgId, newStatus)
-                                } else {
-                                    ctx.messageDao.updateStatus(msgId, "EXPIRED_DHT")
-                                }
+                    ctx.enqueueCodedFrame(
+                        target = slot.target,
+                        frame = frame,
+                        seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                        seed = slot.edPrivateKeySeed,
+                        skipLocalStore = true,
+                        seqNum = currentCounter - 1,
+                        messageId = msgId,
+                        contactId = contactId,
+                        onSent = { success ->
+                            if (success) {
+                                ctx.decoyTargetPool.registerPopulatedTarget(slot.target)
+                                val newStatus = if (isSelf) "SENT_DHT" else "PENDING_DELIVERY"
+                                ctx.messageDao.updateStatus(msgId, newStatus)
+                            } else {
+                                ctx.messageDao.updateStatus(msgId, "EXPIRED_DHT")
                             }
-                        )
+                        }
                     )
                 } else {
-                    val ok = ctx.dhtLeafNode.putMutable(
+                    val ok = ctx.putCodedRecord(
                         target = slot.target,
-                        v = frame,
+                        frame = frame,
                         seq = DhtClient.DEFAULT_MUTABLE_SEQ,
-                        salt = null,
-                        sk = slot.edPrivateKeySeed,
+                        seed = slot.edPrivateKeySeed,
                         skipLocalStore = true
                     )
                     if (!ok) allSucceeded = false

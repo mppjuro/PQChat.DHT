@@ -5,7 +5,11 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import org.pqchat.dht.crypto.CryptoUtils
+import org.pqchat.dht.crypto.Ed25519Engine
+import org.pqchat.dht.data.settings.AttachmentCoding
+import org.pqchat.dht.dht.bencode.Bencode
 import org.pqchat.dht.dht.leaf.DhtClient
+import org.pqchat.dht.protocol.WholeRecordCoding
 import kotlin.math.ln
 
 /**
@@ -37,7 +41,8 @@ class PoissonTrafficGenerator(
         }
     },
     var random: java.util.Random = CryptoUtils.secureRandom,
-    private val strictShapingEnabled: () -> Boolean = { true }
+    private val strictShapingEnabled: () -> Boolean = { true },
+    private val recordCodingProvider: () -> AttachmentCoding = { AttachmentCoding.OFF }
 ) : java.io.Closeable {
     data class CoverEvent(
         val timestamp: Long,
@@ -89,9 +94,78 @@ class PoissonTrafficGenerator(
             return CoverEvent(System.currentTimeMillis(), "", delayMs / 1000.0, payloadSize = 0)
         }
 
+        if (!strictShapingEnabled()) {
+            val coding = recordCodingProvider()
+            if (coding != AttachmentCoding.OFF) {
+                val pendingAck = pendingAckQueue.poll()
+                if (pendingAck != null) {
+                    val ackSeed: ByteArray
+                    val ackTarget: ByteArray
+                    val ackPayload: ByteArray
+                    try {
+                        ackSeed = org.pqchat.dht.protocol.CoverAckProtocol.deriveAckSeed(pendingAck.ratchetKey, pendingAck.messageId)
+                        ackTarget = org.pqchat.dht.protocol.CoverAckProtocol.computeAckTarget(pendingAck.ratchetKey, pendingAck.messageId)
+                        val receiptsEnabled = areReadReceiptsEnabled()
+                        ackPayload = org.pqchat.dht.protocol.CoverAckProtocol.createAckPayload(
+                            ratchetKey = pendingAck.ratchetKey,
+                            messageId = pendingAck.messageId,
+                            seqNum = pendingAck.seqNum,
+                            readBaseSeq = if (receiptsEnabled) pendingAck.readBaseSeq else null,
+                            readSeqBitmap = if (receiptsEnabled) pendingAck.readSeqBitmap else 0L
+                        )
+                    } finally {
+                        pendingAck.zeroSensitiveMemory()
+                    }
+                    val tStart = System.currentTimeMillis()
+                    val ok = try {
+                        WholeRecordCoding.put(
+                            dht = dhtLeafNode,
+                            frame = ackPayload,
+                            baseTarget = ackTarget,
+                            baseSeed = ackSeed,
+                            seq = pendingAck.dhtSeq,
+                            dataShards = coding.dataShards,
+                            totalShards = coding.totalShards
+                        )
+                    } finally {
+                        ackSeed.fill(0)
+                        ackPayload.fill(0)
+                    }
+                    val rttMs = System.currentTimeMillis() - tStart
+                    try {
+                        researchTelemetryProvider?.invoke()?.recordPacketEvent(
+                            role = org.pqchat.dht.research.PacketRole.COVER_ACK_SENT,
+                            target = ackTarget,
+                            seqNum = pendingAck.seqNum.toLong(),
+                            payloadBytes = ackPayload.size,
+                            rttMs = rttMs,
+                            nodesQueried = dhtLeafNode.lastNodesQueried,
+                            nodesResponded = dhtLeafNode.lastNodesResponded,
+                            lookupHops = dhtLeafNode.lastLookupHops,
+                            success = ok,
+                            republishAttempt = 0
+                        )
+                    } catch (_: Throwable) {}
+                    if (ok) decoyTargetPool.registerPopulatedTarget(ackTarget)
+                    val event = CoverEvent(
+                        timestamp = System.currentTimeMillis(),
+                        targetHex = CryptoUtils.toHex(ackTarget),
+                        intervalSeconds = delayMs / 1000.0,
+                        isAck = true,
+                        isBlindRepublish = false,
+                        isFirstSend = false,
+                        payloadSize = ackPayload.size
+                    )
+                    _eventFlow.emit(event)
+                    return event
+                }
+            }
+        }
+
         val coverProvider: () -> OutboundPoissonFrame? = cover@{
             val pendingAck = pendingAckQueue.poll()
             if (pendingAck != null) {
+                val coding = recordCodingProvider()
                 val ackSeed: ByteArray
                 val ackTarget: ByteArray
                 val ackPayload: ByteArray
@@ -109,18 +183,71 @@ class PoissonTrafficGenerator(
                 } finally {
                     pendingAck.zeroSensitiveMemory()
                 }
-                return@cover OutboundPoissonFrame(
-                    target = ackTarget,
-                    payload = ackPayload,
+                if (coding == AttachmentCoding.OFF) {
+                    return@cover OutboundPoissonFrame(
+                        target = ackTarget,
+                        payload = ackPayload,
+                        seq = pendingAck.dhtSeq,
+                        salt = null,
+                        sk = ackSeed,
+                        skipLocalStore = true,
+                        seqNum = pendingAck.seqNum,
+                        contactId = pendingAck.contactId,
+                        isCoverAck = true,
+                        packetClass = PacketClass.BACKGROUND_COVER
+                    )
+                }
+                val shards = WholeRecordCoding.encode(
+                    frame = ackPayload,
+                    baseTarget = ackTarget,
+                    baseSeed = ackSeed,
                     seq = pendingAck.dhtSeq,
-                    salt = null,
-                    sk = ackSeed,
-                    skipLocalStore = true,
-                    seqNum = pendingAck.seqNum,
-                    contactId = pendingAck.contactId,
-                    isCoverAck = true,
-                    packetClass = PacketClass.BACKGROUND_COVER
+                    dataShards = coding.dataShards,
+                    totalShards = coding.totalShards
                 )
+                return@cover try {
+                    ackPayload.fill(0)
+                    ackSeed.fill(0)
+                    for (shard in shards.drop(1)) {
+                        val pair = Ed25519Engine.generateKeyPairFromSeed(shard.signingSeed)
+                        val sig = try {
+                            Ed25519Engine.sign(shard.signingSeed, Bencode.encodeBep44SignData(shard.value, shard.seq, null))
+                        } finally {
+                            pair.seed.fill(0)
+                        }
+                        outboundPoissonQueue.enqueue(
+                            OutboundPoissonFrame(
+                                target = shard.target,
+                                payload = shard.value,
+                                seq = shard.seq,
+                                salt = null,
+                                sk = ByteArray(0),
+                                skipLocalStore = true,
+                                seqNum = pendingAck.seqNum,
+                                contactId = pendingAck.contactId,
+                                isCoverAck = true,
+                                preSignedPublicKey = pair.publicKey,
+                                preSignedSig = sig,
+                                packetClass = PacketClass.BACKGROUND_COVER
+                            )
+                        )
+                    }
+                    val first = shards.first()
+                    OutboundPoissonFrame(
+                        target = first.target,
+                        payload = first.value,
+                        seq = first.seq,
+                        salt = null,
+                        sk = first.signingSeed.copyOf(),
+                        skipLocalStore = true,
+                        seqNum = pendingAck.seqNum,
+                        contactId = pendingAck.contactId,
+                        isCoverAck = true,
+                        packetClass = PacketClass.BACKGROUND_COVER
+                    )
+                } finally {
+                    shards.forEach { it.close() }
+                }
             }
             if (!isFastMode && isCrowdsourcedEnabled() && blindRepublishPool.size() > 0) {
                 val entry = blindRepublishPool.sampleRandomEntry()

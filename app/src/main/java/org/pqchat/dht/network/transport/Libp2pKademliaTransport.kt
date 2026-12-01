@@ -703,7 +703,14 @@ class Libp2pKademliaTransport(
                 }
                 Libp2pWireCodec.RELAY_HOP_CONNECT -> {
                     val targetHex = CryptoUtils.toHex(req.peerId)
-                    val res = relayReservations[targetHex]
+                    var res = relayReservations[targetHex]
+                    if (res == null) {
+                        val waitDeadline = System.currentTimeMillis() + 500L
+                        while (res == null && isRunningFlag.get() && System.currentTimeMillis() < waitDeadline) {
+                            Thread.sleep(25L)
+                            res = relayReservations[targetHex]
+                        }
+                    }
                     if (res == null) {
                         sendWireFrame(
                             output,

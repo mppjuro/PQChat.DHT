@@ -38,6 +38,7 @@ import org.pqchat.dht.protocol.LocationPinData
 import org.pqchat.dht.protocol.RatchetChain
 import org.pqchat.dht.protocol.RekeyCoordinator
 import org.pqchat.dht.protocol.SlidingWindowBitmap
+import org.pqchat.dht.protocol.WholeRecordCoding
 import org.pqchat.dht.research.PacketRole
 import org.pqchat.dht.traffic.OutboundPoissonFrame
 import org.pqchat.dht.traffic.PacketClass
@@ -202,30 +203,26 @@ internal class DirectMessageRepository(
             )
 
             val sent = if (ctx.isStrictPoissonShaping()) {
-                ctx.outboundPoissonQueue.enqueue(
-                    OutboundPoissonFrame(
-                        target = slot.target,
-                        payload = frame,
-                        seq = DhtClient.DEFAULT_MUTABLE_SEQ,
-                        salt = null,
-                        sk = slot.edPrivateKeySeed.copyOf(),
-                        skipLocalStore = true,
-                        seqNum = contact.counterOut,
-                        contactId = contactId,
-                        packetClass = PacketClass.URGENT_CONTROL,
-                        onSent = { ok ->
-                            if (ok) ctx.decoyTargetPool.registerPopulatedTarget(slot.target)
-                        }
-                    )
+                ctx.enqueueCodedFrame(
+                    target = slot.target,
+                    frame = frame,
+                    seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                    seed = slot.edPrivateKeySeed,
+                    skipLocalStore = true,
+                    seqNum = contact.counterOut,
+                    contactId = contactId,
+                    packetClass = PacketClass.URGENT_CONTROL,
+                    onSent = { ok ->
+                        if (ok) ctx.decoyTargetPool.registerPopulatedTarget(slot.target)
+                    }
                 )
                 true
             } else {
-                val ok = ctx.dhtLeafNode.putMutable(
+                val ok = ctx.putCodedRecord(
                     target = slot.target,
-                    v = frame,
+                    frame = frame,
                     seq = DhtClient.DEFAULT_MUTABLE_SEQ,
-                    salt = null,
-                    sk = slot.edPrivateKeySeed,
+                    seed = slot.edPrivateKeySeed,
                     skipLocalStore = true
                 )
                 if (ok) ctx.decoyTargetPool.registerPopulatedTarget(slot.target)
@@ -586,40 +583,37 @@ internal class DirectMessageRepository(
                     chainKeyOut = slot.nextChainKey
                 )
 
-                ctx.outboundPoissonQueue.enqueue(
-                    OutboundPoissonFrame(
-                        target = slot.target,
-                        payload = frame,
-                        seq = DhtClient.DEFAULT_MUTABLE_SEQ,
-                        salt = null,
-                        sk = slot.edPrivateKeySeed.copyOf(),
-                        skipLocalStore = true,
-                        seqNum = contact.counterOut,
-                        messageId = msgId,
-                        contactId = contactId,
-                        onSent = { success ->
-                            if (success) {
-                                ctx.decoyTargetPool.registerPopulatedTarget(slot.target)
-                                val newStatus = if (isSelf) "SENT_DHT" else "PENDING_DELIVERY"
-                                ctx.messageDao.updateStatus(msgId, newStatus)
-                                if (!isSelf) {
-                                    PollingWorker.registerRepublishTask(
-                                        PollingWorker.RepublishTask(
-                                            messageId = msgId,
-                                            contactId = contactId,
-                                            target = slot.target,
-                                            payload = frame,
-                                            edPrivateKeySeed = slot.edPrivateKeySeed,
-                                            initialSentTimestamp = System.currentTimeMillis()
-                                        )
+                ctx.enqueueCodedFrame(
+                    target = slot.target,
+                    frame = frame,
+                    seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                    seed = slot.edPrivateKeySeed,
+                    skipLocalStore = true,
+                    seqNum = contact.counterOut,
+                    messageId = msgId,
+                    contactId = contactId,
+                    onSent = { success ->
+                        if (success) {
+                            ctx.decoyTargetPool.registerPopulatedTarget(slot.target)
+                            val newStatus = if (isSelf) "SENT_DHT" else "PENDING_DELIVERY"
+                            ctx.messageDao.updateStatus(msgId, newStatus)
+                            if (!isSelf) {
+                                PollingWorker.registerRepublishTask(
+                                    PollingWorker.RepublishTask(
+                                        messageId = msgId,
+                                        contactId = contactId,
+                                        target = slot.target,
+                                        payload = frame,
+                                        edPrivateKeySeed = slot.edPrivateKeySeed,
+                                        initialSentTimestamp = System.currentTimeMillis()
                                     )
-                                    ctx.onRepublishTaskUpdated?.invoke()
-                                }
-                            } else {
-                                ctx.messageDao.updateStatus(msgId, "EXPIRED_DHT")
+                                )
+                                ctx.onRepublishTaskUpdated?.invoke()
                             }
+                        } else {
+                            ctx.messageDao.updateStatus(msgId, "EXPIRED_DHT")
                         }
-                    )
+                    }
                 )
                 return@withLock true
             }
@@ -667,12 +661,11 @@ internal class DirectMessageRepository(
             withContext(NonCancellable) {
                 for (attempt in 1..maxPutAttempts) {
                     success = withTimeoutOrNull(if (ctx.isFastTestMode && !DhtLeafNode.isLocalTestbedActive()) 25_000L else if (ctx.isFastTestMode) 20_000L else 25_000L) {
-                        ctx.dhtLeafNode.putMutable(
+                        ctx.putCodedRecord(
                             target = slot.target,
-                            v = frame,
+                            frame = frame,
                             seq = DhtClient.DEFAULT_MUTABLE_SEQ,
-                            salt = null,
-                            sk = slot.edPrivateKeySeed,
+                            seed = slot.edPrivateKeySeed,
                             skipLocalStore = true
                         )
                     } ?: false
@@ -716,12 +709,11 @@ internal class DirectMessageRepository(
                                 for (republishDelayMs in republishDelays) {
                                     delay(republishDelayMs)
                                     if (ctx.messageDao.getMessageById(msgId)?.status != "PENDING_DELIVERY") break
-                                    ctx.dhtLeafNode.putMutable(
+                                    ctx.putCodedRecord(
                                         target = slot.target,
-                                        v = frame,
+                                        frame = frame,
                                         seq = DhtClient.DEFAULT_MUTABLE_SEQ,
-                                        salt = null,
-                                        sk = slot.edPrivateKeySeed,
+                                        seed = slot.edPrivateKeySeed,
                                         skipLocalStore = true
                                     )
                                 }
@@ -819,33 +811,29 @@ internal class DirectMessageRepository(
             )
 
             if (ctx.isStrictPoissonShaping()) {
-                ctx.outboundPoissonQueue.enqueue(
-                    OutboundPoissonFrame(
-                        target = slot.target,
-                        payload = frame,
-                        seq = DhtClient.DEFAULT_MUTABLE_SEQ,
-                        salt = null,
-                        sk = slot.edPrivateKeySeed.copyOf(),
-                        skipLocalStore = true,
-                        seqNum = contact.counterOut,
-                        messageId = -1L,
-                        contactId = contactId,
-                        onSent = { success ->
-                            if (success) {
-                                ctx.decoyTargetPool.registerPopulatedTarget(slot.target)
-                            }
+                ctx.enqueueCodedFrame(
+                    target = slot.target,
+                    frame = frame,
+                    seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                    seed = slot.edPrivateKeySeed,
+                    skipLocalStore = true,
+                    seqNum = contact.counterOut,
+                    messageId = -1L,
+                    contactId = contactId,
+                    onSent = { success ->
+                        if (success) {
+                            ctx.decoyTargetPool.registerPopulatedTarget(slot.target)
                         }
-                    )
+                    }
                 )
                 return true
             }
 
-            val success = ctx.dhtLeafNode.putMutable(
+            val success = ctx.putCodedRecord(
                 target = slot.target,
-                v = frame,
+                frame = frame,
                 seq = DhtClient.DEFAULT_MUTABLE_SEQ,
-                salt = null,
-                sk = slot.edPrivateKeySeed,
+                seed = slot.edPrivateKeySeed,
                 skipLocalStore = true
             )
             if (success) {
@@ -975,36 +963,32 @@ internal class DirectMessageRepository(
             )
 
             if (ctx.isStrictPoissonShaping() && !isSelf) {
-                ctx.outboundPoissonQueue.enqueue(
-                    OutboundPoissonFrame(
-                        target = slot.target,
-                        payload = frame,
-                        seq = DhtClient.DEFAULT_MUTABLE_SEQ,
-                        salt = null,
-                        sk = slot.edPrivateKeySeed.copyOf(),
-                        skipLocalStore = true,
-                        seqNum = contact.counterOut,
-                        messageId = msgId,
-                        contactId = contactId,
-                        onSent = { success ->
-                            if (success) {
-                                ctx.decoyTargetPool.registerPopulatedTarget(slot.target)
-                                val newStatus = if (isSelf) "SENT_DHT" else "PENDING_DELIVERY"
-                                ctx.messageDao.updateStatus(msgId, newStatus)
-                            } else {
-                                ctx.messageDao.updateStatus(msgId, "EXPIRED_DHT")
-                            }
+                ctx.enqueueCodedFrame(
+                    target = slot.target,
+                    frame = frame,
+                    seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                    seed = slot.edPrivateKeySeed,
+                    skipLocalStore = true,
+                    seqNum = contact.counterOut,
+                    messageId = msgId,
+                    contactId = contactId,
+                    onSent = { success ->
+                        if (success) {
+                            ctx.decoyTargetPool.registerPopulatedTarget(slot.target)
+                            val newStatus = if (isSelf) "SENT_DHT" else "PENDING_DELIVERY"
+                            ctx.messageDao.updateStatus(msgId, newStatus)
+                        } else {
+                            ctx.messageDao.updateStatus(msgId, "EXPIRED_DHT")
                         }
-                    )
+                    }
                 )
                 true
             } else {
-                val success = ctx.dhtLeafNode.putMutable(
+                val success = ctx.putCodedRecord(
                     target = slot.target,
-                    v = frame,
+                    frame = frame,
                     seq = DhtClient.DEFAULT_MUTABLE_SEQ,
-                    salt = null,
-                    sk = slot.edPrivateKeySeed,
+                    seed = slot.edPrivateKeySeed,
                     skipLocalStore = true
                 )
                 if (success) {
@@ -1137,35 +1121,31 @@ internal class DirectMessageRepository(
             )
 
             if (ctx.isStrictPoissonShaping()) {
-                ctx.outboundPoissonQueue.enqueue(
-                    OutboundPoissonFrame(
-                        target = slot.target,
-                        payload = frame,
-                        seq = DhtClient.DEFAULT_MUTABLE_SEQ,
-                        salt = null,
-                        sk = slot.edPrivateKeySeed.copyOf(),
-                        skipLocalStore = true,
-                        seqNum = contact.counterOut,
-                        messageId = msgId,
-                        contactId = contactId,
-                        onSent = { success ->
-                            if (success) {
-                                ctx.decoyTargetPool.registerPopulatedTarget(slot.target)
-                                ctx.messageDao.updateStatus(msgId, "PENDING_DELIVERY")
-                            } else {
-                                ctx.messageDao.updateStatus(msgId, "EXPIRED_DHT")
-                            }
+                ctx.enqueueCodedFrame(
+                    target = slot.target,
+                    frame = frame,
+                    seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                    seed = slot.edPrivateKeySeed,
+                    skipLocalStore = true,
+                    seqNum = contact.counterOut,
+                    messageId = msgId,
+                    contactId = contactId,
+                    onSent = { success ->
+                        if (success) {
+                            ctx.decoyTargetPool.registerPopulatedTarget(slot.target)
+                            ctx.messageDao.updateStatus(msgId, "PENDING_DELIVERY")
+                        } else {
+                            ctx.messageDao.updateStatus(msgId, "EXPIRED_DHT")
                         }
-                    )
+                    }
                 )
                 true
             } else {
-                val success = ctx.dhtLeafNode.putMutable(
+                val success = ctx.putCodedRecord(
                     target = slot.target,
-                    v = frame,
+                    frame = frame,
                     seq = DhtClient.DEFAULT_MUTABLE_SEQ,
-                    salt = null,
-                    sk = slot.edPrivateKeySeed,
+                    seed = slot.edPrivateKeySeed,
                     skipLocalStore = true
                 )
                 ctx.messageDao.updateStatus(msgId, if (success) "PENDING_DELIVERY" else "EXPIRED_DHT")
@@ -1265,50 +1245,46 @@ internal class DirectMessageRepository(
                         counterOut = currentContact.counterOut + 1,
                         chainKeyOut = slot.nextChainKey
                     )
-                    ctx.outboundPoissonQueue.enqueue(
-                        OutboundPoissonFrame(
-                            target = slot.target,
-                            payload = frame,
-                            seq = DhtClient.DEFAULT_MUTABLE_SEQ,
-                            salt = null,
-                            sk = slot.edPrivateKeySeed.copyOf(),
-                            skipLocalStore = true,
-                            seqNum = currentContact.counterOut,
-                            messageId = msg.id,
-                            contactId = contactId,
-                            packetClass = PacketClass.IMAGE_CHUNK,
-                            onSent = { success ->
-                                if (success) {
-                                    ctx.decoyTargetPool.registerPopulatedTarget(slot.target)
-                                    val newStatus = if (isSelf) "SENT_DHT" else "PENDING_DELIVERY"
-                                    ctx.messageDao.updateStatus(msg.id, newStatus)
-                                    if (!isSelf) {
-                                        PollingWorker.registerRepublishTask(
-                                            PollingWorker.RepublishTask(
-                                                messageId = msg.id,
-                                                contactId = contactId,
-                                                target = slot.target,
-                                                payload = frame,
-                                                edPrivateKeySeed = slot.edPrivateKeySeed,
-                                                initialSentTimestamp = msg.timestamp
-                                            )
+                    ctx.enqueueCodedFrame(
+                        target = slot.target,
+                        frame = frame,
+                        seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                        seed = slot.edPrivateKeySeed,
+                        skipLocalStore = true,
+                        seqNum = currentContact.counterOut,
+                        messageId = msg.id,
+                        contactId = contactId,
+                        packetClass = PacketClass.IMAGE_CHUNK,
+                        onSent = { success ->
+                            if (success) {
+                                ctx.decoyTargetPool.registerPopulatedTarget(slot.target)
+                                val newStatus = if (isSelf) "SENT_DHT" else "PENDING_DELIVERY"
+                                ctx.messageDao.updateStatus(msg.id, newStatus)
+                                if (!isSelf) {
+                                    PollingWorker.registerRepublishTask(
+                                        PollingWorker.RepublishTask(
+                                            messageId = msg.id,
+                                            contactId = contactId,
+                                            target = slot.target,
+                                            payload = frame,
+                                            edPrivateKeySeed = slot.edPrivateKeySeed,
+                                            initialSentTimestamp = msg.timestamp
                                         )
-                                        ctx.onRepublishTaskUpdated?.invoke()
-                                    }
-                                } else {
-                                    ctx.messageDao.updateMessageRetry(msg.id, "QUEUED", msg.retryCount + 1, System.currentTimeMillis())
+                                    )
+                                    ctx.onRepublishTaskUpdated?.invoke()
                                 }
+                            } else {
+                                ctx.messageDao.updateMessageRetry(msg.id, "QUEUED", msg.retryCount + 1, System.currentTimeMillis())
                             }
-                        )
+                        }
                     )
                     sentCount++
                 } else {
-                    val ok = ctx.dhtLeafNode.putMutable(
+                    val ok = ctx.putCodedRecord(
                         target = slot.target,
-                        v = frame,
+                        frame = frame,
                         seq = DhtClient.DEFAULT_MUTABLE_SEQ,
-                        salt = null,
-                        sk = slot.edPrivateKeySeed,
+                        seed = slot.edPrivateKeySeed,
                         skipLocalStore = true
                     )
                     if (ok) {
@@ -1364,7 +1340,7 @@ internal class DirectMessageRepository(
         var anyProcessed = false
 
         for (sk in skipped) {
-            val item = ctx.dhtLeafNode.getMutable(sk.target, skipLocalStore = isSelf) ?: continue
+            val item = ctx.getCodedRecord(sk.target, sk.rawEdPrivateKeySeed, skipLocalStore = isSelf) ?: continue
             try {
                 val contact = ctx.contactDao.getContactById(contactId) ?: continue
                 val frameMsg = BinaryFrameCodec.unpackAeadFrame(
@@ -1761,7 +1737,7 @@ internal class DirectMessageRepository(
             val currentTargetHex = CryptoUtils.toHex(currentSlot.target)
             val minExpectedSeq = ctx.targetLastSeenSeq[currentTargetHex] ?: -1L
             val tStart = System.currentTimeMillis()
-            var item = ctx.dhtLeafNode.getMutable(currentSlot.target, skipLocalStore = isSelf, minSeq = minExpectedSeq)
+            var item = ctx.getCodedRecord(currentSlot.target, currentSlot.edPrivateKeySeed, skipLocalStore = isSelf, minSeq = minExpectedSeq)
             val rttMs = System.currentTimeMillis() - tStart
             if (item != null) {
                 ctx.researchTelemetry?.recordPacketEvent(
@@ -1888,7 +1864,7 @@ internal class DirectMessageRepository(
                         val alignedSlot = RatchetChain.deriveSlot(contact.chainKeyIn, contact.counterIn)
                         val alignedHex = CryptoUtils.toHex(alignedSlot.target)
                         val minSeq = ctx.targetLastSeenSeq[alignedHex] ?: -1L
-                        val alignedItem = ctx.dhtLeafNode.getMutable(alignedSlot.target, skipLocalStore = isSelf, minSeq = minSeq) ?: break
+                        val alignedItem = ctx.getCodedRecord(alignedSlot.target, alignedSlot.edPrivateKeySeed, skipLocalStore = isSelf, minSeq = minSeq) ?: break
                         val processed = processIncomingItem(contactId, alignedSlot, alignedItem, isSelf)
                         if (!processed) {
                             ctx.pollingCoordinator.harvestUndecryptableItem(alignedSlot.target, alignedItem)
@@ -1942,7 +1918,7 @@ internal class DirectMessageRepository(
                 val slot = lookaheadSlots[idx]
                 val slotHex = CryptoUtils.toHex(slot.target)
                 val minExpectedSeq = ctx.targetLastSeenSeq[slotHex] ?: -1L
-                val item = ctx.dhtLeafNode.getMutable(slot.target, skipLocalStore = isSelf, minSeq = minExpectedSeq) ?: continue
+                val item = ctx.getCodedRecord(slot.target, slot.edPrivateKeySeed, skipLocalStore = isSelf, minSeq = minExpectedSeq) ?: continue
 
                 if (slot.counter > currentContact.counterIn) {
                     val bitmap = SlidingWindowBitmap(currentContact.receivedBitmapBase, 1024, currentContact.receivedBitmap)
@@ -2578,56 +2554,53 @@ internal class DirectMessageRepository(
                     counterOut = contact.counterOut + 1,
                     chainKeyOut = slot.nextChainKey
                 )
-                ctx.outboundPoissonQueue.enqueue(
-                    OutboundPoissonFrame(
-                        target = slot.target,
-                        payload = frame,
-                        seq = DhtClient.DEFAULT_MUTABLE_SEQ,
-                        salt = null,
-                        sk = slot.edPrivateKeySeed.copyOf(),
-                        skipLocalStore = true,
-                        seqNum = contact.counterOut,
-                        messageId = msg.id,
-                        contactId = msg.contactId,
-                        onSent = { success ->
-                            if (success) {
-                                ctx.decoyTargetPool.registerPopulatedTarget(slot.target)
-                                val newStatus = if (isSelf) "SENT_DHT" else "PENDING_DELIVERY"
-                                val newRowId = MessageEntity.computeMessageRowId(msg.contactId, msg.seqEpoch, contact.counterOut, msg.isOutgoing)
-                                ctx.messageDao.updateMessageForResend(
-                                    id = msg.id,
-                                    status = newStatus,
-                                    seqNum = contact.counterOut,
-                                    ackNum = contact.counterIn,
-                                    timestamp = System.currentTimeMillis(),
-                                    slotTarget = slot.target,
-                                    slotEdSeed = EncryptedBlob(slot.edPrivateKeySeed, "messages", newRowId, "slotEdSeed"),
-                                    ackTarget = targetAck,
-                                    ackRatchetKey = EncryptedBlob(slot.msgKey, "messages", newRowId, "ackRatchetKey"),
-                                    retryCount = msg.retryCount + 1,
-                                    textContent = text?.let { EncryptedText(it, "messages", newRowId, "textContent") },
-                                    imageBytes = image?.let { EncryptedBlob(it, "messages", newRowId, "imageBytes") },
-                                    replyToSeqEpoch = msg.rawReplyToSeqEpoch?.let { EncryptedLong(it.toLong(), "messages", newRowId, "replyToSeqEpoch") },
-                                    replyToSeqNum = msg.rawReplyToSeqNum?.let { EncryptedLong(it.toLong(), "messages", newRowId, "replyToSeqNum") }
-                                )
-                                if (!isSelf) {
-                                    PollingWorker.registerRepublishTask(
-                                        PollingWorker.RepublishTask(
-                                            messageId = msg.id,
-                                            contactId = msg.contactId,
-                                            target = slot.target,
-                                            payload = frame,
-                                            edPrivateKeySeed = slot.edPrivateKeySeed,
-                                            initialSentTimestamp = System.currentTimeMillis()
-                                        )
+                ctx.enqueueCodedFrame(
+                    target = slot.target,
+                    frame = frame,
+                    seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                    seed = slot.edPrivateKeySeed,
+                    skipLocalStore = true,
+                    seqNum = contact.counterOut,
+                    messageId = msg.id,
+                    contactId = msg.contactId,
+                    onSent = { success ->
+                        if (success) {
+                            ctx.decoyTargetPool.registerPopulatedTarget(slot.target)
+                            val newStatus = if (isSelf) "SENT_DHT" else "PENDING_DELIVERY"
+                            val newRowId = MessageEntity.computeMessageRowId(msg.contactId, msg.seqEpoch, contact.counterOut, msg.isOutgoing)
+                            ctx.messageDao.updateMessageForResend(
+                                id = msg.id,
+                                status = newStatus,
+                                seqNum = contact.counterOut,
+                                ackNum = contact.counterIn,
+                                timestamp = System.currentTimeMillis(),
+                                slotTarget = slot.target,
+                                slotEdSeed = EncryptedBlob(slot.edPrivateKeySeed, "messages", newRowId, "slotEdSeed"),
+                                ackTarget = targetAck,
+                                ackRatchetKey = EncryptedBlob(slot.msgKey, "messages", newRowId, "ackRatchetKey"),
+                                retryCount = msg.retryCount + 1,
+                                textContent = text?.let { EncryptedText(it, "messages", newRowId, "textContent") },
+                                imageBytes = image?.let { EncryptedBlob(it, "messages", newRowId, "imageBytes") },
+                                replyToSeqEpoch = msg.rawReplyToSeqEpoch?.let { EncryptedLong(it.toLong(), "messages", newRowId, "replyToSeqEpoch") },
+                                replyToSeqNum = msg.rawReplyToSeqNum?.let { EncryptedLong(it.toLong(), "messages", newRowId, "replyToSeqNum") }
+                            )
+                            if (!isSelf) {
+                                PollingWorker.registerRepublishTask(
+                                    PollingWorker.RepublishTask(
+                                        messageId = msg.id,
+                                        contactId = msg.contactId,
+                                        target = slot.target,
+                                        payload = frame,
+                                        edPrivateKeySeed = slot.edPrivateKeySeed,
+                                        initialSentTimestamp = System.currentTimeMillis()
                                     )
-                                    ctx.onRepublishTaskUpdated?.invoke()
-                                }
-                            } else {
-                                ctx.messageDao.updateStatus(msg.id, "EXPIRED_DHT")
+                                )
+                                ctx.onRepublishTaskUpdated?.invoke()
                             }
+                        } else {
+                            ctx.messageDao.updateStatus(msg.id, "EXPIRED_DHT")
                         }
-                    )
+                    }
                 )
                 return@withLock true
             }
@@ -2640,12 +2613,11 @@ internal class DirectMessageRepository(
             )
 
             val success = withTimeoutOrNull(if (ctx.isFastLocalTestbedMode) 8_000L else 20_000L) {
-                ctx.dhtLeafNode.putMutable(
+                ctx.putCodedRecord(
                     target = slot.target,
-                    v = frame,
+                    frame = frame,
                     seq = DhtClient.DEFAULT_MUTABLE_SEQ,
-                    salt = null,
-                    sk = slot.edPrivateKeySeed,
+                    seed = slot.edPrivateKeySeed,
                     skipLocalStore = true
                 )
             } ?: false
@@ -2810,23 +2782,32 @@ internal class DirectMessageRepository(
     }
 
     private fun MutableList<DhtOutboxRecord>.addExpiryWrite(target: ByteArray, seed: ByteArray, seq: Long, now: Long) {
-        try {
-            add(DhtOutboxRecord.signed(
-                id = UUID.randomUUID().toString(),
-                messageId = null,
-                target = target,
-                value = BinaryFrameCodec.createTombstonePayload(),
-                seq = seq,
-                seed = seed,
-                packetClass = PacketClass.BACKGROUND_COVER.name,
-                nextAttemptAt = now,
-                deadline = now + DefaultRepublishConfig.MAX_TTL,
-                remainingAttempts = 3
-            ))
+        val totalShards = ctx.currentRecordCoding().totalShards
+        val shards = try {
+            WholeRecordCoding.tombstones(target, seed, seq, totalShards)
         } catch (_: IllegalArgumentException) {
             // An invalid signing key or mismatched target cannot prevent local expiry.
+            emptyList()
         } finally {
             seed.fill(0)
+        }
+        try {
+            for (shard in shards) {
+                add(DhtOutboxRecord.signed(
+                    id = UUID.randomUUID().toString(),
+                    messageId = null,
+                    target = shard.target,
+                    value = shard.value,
+                    seq = shard.seq,
+                    seed = shard.signingSeed,
+                    packetClass = PacketClass.BACKGROUND_COVER.name,
+                    nextAttemptAt = now,
+                    deadline = now + DefaultRepublishConfig.MAX_TTL,
+                    remainingAttempts = 3
+                ))
+            }
+        } finally {
+            shards.forEach { it.close() }
         }
     }
 

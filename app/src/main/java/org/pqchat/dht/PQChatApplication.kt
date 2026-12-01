@@ -119,7 +119,8 @@ class PQChatApplication : Application() {
             readReceiptsEnabledProvider = { settingsManager.isReadReceiptsEnabled.value },
             safetyCanaryProvider = { repository.pollPendingSafetyCanary() },
             researchTelemetryProvider = { if (::researchTelemetryManager.isInitialized) researchTelemetryManager else null },
-            strictShapingEnabled = repository::isStrictPoissonShaping
+            strictShapingEnabled = repository::isStrictPoissonShaping,
+            recordCodingProvider = { settingsManager.attachmentCoding.value }
         ).apply { start() }
         pollingScheduler = PollingScheduler(this, repository, dualStackClient, settingsManager).apply { start() }
         embeddedTorManager = org.pqchat.dht.network.tor.EmbeddedTorManager(this).apply {

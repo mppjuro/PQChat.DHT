@@ -283,17 +283,21 @@ fun SettingsScreen(
                 Text("Total shards (N)  $totalShards", style = MaterialTheme.typography.bodyMedium)
                 Slider(
                     value = totalShards.toFloat(),
-                    onValueChange = { value -> setCoding(AttachmentCoding(dataShards, value.roundToInt())) },
+                    onValueChange = { value ->
+                        if (canChangeTotal) {
+                            setCoding(AttachmentCoding(dataShards, value.roundToInt().coerceIn(dataShards + 1, maxTotal)))
+                        }
+                    },
                     enabled = canChangeTotal,
                     valueRange = minTotal.toFloat()..maxTotal.toFloat(),
-                    steps = maxTotal - minTotal - 1,
+                    steps = (maxTotal - minTotal - 1).coerceAtLeast(0),
                     modifier = Modifier.testTag("settings_rs_n_slider")
                 )
                 Text(
                     text = if (attachmentCoding == AttachmentCoding.OFF) {
-                        "1:1 uses ordinary DHT delivery."
+                        "1:1 uses ordinary fast DHT delivery (default)."
                     } else {
-                        "Any $dataShards of $totalShards shards can recover a record. Both devices need an app version that supports coded delivery."
+                        "Any $dataShards of $totalShards shards can recover a message, handshake, or attachment across distinct XOR neighborhoods. Both devices need an app version that supports coded delivery."
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = appColors.textSecondary

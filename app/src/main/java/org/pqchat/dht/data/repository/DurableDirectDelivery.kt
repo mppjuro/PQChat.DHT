@@ -48,18 +48,20 @@ internal class DurableDirectDelivery(private val ctx: ChatRepositoryContext) {
                 replyToSeqEpoch = replyToSeqEpoch,
                 replyToSeqNum = replyToSeqNum
             ))
-            database.dhtOutboxDao().insertAll(listOf(DhtOutboxRecord.signed(
-                id = "direct-message/$contactId/$seq",
-                messageId = id,
-                target = slot.target,
-                value = frame,
-                seq = DhtClient.DEFAULT_MUTABLE_SEQ,
-                seed = slot.edPrivateKeySeed,
-                packetClass = PacketClass.DIRECT_MESSAGE.name,
-                nextAttemptAt = now,
-                deadline = minOf(expiresAt ?: Long.MAX_VALUE, now + DELIVERY_WINDOW_MS),
-                remainingAttempts = MAX_ATTEMPTS
-            )))
+            database.dhtOutboxDao().insertAll(
+                ctx.buildCodedOutboxRecords(
+                    baseId = "direct-message/$contactId/$seq",
+                    messageId = id,
+                    target = slot.target,
+                    frame = frame,
+                    seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                    seed = slot.edPrivateKeySeed,
+                    packetClass = PacketClass.DIRECT_MESSAGE.name,
+                    nextAttemptAt = now,
+                    deadline = minOf(expiresAt ?: Long.MAX_VALUE, now + DELIVERY_WINDOW_MS),
+                    remainingAttempts = MAX_ATTEMPTS
+                )
+            )
             ctx.contactDao.updateOutgoingState(contactId, seq + 1, slot.nextChainKey)
         }
         ctx.pendingAckQueue.removeForContact(contactId, contact.counterIn)
@@ -104,21 +106,25 @@ internal class DurableDirectDelivery(private val ctx: ChatRepositoryContext) {
                 ))
                 val now = System.currentTimeMillis()
                 val ackSeed = CoverAckProtocol.deriveAckSeed(key, counter.toString())
+                val ackPayload = CoverAckProtocol.createAckPayload(key, counter.toString(), counter)
                 try {
-                    database.dhtOutboxDao().insertAll(listOf(DhtOutboxRecord.signed(
-                        id = "direct-ack/$contactId/$counter",
-                        messageId = id,
-                        target = targetAck,
-                        value = CoverAckProtocol.createAckPayload(key, counter.toString(), counter),
-                        seq = DhtClient.DEFAULT_MUTABLE_SEQ,
-                        seed = ackSeed,
-                        packetClass = PacketClass.BACKGROUND_COVER.name,
-                        nextAttemptAt = now,
-                        deadline = now + DELIVERY_WINDOW_MS,
-                        remainingAttempts = MAX_ATTEMPTS
-                    )))
+                    database.dhtOutboxDao().insertAll(
+                        ctx.buildCodedOutboxRecords(
+                            baseId = "direct-ack/$contactId/$counter",
+                            messageId = id,
+                            target = targetAck,
+                            frame = ackPayload,
+                            seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                            seed = ackSeed,
+                            packetClass = PacketClass.BACKGROUND_COVER.name,
+                            nextAttemptAt = now,
+                            deadline = now + DELIVERY_WINDOW_MS,
+                            remainingAttempts = MAX_ATTEMPTS
+                        )
+                    )
                 } finally {
                     ackSeed.fill(0)
+                    ackPayload.fill(0)
                 }
             }
             bitmap.markReceived(counter)

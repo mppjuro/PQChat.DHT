@@ -3,15 +3,20 @@ package org.pqchat.dht.data.repository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import org.pqchat.dht.crypto.BinaryFrameCodec
 import org.pqchat.dht.crypto.CryptoUtils
+import org.pqchat.dht.crypto.Ed25519Engine
 import org.pqchat.dht.data.db.ChunkDao
 import org.pqchat.dht.data.db.ContactDao
+import org.pqchat.dht.data.db.DhtOutboxRecord
 import org.pqchat.dht.data.db.GroupDao
 import org.pqchat.dht.data.db.GroupMemberDao
 import org.pqchat.dht.data.db.MessageDao
@@ -19,6 +24,8 @@ import org.pqchat.dht.data.db.PendingRekeyOfferDao
 import org.pqchat.dht.data.db.PollDao
 import org.pqchat.dht.data.db.SkippedKeyDao
 import org.pqchat.dht.data.settings.AppSettingsManager
+import org.pqchat.dht.data.settings.AttachmentCoding
+import org.pqchat.dht.dht.bencode.Bencode
 import org.pqchat.dht.dht.leaf.DhtClient
 import org.pqchat.dht.dht.leaf.DhtLeafNode
 import org.pqchat.dht.media.voice.VoiceSegmentAssembler
@@ -26,11 +33,13 @@ import org.pqchat.dht.protocol.ChunkingEngine
 import org.pqchat.dht.protocol.CoverAckProtocol
 import org.pqchat.dht.protocol.KeyRevocationManager
 import org.pqchat.dht.protocol.RatchetChain
+import org.pqchat.dht.protocol.WholeRecordCoding
 import org.pqchat.dht.research.ResearchTelemetryManager
 import org.pqchat.dht.traffic.BlindRepublishPool
 import org.pqchat.dht.traffic.DecoyTargetPool
 import org.pqchat.dht.traffic.OutboundPoissonFrame
 import org.pqchat.dht.traffic.OutboundPoissonQueue
+import org.pqchat.dht.traffic.PacketClass
 import org.pqchat.dht.traffic.PendingAck
 import org.pqchat.dht.traffic.PendingAckQueue
 import java.nio.ByteBuffer
@@ -42,6 +51,7 @@ import java.util.concurrent.ConcurrentLinkedDeque
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -306,6 +316,303 @@ internal class ChatRepositoryContext(
     }
 
     fun pollPendingSafetyCanary(): OutboundPoissonFrame? = canaryQueue.poll()
+
+    fun currentRecordCoding(): AttachmentCoding =
+        settingsManager?.attachmentCoding?.value ?: AttachmentCoding.OFF
+
+    fun isRecordCodingEnabled(): Boolean = currentRecordCoding() != AttachmentCoding.OFF
+
+    suspend fun putCodedRecord(
+        target: ByteArray,
+        frame: ByteArray,
+        seq: Long,
+        seed: ByteArray,
+        skipLocalStore: Boolean = true,
+        coding: AttachmentCoding = currentRecordCoding()
+    ): Boolean = WholeRecordCoding.put(
+        dht = dhtLeafNode,
+        frame = frame,
+        baseTarget = target,
+        baseSeed = seed,
+        seq = seq,
+        dataShards = coding.dataShards,
+        totalShards = coding.totalShards,
+        skipLocalStore = skipLocalStore
+    )
+
+    suspend fun putCodedTombstones(
+        target: ByteArray,
+        seq: Long,
+        seed: ByteArray,
+        skipLocalStore: Boolean = true,
+        coding: AttachmentCoding = currentRecordCoding()
+    ): Boolean {
+        if (coding.totalShards == 1) {
+            return dhtLeafNode.putMutable(
+                target = target,
+                v = BinaryFrameCodec.createTombstonePayload(),
+                seq = seq,
+                salt = null,
+                sk = seed,
+                skipLocalStore = skipLocalStore
+            )
+        }
+        val shards = WholeRecordCoding.tombstones(target, seed, seq, coding.totalShards)
+        return try {
+            coroutineScope {
+                shards.map { shard ->
+                    async {
+                        try {
+                            dhtLeafNode.putMutable(
+                                target = shard.target,
+                                v = shard.value,
+                                seq = shard.seq,
+                                salt = null,
+                                sk = shard.signingSeed,
+                                skipLocalStore = skipLocalStore
+                            )
+                        } catch (error: kotlinx.coroutines.CancellationException) {
+                            throw error
+                        } catch (_: Exception) {
+                            false
+                        }
+                    }
+                }.awaitAll().any { it }
+            }
+        } finally {
+            shards.forEach { it.close() }
+        }
+    }
+
+    suspend fun getCodedRecord(
+        target: ByteArray,
+        seed: ByteArray,
+        skipLocalStore: Boolean = true,
+        timeoutMs: Long = DhtLeafNode.FAST_GET_TIMEOUT_MS,
+        minSeq: Long = -1L,
+        discoveryEnabled: Boolean = isRecordCodingEnabled()
+    ): DhtLeafNode.MutableItem? {
+        val record = WholeRecordCoding.get(
+            dht = dhtLeafNode,
+            baseTarget = target,
+            baseSeed = seed,
+            discoveryEnabled = discoveryEnabled,
+            timeoutMs = timeoutMs,
+            minSeq = minSeq,
+            skipLocalStore = skipLocalStore
+        ) ?: return null
+        record.originalItem?.let { return it }
+        researchTelemetry?.recordAttachmentRecovery(
+            record.dataShards,
+            record.totalShards,
+            record.receivedShards,
+            record.usedParity
+        )
+        return DhtLeafNode.MutableItem(
+            v = record.v,
+            seq = record.seq,
+            k = ByteArray(0),
+            sig = ByteArray(0),
+            salt = null,
+            token = null,
+            nodesQueried = record.nodesQueried,
+            nodesResponded = record.nodesResponded,
+            lookupHops = record.lookupHops
+        )
+    }
+
+    fun buildCodedOutboxRecords(
+        baseId: String,
+        messageId: Long?,
+        target: ByteArray,
+        frame: ByteArray,
+        seq: Long,
+        seed: ByteArray,
+        packetClass: String,
+        nextAttemptAt: Long,
+        deadline: Long,
+        remainingAttempts: Int = 1,
+        coding: AttachmentCoding = currentRecordCoding()
+    ): List<DhtOutboxRecord> {
+        val shards = WholeRecordCoding.encode(
+            frame = frame,
+            baseTarget = target,
+            baseSeed = seed,
+            seq = seq,
+            dataShards = coding.dataShards,
+            totalShards = coding.totalShards
+        )
+        return try {
+            shards.map { shard ->
+                val recordId = if (coding.totalShards == 1) baseId else "$baseId/s${shard.index}"
+                DhtOutboxRecord.signed(
+                    id = recordId,
+                    messageId = messageId,
+                    target = shard.target,
+                    value = shard.value,
+                    seq = shard.seq,
+                    seed = shard.signingSeed,
+                    packetClass = packetClass,
+                    nextAttemptAt = nextAttemptAt,
+                    deadline = deadline,
+                    remainingAttempts = remainingAttempts
+                )
+            }
+        } finally {
+            shards.forEach { it.close() }
+        }
+    }
+
+    fun expandCodedFramesForPoisson(
+        frames: List<OutboundPoissonFrame>,
+        coding: AttachmentCoding = currentRecordCoding()
+    ): List<OutboundPoissonFrame> {
+        if (coding.totalShards == 1 || frames.isEmpty()) return frames
+        val expanded = ArrayList<OutboundPoissonFrame>(frames.size * coding.totalShards)
+        for (frame in frames) {
+            if (frame.sk.size != 32 || frame.salt != null || frame.isDummyCover || frame.isBlindRepublish || frame.preSignedPublicKey != null) {
+                expanded.add(frame)
+                continue
+            }
+            val shards = WholeRecordCoding.encode(
+                frame = frame.payload,
+                baseTarget = frame.target,
+                baseSeed = frame.sk,
+                seq = frame.seq,
+                dataShards = coding.dataShards,
+                totalShards = coding.totalShards
+            )
+            val succeededCount = AtomicInteger(0)
+            val failedCount = AtomicInteger(0)
+            val completed = AtomicBoolean(false)
+            try {
+                frame.sk.fill(0)
+                for (shard in shards) {
+                    val pair = Ed25519Engine.generateKeyPairFromSeed(shard.signingSeed)
+                    val sig = try {
+                        Ed25519Engine.sign(shard.signingSeed, Bencode.encodeBep44SignData(shard.value, shard.seq, null))
+                    } finally {
+                        pair.seed.fill(0)
+                    }
+                    expanded.add(
+                        frame.copy(
+                            target = shard.target,
+                            payload = shard.value,
+                            sk = ByteArray(0),
+                            preSignedPublicKey = pair.publicKey,
+                            preSignedSig = sig,
+                            onSent = { ok ->
+                                if (ok) {
+                                    decoyTargetPool.registerPopulatedTarget(shard.target)
+                                    if (succeededCount.incrementAndGet() >= coding.dataShards &&
+                                        completed.compareAndSet(false, true)
+                                    ) {
+                                        frame.onSent?.invoke(true)
+                                    }
+                                } else if (failedCount.incrementAndGet() > coding.totalShards - coding.dataShards &&
+                                    completed.compareAndSet(false, true)
+                                ) {
+                                    frame.onSent?.invoke(false)
+                                }
+                            }
+                        )
+                    )
+                }
+            } finally {
+                shards.forEach { it.close() }
+            }
+        }
+        return expanded
+    }
+
+    fun enqueueCodedFrame(
+        target: ByteArray,
+        frame: ByteArray,
+        seq: Long,
+        seed: ByteArray,
+        skipLocalStore: Boolean = true,
+        seqNum: Int = 0,
+        messageId: Long? = null,
+        contactId: String? = null,
+        packetClass: PacketClass = PacketClass.DIRECT_MESSAGE,
+        isCoverAck: Boolean = false,
+        coding: AttachmentCoding = currentRecordCoding(),
+        onSent: (suspend (success: Boolean) -> Unit)? = null
+    ) {
+        if (coding.totalShards == 1) {
+            outboundPoissonQueue.enqueue(
+                OutboundPoissonFrame(
+                    target = target,
+                    payload = frame,
+                    seq = seq,
+                    salt = null,
+                    sk = seed.copyOf(),
+                    skipLocalStore = skipLocalStore,
+                    seqNum = seqNum,
+                    messageId = messageId,
+                    contactId = contactId,
+                    packetClass = packetClass,
+                    isCoverAck = isCoverAck,
+                    onSent = onSent
+                )
+            )
+            return
+        }
+        val shards = WholeRecordCoding.encode(
+            frame = frame,
+            baseTarget = target,
+            baseSeed = seed,
+            seq = seq,
+            dataShards = coding.dataShards,
+            totalShards = coding.totalShards
+        )
+        val succeededCount = AtomicInteger(0)
+        val failedCount = AtomicInteger(0)
+        val completed = AtomicBoolean(false)
+        try {
+            for (shard in shards) {
+                val pair = Ed25519Engine.generateKeyPairFromSeed(shard.signingSeed)
+                val sig = try {
+                    Ed25519Engine.sign(shard.signingSeed, Bencode.encodeBep44SignData(shard.value, shard.seq, null))
+                } finally {
+                    pair.seed.fill(0)
+                }
+                outboundPoissonQueue.enqueue(
+                    OutboundPoissonFrame(
+                        target = shard.target,
+                        payload = shard.value,
+                        seq = shard.seq,
+                        salt = null,
+                        sk = ByteArray(0),
+                        skipLocalStore = skipLocalStore,
+                        seqNum = seqNum,
+                        messageId = messageId,
+                        contactId = contactId,
+                        packetClass = packetClass,
+                        isCoverAck = isCoverAck,
+                        preSignedPublicKey = pair.publicKey,
+                        preSignedSig = sig,
+                        onSent = { ok ->
+                            if (ok) {
+                                decoyTargetPool.registerPopulatedTarget(shard.target)
+                                if (succeededCount.incrementAndGet() >= coding.dataShards &&
+                                    completed.compareAndSet(false, true)
+                                ) {
+                                    onSent?.invoke(true)
+                                }
+                            } else if (failedCount.incrementAndGet() > coding.totalShards - coding.dataShards &&
+                                completed.compareAndSet(false, true)
+                            ) {
+                                onSent?.invoke(false)
+                            }
+                        }
+                    )
+                )
+            }
+        } finally {
+            shards.forEach { it.close() }
+        }
+    }
 
     fun preWarmNextIncomingTarget(chainKeyIn: ByteArray, counterIn: Int) {
         if (isFastTestMode || DhtLeafNode.isFastTestMode) return

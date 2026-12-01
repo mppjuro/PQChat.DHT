@@ -143,27 +143,24 @@ internal class HandshakeRepository(
                 counterOut = contact.counterOut + 1,
                 chainKeyOut = slot.nextChainKey
             )
-            ctx.outboundPoissonQueue.enqueue(
-                OutboundPoissonFrame(
-                    target = nextTarget,
-                    payload = offerFrame,
-                    seq = DhtClient.DEFAULT_MUTABLE_SEQ,
-                    salt = null,
-                    sk = slot.edPrivateKeySeed.copyOf(),
-                    skipLocalStore = true,
-                    seqNum = contact.counterOut,
-                    contactId = contact.id,
-                    packetClass = PacketClass.URGENT_CONTROL,
-                    onSent = { success ->
-                        if (success) {
-                            ctx.decoyTargetPool.registerPopulatedTarget(nextTarget)
-                        } else {
-                            ctx.pendingRekeyOfferDao?.deletePendingOffer(contact.id)
-                            ctx.pendingRekeyOfferFrames.remove(contact.id)?.edSeed?.fill(0)
-                            ctx.rekeyInProgressContactsFlow.value = ctx.rekeyInProgressContactsFlow.value - contact.id
-                        }
+            ctx.enqueueCodedFrame(
+                target = nextTarget,
+                frame = offerFrame,
+                seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                seed = slot.edPrivateKeySeed,
+                skipLocalStore = true,
+                seqNum = contact.counterOut,
+                contactId = contact.id,
+                packetClass = PacketClass.URGENT_CONTROL,
+                onSent = { success ->
+                    if (success) {
+                        ctx.decoyTargetPool.registerPopulatedTarget(nextTarget)
+                    } else {
+                        ctx.pendingRekeyOfferDao?.deletePendingOffer(contact.id)
+                        ctx.pendingRekeyOfferFrames.remove(contact.id)?.edSeed?.fill(0)
+                        ctx.rekeyInProgressContactsFlow.value = ctx.rekeyInProgressContactsFlow.value - contact.id
                     }
-                )
+                }
             )
             return true
         }
@@ -173,12 +170,11 @@ internal class HandshakeRepository(
         withContext(NonCancellable) {
             for (attempt in 1..maxAttempts) {
                 success = withTimeoutOrNull(if (ctx.isFastTestMode) 15_000L else 25_000L) {
-                    ctx.dhtLeafNode.putMutable(
+                    ctx.putCodedRecord(
                         target = nextTarget,
-                        v = offerFrame,
+                        frame = offerFrame,
                         seq = DhtClient.DEFAULT_MUTABLE_SEQ,
-                        salt = null,
-                        sk = slot.edPrivateKeySeed,
+                        seed = slot.edPrivateKeySeed,
                         skipLocalStore = true
                     )
                 } ?: false
@@ -213,12 +209,11 @@ internal class HandshakeRepository(
                     for (delayMs in listOf(1500L, 4000L)) {
                         delay(delayMs)
                         if (ctx.pendingRekeyOfferDao?.getPendingOffer(contactId) == null) break
-                        ctx.dhtLeafNode.putMutable(
+                        ctx.putCodedRecord(
                             target = nextTarget,
-                            v = offerFrame,
+                            frame = offerFrame,
                             seq = DhtClient.DEFAULT_MUTABLE_SEQ,
-                            salt = null,
-                            sk = edSeedCopy,
+                            seed = edSeedCopy,
                             skipLocalStore = true
                         )
                     }
@@ -271,23 +266,20 @@ internal class HandshakeRepository(
                         frame = respFrame
                     )
 
-                    ctx.outboundPoissonQueue.enqueue(
-                        OutboundPoissonFrame(
-                            target = outSlot.target,
-                            payload = respFrame,
-                            seq = DhtClient.DEFAULT_MUTABLE_SEQ,
-                            salt = null,
-                            sk = outSlot.edPrivateKeySeed.copyOf(),
-                            skipLocalStore = true,
-                            seqNum = currentContact.counterOut,
-                            contactId = contactId,
-                            packetClass = PacketClass.URGENT_CONTROL,
-                            onSent = { success ->
-                                if (success) {
-                                    ctx.decoyTargetPool.registerPopulatedTarget(outSlot.target)
-                                }
+                    ctx.enqueueCodedFrame(
+                        target = outSlot.target,
+                        frame = respFrame,
+                        seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                        seed = outSlot.edPrivateKeySeed,
+                        skipLocalStore = true,
+                        seqNum = currentContact.counterOut,
+                        contactId = contactId,
+                        packetClass = PacketClass.URGENT_CONTROL,
+                        onSent = { success ->
+                            if (success) {
+                                ctx.decoyTargetPool.registerPopulatedTarget(outSlot.target)
                             }
-                        )
+                        }
                     )
                 }
                 true
@@ -297,11 +289,11 @@ internal class HandshakeRepository(
                 withContext(NonCancellable) {
                     for (attempt in 1..maxAttempts) {
                         sent = withTimeoutOrNull(if (ctx.isFastTestMode) 15_000L else 25_000L) {
-                            ctx.dhtLeafNode.putMutable(
+                            ctx.putCodedRecord(
                                 target = outSlot.target,
-                                v = respFrame,
+                                frame = respFrame,
                                 seq = DhtClient.DEFAULT_MUTABLE_SEQ,
-                                sk = outSlot.edPrivateKeySeed,
+                                seed = outSlot.edPrivateKeySeed,
                                 skipLocalStore = true
                             )
                         } ?: false
@@ -331,12 +323,11 @@ internal class HandshakeRepository(
                         try {
                             for (delayMs in listOf(1500L, 4000L)) {
                                 delay(delayMs)
-                                ctx.dhtLeafNode.putMutable(
+                                ctx.putCodedRecord(
                                     target = outSlot.target,
-                                    v = respFrame,
+                                    frame = respFrame,
                                     seq = DhtClient.DEFAULT_MUTABLE_SEQ,
-                                    salt = null,
-                                    sk = edSeedCopy,
+                                    seed = edSeedCopy,
                                     skipLocalStore = true
                                 )
                             }
@@ -426,12 +417,11 @@ internal class HandshakeRepository(
             if (attempt < attempts - 1) {
                 ctx.pendingRekeyOfferFrames[contactId]?.let { offer ->
                     try {
-                        ctx.dhtLeafNode.putMutable(
+                        ctx.putCodedRecord(
                             target = offer.target,
-                            v = offer.frame,
+                            frame = offer.frame,
                             seq = DhtClient.DEFAULT_MUTABLE_SEQ,
-                            salt = null,
-                            sk = offer.edSeed,
+                            seed = offer.edSeed,
                             skipLocalStore = contactId == ChatRepository.SELF_CONTACT_ID
                         )
                     } catch (_: Exception) {}
@@ -515,24 +505,21 @@ internal class HandshakeRepository(
                 val dhtSeq = maxOf(baseSeq, (ctx.targetLastSeenSeq[targetHex] ?: 0L) + 1L)
 
                 if (ctx.isStrictPoissonShaping()) {
-                    ctx.outboundPoissonQueue.enqueue(
-                        OutboundPoissonFrame(
-                            target = resyncSlot.target,
-                            payload = frame,
-                            seq = dhtSeq,
-                            salt = null,
-                            sk = resyncSlot.edPrivateKeySeed.copyOf(),
-                            skipLocalStore = true,
-                            seqNum = contact.counterOut,
-                            contactId = contactId,
-                            packetClass = PacketClass.URGENT_CONTROL,
-                            onSent = { ok ->
-                                if (ok) {
-                                    ctx.targetLastSeenSeq[targetHex] = dhtSeq
-                                    ctx.decoyTargetPool.registerPopulatedTarget(resyncSlot.target)
-                                }
+                    ctx.enqueueCodedFrame(
+                        target = resyncSlot.target,
+                        frame = frame,
+                        seq = dhtSeq,
+                        seed = resyncSlot.edPrivateKeySeed,
+                        skipLocalStore = true,
+                        seqNum = contact.counterOut,
+                        contactId = contactId,
+                        packetClass = PacketClass.URGENT_CONTROL,
+                        onSent = { ok ->
+                            if (ok) {
+                                ctx.targetLastSeenSeq[targetHex] = dhtSeq
+                                ctx.decoyTargetPool.registerPopulatedTarget(resyncSlot.target)
                             }
-                        )
+                        }
                     )
                     return@withLock true
                 }
@@ -542,12 +529,11 @@ internal class HandshakeRepository(
                 withContext(NonCancellable) {
                     for (attempt in 1..maxAttempts) {
                         sent = withTimeoutOrNull(if (ctx.isFastTestMode) 15_000L else 25_000L) {
-                            ctx.dhtLeafNode.putMutable(
+                            ctx.putCodedRecord(
                                 target = resyncSlot.target,
-                                v = frame,
+                                frame = frame,
                                 seq = dhtSeq,
-                                salt = null,
-                                sk = resyncSlot.edPrivateKeySeed,
+                                seed = resyncSlot.edPrivateKeySeed,
                                 skipLocalStore = true
                             )
                         } ?: false
@@ -593,7 +579,7 @@ internal class HandshakeRepository(
             if (ctx.database != null) root.fill(0)
         }
         try {
-            val item = ctx.dhtLeafNode.getMutable(resyncSlot.target, skipLocalStore = false) ?: return false
+            val item = ctx.getCodedRecord(resyncSlot.target, resyncSlot.edPrivateKeySeed, skipLocalStore = false) ?: return false
             val frameMsg = try {
                 BinaryFrameCodec.unpackAeadFrame(
                     key = resyncSlot.msgKey,
@@ -718,23 +704,20 @@ internal class HandshakeRepository(
                             withContext(NonCancellable) {
                                 persistIncomingRekey(latestContact, targetCounter, rekeyedChainIn, newEpoch, bitmap, outSlot, ssRekey)
                                 ctx.preWarmNextIncomingTarget(rekeyedChainIn, targetCounter)
-                                ctx.outboundPoissonQueue.enqueue(
-                                    OutboundPoissonFrame(
-                                        target = outSlot.target,
-                                        payload = respFrame,
-                                        seq = DhtClient.DEFAULT_MUTABLE_SEQ,
-                                        salt = null,
-                                        sk = outSlot.edPrivateKeySeed.copyOf(),
-                                        skipLocalStore = true,
-                                        seqNum = latestContact.counterOut,
-                                        contactId = contactId,
-                                        packetClass = PacketClass.URGENT_CONTROL,
-                                        onSent = { ok ->
-                                            if (ok) {
-                                                ctx.decoyTargetPool.registerPopulatedTarget(outSlot.target)
-                                            }
+                                ctx.enqueueCodedFrame(
+                                    target = outSlot.target,
+                                    frame = respFrame,
+                                    seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                                    seed = outSlot.edPrivateKeySeed,
+                                    skipLocalStore = true,
+                                    seqNum = latestContact.counterOut,
+                                    contactId = contactId,
+                                    packetClass = PacketClass.URGENT_CONTROL,
+                                    onSent = { ok ->
+                                        if (ok) {
+                                            ctx.decoyTargetPool.registerPopulatedTarget(outSlot.target)
                                         }
-                                    )
+                                    }
                                 )
                             }
                             rekeyedChainIn.fill(0)
@@ -745,12 +728,11 @@ internal class HandshakeRepository(
                             withContext(NonCancellable) {
                                 for (attempt in 1..maxAttempts) {
                                     sent = withTimeoutOrNull(if (ctx.isFastTestMode) 15_000L else 25_000L) {
-                                        ctx.dhtLeafNode.putMutable(
+                                        ctx.putCodedRecord(
                                             target = outSlot.target,
-                                            v = respFrame,
+                                            frame = respFrame,
                                             seq = DhtClient.DEFAULT_MUTABLE_SEQ,
-                                            salt = null,
-                                            sk = outSlot.edPrivateKeySeed,
+                                            seed = outSlot.edPrivateKeySeed,
                                             skipLocalStore = true
                                         )
                                     } ?: false

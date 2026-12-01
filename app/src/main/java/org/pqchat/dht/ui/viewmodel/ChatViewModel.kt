@@ -31,6 +31,7 @@ import org.pqchat.dht.protocol.ChunkingEngine
 import org.pqchat.dht.protocol.AttachmentCodingPlan
 import org.pqchat.dht.data.settings.AttachmentCoding
 import org.pqchat.dht.protocol.HandshakeManager
+import org.pqchat.dht.protocol.WholeRecordCoding
 import org.pqchat.dht.traffic.AdaptivePollingManager
 import org.pqchat.dht.traffic.PoissonTrafficGenerator
 import java.util.UUID
@@ -54,7 +55,8 @@ class ChatViewModel @JvmOverloads constructor(
         outboundPoissonQueue = repository.outboundPoissonQueue,
         crowdsourcedRepublishEnabledProvider = { settingsManager.isCrowdsourcedRepublishEnabled.value },
         readReceiptsEnabledProvider = { settingsManager.isReadReceiptsEnabled.value },
-        strictShapingEnabled = repository::isStrictPoissonShaping
+        strictShapingEnabled = repository::isStrictPoissonShaping,
+        recordCodingProvider = { settingsManager.attachmentCoding.value }
     )
     val pollingScheduler = app?.pollingScheduler ?: org.pqchat.dht.service.PollingScheduler(
         application,
@@ -1158,95 +1160,117 @@ class ChatViewModel @JvmOverloads constructor(
         _aliceHandshakeState.value = aliceInit
         _isHandshaking.value = true
         dhtLeafNode.preWarmTargetAsync(aliceInit.target0)
+        val target0Seed = HandshakeManager.computeTarget0Seed(aliceInit.seedInit)
+        val initialCoding = settingsManager.attachmentCoding.value
+        if (initialCoding != AttachmentCoding.OFF) {
+            for (index in 1 until initialCoding.totalShards) {
+                dhtLeafNode.preWarmTargetAsync(WholeRecordCoding.target(aliceInit.target0, target0Seed, index))
+            }
+        }
 
         aliceHandshakeJob?.cancel()
         aliceHandshakeJob = viewModelScope.launch(Dispatchers.IO) {
-            _statusNotification.value = "Waiting for partner to scan QR and PUT to DHT..."
-            var attempts = 0
-            val maxAttempts = 300 // Extended handshake polling window
-            while (_isHandshaking.value && attempts < maxAttempts) {
-                val isLive = !org.pqchat.dht.dht.leaf.DhtLeafNode.isLocalTestbedActive()
-                val delayMs = if (org.pqchat.dht.dht.leaf.DhtLeafNode.isFastTestMode) (if (isLive) 3000L else 1500L) else 2500L
-                delay(delayMs)
-                attempts++
-                if (attempts % 2 == 0) {
-                    dhtLeafNode.targetRouteCache.remove(aliceInit.target0)
-                }
-                if (isLive && attempts % 4 == 0 && dhtLeafNode.getActivePeerCount() < org.pqchat.dht.dht.leaf.DhtLeafNode.MIN_HEALTHY_ROUTING_TABLE_SIZE) {
-                    dhtLeafNode.rebootstrap(force = true)
-                }
-                val item = dhtLeafNode.getMutable(
-                    target = aliceInit.target0,
-                    skipLocalStore = true,
-                    timeoutMs = if (isLive) 3000L else org.pqchat.dht.dht.leaf.DhtLeafNode.FAST_GET_TIMEOUT_MS
-                )
-                if (item != null) {
-                    try {
-                        val session = HandshakeManager.aliceFinalize(
-                            skA = aliceInit.skA,
-                            pkA = aliceInit.pkA,
-                            seedInit = aliceInit.seedInit,
-                            frame = item.v
-                        )
+            try {
+                _statusNotification.value = "Waiting for partner to scan QR and PUT to DHT..."
+                var attempts = 0
+                val maxAttempts = 300 // Extended handshake polling window
+                while (_isHandshaking.value && attempts < maxAttempts) {
+                    val isLive = !org.pqchat.dht.dht.leaf.DhtLeafNode.isLocalTestbedActive()
+                    val delayMs = if (org.pqchat.dht.dht.leaf.DhtLeafNode.isFastTestMode) (if (isLive) 3000L else 1500L) else 2500L
+                    delay(delayMs)
+                    attempts++
+                    if (attempts % 2 == 0) {
+                        dhtLeafNode.targetRouteCache.remove(aliceInit.target0)
+                    }
+                    if (isLive && attempts % 4 == 0 && dhtLeafNode.getActivePeerCount() < org.pqchat.dht.dht.leaf.DhtLeafNode.MIN_HEALTHY_ROUTING_TABLE_SIZE) {
+                        dhtLeafNode.rebootstrap(force = true)
+                    }
+                    val coding = settingsManager.attachmentCoding.value
+                    val record = WholeRecordCoding.get(
+                        dht = dhtLeafNode,
+                        baseTarget = aliceInit.target0,
+                        baseSeed = target0Seed,
+                        discoveryEnabled = coding != AttachmentCoding.OFF,
+                        timeoutMs = if (isLive) 3000L else org.pqchat.dht.dht.leaf.DhtLeafNode.FAST_GET_TIMEOUT_MS
+                    )
+                    if (record != null) {
+                        try {
+                            if (record.originalItem == null) {
+                                researchTelemetry?.recordAttachmentRecovery(
+                                    record.dataShards,
+                                    record.totalShards,
+                                    record.receivedShards,
+                                    record.usedParity
+                                )
+                            }
+                            val session = HandshakeManager.aliceFinalize(
+                                skA = aliceInit.skA,
+                                pkA = aliceInit.pkA,
+                                seedInit = aliceInit.seedInit,
+                                frame = record.v
+                            )
 
-                        org.pqchat.dht.debug.MessageDebugLogger.logIncomingAliceHandshakeFinalize(
-                            seq = item.seq,
-                            frameSize = item.v.size,
-                            decapsulationSuccess = true
-                        )
+                            org.pqchat.dht.debug.MessageDebugLogger.logIncomingAliceHandshakeFinalize(
+                                seq = record.seq,
+                                frameSize = record.v.size,
+                                decapsulationSuccess = true
+                            )
 
-                        val newContactId = restoredAttempt?.peer?.backupContactId ?: UUID.randomUUID().toString()
-                        val newContact = ContactEntity(
-                            id = newContactId,
-                            name = contactName,
-                            chainKeyOut = session.chainKeyOut,
-                            chainKeyIn = session.chainKeyIn,
-                            counterOut = session.counterOut,
-                            counterIn = session.counterIn,
-                            isInitiator = true,
-                            sas = session.sas,
-                            fingerprint = session.fingerprint,
-                            resyncRootKeyOut = session.resyncRootKeyOut,
-                            resyncRootKeyIn = session.resyncRootKeyIn
-                        )
+                            val newContactId = restoredAttempt?.peer?.backupContactId ?: UUID.randomUUID().toString()
+                            val newContact = ContactEntity(
+                                id = newContactId,
+                                name = contactName,
+                                chainKeyOut = session.chainKeyOut,
+                                chainKeyIn = session.chainKeyIn,
+                                counterOut = session.counterOut,
+                                counterIn = session.counterIn,
+                                isInitiator = true,
+                                sas = session.sas,
+                                fingerprint = session.fingerprint,
+                                resyncRootKeyOut = session.resyncRootKeyOut,
+                                resyncRootKeyIn = session.resyncRootKeyIn
+                            )
 
-                        if (restoredAttempt == null) {
-                            repository.addContact(newContact)
-                            repository.clearRevocationAfterQrRehandshake(newContact.id)
-                        } else {
-                            val staged = synchronized(restoredPairingLock) {
-                                if (restoredPairingAttempt !== restoredAttempt || !isActive) {
-                                    false
-                                } else {
-                                    restoredAttempt.contact?.zeroSensitiveMemory()
-                                    restoredAttempt.contact = newContact
-                                    true
+                            if (restoredAttempt == null) {
+                                repository.addContact(newContact)
+                                repository.clearRevocationAfterQrRehandshake(newContact.id)
+                            } else {
+                                val staged = synchronized(restoredPairingLock) {
+                                    if (restoredPairingAttempt !== restoredAttempt || !isActive) {
+                                        false
+                                    } else {
+                                        restoredAttempt.contact?.zeroSensitiveMemory()
+                                        restoredAttempt.contact = newContact
+                                        true
+                                    }
+                                }
+                                if (!staged) {
+                                    newContact.zeroSensitiveMemory()
+                                    return@launch
                                 }
                             }
-                            if (!staged) {
-                                newContact.zeroSensitiveMemory()
-                                return@launch
-                            }
+                            _aliceHandshakeState.value = null
+                            _isHandshaking.value = false
+                            _handshakeCompleted.value = HandshakeCompletedState(
+                                contactId = newContactId,
+                                contactName = contactName,
+                                sas = session.sas
+                            )
+                            _statusNotification.value = "Connected! SAS: ${session.sas}. Post-quantum ratcheting active."
+                            break
+                        } catch (_: Exception) {
+                            // Key confirmation failed or frame corrupted: preserve skA and keep listening
                         }
-                        _aliceHandshakeState.value = null
-                        _isHandshaking.value = false
-                        _handshakeCompleted.value = HandshakeCompletedState(
-                            contactId = newContactId,
-                            contactName = contactName,
-                            sas = session.sas
-                        )
-                        _statusNotification.value = "Connected! SAS: ${session.sas}. Post-quantum ratcheting active."
-                        break
-                    } catch (_: Exception) {
-                        // Key confirmation failed or frame corrupted: preserve skA and keep listening
                     }
                 }
-            }
-            if (_isHandshaking.value) {
-                _statusNotification.value = "Handshake timed out (10 min). Try again."
-                aliceInit.destroySensitiveKeys()
-                _aliceHandshakeState.value = null
-                _isHandshaking.value = false
+                if (_isHandshaking.value) {
+                    _statusNotification.value = "Handshake timed out (10 min). Try again."
+                    aliceInit.destroySensitiveKeys()
+                    _aliceHandshakeState.value = null
+                    _isHandshaking.value = false
+                }
+            } finally {
+                target0Seed.fill(0)
             }
         }
     }
@@ -1306,14 +1330,16 @@ class ChatViewModel @JvmOverloads constructor(
                     )
 
                     setBobHandshakeStatus(BobHandshakeStatus.SENDING_DHT)
+                    val coding = settingsManager.attachmentCoding.value
                     val tStart = System.currentTimeMillis()
-                    val success = dhtLeafNode.putMutable(
-                        target = bobResult.target0,
-                        v = bobResult.frame,
+                    val success = WholeRecordCoding.put(
+                        dht = dhtLeafNode,
+                        frame = bobResult.frame,
+                        baseTarget = bobResult.target0,
+                        baseSeed = bobResult.edPrivateKeySeed,
                         seq = DhtClient.DEFAULT_MUTABLE_SEQ,
-                        salt = null,
-                        sk = bobResult.edPrivateKeySeed,
-                        skipLocalStore = true
+                        dataShards = coding.dataShards,
+                        totalShards = coding.totalShards
                     )
                     val rttMs = System.currentTimeMillis() - tStart
                     android.util.Log.i("BobHandshake", "PUT success=$success rtt=${rttMs}ms")
@@ -1352,17 +1378,18 @@ class ChatViewModel @JvmOverloads constructor(
                         setBobHandshakeStatus(BobHandshakeStatus.PUT_FAILED_RETRYING)
                         _statusNotification.value = "Initial DHT publish failed, retrying in background..."
                         _isHandshaking.value = false
-                        startBobRepublishLoop(bobResult, contactName, intervalMs)
+                        startBobRepublishLoop(bobResult, contactName, intervalMs, coding)
                         return@withTimeoutOrNull true
                     }
 
                     setBobHandshakeStatus(BobHandshakeStatus.DHT_SENT_UNVERIFIED)
                     setBobHandshakeStatus(BobHandshakeStatus.VERIFYING_DHT)
 
-                    val verified = dhtLeafNode.getMutable(
-                        target = bobResult.target0,
-                        salt = null,
-                        skipLocalStore = true,
+                    val verified = WholeRecordCoding.get(
+                        dht = dhtLeafNode,
+                        baseTarget = bobResult.target0,
+                        baseSeed = bobResult.edPrivateKeySeed,
+                        discoveryEnabled = coding != AttachmentCoding.OFF,
                         timeoutMs = 8_000L
                     )
 
@@ -1389,7 +1416,7 @@ class ChatViewModel @JvmOverloads constructor(
                         setBobHandshakeStatus(BobHandshakeStatus.PUT_FAILED_RETRYING)
                         _statusNotification.value = "Record not yet well-replicated in DHT, retrying in background..."
                         _isHandshaking.value = false
-                        startBobRepublishLoop(bobResult, contactName, intervalMs)
+                        startBobRepublishLoop(bobResult, contactName, intervalMs, coding)
                         return@withTimeoutOrNull true
                     }
 
@@ -1439,13 +1466,14 @@ class ChatViewModel @JvmOverloads constructor(
                                 for ((idx, delayMs) in delays.withIndex()) {
                                     delay(delayMs)
                                     val extraSeq = DhtClient.DEFAULT_MUTABLE_SEQ + (idx + 1).toLong()
-                                    dhtLeafNode.putMutable(
-                                        target = target0Copy,
-                                        v = frameCopy,
+                                    WholeRecordCoding.put(
+                                        dht = dhtLeafNode,
+                                        frame = frameCopy,
+                                        baseTarget = target0Copy,
+                                        baseSeed = edPrivateKeySeedCopy,
                                         seq = extraSeq,
-                                        salt = null,
-                                        sk = edPrivateKeySeedCopy,
-                                        skipLocalStore = true
+                                        dataShards = coding.dataShards,
+                                        totalShards = coding.totalShards
                                     )
                                     android.util.Log.i("BobHandshake", "Background extra republish #${idx + 1} sent")
                                 }
@@ -1484,7 +1512,8 @@ class ChatViewModel @JvmOverloads constructor(
     private fun startBobRepublishLoop(
         bobResult: HandshakeManager.BobHandshakeResult,
         contactName: String = "Alice",
-        intervalMs: Long = 15_000L
+        intervalMs: Long = 15_000L,
+        coding: AttachmentCoding = settingsManager.attachmentCoding.value
     ) {
         bobRepublishJob?.cancel()
         bobRepublishJob = handshakeRepublishScope.launch {
@@ -1499,13 +1528,14 @@ class ChatViewModel @JvmOverloads constructor(
                     }
                     val tRepubStart = System.currentTimeMillis()
                     val repSeq = DhtClient.DEFAULT_MUTABLE_SEQ + republishCount.toLong()
-                    val repOk = dhtLeafNode.putMutable(
-                        target = bobResult.target0,
-                        v = bobResult.frame,
+                    val repOk = WholeRecordCoding.put(
+                        dht = dhtLeafNode,
+                        frame = bobResult.frame,
+                        baseTarget = bobResult.target0,
+                        baseSeed = bobResult.edPrivateKeySeed,
                         seq = repSeq,
-                        salt = null,
-                        sk = bobResult.edPrivateKeySeed,
-                        skipLocalStore = true
+                        dataShards = coding.dataShards,
+                        totalShards = coding.totalShards
                     )
                     val repRtt = System.currentTimeMillis() - tRepubStart
                     researchTelemetry?.recordPacketEvent(
@@ -1521,10 +1551,11 @@ class ChatViewModel @JvmOverloads constructor(
                         republishAttempt = republishCount
                     )
 
-                    val visible = dhtLeafNode.getMutable(
-                        target = bobResult.target0,
-                        salt = null,
-                        skipLocalStore = true,
+                    val visible = WholeRecordCoding.get(
+                        dht = dhtLeafNode,
+                        baseTarget = bobResult.target0,
+                        baseSeed = bobResult.edPrivateKeySeed,
+                        discoveryEnabled = coding != AttachmentCoding.OFF,
                         timeoutMs = 5_000L
                     )
                     android.util.Log.i("BobHandshake", "attempt=$republishCount put=$repOk visibleInNetwork=${visible != null}")

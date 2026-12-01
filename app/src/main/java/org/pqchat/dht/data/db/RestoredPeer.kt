@@ -14,6 +14,10 @@ data class RestoredPeer(
     val name: EncryptedText
 ) {
     init {
+        validateRowBinding()
+    }
+
+    fun validateRowBinding() {
         name.validateRowBinding("restored_peers", backupContactId, "name", "name")
     }
 

@@ -26,6 +26,10 @@ data class DhtOutboxRecord(
 ) {
     init {
         require(value.raw.size == BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES)
+        validateRowBinding()
+    }
+
+    fun validateRowBinding() {
         value.validateRowBinding("dht_outbox", id, "value", "value")
     }
 
