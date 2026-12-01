@@ -41,6 +41,26 @@ object BinaryFrameCodec {
     const val TYPE_COMPRESSED_MICRO_DOC: Byte = 0x0C
     const val TYPE_SEALED_GROUP_INVITE: Byte = 0x0D
     const val TYPE_RATCHET_RESYNC: Byte = 0x0E
+    const val TYPE_KEY_REVOCATION: Byte = 0x0F
+
+    const val KEY_REVOCATION_VERSION: Byte = 0x01
+    const val KEY_REVOCATION_FLAG_REQUIRE_QR_REHANDSHAKE: Byte = 0x01
+    const val KEY_REVOCATION_FLAG_GROUP_SCOPED: Byte = 0x02
+
+    const val REVOCATION_REASON_DEVICE_COMPROMISED: Byte = 0x01
+    const val REVOCATION_REASON_KEY_LOST: Byte = 0x02
+    const val REVOCATION_REASON_DURESS_COMPROMISE: Byte = 0x03
+    const val REVOCATION_REASON_GROUP_MEMBER_REJECTED: Byte = 0x04
+
+    // Type 0x0F fixed body layout:
+    // version(1) + flags(1) + reasonCode(1) + revokedEpoch(8) + revokedAtTimestampUtc(8)
+    // + groupId(16) + compromisedIdentityHash(32) + offlineMasterPublicKey(32)
+    // + offlineMasterSignature(64) + idLen(1) + noteLen(1) = 165 bytes
+    const val KEY_REVOCATION_FIXED_HEADER_SIZE = 165
+    const val KEY_REVOCATION_MAX_ID_BYTES = 64
+    const val KEY_REVOCATION_MAX_NOTE_BYTES = 160
+    private val KEY_REVOCATION_TRANSCRIPT_DOMAIN =
+        "PQCHAT_KEY_REVOCATION_FRAME_V1".toByteArray(Charsets.UTF_8)
 
     // Micro-Reply 8-byte embedded header: MAGIC_REPLY (2B) + replyToSeqEpoch (2B) + replyToSeqNum (4B)
     const val MAGIC_REPLY: Short = 0x5250
@@ -616,6 +636,61 @@ object BinaryFrameCodec {
                 result = 31 * result + senderCounterOut
                 result = 31 * result + resyncTimestampUtc.hashCode()
                 result = 31 * result + (hybridPublicKey?.contentHashCode() ?: 0)
+                return result
+            }
+        }
+
+        /**
+         * Type `0x0F` Decentralized Key Revocation certificate payload signed by an Offline Master Key.
+         */
+        data class KeyRevocation(
+            val version: Byte,
+            val flags: Byte,
+            val reasonCode: Byte,
+            val revokedEpoch: Long,
+            val revokedAtTimestampUtc: Long,
+            val groupId: ByteArray,
+            val compromisedIdentityHash: ByteArray,
+            val offlineMasterPublicKey: ByteArray,
+            val offlineMasterSignature: ByteArray,
+            val revokedIdentifier: String,
+            val note: String
+        ) : DecodedPayload() {
+            val requiresQrRehandshake: Boolean
+                get() = (flags.toInt() and KEY_REVOCATION_FLAG_REQUIRE_QR_REHANDSHAKE.toInt()) != 0
+
+            val isGroupScoped: Boolean
+                get() = (flags.toInt() and KEY_REVOCATION_FLAG_GROUP_SCOPED.toInt()) != 0
+
+            override fun equals(other: Any?): Boolean {
+                if (this === other) return true
+                if (other !is KeyRevocation) return false
+                if (version != other.version) return false
+                if (flags != other.flags) return false
+                if (reasonCode != other.reasonCode) return false
+                if (revokedEpoch != other.revokedEpoch) return false
+                if (revokedAtTimestampUtc != other.revokedAtTimestampUtc) return false
+                if (!groupId.contentEquals(other.groupId)) return false
+                if (!compromisedIdentityHash.contentEquals(other.compromisedIdentityHash)) return false
+                if (!offlineMasterPublicKey.contentEquals(other.offlineMasterPublicKey)) return false
+                if (!offlineMasterSignature.contentEquals(other.offlineMasterSignature)) return false
+                if (revokedIdentifier != other.revokedIdentifier) return false
+                if (note != other.note) return false
+                return true
+            }
+
+            override fun hashCode(): Int {
+                var result = version.toInt()
+                result = 31 * result + flags.toInt()
+                result = 31 * result + reasonCode.toInt()
+                result = 31 * result + revokedEpoch.hashCode()
+                result = 31 * result + revokedAtTimestampUtc.hashCode()
+                result = 31 * result + groupId.contentHashCode()
+                result = 31 * result + compromisedIdentityHash.contentHashCode()
+                result = 31 * result + offlineMasterPublicKey.contentHashCode()
+                result = 31 * result + offlineMasterSignature.contentHashCode()
+                result = 31 * result + revokedIdentifier.hashCode()
+                result = 31 * result + note.hashCode()
                 return result
             }
         }
@@ -1632,6 +1707,146 @@ object BinaryFrameCodec {
         return packPlaintext(TYPE_RATCHET_RESYNC, seqNum, ackNum, timestampUTC, buffer.array(), obfuscateTimestamp)
     }
 
+    /**
+     * Builds the canonical domain-separated transcript signed by the Offline Master Key
+     * inside a Type `0x0F` (`TYPE_KEY_REVOCATION`) frame.
+     */
+    fun buildKeyRevocationTranscript(
+        version: Byte,
+        flags: Byte,
+        reasonCode: Byte,
+        revokedEpoch: Long,
+        revokedAtTimestampUtc: Long,
+        groupId: ByteArray,
+        compromisedIdentityHash: ByteArray,
+        offlineMasterPublicKey: ByteArray,
+        revokedIdentifier: String,
+        note: String
+    ): ByteArray {
+        val idBytes = truncateUtf8ToMaxBytes(revokedIdentifier, KEY_REVOCATION_MAX_ID_BYTES)
+        val noteBytes = truncateUtf8ToMaxBytes(note, KEY_REVOCATION_MAX_NOTE_BYTES)
+        val totalLen = KEY_REVOCATION_TRANSCRIPT_DOMAIN.size +
+            1 + 1 + 1 + 8 + 8 + 16 + 32 + 32 + 1 + idBytes.size + 1 + noteBytes.size
+        val buf = ByteBuffer.allocate(totalLen).order(ByteOrder.BIG_ENDIAN)
+        buf.put(KEY_REVOCATION_TRANSCRIPT_DOMAIN)
+        buf.put(version)
+        buf.put(flags)
+        buf.put(reasonCode)
+        buf.putLong(revokedEpoch)
+        buf.putLong(revokedAtTimestampUtc)
+        buf.put(groupId)
+        buf.put(compromisedIdentityHash)
+        buf.put(offlineMasterPublicKey)
+        buf.put(idBytes.size.toByte())
+        buf.put(idBytes)
+        buf.put(noteBytes.size.toByte())
+        buf.put(noteBytes)
+        return buf.array()
+    }
+
+    /**
+     * Verifies the Ed25519 Offline Master Key signature embedded in a decoded Type `0x0F` payload.
+     */
+    fun verifyKeyRevocationSignature(payload: DecodedPayload.KeyRevocation): Boolean {
+        if (payload.groupId.size != 16) return false
+        if (payload.compromisedIdentityHash.size != 32) return false
+        if (payload.offlineMasterPublicKey.size != Ed25519Engine.PUBLIC_KEY_SIZE) return false
+        if (payload.offlineMasterSignature.size != Ed25519Engine.SIGNATURE_SIZE) return false
+        val transcript = buildKeyRevocationTranscript(
+            version = payload.version,
+            flags = payload.flags,
+            reasonCode = payload.reasonCode,
+            revokedEpoch = payload.revokedEpoch,
+            revokedAtTimestampUtc = payload.revokedAtTimestampUtc,
+            groupId = payload.groupId,
+            compromisedIdentityHash = payload.compromisedIdentityHash,
+            offlineMasterPublicKey = payload.offlineMasterPublicKey,
+            revokedIdentifier = payload.revokedIdentifier,
+            note = payload.note
+        )
+        return Ed25519Engine.verify(
+            payload.offlineMasterPublicKey,
+            transcript,
+            payload.offlineMasterSignature
+        )
+    }
+
+    /**
+     * Encodes and signs a Type `0x0F` (`TYPE_KEY_REVOCATION`) configuration frame into an
+     * 872-byte padded plaintext block ready for 900-byte AEAD BEP-44 transport.
+     */
+    fun encodeKeyRevocation(
+        seqNum: Int,
+        ackNum: Int,
+        timestampUTC: Long,
+        flags: Byte = KEY_REVOCATION_FLAG_REQUIRE_QR_REHANDSHAKE,
+        reasonCode: Byte = REVOCATION_REASON_DEVICE_COMPROMISED,
+        revokedEpoch: Long,
+        revokedAtTimestampUtc: Long = timestampUTC,
+        groupId: ByteArray = ByteArray(16),
+        compromisedIdentityHash: ByteArray,
+        offlineMasterPrivateSeed: ByteArray,
+        revokedIdentifier: String,
+        note: String = "",
+        obfuscateTimestamp: Boolean = true
+    ): ByteArray {
+        require(groupId.size == 16) { "groupId must be 16 bytes, got ${groupId.size}" }
+        require(compromisedIdentityHash.size == 32) {
+            "compromisedIdentityHash must be 32 bytes, got ${compromisedIdentityHash.size}"
+        }
+        require(offlineMasterPrivateSeed.size == Ed25519Engine.SEED_SIZE) {
+            "offlineMasterPrivateSeed must be ${Ed25519Engine.SEED_SIZE} bytes"
+        }
+
+        val idBytes = truncateUtf8ToMaxBytes(revokedIdentifier, KEY_REVOCATION_MAX_ID_BYTES)
+        val noteBytes = truncateUtf8ToMaxBytes(note, KEY_REVOCATION_MAX_NOTE_BYTES)
+        require(idBytes.isNotEmpty()) { "revokedIdentifier must not be blank" }
+        require(KEY_REVOCATION_FIXED_HEADER_SIZE + idBytes.size + noteBytes.size <= INNER_PAYLOAD_SIZE) {
+            "Type 0x0F key revocation payload exceeds $INNER_PAYLOAD_SIZE bytes"
+        }
+
+        val offlineMasterKp = Ed25519Engine.generateKeyPairFromSeed(offlineMasterPrivateSeed)
+        try {
+            val transcript = buildKeyRevocationTranscript(
+                version = KEY_REVOCATION_VERSION,
+                flags = flags,
+                reasonCode = reasonCode,
+                revokedEpoch = revokedEpoch,
+                revokedAtTimestampUtc = revokedAtTimestampUtc,
+                groupId = groupId,
+                compromisedIdentityHash = compromisedIdentityHash,
+                offlineMasterPublicKey = offlineMasterKp.publicKey,
+                revokedIdentifier = String(idBytes, Charsets.UTF_8),
+                note = String(noteBytes, Charsets.UTF_8)
+            )
+            val signature = Ed25519Engine.sign(offlineMasterKp.seed, transcript)
+
+            val buffer = ByteBuffer.allocate(INNER_PAYLOAD_SIZE).order(ByteOrder.BIG_ENDIAN)
+            buffer.put(KEY_REVOCATION_VERSION)
+            buffer.put(flags)
+            buffer.put(reasonCode)
+            buffer.putLong(revokedEpoch)
+            buffer.putLong(revokedAtTimestampUtc)
+            buffer.put(groupId)
+            buffer.put(compromisedIdentityHash)
+            buffer.put(offlineMasterKp.publicKey)
+            buffer.put(signature)
+            buffer.put(idBytes.size.toByte())
+            buffer.put(noteBytes.size.toByte())
+            buffer.put(idBytes)
+            buffer.put(noteBytes)
+
+            val paddingNeeded = INNER_PAYLOAD_SIZE - buffer.position()
+            if (paddingNeeded > 0) {
+                buffer.put(CryptoUtils.secureRandomBytes(paddingNeeded))
+            }
+
+            return packPlaintext(TYPE_KEY_REVOCATION, seqNum, ackNum, timestampUTC, buffer.array(), obfuscateTimestamp)
+        } finally {
+            offlineMasterKp.seed.fill(0)
+        }
+    }
+
     internal fun deflateBytes(input: ByteArray): ByteArray {
         val deflater = Deflater(Deflater.BEST_COMPRESSION)
         return try {
@@ -2303,6 +2518,46 @@ object BinaryFrameCodec {
                         senderCounterOut = senderCounterOut,
                         resyncTimestampUtc = resyncTs,
                         hybridPublicKey = hybridPk
+                    )
+                }
+                TYPE_KEY_REVOCATION -> {
+                    require(buffer.remaining() >= KEY_REVOCATION_FIXED_HEADER_SIZE) {
+                        "Truncated Type 0x0F key revocation header: ${buffer.remaining()} bytes"
+                    }
+                    val version = buffer.get()
+                    val flags = buffer.get()
+                    val reasonCode = buffer.get()
+                    val revokedEpoch = buffer.long
+                    val revokedAtTs = buffer.long
+                    val groupId = ByteArray(16).also { buffer.get(it) }
+                    val compromisedIdentityHash = ByteArray(32).also { buffer.get(it) }
+                    val offlineMasterPublicKey = ByteArray(Ed25519Engine.PUBLIC_KEY_SIZE).also { buffer.get(it) }
+                    val offlineMasterSignature = ByteArray(Ed25519Engine.SIGNATURE_SIZE).also { buffer.get(it) }
+                    val idLen = buffer.get().toInt() and 0xFF
+                    val noteLen = buffer.get().toInt() and 0xFF
+                    require(idLen in 1..KEY_REVOCATION_MAX_ID_BYTES) {
+                        "Invalid Type 0x0F revokedIdentifier length: $idLen"
+                    }
+                    require(noteLen <= KEY_REVOCATION_MAX_NOTE_BYTES) {
+                        "Invalid Type 0x0F note length: $noteLen"
+                    }
+                    require(buffer.remaining() >= idLen + noteLen) {
+                        "Truncated Type 0x0F variable body: idLen=$idLen noteLen=$noteLen remaining=${buffer.remaining()}"
+                    }
+                    val idBytes = ByteArray(idLen).also { buffer.get(it) }
+                    val noteBytes = ByteArray(noteLen).also { buffer.get(it) }
+                    DecodedPayload.KeyRevocation(
+                        version = version,
+                        flags = flags,
+                        reasonCode = reasonCode,
+                        revokedEpoch = revokedEpoch,
+                        revokedAtTimestampUtc = revokedAtTs,
+                        groupId = groupId,
+                        compromisedIdentityHash = compromisedIdentityHash,
+                        offlineMasterPublicKey = offlineMasterPublicKey,
+                        offlineMasterSignature = offlineMasterSignature,
+                        revokedIdentifier = String(idBytes, Charsets.UTF_8),
+                        note = String(noteBytes, Charsets.UTF_8)
                     )
                 }
                 else -> throw IllegalArgumentException("Unknown message type: 0x%02X".format(msgType))

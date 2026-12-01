@@ -474,6 +474,15 @@ object MessageDebugLogger {
                 "hasHybridPublicKey" to (p.hybridPublicKey != null),
                 "description" to "Deterministic rendezvous ratchet resync beacon"
             )
+            is BinaryFrameCodec.DecodedPayload.KeyRevocation -> linkedMapOf<String, Any?>(
+                "type" to "KeyRevocation (0x0F)",
+                "revokedEpoch" to p.revokedEpoch,
+                "reasonCode" to p.reasonCode,
+                "isGroupScoped" to p.isGroupScoped,
+                "requiresQrRehandshake" to p.requiresQrRehandshake,
+                "hasValidSignature" to BinaryFrameCodec.verifyKeyRevocationSignature(p),
+                "description" to "Decentralized key revocation signed by Offline Master Key"
+            )
         }
 
         val pqcAnalysis = when (frameMsg.msgType) {
@@ -513,6 +522,7 @@ object MessageDebugLogger {
             BinaryFrameCodec.TYPE_COMPRESSED_MICRO_DOC -> "COMPRESSED MICRO-DOC / INTRODUCER"
             BinaryFrameCodec.TYPE_SEALED_GROUP_INVITE -> "SEALED GROUP INVITE"
             BinaryFrameCodec.TYPE_RATCHET_RESYNC -> "RATCHET RESYNC"
+            BinaryFrameCodec.TYPE_KEY_REVOCATION -> "KEY REVOCATION"
             else -> "TYPE 0x%02X".format(frameMsg.msgType)
         }
 

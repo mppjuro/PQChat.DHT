@@ -87,7 +87,8 @@ import org.pqchat.dht.ui.util.SecureScreenEffect
 fun ChatScreen(
     viewModel: ChatViewModel,
     contactId: String,
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    onForceQrRehandshake: () -> Unit = {}
 ) {
     SecureScreenEffect()
 
@@ -109,6 +110,27 @@ fun ChatScreen(
     val isRekeyInProgress by viewModel.isRekeyInProgress.collectAsState()
     val downloadingTransfers by viewModel.currentContactDownloadProgress.collectAsState()
     val isSendOnEnterEnabled by viewModel.isSendOnEnterEnabled.collectAsState()
+    val verifiedRevocationAlerts by viewModel.verifiedRevocationAlerts.collectAsState()
+    val revocationAlert = verifiedRevocationAlerts[contactId]
+    val groupRevocationAlerts = remember(verifiedRevocationAlerts, contactId, isGroup, groupMembers) {
+        if (!isGroup) emptyList()
+        else {
+            val ids = buildSet {
+                groupMembers.forEach { m ->
+                    add(m.memberId)
+                    m.contactId?.let { add(it) }
+                }
+            }
+            verifiedRevocationAlerts.values.filter { alert ->
+                alert.groupId == contactId ||
+                    alert.revokedIdentifier in ids ||
+                    (alert.associatedContactId != null && alert.associatedContactId in ids)
+            }.distinctBy { it.revokedIdentifier }
+        }
+    }
+    var showRevokeContactDialog by remember { mutableStateOf(false) }
+    var revokeTargetMember by remember { mutableStateOf<GroupMemberEntity?>(null) }
+    var revokeNoteInput by remember { mutableStateOf("") }
 
     var textInput by remember { mutableStateOf("") }
     fun submitMessage() {
@@ -439,11 +461,46 @@ fun ChatScreen(
         },
         containerColor = appColors.background,
         bottomBar = {
-            Surface(
-                color = appColors.surface,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column {
+            if (!isGroup && revocationAlert != null) {
+                Surface(
+                    color = CrimsonDanger.copy(alpha = 0.14f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Communication Blocked (Verified Key Revocation 0x0F)",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = CrimsonDanger,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = "Complete a new QR Handshake with fresh ML-KEM / Ed25519 keys.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = appColors.textSecondary
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Button(
+                            onClick = onForceQrRehandshake,
+                            colors = ButtonDefaults.buttonColors(containerColor = CrimsonDanger)
+                        ) {
+                            Text("New QR Handshake", color = Color.White)
+                        }
+                    }
+                }
+            } else {
+                Surface(
+                    color = appColors.surface,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column {
                     if (ephemeralTtlSeconds > 0L) {
                         val ttlLabel = when (ephemeralTtlSeconds) {
                             60L -> "1 min"
@@ -905,12 +962,68 @@ fun ChatScreen(
                 }
             }
         }
+        }
     ) { padding ->
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
         ) {
+            if (revocationAlert != null || groupRevocationAlerts.isNotEmpty()) {
+                val activeAlert = revocationAlert ?: groupRevocationAlerts.first()
+                Surface(
+                    color = CrimsonDanger.copy(alpha = 0.16f),
+                    border = BorderStroke(1.dp, CrimsonDanger),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                ) {
+                    Column(modifier = Modifier.padding(12.dp)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Warning,
+                                contentDescription = "Verified Compromise Warning",
+                                tint = CrimsonDanger
+                            )
+                            Text(
+                                text = "VERIFIED COMPROMISE WARNING",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = CrimsonDanger,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = if (isGroup) {
+                                "Revoked member (${activeAlert.revokedIdentifier}) excluded from group sender keys at epoch ${activeAlert.revokedEpoch}. Establish fresh QR handshakes out-of-band before re-inviting."
+                            } else {
+                                "Peer Offline Master Key signed Type 0x0F revocation (epoch ${activeAlert.revokedEpoch}). Communication is blocked until a new QR handshake is completed."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = appColors.textPrimary
+                        )
+                        if (activeAlert.note.isNotBlank()) {
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = "Reason: ${activeAlert.note}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = appColors.textSecondary
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(8.dp))
+                        OutlinedButton(
+                            onClick = onForceQrRehandshake,
+                            border = BorderStroke(1.dp, CrimsonDanger)
+                        ) {
+                            Text("Re-Handshake via QR", color = CrimsonDanger)
+                        }
+                    }
+                }
+            }
             if (isRekeyInProgress) {
                 Surface(
                     color = AmberWarning.copy(alpha = 0.15f),
@@ -1149,6 +1262,21 @@ fun ChatScreen(
                             style = MaterialTheme.typography.bodySmall,
                             color = appColors.textSecondary
                         )
+                        Spacer(modifier = Modifier.height(12.dp))
+                        OutlinedButton(
+                            onClick = {
+                                showSasDialog = false
+                                revokeNoteInput = ""
+                                showRevokeContactDialog = true
+                            },
+                            border = BorderStroke(1.dp, CrimsonDanger),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = "Revoke Compromised Key (0x0F)",
+                                color = CrimsonDanger
+                            )
+                        }
                     }
                 },
                 confirmButton = {
@@ -1276,6 +1404,39 @@ fun ChatScreen(
                                                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                                                 )
                                             }
+                                            val isRevoked = verifiedRevocationAlerts.containsKey(member.memberId) ||
+                                                (member.contactId != null && verifiedRevocationAlerts.containsKey(member.contactId))
+                                            if (isRevoked) {
+                                                Spacer(modifier = Modifier.width(6.dp))
+                                                Surface(
+                                                    color = CrimsonDanger.copy(alpha = 0.2f),
+                                                    shape = RoundedCornerShape(6.dp)
+                                                ) {
+                                                    Text(
+                                                        text = "REVOKED",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = CrimsonDanger,
+                                                        fontWeight = FontWeight.Bold,
+                                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                    )
+                                                }
+                                            } else if (member.memberId != group?.myMemberId) {
+                                                Spacer(modifier = Modifier.width(6.dp))
+                                                TextButton(
+                                                    onClick = {
+                                                        showGroupMembersDialog = false
+                                                        revokeNoteInput = ""
+                                                        revokeTargetMember = member
+                                                    },
+                                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                                ) {
+                                                    Text(
+                                                        text = "Revoke",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = CrimsonDanger
+                                                    )
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -1364,6 +1525,93 @@ fun ChatScreen(
                 onCreate = { question, options, isMultiChoice, durationHours ->
                     viewModel.createGroupPoll(contactId, question, options, isMultiChoice, durationHours)
                     showCreatePollDialog = false
+                }
+            )
+        }
+
+        if (showRevokeContactDialog) {
+            AlertDialog(
+                onDismissRequest = { showRevokeContactDialog = false },
+                title = { Text("Send Type 0x0F Key Revocation") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = "This signs a Type 0x0F certificate with your Offline Master Key, blocks communication with this identifier fail-closed, and requires a fresh QR handshake.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = appColors.textSecondary
+                        )
+                        OutlinedTextField(
+                            value = revokeNoteInput,
+                            onValueChange = { revokeNoteInput = it },
+                            label = { Text("Revocation reason (optional)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            viewModel.revokeCompromisedContact(
+                                contactId = contactId,
+                                note = revokeNoteInput.ifBlank { "Device compromised — QR re-handshake required" }
+                            )
+                            showRevokeContactDialog = false
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = CrimsonDanger)
+                    ) {
+                        Text("Broadcast Revocation", color = Color.White)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showRevokeContactDialog = false }) {
+                        Text("Cancel")
+                    }
+                }
+            )
+        }
+
+        val targetMember = revokeTargetMember
+        if (targetMember != null) {
+            AlertDialog(
+                onDismissRequest = { revokeTargetMember = null },
+                title = { Text("Reject Compromised Group Device") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = "Broadcasting a signed Type 0x0F revocation removes member ${targetMember.memberId}, rotates group sender keys immediately, and blocks all future communication until a fresh QR handshake.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = appColors.textSecondary
+                        )
+                        OutlinedTextField(
+                            value = revokeNoteInput,
+                            onValueChange = { revokeNoteInput = it },
+                            label = { Text("Revocation reason (optional)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            viewModel.revokeCompromisedGroupMember(
+                                groupId = contactId,
+                                memberId = targetMember.memberId,
+                                associatedContactId = targetMember.contactId,
+                                note = revokeNoteInput.ifBlank { "Group member device compromised" }
+                            )
+                            revokeTargetMember = null
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = CrimsonDanger)
+                    ) {
+                        Text("Revoke & Rotate Keys", color = Color.White)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { revokeTargetMember = null }) {
+                        Text("Cancel")
+                    }
                 }
             )
         }
@@ -1671,8 +1919,41 @@ fun MessageBubble(
                     }
                 }
 
-                // Safety Canary Alarm, Group Poll Card, Location Pin or Standard Text Content
-                if (message.rawTextContent?.startsWith("[SAFETY CANARY ALERT]") == true) {
+                // Verified Key Revocation Banner, Safety Canary Alarm, Group Poll Card, Location Pin or Standard Text Content
+                if (message.rawTextContent?.startsWith("[VERIFIED KEY REVOCATION]") == true) {
+                    Surface(
+                        color = CrimsonDanger.copy(alpha = 0.14f),
+                        border = BorderStroke(1.dp, CrimsonDanger),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(10.dp)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Warning,
+                                    contentDescription = "Verified Key Revocation",
+                                    tint = CrimsonDanger,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = "VERIFIED COMPROMISE WARNING",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = CrimsonDanger,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = message.rawTextContent ?: "",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = appColors.textPrimary
+                            )
+                        }
+                    }
+                } else if (message.rawTextContent?.startsWith("[SAFETY CANARY ALERT]") == true) {
                     Surface(
                         color = CrimsonDanger.copy(alpha = 0.15f),
                         shape = RoundedCornerShape(12.dp),

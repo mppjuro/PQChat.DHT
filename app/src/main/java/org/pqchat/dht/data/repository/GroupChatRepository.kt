@@ -33,6 +33,7 @@ import org.pqchat.dht.media.voice.VoiceCodec
 import org.pqchat.dht.protocol.CompressedMicroDocData
 import org.pqchat.dht.protocol.ContactIntroducerData
 import org.pqchat.dht.protocol.CoverAckProtocol
+import org.pqchat.dht.protocol.KeyRevocationManager
 import org.pqchat.dht.protocol.LocationPinData
 import org.pqchat.dht.protocol.RatchetChain
 import org.pqchat.dht.protocol.SlidingWindowBitmap
@@ -75,6 +76,10 @@ internal class GroupChatRepository(
         val newEpoch: Long,
         val newChainKeyOut: ByteArray
     )
+
+    private fun isGroupMemberRevoked(member: GroupMemberEntity): Boolean =
+        ctx.isIdentifierRevoked(member.memberId) ||
+            (member.contactId != null && ctx.isIdentifierRevoked(member.contactId))
 
     private suspend fun putGroupControlFrameWithLiveRetry(
         target: ByteArray,
@@ -2084,7 +2089,7 @@ internal class GroupChatRepository(
             )
 
             val activeMembers = ctx.groupMemberDao?.getMembersForGroup(groupId)?.filter {
-                it.memberId != currentGroup.myMemberId && it.isActive
+                it.memberId != currentGroup.myMemberId && it.isActive && !isGroupMemberRevoked(it)
             } ?: emptyList()
 
             val shuffledMembers = if (activeMembers.size > 1) {
@@ -2329,7 +2334,7 @@ internal class GroupChatRepository(
             )
 
             val activeMembers = ctx.groupMemberDao?.getMembersForGroup(groupId)?.filter {
-                it.memberId != currentGroup.myMemberId && it.isActive
+                it.memberId != currentGroup.myMemberId && it.isActive && !isGroupMemberRevoked(it)
             } ?: emptyList()
 
             val targetSlots = if (activeMembers.isNotEmpty()) {
@@ -2461,7 +2466,7 @@ internal class GroupChatRepository(
             )
 
             val activeMembers = ctx.groupMemberDao?.getMembersForGroup(groupId)?.filter {
-                it.memberId != currentGroup.myMemberId && it.isActive
+                it.memberId != currentGroup.myMemberId && it.isActive && !isGroupMemberRevoked(it)
             } ?: emptyList()
 
             val targetSlots = if (activeMembers.isNotEmpty()) {
@@ -2605,7 +2610,7 @@ internal class GroupChatRepository(
             )
 
             val activeMembers = ctx.groupMemberDao?.getMembersForGroup(groupId)?.filter {
-                it.memberId != currentGroup.myMemberId && it.isActive
+                it.memberId != currentGroup.myMemberId && it.isActive && !isGroupMemberRevoked(it)
             } ?: emptyList()
 
             val targetSlots = if (activeMembers.isNotEmpty()) {
@@ -2789,7 +2794,7 @@ internal class GroupChatRepository(
             val segmentDurationMs = (durationMs / totalSegments).coerceAtLeast(1)
 
             val activeMembers = ctx.groupMemberDao?.getMembersForGroup(groupId)?.filter {
-                it.memberId != currentGroup.myMemberId && it.isActive
+                it.memberId != currentGroup.myMemberId && it.isActive && !isGroupMemberRevoked(it)
             } ?: emptyList()
 
             val shuffledMembers = if (activeMembers.size > 1) {
@@ -2975,7 +2980,7 @@ internal class GroupChatRepository(
             )
 
             val activeMembers = ctx.groupMemberDao?.getMembersForGroup(groupId)?.filter {
-                it.memberId != currentGroup.myMemberId && it.isActive
+                it.memberId != currentGroup.myMemberId && it.isActive && !isGroupMemberRevoked(it)
             } ?: emptyList()
 
             val shuffledMembers = if (activeMembers.size > 1) {
@@ -3092,7 +3097,7 @@ internal class GroupChatRepository(
         val myMemberIdBytes = ctx.uuidStringToBytes(group.myMemberId)
 
         val activeMembers = ctx.groupMemberDao?.getMembersForGroup(group.groupId)?.filter {
-            it.memberId != group.myMemberId && it.isActive
+            it.memberId != group.myMemberId && it.isActive && !isGroupMemberRevoked(it)
         } ?: emptyList()
 
         val shuffledMembers = if (activeMembers.size > 1) {
@@ -3253,6 +3258,175 @@ internal class GroupChatRepository(
         true
     }
 
+    /**
+     * Rejects a compromised group member via a signed Type `0x0F` (`TYPE_KEY_REVOCATION`) frame,
+     * blocks local communication with both [revokedMemberId] and [revokedContactId], rotates our
+     * group sender key (excluding the compromised member), and broadcasts `0x0F` to remaining active peers.
+     */
+    suspend fun broadcastGroupKeyRevocation(
+        groupId: String,
+        revokedMemberId: String,
+        revokedContactId: String? = null,
+        reasonCode: Byte = BinaryFrameCodec.REVOCATION_REASON_GROUP_MEMBER_REJECTED,
+        offlineMasterSeed: ByteArray,
+        compromisedIdentityHash: ByteArray = CryptoUtils.sha256(revokedMemberId.toByteArray(Charsets.UTF_8)),
+        note: String = ""
+    ): Boolean = withContext(Dispatchers.IO) {
+        require(offlineMasterSeed.size == org.pqchat.dht.crypto.Ed25519Engine.SEED_SIZE) {
+            "offlineMasterSeed must be ${org.pqchat.dht.crypto.Ed25519Engine.SEED_SIZE} bytes"
+        }
+
+        val now = System.currentTimeMillis()
+        val kp = org.pqchat.dht.crypto.Ed25519Engine.generateKeyPairFromSeed(offlineMasterSeed)
+        val masterPk = kp.publicKey.copyOf()
+        kp.seed.fill(0)
+
+        var pendingRekey: PendingGroupRekeyBroadcast? = null
+        var revocationFrames: List<Pair<RatchetChain.SlotParameters, ByteArray>> = emptyList()
+        val groupIdBytes = ctx.uuidStringToBytes(groupId)
+
+        val currentGroupAfterRotate = ctx.getGroupMutex(groupId).withLock {
+            val group = ctx.groupDao?.getGroupById(groupId) ?: return@withLock null
+            val alert = KeyRevocationManager.VerifiedRevocationAlert(
+                revokedIdentifier = revokedMemberId,
+                associatedContactId = revokedContactId,
+                groupId = groupId,
+                revokedEpoch = group.groupEpoch + 1L,
+                reasonCode = reasonCode,
+                revokedAtTimestampUtc = now,
+                offlineMasterPublicKeyHex = CryptoUtils.toHex(masterPk),
+                compromisedIdentityHashHex = CryptoUtils.toHex(compromisedIdentityHash),
+                note = note,
+                requiresQrRehandshake = true
+            )
+            ctx.recordVerifiedRevocation(alert)
+            if (!revokedContactId.isNullOrBlank() && revokedContactId != revokedMemberId) {
+                ctx.recordVerifiedRevocation(alert.copy(revokedIdentifier = revokedContactId))
+            }
+            ctx.groupMemberDao?.markMemberInactive(groupId, revokedMemberId)
+
+            pendingRekey = rotateGroupSenderKeyStateLocked(group)
+            val rotatedGroup = ctx.groupDao.getGroupById(groupId) ?: return@withLock null
+            val myMemberIdBytes = ctx.uuidStringToBytes(rotatedGroup.myMemberId)
+
+            val activeMembers = ctx.groupMemberDao?.getMembersForGroup(groupId)?.filter {
+                it.memberId != rotatedGroup.myMemberId && it.isActive && !isGroupMemberRevoked(it)
+            } ?: emptyList()
+
+            val baseSlot = RatchetChain.deriveSlot(rotatedGroup.rawMyChainKeyOut, rotatedGroup.myCounterOut)
+            val plaintext = BinaryFrameCodec.encodeKeyRevocation(
+                seqNum = rotatedGroup.myCounterOut and 0xFFFF,
+                ackNum = 0,
+                timestampUTC = now,
+                flags = (BinaryFrameCodec.KEY_REVOCATION_FLAG_GROUP_SCOPED.toInt() or BinaryFrameCodec.KEY_REVOCATION_FLAG_REQUIRE_QR_REHANDSHAKE.toInt()).toByte(),
+                reasonCode = reasonCode,
+                revokedEpoch = rotatedGroup.groupEpoch,
+                revokedAtTimestampUtc = now,
+                groupId = groupIdBytes,
+                compromisedIdentityHash = compromisedIdentityHash,
+                offlineMasterPrivateSeed = offlineMasterSeed,
+                revokedIdentifier = revokedMemberId,
+                note = note,
+                obfuscateTimestamp = true
+            )
+
+            revocationFrames = try {
+                activeMembers.map { member ->
+                    val slot = RatchetChain.deriveGroupRecipientSlot(
+                        chainKey = rotatedGroup.rawMyChainKeyOut,
+                        counter = rotatedGroup.myCounterOut,
+                        groupId = groupIdBytes,
+                        senderMemberId = myMemberIdBytes,
+                        recipientMemberId = ctx.uuidStringToBytes(member.memberId)
+                    )
+                    val frame = BinaryFrameCodec.packGroupAeadFrame(
+                        key = slot.msgKey,
+                        plaintext = plaintext,
+                        target = slot.target,
+                        groupId = groupIdBytes,
+                        senderMemberId = myMemberIdBytes
+                    )
+                    slot to frame
+                }
+            } finally {
+                plaintext.fill(0)
+            }
+
+            ctx.groupDao.updateOutgoingState(
+                groupId = groupId,
+                counterOut = rotatedGroup.myCounterOut + 1,
+                chainKeyOut = EncryptedBlob(baseSlot.nextChainKey, "groups", groupId, "myChainKeyOut"),
+                lastActive = now
+            )
+
+            val alertText = buildString {
+                append("[VERIFIED KEY REVOCATION] ")
+                append("Group member '$revokedMemberId' rejected and revoked at epoch ${rotatedGroup.groupEpoch}. ")
+                if (note.isNotBlank()) append("Note: $note. ")
+                append("Sender keys rotated; new QR handshake required.")
+            }
+            ctx.messageDao.insertMessage(
+                MessageEntity(
+                    contactId = groupId,
+                    isOutgoing = true,
+                    seqEpoch = rotatedGroup.myCounterOut / 65536,
+                    seqNum = rotatedGroup.myCounterOut,
+                    ackNum = 0,
+                    timestamp = now,
+                    textContent = alertText,
+                    status = "SENT_DHT",
+                    senderMemberId = rotatedGroup.myMemberId,
+                    senderName = "You"
+                )
+            )
+            rotatedGroup
+        } ?: return@withContext false
+
+        pendingRekey?.let { rekey ->
+            withContext(NonCancellable) {
+                broadcastGroupRekeyControls(rekey)
+            }
+        }
+
+        if (revocationFrames.isEmpty()) return@withContext true
+
+        var anySent = false
+        if (ctx.isStrictPoissonShaping()) {
+            val outbound = revocationFrames.map { (slot, frame) ->
+                OutboundPoissonFrame(
+                    target = slot.target,
+                    payload = frame,
+                    seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                    salt = null,
+                    sk = slot.edPrivateKeySeed.copyOf(),
+                    skipLocalStore = true,
+                    seqNum = currentGroupAfterRotate.myCounterOut,
+                    contactId = groupId,
+                    packetClass = PacketClass.URGENT_CONTROL,
+                    onSent = { ok ->
+                        if (ok) ctx.decoyTargetPool.registerPopulatedTarget(slot.target)
+                    }
+                )
+            }
+            ctx.outboundPoissonQueue.enqueueInterleaved(outbound)
+            anySent = true
+        } else {
+            for ((slot, frame) in revocationFrames) {
+                val ok = ctx.pollingCoordinator.putGroupFrameWithRetries(
+                    target = slot.target,
+                    frame = frame,
+                    signingKey = slot.edPrivateKeySeed
+                )
+                if (ok) {
+                    ctx.decoyTargetPool.registerPopulatedTarget(slot.target)
+                    anySent = true
+                }
+                slot.edPrivateKeySeed.fill(0)
+            }
+        }
+        anySent
+    }
+
     private suspend fun rotateGroupSenderKeyInternal(group: GroupEntity) {
         val pendingRekey = rotateGroupSenderKeyStateLocked(group)
         broadcastGroupRekeyControls(pendingRekey)
@@ -3297,7 +3471,7 @@ internal class GroupChatRepository(
             val myMemberIdBytes = ctx.uuidStringToBytes(rekey.myMemberId)
 
             val eligibleMembers = members.filter {
-                it.isActive && it.memberId != rekey.myMemberId && it.contactId != null
+                it.isActive && it.memberId != rekey.myMemberId && it.contactId != null && !isGroupMemberRevoked(it)
             }.let {
                 if (it.size > 1) it.shuffled(CryptoUtils.secureRandom) else it
             }
@@ -3443,6 +3617,10 @@ internal class GroupChatRepository(
         slot: RatchetChain.SlotParameters,
         frameMsg: BinaryFrameCodec.FrameMessage
     ): Pair<String, Boolean>? {
+        if (isGroupMemberRevoked(senderMember) && frameMsg.msgType != BinaryFrameCodec.TYPE_KEY_REVOCATION) {
+            ctx.logW("KeyRevocation", "Dropped group frame msgType=${frameMsg.msgType} from revoked member=${senderMember.memberId}")
+            return null
+        }
         when (frameMsg.msgType) {
             BinaryFrameCodec.TYPE_TEXT_MESSAGE -> {
                 val textPayload = frameMsg.payload as BinaryFrameCodec.DecodedPayload.TextMessage
@@ -3645,6 +3823,28 @@ internal class GroupChatRepository(
                     return Pair(preview, false)
                 }
             }
+            BinaryFrameCodec.TYPE_KEY_REVOCATION -> {
+                val revPayload = frameMsg.payload as BinaryFrameCodec.DecodedPayload.KeyRevocation
+                val signerId = if (revPayload.reasonCode == BinaryFrameCodec.REVOCATION_REASON_GROUP_MEMBER_REJECTED) {
+                    senderMember.contactId ?: senderMember.memberId
+                } else {
+                    null
+                }
+                val accepted = ctx.directMessageRepo.handleIncomingKeyRevocation(
+                    contactId = senderMember.contactId ?: senderMember.memberId,
+                    payload = revPayload,
+                    groupId = groupId,
+                    seqNum = slot.counter,
+                    ackNum = frameMsg.ackNum,
+                    timestampUtc = frameMsg.timestampUTC,
+                    senderMemberId = senderMember.memberId,
+                    senderName = senderMember.rawMemberName,
+                    signerIdentifier = signerId
+                )
+                if (accepted) {
+                    return Pair("[VERIFIED KEY REVOCATION] ${revPayload.revokedIdentifier}", false)
+                }
+            }
             else -> {}
         }
         return null
@@ -3749,7 +3949,7 @@ internal class GroupChatRepository(
         members: List<GroupMemberEntity>
     ): Boolean {
         val eligibleMembers = members.filter {
-            it.memberId != myMemberId && !it.rawChainKeyIn.all { b -> b == 0.toByte() }
+            it.memberId != myMemberId && it.isActive && !isGroupMemberRevoked(it) && !it.rawChainKeyIn.all { b -> b == 0.toByte() }
         }
         if (eligibleMembers.isEmpty()) return false
         val results = coroutineScope {

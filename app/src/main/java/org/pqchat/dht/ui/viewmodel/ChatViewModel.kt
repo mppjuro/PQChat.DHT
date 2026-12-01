@@ -17,6 +17,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import org.pqchat.dht.crypto.CryptoUtils
+import org.pqchat.dht.protocol.KeyRevocationManager
 import org.pqchat.dht.data.db.AppDatabase
 import org.pqchat.dht.data.db.ContactEntity
 import org.pqchat.dht.data.db.GroupEntity
@@ -126,6 +127,56 @@ class ChatViewModel @JvmOverloads constructor(
             else flowOf(false)
         }
         .stateIn(viewModelScope, SharingStarted.Lazily, false)
+
+    val verifiedRevocationAlerts: StateFlow<Map<String, KeyRevocationManager.VerifiedRevocationAlert>> =
+        repository.verifiedRevocationAlerts
+
+    fun revokeCompromisedContact(
+        contactId: String,
+        note: String = "Compromised device revoked"
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val masterSeed = settingsManager?.getOrCreateMasterIdentitySeed()
+                ?: CryptoUtils.secureRandomBytes(32)
+            val offlineKp = KeyRevocationManager.deriveOfflineMasterKeyPair(masterSeed)
+            try {
+                repository.sendKeyRevocationFrame(
+                    contactId = contactId,
+                    revokedIdentifier = contactId,
+                    offlineMasterSeed = offlineKp.seed,
+                    note = note
+                )
+            } finally {
+                offlineKp.seed.fill(0)
+                masterSeed.fill(0)
+            }
+        }
+    }
+
+    fun revokeCompromisedGroupMember(
+        groupId: String,
+        memberId: String,
+        associatedContactId: String?,
+        note: String = "Group member compromised"
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val masterSeed = settingsManager?.getOrCreateMasterIdentitySeed()
+                ?: CryptoUtils.secureRandomBytes(32)
+            val offlineKp = KeyRevocationManager.deriveOfflineMasterKeyPair(masterSeed)
+            try {
+                repository.broadcastGroupKeyRevocation(
+                    groupId = groupId,
+                    revokedMemberId = memberId,
+                    revokedContactId = associatedContactId,
+                    offlineMasterSeed = offlineKp.seed,
+                    note = note
+                )
+            } finally {
+                offlineKp.seed.fill(0)
+                masterSeed.fill(0)
+            }
+        }
+    }
 
     val imageDownloadProgress: StateFlow<Map<String, ChatRepository.ImageDownloadProgress>> = repository.imageDownloadProgress
 
@@ -1123,6 +1174,7 @@ class ChatViewModel @JvmOverloads constructor(
                         )
 
                         repository.addContact(newContact)
+                        repository.clearRevocationAfterQrRehandshake(newContact.id)
                         _aliceHandshakeState.value = null
                         _isHandshaking.value = false
                         _handshakeCompleted.value = HandshakeCompletedState(
@@ -1306,6 +1358,7 @@ class ChatViewModel @JvmOverloads constructor(
                     )
 
                     repository.addContact(newContact)
+                    repository.clearRevocationAfterQrRehandshake(newContact.id)
                     _isHandshaking.value = false
                     _handshakeCompleted.value = HandshakeCompletedState(
                         contactId = newContactId,
@@ -1449,6 +1502,7 @@ class ChatViewModel @JvmOverloads constructor(
                             fingerprint = bobResult.fingerprint
                         )
                         repository.addContact(newContact)
+                        repository.clearRevocationAfterQrRehandshake(newContact.id)
                         _isHandshaking.value = false
                         _handshakeCompleted.value = HandshakeCompletedState(
                             contactId = newContactId,

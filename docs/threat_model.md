@@ -143,6 +143,26 @@ In BEP 44-compliant distributed DHT stores, after a message is received and ackn
   - To nodes and network observers, the write is completely indistinguishable from regular message publishing, rekeying, or cover traffic.
   - This completely eliminates metadata leakage regarding message delivery.
 
+### 3.7. Device Compromise & Decentralized Key Revocation (Frame 0x0F)
+
+In a serverless, zero-account messaging architecture without central PKI or revocation servers (CRLs/OCSP), physical theft, device seizure, or private key loss creates two severe threats:
+1. **Impersonation & Post-Compromise Injection:** An adversary extracting active `ML-KEM-512` / `Ed25519` / ratchet keys from a seized device could continue injecting authenticated messages into existing 1-on-1 or group sessions.
+2. **Unauthorized Revocation Spoofing (DoS):** If an adversary or rogue peer could forge a revocation claim without cryptographic proof of the owner's offline backup authority, they could permanently sever legitimate communication channels.
+
+**PQChat.DHT Decentralized Revocation Architecture:**
+1. **Onboarding Offline Master Key:**
+   - During onboarding, a 32-byte Master Identity Seed is generated (backed up offline via Shamir's Secret Sharing $k=2, n=3$ over $\text{GF}(256)$ or PNG-8 steganographic backup).
+   - `KeyRevocationManager.deriveOfflineMasterKeyPair` deterministically derives a dedicated Ed25519 Offline Master Key via HKDF-SHA512 (`salt = "PQCHAT_OFFLINE_MASTER_KEY_SALT_V1"`, `info = "ed25519-offline-revocation-key-v1"`). The private signing seed is never transmitted over the DHT and is zeroed from RAM immediately after signing.
+2. **Type `0x0F` (`TYPE_KEY_REVOCATION`) 900-Byte Frame:**
+   - The revocation certificate carries `version` (1 B), `flags` (1 B: `GROUP_SCOPED`, `REQUIRE_QR_REHANDSHAKE`), `reasonCode` (1 B), monotonic `revokedEpoch` (8 B), `revokedAtTimestampUtc` (8 B), `groupId` (16 B), `compromisedIdentityHash` (32 B), `offlineMasterPublicKey` (32 B), `offlineMasterSignature` (64 B), and length-delimited `revokedIdentifier` and `note`, padded with CSPRNG noise to **exactly 900 bytes** (`MAX_FRAME_PAYLOAD_BYTES`, 904 B Bencode) so external DHT observers cannot distinguish revocations from normal traffic or cover chaff.
+   - The Ed25519 signature binds a domain-separated transcript (`"PQCHAT_FRAME_0F_KEY_REVOCATION_V1" || version || flags || reasonCode || revokedEpoch || timestamp || groupId || compromisedIdentityHash || revokedIdentifier || note`).
+3. **Verified Compromise Warning & Fail-Closed Quarantine:**
+   - Upon receiving a `0x0F` frame, `KeyRevocationManager.verifyKeyRevocationFrame` enforces version bounds, pinned Offline Master Public Key matching (when bound), Ed25519 signature verification, and monotonic `revokedEpoch` replay rejection. Forged frames are dropped and logged as `FORGED_KEY_REVOCATION` adversarial telemetry.
+   - Verified revocations trigger a persistent **Verified Compromise Warning** in `ChatRepository` and `ChatScreen`:
+     - All outbound and inbound 1-on-1 communications with the compromised identifier are **blocked fail-closed**.
+     - In group chats, if **any member** rejects a compromised device via a `0x0F` Revocation Frame, peers deactivate that member, exclude their `memberId` and `contactId` from all future fan-out slots, and immediately rotate Sender Keys (`rotateGroupSenderKey`) to restore post-compromise secrecy.
+     - Communication with the revoked peer remains locked until a fresh **QR Handshake** establishes a brand-new `X25519 + ML-KEM-512` and `Ed25519` key hierarchy.
+
 ---
 
 ## 4. Defense Countermeasure Architecture
@@ -160,6 +180,7 @@ In BEP 44-compliant distributed DHT stores, after a message is received and ackn
 │ 7. Stratified Polling     │ Constant-budget (N_poll = 8) target sample │
 │ 8. WFQ Poisson Queue      │ 5-class deterministic 8-slot queue frame   │
 │ 9. Lifecycle Adaptation   │ Noise disabled in Doze, intervals to 15m   │
+│10. Key Revocation (0x0F)  │ Offline Master Key signed 900B quarantine  │
 └───────────────────────────┴────────────────────────────────────────────┘
 ```
 

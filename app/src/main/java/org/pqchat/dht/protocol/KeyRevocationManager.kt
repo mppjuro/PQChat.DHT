@@ -1,7 +1,9 @@
 package org.pqchat.dht.protocol
 
+import org.pqchat.dht.crypto.BinaryFrameCodec
 import org.pqchat.dht.crypto.CryptoUtils
 import org.pqchat.dht.crypto.Ed25519Engine
+import org.pqchat.dht.crypto.HkdfSha512
 import org.pqchat.dht.crypto.HybridKemEngine
 import java.nio.ByteBuffer
 import java.util.concurrent.ConcurrentHashMap
@@ -24,6 +26,30 @@ class KeyRevocationManager {
 
     companion object {
         private val REVOCATION_DOMAIN = "PQCHAT_KEY_REVOCATION_V1".toByteArray(Charsets.UTF_8)
+        private val OFFLINE_MASTER_SALT = "PQCHAT_OFFLINE_MASTER_KEY_SALT_V1".toByteArray(Charsets.UTF_8)
+        private val OFFLINE_MASTER_INFO = "ed25519-offline-revocation-key-v1".toByteArray(Charsets.UTF_8)
+
+        /**
+         * Deterministically derives the device's Offline Master Ed25519 key pair from the
+         * onboarding 32-byte Master Identity Seed (Shamir-backed backup key).
+         * Caller must zero the returned [Ed25519Engine.KeyPair.seed] immediately after signing.
+         */
+        fun deriveOfflineMasterKeyPair(masterIdentitySeed: ByteArray): Ed25519Engine.KeyPair {
+            require(masterIdentitySeed.size == 32) {
+                "Master identity seed must be 32 bytes, got ${masterIdentitySeed.size}"
+            }
+            val derivedSeed = HkdfSha512.derive(
+                salt = OFFLINE_MASTER_SALT,
+                ikm = masterIdentitySeed,
+                info = OFFLINE_MASTER_INFO,
+                length = Ed25519Engine.SEED_SIZE
+            )
+            return try {
+                Ed25519Engine.generateKeyPairFromSeed(derivedSeed)
+            } finally {
+                derivedSeed.fill(0)
+            }
+        }
     }
 
     data class FirstVerifiedQrBinding(
@@ -62,7 +88,118 @@ class KeyRevocationManager {
         val rejectedReason: String? = null
     )
 
+    data class VerifiedRevocationAlert(
+        val revokedIdentifier: String,
+        val associatedContactId: String?,
+        val groupId: String?,
+        val revokedEpoch: Long,
+        val reasonCode: Byte,
+        val revokedAtTimestampUtc: Long,
+        val offlineMasterPublicKeyHex: String,
+        val compromisedIdentityHashHex: String,
+        val note: String,
+        val requiresQrRehandshake: Boolean = true
+    )
+
+    sealed class FrameRevocationVerification {
+        data class Verified(val alert: VerifiedRevocationAlert) : FrameRevocationVerification()
+        data class Rejected(val reason: String) : FrameRevocationVerification()
+    }
+
     private val peerStates = ConcurrentHashMap<String, PeerEpochState>()
+    private val pinnedOfflineMasterKeys = ConcurrentHashMap<String, ByteArray>()
+    private val verifiedRevokedEpochs = ConcurrentHashMap<String, Long>()
+
+    fun registerPinnedOfflineMasterKey(identifier: String, offlineMasterPublicKey: ByteArray) {
+        require(identifier.isNotBlank()) { "Identifier must not be blank" }
+        require(offlineMasterPublicKey.size == Ed25519Engine.PUBLIC_KEY_SIZE) {
+            "Offline Master public key must be ${Ed25519Engine.PUBLIC_KEY_SIZE} bytes"
+        }
+        pinnedOfflineMasterKeys[identifier] = offlineMasterPublicKey.copyOf()
+    }
+
+    fun getPinnedOfflineMasterKey(identifier: String): ByteArray? =
+        pinnedOfflineMasterKeys[identifier]?.copyOf()
+
+    fun clearPinnedOfflineMasterKey(identifier: String) {
+        pinnedOfflineMasterKeys.remove(identifier)
+    }
+
+    fun clearVerifiedRevokedEpoch(identifier: String) {
+        verifiedRevokedEpochs.remove(identifier)
+    }
+
+    /**
+     * Verifies a Type `0x0F` [BinaryFrameCodec.DecodedPayload.KeyRevocation] frame against:
+     * 1. Frame version & cryptographic field dimensions
+     * 2. Pinned Offline Master Public Key (when bound for [payload.revokedIdentifier] or [contactId])
+     * 3. Ed25519 signature over the domain-separated revocation transcript
+     * 4. Monotonic revocation epoch against previously verified revocations
+     */
+    fun verifyKeyRevocationFrame(
+        payload: BinaryFrameCodec.DecodedPayload.KeyRevocation,
+        contactId: String?,
+        groupId: String?,
+        signerIdentifier: String? = null
+    ): FrameRevocationVerification {
+        if (payload.version != BinaryFrameCodec.KEY_REVOCATION_VERSION) {
+            return FrameRevocationVerification.Rejected("UNSUPPORTED_REVOCATION_VERSION")
+        }
+        if (payload.revokedIdentifier.isBlank()) {
+            return FrameRevocationVerification.Rejected("EMPTY_REVOKED_IDENTIFIER")
+        }
+        if (payload.offlineMasterPublicKey.size != Ed25519Engine.PUBLIC_KEY_SIZE) {
+            return FrameRevocationVerification.Rejected("INVALID_OFFLINE_MASTER_PK_SIZE")
+        }
+        if (payload.offlineMasterSignature.size != Ed25519Engine.SIGNATURE_SIZE) {
+            return FrameRevocationVerification.Rejected("INVALID_OFFLINE_MASTER_SIG_SIZE")
+        }
+        if (payload.compromisedIdentityHash.size != 32) {
+            return FrameRevocationVerification.Rejected("INVALID_COMPROMISED_HASH_SIZE")
+        }
+
+        val keyLookupId = signerIdentifier ?: payload.revokedIdentifier
+        val pinnedKey = pinnedOfflineMasterKeys[keyLookupId]
+            ?: if (signerIdentifier == null) contactId?.let { pinnedOfflineMasterKeys[it] } else null
+        if (pinnedKey != null && !payload.offlineMasterPublicKey.contentEquals(pinnedKey)) {
+            return FrameRevocationVerification.Rejected("OFFLINE_MASTER_KEY_MISMATCH")
+        }
+
+        if (!BinaryFrameCodec.verifyKeyRevocationSignature(payload)) {
+            return FrameRevocationVerification.Rejected("INVALID_OFFLINE_MASTER_SIGNATURE")
+        }
+
+        val prevEpoch = verifiedRevokedEpochs[payload.revokedIdentifier]
+        if (prevEpoch != null && payload.revokedEpoch <= prevEpoch) {
+            return FrameRevocationVerification.Rejected("STALE_OR_REPLAYED_REVOCATION_EPOCH")
+        }
+        verifiedRevokedEpochs[payload.revokedIdentifier] = payload.revokedEpoch
+
+        val resolvedGroupId = groupId ?: if (payload.isGroupScoped && payload.groupId.any { it != 0.toByte() }) {
+            try {
+                val bb = ByteBuffer.wrap(payload.groupId)
+                java.util.UUID(bb.long, bb.long).toString()
+            } catch (_: Exception) {
+                CryptoUtils.toHex(payload.groupId)
+            }
+        } else {
+            null
+        }
+
+        val alert = VerifiedRevocationAlert(
+            revokedIdentifier = payload.revokedIdentifier,
+            associatedContactId = contactId,
+            groupId = resolvedGroupId,
+            revokedEpoch = payload.revokedEpoch,
+            reasonCode = payload.reasonCode,
+            revokedAtTimestampUtc = payload.revokedAtTimestampUtc,
+            offlineMasterPublicKeyHex = CryptoUtils.toHex(payload.offlineMasterPublicKey),
+            compromisedIdentityHashHex = CryptoUtils.toHex(payload.compromisedIdentityHash),
+            note = payload.note,
+            requiresQrRehandshake = payload.requiresQrRehandshake
+        )
+        return FrameRevocationVerification.Verified(alert)
+    }
 
     /**
      * Binds [recoveryPublicKey] immutably to the first SAS-verified QR handshake for [contactId].

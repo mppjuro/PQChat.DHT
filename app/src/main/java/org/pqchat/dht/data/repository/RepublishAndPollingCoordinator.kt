@@ -987,6 +987,37 @@ internal class RepublishAndPollingCoordinator(
                             }
                             true
                         }
+                        BinaryFrameCodec.TYPE_KEY_REVOCATION -> {
+                            val revPayload = frameMsg.payload as BinaryFrameCodec.DecodedPayload.KeyRevocation
+                            ctx.directMessageRepo.handleIncomingKeyRevocation(
+                                contactId = contactId,
+                                payload = revPayload,
+                                groupId = null,
+                                seqNum = skippedKey.slotIndex,
+                                ackNum = frameMsg.ackNum,
+                                timestampUtc = frameMsg.timestampUTC
+                            )
+                            bitmap.markReceived(skippedKey.slotIndex)
+                            ctx.contactDao.updateIncomingStateWithBitmap(
+                                id = contactId,
+                                counterIn = contact.counterIn,
+                                chainKeyIn = contact.chainKeyIn,
+                                bitmapBase = bitmap.windowBase,
+                                bitmap = bitmap.toByteArray()
+                            )
+                            val rawRatchetKey = skippedKey.rawMsgKey.copyOf()
+                            skippedKey.destroy()
+                            ctx.skippedKeyDao?.deleteSkippedKey(contactId, skippedKey.slotIndex)
+                            if (!isSelf) {
+                                ctx.enqueueCoverAck(
+                                    contactId = contactId,
+                                    messageId = "${skippedKey.slotIndex}",
+                                    ratchetKey = rawRatchetKey,
+                                    seqNum = skippedKey.slotIndex
+                                )
+                            }
+                            true
+                        }
                         else -> {
                             harvestUndecryptableItem(skippedKey.target, item)
                             false

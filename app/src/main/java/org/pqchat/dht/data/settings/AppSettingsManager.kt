@@ -404,6 +404,57 @@ class AppSettingsManager(
         cachedMasterSeed = null
     }
 
+    /**
+     * Derives the device's 32-byte Ed25519 Offline Master Public Key from the onboarding
+     * Master Identity Seed while immediately zeroing sensitive seed buffers.
+     */
+    fun getOfflineMasterPublicKey(): ByteArray {
+        val seed = getOrCreateMasterIdentitySeed()
+        val kp = try {
+            org.pqchat.dht.protocol.KeyRevocationManager.deriveOfflineMasterKeyPair(seed)
+        } finally {
+            seed.fill(0)
+        }
+        return try {
+            kp.publicKey.copyOf()
+        } finally {
+            kp.seed.fill(0)
+        }
+    }
+
+    /**
+     * Signs an arbitrary [transcript] using the onboarding Offline Master Ed25519 key pair.
+     * Returns `(publicKey32B, signature64B)` and zeroes all sensitive key buffers before returning.
+     */
+    fun signWithOfflineMasterKey(transcript: ByteArray): Pair<ByteArray, ByteArray> {
+        val seed = getOrCreateMasterIdentitySeed()
+        val kp = try {
+            org.pqchat.dht.protocol.KeyRevocationManager.deriveOfflineMasterKeyPair(seed)
+        } finally {
+            seed.fill(0)
+        }
+        return try {
+            val sig = org.pqchat.dht.crypto.Ed25519Engine.sign(kp.seed, transcript)
+            kp.publicKey.copyOf() to sig
+        } finally {
+            kp.seed.fill(0)
+        }
+    }
+
+    fun loadVerifiedRevocationAlertsJson(): String? =
+        prefs?.getString(KEY_VERIFIED_REVOCATION_ALERTS, null)
+
+    fun saveVerifiedRevocationAlertsJson(json: String) {
+        prefs?.edit()?.putString(KEY_VERIFIED_REVOCATION_ALERTS, json)?.apply()
+    }
+
+    fun getPeerOfflineMasterKeyHex(identifier: String): String? =
+        prefs?.getString("$KEY_PEER_OFFLINE_MASTER_PREFIX$identifier", null)
+
+    fun setPeerOfflineMasterKeyHex(identifier: String, publicKeyHex: String) {
+        prefs?.edit()?.putString("$KEY_PEER_OFFLINE_MASTER_PREFIX$identifier", publicKeyHex)?.apply()
+    }
+
     fun setThemeMode(mode: ThemeMode) {
         prefs?.edit()?.putString(KEY_THEME_MODE, mode.name)?.apply()
         _themeMode.value = mode
@@ -601,6 +652,7 @@ class AppSettingsManager(
                 ?.remove(KEY_CANARY_TRIGGERED)
                 ?.remove(KEY_MASTER_IDENTITY_SEED_ENC)
                 ?.remove(KEY_MASTER_IDENTITY_FP)
+                ?.remove(KEY_VERIFIED_REVOCATION_ALERTS)
                 ?.apply()
             clearCachedMasterSeed()
             _masterIdentityFingerprint.value = "UNINITIALIZED"
@@ -821,6 +873,8 @@ class AppSettingsManager(
         private const val KEY_TRANSPORT_MODE = "transport_mode"
         private const val KEY_MASTER_IDENTITY_SEED_ENC = "master_identity_seed_enc"
         private const val KEY_MASTER_IDENTITY_FP = "master_identity_fp"
+        private const val KEY_VERIFIED_REVOCATION_ALERTS = "verified_revocation_alerts_json"
+        private const val KEY_PEER_OFFLINE_MASTER_PREFIX = "peer_offline_master_pk_"
     }
 }
 

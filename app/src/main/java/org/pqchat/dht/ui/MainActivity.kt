@@ -325,6 +325,10 @@ fun MainAppNavigation(
                 onBack = {
                     viewModel.unselectContact()
                     currentScreen = Screen.ContactList
+                },
+                onForceQrRehandshake = {
+                    viewModel.unselectContact()
+                    currentScreen = Screen.Handshake(isBob = false)
                 }
             )
         }

@@ -58,6 +58,7 @@ fun ContactListScreen(
     val isStrictPoissonShapingEnabled by viewModel.isStrictPoissonShapingEnabled.collectAsState()
 
     val isSyncing by viewModel.isSyncing.collectAsState()
+    val verifiedRevocationAlerts by viewModel.verifiedRevocationAlerts.collectAsState()
 
 
     // Format countdown label: e.g. "12s", "1:04"
@@ -534,6 +535,7 @@ fun ContactListScreen(
                     items(peerContacts, key = { it.id }) { contact ->
                         ContactItem(
                             contact = contact,
+                            isRevoked = verifiedRevocationAlerts.containsKey(contact.id),
                             onClick = { onContactClick(contact.id) }
                         )
                         Spacer(modifier = Modifier.height(8.dp))
@@ -558,6 +560,7 @@ fun ContactListScreen(
 @Composable
 fun ContactItem(
     contact: ContactEntity,
+    isRevoked: Boolean = false,
     onClick: () -> Unit
 ) {
     val appColors = LocalAppColors.current
@@ -567,7 +570,11 @@ fun ContactItem(
         shape = RoundedCornerShape(12.dp),
         modifier = Modifier
             .fillMaxWidth()
-            .border(1.dp, appColors.border, RoundedCornerShape(12.dp))
+            .border(
+                width = if (isRevoked) 1.5.dp else 1.dp,
+                color = if (isRevoked) CrimsonDanger else appColors.border,
+                shape = RoundedCornerShape(12.dp)
+            )
             .clickable(onClick = onClick)
             .testTag("contact_item_${contact.rawName}")
     ) {
@@ -620,21 +627,36 @@ fun ContactItem(
                     }
                 }
                 Spacer(modifier = Modifier.height(2.dp))
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = "Post-Quantum Ratchet (FIPS 203)",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = ElectricGreen.copy(alpha = 0.8f)
-                    )
-                    if (contact.sas.isNotEmpty()) {
-                        Spacer(modifier = Modifier.width(6.dp))
+                if (isRevoked) {
+                    Surface(
+                        color = CrimsonDanger.copy(alpha = 0.16f),
+                        shape = RoundedCornerShape(6.dp)
+                    ) {
                         Text(
-                            text = "• SAS: ${contact.sas}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = if (contact.isVerified) ElectricGreen else AmberWarning,
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.Medium
+                            text = "REVOKED • Re-Handshake Required",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = CrimsonDanger,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                         )
+                    }
+                } else {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = "Post-Quantum Ratchet (FIPS 203)",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = ElectricGreen.copy(alpha = 0.8f)
+                        )
+                        if (contact.sas.isNotEmpty()) {
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "• SAS: ${contact.sas}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (contact.isVerified) ElectricGreen else AmberWarning,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
                     }
                 }
             }
