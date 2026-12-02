@@ -301,6 +301,34 @@ class DhtLeafNodePutLookupTest {
     }
 
     @Test
+    fun testForcedLocalRebootstrapRefreshesStarvedRoutingTable() = runBlocking {
+        val previousEndpoints = DhtLeafNode.customBootstrapEndpoints
+        val previousLoopbackMode = DhtLeafNode.isTestLoopbackMode
+        val bootstrapNode = DhtLeafNode(autoBootstrap = false)
+        val node = DhtLeafNode(autoBootstrap = false)
+        try {
+            DhtLeafNode.isTestLoopbackMode = false
+            bootstrapNode.initSocket()
+            bootstrapNode.start()
+            node.initSocket()
+            node.start()
+            DhtLeafNode.customBootstrapEndpoints = listOf("127.0.0.1" to bootstrapNode.localPort)
+
+            node.rebootstrap(force = true)
+
+            assertTrue(
+                "forced local rebootstrap must contact the configured bootstrap node",
+                node.getActivePeerCount() > 0
+            )
+        } finally {
+            node.stop()
+            bootstrapNode.stop()
+            DhtLeafNode.customBootstrapEndpoints = previousEndpoints
+            DhtLeafNode.isTestLoopbackMode = previousLoopbackMode
+        }
+    }
+
+    @Test
     fun testPutMutableContinuesDiscoveryBeyondHop3EvenAfterCollectingManyTokens() = runBlocking {
         val seed = CryptoUtils.secureRandomBytes(32)
         val keyPair = Ed25519Engine.generateKeyPairFromSeed(seed)
