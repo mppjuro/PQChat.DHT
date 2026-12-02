@@ -21,7 +21,7 @@ object NotificationHelper {
     const val FOREGROUND_NOTIFICATION_ID = 4402
     const val POLLING_WORKER_NOTIFICATION_ID = 4403
     const val DEFAULT_ENCRYPTED_PREVIEW = "New post-quantum encrypted message received"
-    const val ENCRYPTED_IMAGE_PREVIEW = "Encrypted image received"
+    const val ENCRYPTED_IMAGE_PREVIEW = "📷 Encrypted image received"
 
     /**
      * Redacts plaintext message previews before passing them to Android's NotificationManager
