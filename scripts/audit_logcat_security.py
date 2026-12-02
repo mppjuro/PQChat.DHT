@@ -58,6 +58,17 @@ AEAD_EXCEPTION_RE = re.compile(r"\b(?:javax\.crypto\.)?AEADBadTagException\b")
 STRICT_MODE_RE = re.compile(
     r"(?:StrictMode policy violation|android\.os\.StrictMode\$[A-Za-z]*Violation\b)"
 )
+# Android `uiautomator dump` unconditionally logs `AccessibilityNodeInfo.toString()` for
+# scrolled/clipped UI nodes via `Log.i("AccessibilityNodeInfoDumper", "Skipping invisible child: ...")`.
+# Rendered chat bubbles legitimately expose message text to Accessibility/UI Automator, so these
+# test-harness-only lines are excluded from plaintext-leak matching while still being scanned for
+# private keys, seeds, TARGET0 digests, pairing QR payloads, AEAD errors, and StrictMode violations.
+UI_AUTOMATOR_DUMPER_SKIP_RE = re.compile(
+    r"^(?:(?:\d{4}-)?\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d{3}\s+\d+\s+\d+\s+[VDIWEF]\s+|"
+    r"(?:(?:\d{4}-)?\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d{3}\s+)?[VDIWEF]/)"
+    r"AccessibilityNodeInfoDumper(?:\(\s*\d+\))?:\s+"
+    r"Skipping invisible child:\s+android\.view\.accessibility\.AccessibilityNodeInfo@[0-9a-fA-F]+\b"
+)
 
 
 @dataclass(frozen=True)
@@ -143,10 +154,13 @@ def scan_line(
     elif len(line) >= 1152 and _contains_864_byte_pairing_b64(line):
         findings.append(AuditFinding(file_label, line_number, "PRIVATE_KEY_OR_SEED_LEAK", "pairing_qr_864b_base64"))
 
-    for probe in forbidden_plaintexts:
-        if probe and probe in line:
-            findings.append(AuditFinding(file_label, line_number, "PLAINTEXT_MESSAGE_LEAK", "forbidden_test_plaintext"))
-            break
+    if not UI_AUTOMATOR_DUMPER_SKIP_RE.search(line):
+        for probe in forbidden_plaintexts:
+            if probe and probe in line:
+                findings.append(
+                    AuditFinding(file_label, line_number, "PLAINTEXT_MESSAGE_LEAK", "forbidden_test_plaintext")
+                )
+                break
 
     if AEAD_EXCEPTION_RE.search(line):
         findings.append(AuditFinding(file_label, line_number, "CRYPTO_AEAD_EXCEPTION", "aead_bad_tag_exception"))
