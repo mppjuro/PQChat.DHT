@@ -14,14 +14,21 @@ import org.pqchat.dht.crypto.BinaryFrameCodec
 import org.pqchat.dht.crypto.CryptoUtils
 import org.pqchat.dht.crypto.Ed25519Engine
 import org.pqchat.dht.data.settings.AppSettingsManager
+import org.pqchat.dht.dht.bencode.Bencode
 import org.pqchat.dht.dht.leaf.DhtClient
 import org.pqchat.dht.dht.leaf.DhtLeafNode
+import org.pqchat.dht.media.VectorSketchCodec
+import org.pqchat.dht.media.voice.VoiceCodec
+import org.pqchat.dht.protocol.ChunkingEngine
+import org.pqchat.dht.protocol.HandshakeManager
 import org.pqchat.dht.research.HistoricalTtlSampler
 import org.pqchat.dht.research.RepublishMode
 import org.pqchat.dht.research.ResearchTelemetryManager
 import org.pqchat.dht.research.TtlSampleEvent
 import java.io.File
 import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
 import java.nio.file.Files
 import java.security.Security
 import java.util.Locale
@@ -307,6 +314,216 @@ class DualStackNightlyBenchmarkTest {
             telemetry.stop()
             dualClient.stop()
             tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    @Timeout(value = 180, unit = TimeUnit.SECONDS)
+    fun `nightly live cluster per-packet priority routing and fallback across network error ISP block and timeout`() = runBlocking {
+        // 1. Live Mainline BEP-44 4-node cluster + client
+        val mainPairs = List(4) {
+            val node = DhtLeafNode(port = 0, autoBootstrap = false)
+            val sock = node.initSocket()
+            node.start()
+            mainNodes.add(node)
+            node to sock.localPort
+        }
+        val mainCluster = mainPairs.map { it.first }
+        val mainPorts = mainPairs.map { it.second }
+        DhtLeafNode.customBootstrapEndpoints = mainPorts.map { "127.0.0.1" to it }
+        for (i in mainCluster.indices) {
+            for (j in mainCluster.indices) {
+                if (i != j) {
+                    mainCluster[i].addPeer(mainCluster[j].myNodeId, InetSocketAddress("127.0.0.1", mainPorts[j]))
+                }
+            }
+        }
+        val mainClient = DhtLeafNode(port = 0, autoBootstrap = false).apply {
+            initSocket()
+            start()
+            mainNodes.add(this)
+        }
+        mainCluster.forEachIndexed { i, n ->
+            mainClient.addPeer(n.myNodeId, InetSocketAddress("127.0.0.1", mainPorts[i]))
+        }
+
+        // 2. Live libp2p cluster + direct receiver peer
+        val libPeers = List(2) {
+            Libp2pKademliaTransport(listenPort = 0, autoBootstrap = false).apply {
+                start(); libp2pNodes.add(this)
+            }
+        }
+        val directReceiver = Libp2pKademliaTransport(listenPort = 0, autoBootstrap = false).apply {
+            start(); libp2pNodes.add(this)
+        }
+        val libClient = Libp2pKademliaTransport(listenPort = -1, autoBootstrap = false, connectTimeoutMs = 400, readTimeoutMs = 400).apply {
+            start(); libp2pNodes.add(this)
+        }
+        libPeers.forEach { p ->
+            libClient.addPeer(Libp2pKademliaTransport.Libp2pPeer(p.myNodeId, "127.0.0.1", p.localPort))
+        }
+        val directReceiverInfo = Libp2pKademliaTransport.Libp2pPeer(directReceiver.myNodeId, "127.0.0.1", directReceiver.localPort)
+        libClient.registerDirectPeer(directReceiverInfo)
+
+        val policy = TransportPriorityPolicy(directAttemptTimeoutMs = 400L, dhtAttemptTimeoutMs = 1_500L)
+        val dualClient = DualStackDhtClient(
+            primaryDht = mainClient,
+            secondaryLibp2p = libClient,
+            initialMode = TransportMode.PRIORITY_ROUTED,
+            failoverThreshold = 2,
+            primaryProbeIntervalMs = 500L,
+            initialPriorityPolicy = policy
+        )
+
+        fun signFrame(frame: ByteArray, target: ByteArray, seed: ByteArray): SignedFrameUnit {
+            val kp = Ed25519Engine.generateKeyPairFromSeed(seed)
+            val sig = Ed25519Engine.sign(seed, Bencode.encodeBep44SignData(frame, DhtClient.DEFAULT_MUTABLE_SEQ, null))
+            kp.seed.fill(0)
+            return SignedFrameUnit(target, frame, DhtClient.DEFAULT_MUTABLE_SEQ, null, kp.publicKey, sig)
+        }
+
+        try {
+            // A. Normal primary paths:
+            // Handshake (0x01) -> Mainline DHT
+            val aliceInit = HandshakeManager.aliceCreateHandshake()
+            val bobHs = HandshakeManager.bobProcessQr(aliceInit.qrBytes)
+            val hsRes = dualClient.putFramesForPacketType(
+                listOf(signFrame(bobHs.frame, bobHs.target0, bobHs.edPrivateKeySeed)),
+                TransportPacketType.HANDSHAKE
+            )
+            assertTrue(hsRes.success)
+            assertEquals(TransportBackend.MAINLINE_BEP44, hsRes.finalBackend)
+            assertFalse(hsRes.usedFallback)
+            val gotHs = dualClient.getMutableForPacketType(aliceInit.target0, skipLocalStore = true, timeoutMs = 2000L, packetType = TransportPacketType.HANDSHAKE)
+            assertNotNull(gotHs)
+            val session = HandshakeManager.aliceFinalize(aliceInit.skA, aliceInit.pkA, aliceInit.seedInit, gotHs!!.v)
+            assertEquals(bobHs.sas, session.sas)
+
+            // Small text -> Mainline DHT
+            val txtKp = Ed25519Engine.generateEphemeralKeyPair()
+            val txtTarget = Ed25519Engine.computeTarget(txtKp.publicKey)
+            val txtFrame = CryptoUtils.secureRandomBytes(BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES)
+            val txtRes = dualClient.putFramesForPacketType(listOf(signFrame(txtFrame, txtTarget, txtKp.seed)), TransportPacketType.SMALL_TEXT)
+            assertTrue(txtRes.success)
+            assertEquals(TransportBackend.MAINLINE_BEP44, txtRes.finalBackend)
+            assertFalse(txtRes.usedFallback)
+
+            // Vector graphic -> Direct libp2p
+            val sketch = VectorSketchCodec.VectorSketch(
+                strokes = listOf(VectorSketchCodec.SketchStroke(0, 1, listOf(VectorSketchCodec.SketchPoint(0.1f, 0.1f), VectorSketchCodec.SketchPoint(0.9f, 0.9f))))
+            )
+            val encodedSketch = VectorSketchCodec.simplifyAndEncodeToBudget(sketch)
+            val vecPt = BinaryFrameCodec.encodeTextMessage(0, 0, System.currentTimeMillis(), encodedSketch.wireText)
+            val vecKp = Ed25519Engine.generateEphemeralKeyPair()
+            val vecTarget = Ed25519Engine.computeTarget(vecKp.publicKey)
+            val vecFrame = BinaryFrameCodec.packAeadFrame(CryptoUtils.secureRandomBytes(32), vecPt, vecTarget, "A_TO_B")
+            val vecRes = dualClient.putFramesForPacketType(listOf(signFrame(vecFrame, vecTarget, vecKp.seed)), TransportPacketType.VECTOR_GRAPHIC)
+            assertTrue(vecRes.success)
+            assertTrue(vecRes.usedDirectLibp2p)
+            assertFalse(vecRes.usedFallback)
+            assertArrayEquals(vecFrame, directReceiver.peekDirectInbox(vecTarget)?.v)
+
+            // LPC-10 Voice Note (3 segments) -> Direct libp2p batch
+            val pcm = ShortArray(VoiceCodec.SAMPLE_RATE) { i -> ((i % 40) * 300).toShort() }
+            val voiceBytes = VoiceCodec.encode(pcm)
+            assertTrue(voiceBytes.isNotEmpty())
+            val voiceUnits = List(3) {
+                val kp = Ed25519Engine.generateEphemeralKeyPair()
+                val t = Ed25519Engine.computeTarget(kp.publicKey)
+                val f = CryptoUtils.secureRandomBytes(BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES)
+                signFrame(f, t, kp.seed).also { kp.seed.fill(0) }
+            }
+            val voiceRes = dualClient.putFramesForPacketType(voiceUnits, TransportPacketType.VOICE_NOTE_LPC10)
+            assertTrue(voiceRes.success)
+            assertTrue(voiceRes.usedDirectLibp2p)
+            assertEquals(3, voiceRes.framesDelivered)
+
+            // B. Live direct libp2p failures (timeout blackhole + closed ISP-blocked port) -> fragmented Mainline DHT fallback
+            libClient.unregisterDirectPeer(directReceiver.myNodeId)
+            val blackhole = ServerSocket(0)
+            val blackholeSockets = mutableListOf<Socket>()
+            val bhThread = Thread {
+                while (!blackhole.isClosed) {
+                    try {
+                        blackholeSockets.add(blackhole.accept())
+                    } catch (_: Exception) {
+                        break
+                    }
+                }
+            }.apply { isDaemon = true; start() }
+
+            try {
+                // Silent blackhole timeout on direct peer -> transparent fragmented DHT fallback
+                val deadNodeId = CryptoUtils.secureRandomBytes(20)
+                libClient.registerDirectPeer(Libp2pKademliaTransport.Libp2pPeer(deadNodeId, "127.0.0.1", blackhole.localPort))
+                val chunkedUnits = ChunkingEngine.splitData(
+                    data = CryptoUtils.secureRandomBytes(ChunkingEngine.CHUNK_SIZE * 2 + 64),
+                    currentEdSeed = CryptoUtils.secureRandomBytes(32),
+                    currentMsgKey = CryptoUtils.secureRandomBytes(32),
+                    seqNum = 1,
+                    ackNum = 0,
+                    direction = "A_TO_B"
+                ).map { signFrame(it.frame, it.target, it.edPrivateKeySeed) }
+
+                val fallbackGraphic = dualClient.putFramesForPacketType(chunkedUnits, TransportPacketType.VECTOR_GRAPHIC)
+                assertTrue(fallbackGraphic.success)
+                assertTrue(fallbackGraphic.usedFallback)
+                assertTrue(fallbackGraphic.usedFragmentedDhtFallback)
+                assertEquals(TransportBackend.MAINLINE_BEP44, fallbackGraphic.finalBackend)
+                assertEquals(chunkedUnits.size, fallbackGraphic.framesDelivered)
+                chunkedUnits.forEach { u ->
+                    assertNotNull(mainClient.getMutable(u.target, skipLocalStore = true, timeoutMs = 2000L))
+                }
+
+                // Closed port (ISP TCP block) -> fragmented DHT fallback for 3-frame LPC-10 voice
+                libClient.unregisterDirectPeer(deadNodeId)
+                val closedPortSock = ServerSocket(0)
+                val closedPort = closedPortSock.localPort
+                closedPortSock.close()
+                libClient.registerDirectPeer(Libp2pKademliaTransport.Libp2pPeer(CryptoUtils.secureRandomBytes(20), "127.0.0.1", closedPort))
+                val voiceFallbackUnits = List(3) {
+                    val kp = Ed25519Engine.generateEphemeralKeyPair()
+                    val t = Ed25519Engine.computeTarget(kp.publicKey)
+                    signFrame(CryptoUtils.secureRandomBytes(BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES), t, kp.seed).also { kp.seed.fill(0) }
+                }
+                val fallbackVoice = dualClient.putFramesForPacketType(voiceFallbackUnits, TransportPacketType.VOICE_NOTE_LPC10)
+                assertTrue(fallbackVoice.success)
+                assertTrue(fallbackVoice.usedFallback)
+                assertTrue(fallbackVoice.usedFragmentedDhtFallback)
+                assertEquals(TransportBackend.MAINLINE_BEP44, fallbackVoice.finalBackend)
+            } finally {
+                runCatching { blackhole.close() }
+                blackholeSockets.forEach { runCatching { it.close() } }
+                bhThread.join(500)
+            }
+
+            // C. Live Mainline DHT outage -> transparent libp2p fallback for HANDSHAKE and SMALL_TEXT
+            mainCluster.forEach { it.stop() }
+            mainClient.stop()
+            val hsFallbackKp = Ed25519Engine.generateEphemeralKeyPair()
+            val hsFallbackTarget = Ed25519Engine.computeTarget(hsFallbackKp.publicKey)
+            val hsFallback = dualClient.putFramesForPacketType(
+                listOf(signFrame(CryptoUtils.secureRandomBytes(BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES), hsFallbackTarget, hsFallbackKp.seed)),
+                TransportPacketType.HANDSHAKE
+            )
+            assertTrue(hsFallback.success)
+            assertTrue(hsFallback.usedFallback)
+            assertEquals(TransportBackend.LIBP2P_KADEMLIA, hsFallback.finalBackend)
+
+            val txtFallbackKp = Ed25519Engine.generateEphemeralKeyPair()
+            val txtFallbackTarget = Ed25519Engine.computeTarget(txtFallbackKp.publicKey)
+            val txtFallback = dualClient.putFramesForPacketType(
+                listOf(signFrame(CryptoUtils.secureRandomBytes(BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES), txtFallbackTarget, txtFallbackKp.seed)),
+                TransportPacketType.SMALL_TEXT
+            )
+            assertTrue(txtFallback.success)
+            assertTrue(txtFallback.usedFallback)
+            assertEquals(TransportBackend.LIBP2P_KADEMLIA, txtFallback.finalBackend)
+
+            aliceInit.destroySensitiveKeys()
+            bobHs.destroySensitiveKeys()
+        } finally {
+            dualClient.stop()
         }
     }
 }

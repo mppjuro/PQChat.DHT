@@ -13,6 +13,8 @@ import org.pqchat.dht.dht.bencode.Bencode
 import org.pqchat.dht.dht.leaf.DhtClient
 import org.pqchat.dht.dht.leaf.DhtLeafNode
 import org.pqchat.dht.dht.leaf.TorTransportMode
+import org.pqchat.dht.network.transport.DualStackDhtClient
+import org.pqchat.dht.network.transport.TransportPacketType
 import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentLinkedQueue
@@ -238,11 +240,16 @@ object WholeRecordCoding {
         discoveryEnabled: Boolean,
         timeoutMs: Long,
         minSeq: Long = -1L,
-        skipLocalStore: Boolean = true
+        skipLocalStore: Boolean = true,
+        packetType: TransportPacketType = TransportPacketType.SMALL_TEXT
     ): LogicalRecord? {
         validateAddress(baseTarget, baseSeed)
         if (dht.torTransportMode == TorTransportMode.BLOCKED_ERROR) return null
-        val original = dht.getMutable(baseTarget, skipLocalStore = skipLocalStore, timeoutMs = timeoutMs, minSeq = minSeq)
+        val original = if (dht is DualStackDhtClient) {
+            dht.getMutableForPacketType(baseTarget, skipLocalStore = skipLocalStore, timeoutMs = timeoutMs, minSeq = minSeq, packetType = packetType)
+        } else {
+            dht.getMutable(baseTarget, skipLocalStore = skipLocalStore, timeoutMs = timeoutMs, minSeq = minSeq)
+        }
         val root = original?.let { decodeAt(baseTarget, baseSeed, baseTarget, 0, it) }
         if (root == null && original != null) {
             return LogicalRecord(original.v, original.seq, original.nodesQueried, original.nodesResponded, original.lookupHops, original)
@@ -257,7 +264,11 @@ object WholeRecordCoding {
                     async {
                         val target = target(baseTarget, baseSeed, index)
                         try {
-                            val item = dht.getMutable(target, skipLocalStore = skipLocalStore, timeoutMs = timeoutMs, minSeq = minSeq)
+                            val item = if (dht is DualStackDhtClient) {
+                                dht.getMutableForPacketType(target, skipLocalStore = skipLocalStore, timeoutMs = timeoutMs, minSeq = minSeq, packetType = packetType)
+                            } else {
+                                dht.getMutable(target, skipLocalStore = skipLocalStore, timeoutMs = timeoutMs, minSeq = minSeq)
+                            }
                             if (item != null) decodeAt(baseTarget, baseSeed, target, index, item)?.let(received::add)
                         } catch (error: CancellationException) {
                             throw error
@@ -282,13 +293,18 @@ object WholeRecordCoding {
         seq: Long,
         dataShards: Int,
         totalShards: Int,
-        skipLocalStore: Boolean = true
+        skipLocalStore: Boolean = true,
+        packetType: TransportPacketType = TransportPacketType.SMALL_TEXT
     ): Boolean {
         require(frame.size == LOGICAL_BYTES && seq >= 0 && validProfile(dataShards, totalShards))
         validateAddress(baseTarget, baseSeed)
         if (dht.torTransportMode == TorTransportMode.BLOCKED_ERROR) return false
         if (dataShards == 1 && totalShards == 1) {
-            return dht.putMutable(baseTarget, frame, seq, sk = baseSeed, skipLocalStore = skipLocalStore)
+            return if (dht is DualStackDhtClient) {
+                dht.putMutableForPacketType(baseTarget, frame, seq, sk = baseSeed, skipLocalStore = skipLocalStore, packetType = packetType).success
+            } else {
+                dht.putMutable(baseTarget, frame, seq, sk = baseSeed, skipLocalStore = skipLocalStore)
+            }
         }
         val shards = encode(frame, baseTarget, baseSeed, seq, dataShards, totalShards)
         return try {
@@ -296,7 +312,11 @@ object WholeRecordCoding {
                 shards.map { shard ->
                     async {
                         try {
-                            dht.putMutable(shard.target, shard.value, shard.seq, sk = shard.signingSeed, skipLocalStore = skipLocalStore)
+                            if (dht is DualStackDhtClient) {
+                                dht.putMutableForPacketType(shard.target, shard.value, shard.seq, sk = shard.signingSeed, skipLocalStore = skipLocalStore, packetType = packetType).success
+                            } else {
+                                dht.putMutable(shard.target, shard.value, shard.seq, sk = shard.signingSeed, skipLocalStore = skipLocalStore)
+                            }
                         } catch (error: CancellationException) {
                             throw error
                         } catch (_: Exception) {

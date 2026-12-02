@@ -10,13 +10,18 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.pqchat.dht.crypto.BinaryFrameCodec
 import org.pqchat.dht.crypto.CryptoUtils
+import org.pqchat.dht.crypto.Ed25519Engine
 import org.pqchat.dht.data.db.ChunkEntity
 import org.pqchat.dht.data.db.ContactEntity
 import org.pqchat.dht.data.db.MessageEntity
 import org.pqchat.dht.data.db.PendingChunkTransferEntity
 import org.pqchat.dht.debug.MessageDebugLogger
+import org.pqchat.dht.dht.bencode.Bencode
 import org.pqchat.dht.dht.leaf.DhtClient
 import org.pqchat.dht.media.voice.VoiceCodec
+import org.pqchat.dht.network.transport.DualStackDhtClient
+import org.pqchat.dht.network.transport.SignedFrameUnit
+import org.pqchat.dht.network.transport.TransportPacketType
 import org.pqchat.dht.protocol.ChunkingEngine
 import org.pqchat.dht.protocol.AttachmentCodingPlan
 import org.pqchat.dht.data.db.AttachmentBudgetReservation
@@ -125,6 +130,10 @@ internal class MediaTransferRepository(
             var currentChainKey: ByteArray = contact.rawChainKeyOut
             var allSucceeded = true
             val segmentDurationMs = (durationMs / totalSegments).coerceAtLeast(1)
+            val dualClient = ctx.dhtLeafNode as? DualStackDhtClient
+            val useBatchDirectDispatch = dualClient != null && (!ctx.isStrictPoissonShaping() || isSelf) && !ctx.isRecordCodingEnabled()
+            val preparedBatch = if (useBatchDirectDispatch) ArrayList<SignedFrameUnit>(totalSegments) else null
+            val seedsToZero = if (useBatchDirectDispatch) ArrayList<ByteArray>(totalSegments) else null
 
             for (segIdx in 0 until totalSegments) {
                 val offset = segIdx * maxSegmentSize
@@ -172,6 +181,7 @@ internal class MediaTransferRepository(
                         seqNum = currentCounter - 1,
                         messageId = msgId,
                         contactId = contactId,
+                        transportPacketType = TransportPacketType.VOICE_NOTE_LPC10,
                         onSent = { success ->
                             if (success) {
                                 ctx.decoyTargetPool.registerPopulatedTarget(slot.target)
@@ -182,15 +192,45 @@ internal class MediaTransferRepository(
                             }
                         }
                     )
+                } else if (preparedBatch != null) {
+                    val kp = Ed25519Engine.generateKeyPairFromSeed(slot.edPrivateKeySeed)
+                    val signData = Bencode.encodeBep44SignData(frame, DhtClient.DEFAULT_MUTABLE_SEQ, null)
+                    val sig = Ed25519Engine.sign(slot.edPrivateKeySeed, signData)
+                    preparedBatch.add(
+                        SignedFrameUnit(
+                            target = slot.target,
+                            payload = frame,
+                            seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                            salt = null,
+                            publicKey = kp.publicKey,
+                            signature = sig
+                        )
+                    )
+                    kp.seed.fill(0)
+                    seedsToZero?.add(slot.edPrivateKeySeed)
                 } else {
                     val ok = ctx.putCodedRecord(
                         target = slot.target,
                         frame = frame,
                         seq = DhtClient.DEFAULT_MUTABLE_SEQ,
                         seed = slot.edPrivateKeySeed,
-                        skipLocalStore = true
+                        skipLocalStore = true,
+                        packetType = TransportPacketType.VOICE_NOTE_LPC10
                     )
                     if (!ok) allSucceeded = false
+                }
+            }
+
+            if (preparedBatch != null && dualClient != null) {
+                try {
+                    val sendRes = dualClient.putFramesForPacketType(
+                        frames = preparedBatch,
+                        packetType = TransportPacketType.VOICE_NOTE_LPC10,
+                        skipLocalStore = true
+                    )
+                    allSucceeded = sendRes.success
+                } finally {
+                    seedsToZero?.forEach { it.fill(0) }
                 }
             }
 
@@ -415,27 +455,60 @@ internal class MediaTransferRepository(
             }
 
             var allSuccess = true
-            for (c in chunks) {
-                MessageDebugLogger.logOutgoingChunkData(
-                    contactId = contactId,
-                    transferId = c.transferId,
-                    chunkIndex = c.chunkIndex,
-                    totalChunks = c.totalChunks,
-                    dataSize = c.frame.size,
-                    target = c.target,
-                    seq = DhtClient.DEFAULT_MUTABLE_SEQ,
-                    frame = c.frame
-                )
-                val ok = ctx.dhtLeafNode.putMutable(
-                    target = c.target,
-                    v = c.frame,
-                    seq = DhtClient.DEFAULT_MUTABLE_SEQ,
-                    sk = c.edPrivateKeySeed,
+            val dualClient = ctx.dhtLeafNode as? DualStackDhtClient
+            if (dualClient != null) {
+                val units = chunks.map { c ->
+                    MessageDebugLogger.logOutgoingChunkData(
+                        contactId = contactId,
+                        transferId = c.transferId,
+                        chunkIndex = c.chunkIndex,
+                        totalChunks = c.totalChunks,
+                        dataSize = c.frame.size,
+                        target = c.target,
+                        seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                        frame = c.frame
+                    )
+                    val kp = Ed25519Engine.generateKeyPairFromSeed(c.edPrivateKeySeed)
+                    val signData = Bencode.encodeBep44SignData(c.frame, DhtClient.DEFAULT_MUTABLE_SEQ, null)
+                    val sig = Ed25519Engine.sign(c.edPrivateKeySeed, signData)
+                    kp.seed.fill(0)
+                    SignedFrameUnit(
+                        target = c.target,
+                        payload = c.frame,
+                        seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                        salt = null,
+                        publicKey = kp.publicKey,
+                        signature = sig
+                    )
+                }
+                allSuccess = dualClient.putFramesForPacketType(
+                    frames = units,
+                    packetType = TransportPacketType.VECTOR_GRAPHIC,
                     skipLocalStore = true
-                )
-                if (!ok) {
-                    allSuccess = false
-                    break
+                ).success
+            } else {
+                for (c in chunks) {
+                    MessageDebugLogger.logOutgoingChunkData(
+                        contactId = contactId,
+                        transferId = c.transferId,
+                        chunkIndex = c.chunkIndex,
+                        totalChunks = c.totalChunks,
+                        dataSize = c.frame.size,
+                        target = c.target,
+                        seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                        frame = c.frame
+                    )
+                    val ok = ctx.dhtLeafNode.putMutable(
+                        target = c.target,
+                        v = c.frame,
+                        seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                        sk = c.edPrivateKeySeed,
+                        skipLocalStore = true
+                    )
+                    if (!ok) {
+                        allSuccess = false
+                        break
+                    }
                 }
             }
 
@@ -660,31 +733,71 @@ internal class MediaTransferRepository(
         }
 
         var allSuccess = true
-        for (c in chunks) {
+        val dualClient = ctx.dhtLeafNode as? DualStackDhtClient
+        if (dualClient != null) {
+            val units = chunks.map { c ->
+                val kp = Ed25519Engine.generateKeyPairFromSeed(c.edPrivateKeySeed)
+                val signData = Bencode.encodeBep44SignData(c.frame, DhtClient.DEFAULT_MUTABLE_SEQ, null)
+                val sig = Ed25519Engine.sign(c.edPrivateKeySeed, signData)
+                kp.seed.fill(0)
+                SignedFrameUnit(
+                    target = c.target,
+                    payload = c.frame,
+                    seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                    salt = null,
+                    publicKey = kp.publicKey,
+                    signature = sig
+                )
+            }
             val tStart = System.currentTimeMillis()
-            val ok = ctx.dhtLeafNode.putMutable(
-                target = c.target,
-                v = c.frame,
-                seq = DhtClient.DEFAULT_MUTABLE_SEQ,
-                sk = c.edPrivateKeySeed,
+            val sendRes = dualClient.putFramesForPacketType(
+                frames = units,
+                packetType = TransportPacketType.VECTOR_GRAPHIC,
                 skipLocalStore = true
             )
+            allSuccess = sendRes.success
             val rttMs = System.currentTimeMillis() - tStart
-            ctx.researchTelemetry?.recordPacketEvent(
-                role = PacketRole.FIRST_SEND,
-                target = c.target,
-                seqNum = currentContact.counterOut.toLong(),
-                payloadBytes = c.frame.size,
-                rttMs = rttMs,
-                nodesQueried = ctx.dhtLeafNode.lastNodesQueried,
-                nodesResponded = ctx.dhtLeafNode.lastNodesResponded,
-                lookupHops = ctx.dhtLeafNode.lastLookupHops,
-                success = ok,
-                republishAttempt = 0
-            )
-            if (!ok) {
-                allSuccess = false
-                break
+            chunks.firstOrNull()?.let { first ->
+                ctx.researchTelemetry?.recordPacketEvent(
+                    role = PacketRole.FIRST_SEND,
+                    target = first.target,
+                    seqNum = currentContact.counterOut.toLong(),
+                    payloadBytes = first.frame.size,
+                    rttMs = rttMs,
+                    nodesQueried = ctx.dhtLeafNode.lastNodesQueried,
+                    nodesResponded = ctx.dhtLeafNode.lastNodesResponded,
+                    lookupHops = ctx.dhtLeafNode.lastLookupHops,
+                    success = allSuccess,
+                    republishAttempt = 0
+                )
+            }
+        } else {
+            for (c in chunks) {
+                val tStart = System.currentTimeMillis()
+                val ok = ctx.dhtLeafNode.putMutable(
+                    target = c.target,
+                    v = c.frame,
+                    seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                    sk = c.edPrivateKeySeed,
+                    skipLocalStore = true
+                )
+                val rttMs = System.currentTimeMillis() - tStart
+                ctx.researchTelemetry?.recordPacketEvent(
+                    role = PacketRole.FIRST_SEND,
+                    target = c.target,
+                    seqNum = currentContact.counterOut.toLong(),
+                    payloadBytes = c.frame.size,
+                    rttMs = rttMs,
+                    nodesQueried = ctx.dhtLeafNode.lastNodesQueried,
+                    nodesResponded = ctx.dhtLeafNode.lastNodesResponded,
+                    lookupHops = ctx.dhtLeafNode.lastLookupHops,
+                    success = ok,
+                    republishAttempt = 0
+                )
+                if (!ok) {
+                    allSuccess = false
+                    break
+                }
             }
         }
         return if (allSuccess) {
@@ -745,7 +858,16 @@ internal class MediaTransferRepository(
             val subTarget = ChunkingEngine.deriveChunkTarget(slot.edPrivateKeySeed, j)
             val subMsgKey = ChunkingEngine.deriveChunkMsgKey(slot.msgKey, j)
 
-            val subItem = ctx.dhtLeafNode.getMutable(subTarget, skipLocalStore = isSelf)
+            val dhtClient = ctx.dhtLeafNode
+            val subItem = if (dhtClient is DualStackDhtClient) {
+                dhtClient.getMutableForPacketType(
+                    target = subTarget,
+                    skipLocalStore = isSelf,
+                    packetType = TransportPacketType.VECTOR_GRAPHIC
+                )
+            } else {
+                dhtClient.getMutable(subTarget, skipLocalStore = isSelf)
+            }
             if (subItem != null) {
                 try {
                     val subFrame = BinaryFrameCodec.unpackAeadFrame(
@@ -899,7 +1021,16 @@ internal class MediaTransferRepository(
 
             for (chunkIdx in missing) {
                 val subTarget = ChunkingEngine.deriveChunkTarget(pending.rawBaseEdSeed, chunkIdx)
-                val subItem = ctx.dhtLeafNode.getMutable(subTarget, skipLocalStore = pending.isSelf) ?: continue
+                val dhtClient = ctx.dhtLeafNode
+                val subItem = (if (dhtClient is DualStackDhtClient) {
+                    dhtClient.getMutableForPacketType(
+                        target = subTarget,
+                        skipLocalStore = pending.isSelf,
+                        packetType = TransportPacketType.VECTOR_GRAPHIC
+                    )
+                } else {
+                    dhtClient.getMutable(subTarget, skipLocalStore = pending.isSelf)
+                }) ?: continue
                 val subKey = ChunkingEngine.deriveChunkMsgKey(pending.rawBaseMsgKey, chunkIdx)
                 try {
                     val subFrame = BinaryFrameCodec.unpackAeadFrame(

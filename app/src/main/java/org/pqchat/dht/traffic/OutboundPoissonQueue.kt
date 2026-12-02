@@ -4,6 +4,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import org.pqchat.dht.dht.leaf.DhtClient
+import org.pqchat.dht.network.transport.DualStackDhtClient
+import org.pqchat.dht.network.transport.TransportPacketType
 import java.util.ArrayDeque
 import java.util.concurrent.ConcurrentLinkedDeque
 
@@ -56,6 +58,7 @@ data class OutboundPoissonFrame(
     val isBlindRepublish: Boolean = false,
     val preSignedPublicKey: ByteArray? = null,
     val preSignedSig: ByteArray? = null,
+    val transportPacketType: TransportPacketType = TransportPacketType.fromPacketClass(packetClass),
     val beforeSend: (suspend () -> Boolean)? = null,
     val onSent: (suspend (success: Boolean) -> Unit)? = null
 ) {
@@ -95,7 +98,30 @@ internal suspend fun DhtClient.putScheduledFrame(frame: OutboundPoissonFrame): B
     if (frame.beforeSend?.invoke() == false) return false
     val publicKey = frame.preSignedPublicKey
     val signature = frame.preSignedSig
-    return if (publicKey != null && signature != null) {
+    return if (this is DualStackDhtClient) {
+        if (publicKey != null && signature != null) {
+            putMutablePreSignedForPacketType(
+                target = frame.target,
+                v = frame.payload,
+                seq = frame.seq,
+                salt = frame.salt,
+                pk = publicKey,
+                sig = signature,
+                skipLocalStore = frame.skipLocalStore,
+                packetType = frame.transportPacketType
+            ).success
+        } else {
+            putMutableForPacketType(
+                target = frame.target,
+                v = frame.payload,
+                seq = frame.seq,
+                salt = frame.salt,
+                sk = frame.sk,
+                skipLocalStore = frame.skipLocalStore,
+                packetType = frame.transportPacketType
+            ).success
+        }
+    } else if (publicKey != null && signature != null) {
         putMutablePreSigned(frame.target, frame.payload, frame.seq, frame.salt, publicKey, signature, frame.skipLocalStore)
     } else {
         putMutable(frame.target, frame.payload, frame.seq, frame.salt, frame.sk, frame.skipLocalStore)

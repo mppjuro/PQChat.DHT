@@ -563,6 +563,8 @@ class ChatViewModel @JvmOverloads constructor(
 
     // Dual-Stack Mainline BEP-44 + libp2p Kademlia transport & telemetry state
     val transportMode: StateFlow<org.pqchat.dht.network.transport.TransportMode> = settingsManager.transportMode
+    val transportPriorityPolicy: StateFlow<org.pqchat.dht.network.transport.TransportPriorityPolicy> =
+        settingsManager.transportPriorityPolicy
     val activeTransportBackend: StateFlow<org.pqchat.dht.network.transport.TransportBackend> =
         (transportClient as? org.pqchat.dht.network.transport.DualStackDhtClient)?.activeBackend
             ?: MutableStateFlow(org.pqchat.dht.network.transport.TransportBackend.MAINLINE_BEP44)
@@ -579,6 +581,17 @@ class ChatViewModel @JvmOverloads constructor(
 
     fun setTransportMode(mode: org.pqchat.dht.network.transport.TransportMode) {
         settingsManager.setTransportMode(mode)
+    }
+
+    fun setPacketTransportPreference(
+        packetType: org.pqchat.dht.network.transport.TransportPacketType,
+        preference: org.pqchat.dht.network.transport.TransportPathPreference
+    ) {
+        settingsManager.setPacketTransportPreference(packetType, preference)
+    }
+
+    fun resetTransportPriorityPolicyToDefaults() {
+        settingsManager.resetTransportPriorityPolicyToDefaults()
     }
 
     fun getTransportComparisonSummary(): org.pqchat.dht.research.DualStackComparisonSummary? {
@@ -1190,7 +1203,8 @@ class ChatViewModel @JvmOverloads constructor(
                         baseTarget = aliceInit.target0,
                         baseSeed = target0Seed,
                         discoveryEnabled = coding != AttachmentCoding.OFF,
-                        timeoutMs = if (isLive) 3000L else org.pqchat.dht.dht.leaf.DhtLeafNode.FAST_GET_TIMEOUT_MS
+                        timeoutMs = if (isLive) 3000L else org.pqchat.dht.dht.leaf.DhtLeafNode.FAST_GET_TIMEOUT_MS,
+                        packetType = org.pqchat.dht.network.transport.TransportPacketType.HANDSHAKE
                     )
                     if (record != null) {
                         try {
@@ -1338,7 +1352,8 @@ class ChatViewModel @JvmOverloads constructor(
                         baseSeed = bobResult.edPrivateKeySeed,
                         seq = DhtClient.DEFAULT_MUTABLE_SEQ,
                         dataShards = coding.dataShards,
-                        totalShards = coding.totalShards
+                        totalShards = coding.totalShards,
+                        packetType = org.pqchat.dht.network.transport.TransportPacketType.HANDSHAKE
                     )
                     val rttMs = System.currentTimeMillis() - tStart
                     org.pqchat.dht.debug.SecureLog.i("BobHandshake", "PUT success=$success rtt=${rttMs}ms")
@@ -1389,7 +1404,8 @@ class ChatViewModel @JvmOverloads constructor(
                         baseTarget = bobResult.target0,
                         baseSeed = bobResult.edPrivateKeySeed,
                         discoveryEnabled = coding != AttachmentCoding.OFF,
-                        timeoutMs = 8_000L
+                        timeoutMs = 8_000L,
+                        packetType = org.pqchat.dht.network.transport.TransportPacketType.HANDSHAKE
                     )
 
                     val isGetLive = dhtLeafNode.isLastOperationOnLiveNetwork
@@ -1472,7 +1488,8 @@ class ChatViewModel @JvmOverloads constructor(
                                         baseSeed = edPrivateKeySeedCopy,
                                         seq = extraSeq,
                                         dataShards = coding.dataShards,
-                                        totalShards = coding.totalShards
+                                        totalShards = coding.totalShards,
+                                        packetType = org.pqchat.dht.network.transport.TransportPacketType.HANDSHAKE
                                     )
                                     org.pqchat.dht.debug.SecureLog.i("BobHandshake", "Background extra republish #${idx + 1} sent")
                                 }
@@ -1534,7 +1551,8 @@ class ChatViewModel @JvmOverloads constructor(
                         baseSeed = bobResult.edPrivateKeySeed,
                         seq = repSeq,
                         dataShards = coding.dataShards,
-                        totalShards = coding.totalShards
+                        totalShards = coding.totalShards,
+                        packetType = org.pqchat.dht.network.transport.TransportPacketType.HANDSHAKE
                     )
                     val repRtt = System.currentTimeMillis() - tRepubStart
                     researchTelemetry?.recordPacketEvent(
@@ -1555,7 +1573,8 @@ class ChatViewModel @JvmOverloads constructor(
                         baseTarget = bobResult.target0,
                         baseSeed = bobResult.edPrivateKeySeed,
                         discoveryEnabled = coding != AttachmentCoding.OFF,
-                        timeoutMs = 5_000L
+                        timeoutMs = 5_000L,
+                        packetType = org.pqchat.dht.network.transport.TransportPacketType.HANDSHAKE
                     )
                     org.pqchat.dht.debug.SecureLog.i("BobHandshake", "attempt=$republishCount put=$repOk visibleInNetwork=${visible != null}")
 

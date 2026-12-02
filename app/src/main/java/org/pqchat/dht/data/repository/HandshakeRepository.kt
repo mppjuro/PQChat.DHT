@@ -20,6 +20,7 @@ import org.pqchat.dht.data.db.PendingRekeyOfferEntity
 import org.pqchat.dht.data.db.SkippedKeyEntity
 import org.pqchat.dht.debug.MessageDebugLogger
 import org.pqchat.dht.dht.leaf.DhtClient
+import org.pqchat.dht.network.transport.TransportPacketType
 import org.pqchat.dht.protocol.RatchetChain
 import org.pqchat.dht.protocol.RekeyCoordinator
 import org.pqchat.dht.protocol.SlidingWindowBitmap
@@ -152,6 +153,7 @@ internal class HandshakeRepository(
                 seqNum = contact.counterOut,
                 contactId = contact.id,
                 packetClass = PacketClass.URGENT_CONTROL,
+                transportPacketType = TransportPacketType.HANDSHAKE,
                 onSent = { success ->
                     if (success) {
                         ctx.decoyTargetPool.registerPopulatedTarget(nextTarget)
@@ -175,7 +177,8 @@ internal class HandshakeRepository(
                         frame = offerFrame,
                         seq = DhtClient.DEFAULT_MUTABLE_SEQ,
                         seed = slot.edPrivateKeySeed,
-                        skipLocalStore = true
+                        skipLocalStore = true,
+                        packetType = TransportPacketType.HANDSHAKE
                     )
                 } ?: false
                 if (success) break
@@ -214,7 +217,8 @@ internal class HandshakeRepository(
                             frame = offerFrame,
                             seq = DhtClient.DEFAULT_MUTABLE_SEQ,
                             seed = edSeedCopy,
-                            skipLocalStore = true
+                            skipLocalStore = true,
+                            packetType = TransportPacketType.HANDSHAKE
                         )
                     }
                 } catch (_: Exception) {
@@ -275,6 +279,7 @@ internal class HandshakeRepository(
                         seqNum = currentContact.counterOut,
                         contactId = contactId,
                         packetClass = PacketClass.URGENT_CONTROL,
+                        transportPacketType = TransportPacketType.HANDSHAKE,
                         onSent = { success ->
                             if (success) {
                                 ctx.decoyTargetPool.registerPopulatedTarget(outSlot.target)
@@ -294,7 +299,8 @@ internal class HandshakeRepository(
                                 frame = respFrame,
                                 seq = DhtClient.DEFAULT_MUTABLE_SEQ,
                                 seed = outSlot.edPrivateKeySeed,
-                                skipLocalStore = true
+                                skipLocalStore = true,
+                                packetType = TransportPacketType.HANDSHAKE
                             )
                         } ?: false
                         if (sent) break
@@ -328,7 +334,8 @@ internal class HandshakeRepository(
                                     frame = respFrame,
                                     seq = DhtClient.DEFAULT_MUTABLE_SEQ,
                                     seed = edSeedCopy,
-                                    skipLocalStore = true
+                                    skipLocalStore = true,
+                                    packetType = TransportPacketType.HANDSHAKE
                                 )
                             }
                         } catch (_: Exception) {

@@ -7,6 +7,7 @@ import org.pqchat.dht.data.db.ContactEntity
 import org.pqchat.dht.data.db.DhtOutboxRecord
 import org.pqchat.dht.data.db.MessageEntity
 import org.pqchat.dht.dht.leaf.DhtClient
+import org.pqchat.dht.media.VectorSketchCodec
 import org.pqchat.dht.protocol.CoverAckProtocol
 import org.pqchat.dht.protocol.RatchetChain
 import org.pqchat.dht.protocol.SlidingWindowBitmap
@@ -48,9 +49,11 @@ internal class DurableDirectDelivery(private val ctx: ChatRepositoryContext) {
                 replyToSeqEpoch = replyToSeqEpoch,
                 replyToSeqNum = replyToSeqNum
             ))
+            val isVector = VectorSketchCodec.isVectorSketchWireText(text)
+            val baseId = if (isVector) "direct-message/$contactId/$seq/vector" else "direct-message/$contactId/$seq"
             database.dhtOutboxDao().insertAll(
                 ctx.buildCodedOutboxRecords(
-                    baseId = "direct-message/$contactId/$seq",
+                    baseId = baseId,
                     messageId = id,
                     target = slot.target,
                     frame = frame,

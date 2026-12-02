@@ -1115,7 +1115,8 @@ jobs:
             --tests "org.pqchat.dht.chaos.NetworkChaosResilienceTest" \
             --tests "org.pqchat.dht.network.tor.TorFailClosedTest" \
             --tests "org.pqchat.dht.protocol.ChunkTransferResumptionTest" \
-            --tests "org.pqchat.dht.network.transport.DualStackDhtClientTest"
+            --tests "org.pqchat.dht.network.transport.DualStackDhtClientTest" \
+            --tests "org.pqchat.dht.network.transport.TransportPriorityFallbackTest"
 
       - name: Publish Network Chaos Summary to GitHub Job Summary
         if: always()
@@ -1296,6 +1297,7 @@ jobs:
           echo "| Libp2pWireCodec & Signed 900B Envelope | ✅ Verified |" >> $GITHUB_STEP_SUMMARY
           echo "| Libp2pKademliaTransport (AutoNAT + Circuit Relay v2 + Tor SOCKS5) | ✅ Verified |" >> $GITHUB_STEP_SUMMARY
           echo "| DualStackDhtClient Race & Auto-Fallback Recovery | ✅ Verified |" >> $GITHUB_STEP_SUMMARY
+          echo "| Configurable Per-Packet Transport Priorities & Transparent Fallback | ✅ Verified |" >> $GITHUB_STEP_SUMMARY
           echo "| Research Telemetry & Optimal Republish Calibration | ✅ Verified |" >> $GITHUB_STEP_SUMMARY
           echo "| Live Mainline vs libp2p Stress Benchmark (@Tag(\"slow\")) | ✅ Executed |" >> $GITHUB_STEP_SUMMARY
 

@@ -29,6 +29,9 @@ import org.pqchat.dht.data.settings.DefaultRepublishConfig
 import org.pqchat.dht.debug.MessageDebugLogger
 import org.pqchat.dht.dht.leaf.DhtClient
 import org.pqchat.dht.dht.leaf.DhtLeafNode
+import org.pqchat.dht.media.VectorSketchCodec
+import org.pqchat.dht.network.transport.DualStackDhtClient
+import org.pqchat.dht.network.transport.TransportPacketType
 import org.pqchat.dht.protocol.ChunkingEngine
 import org.pqchat.dht.protocol.CompressedMicroDocData
 import org.pqchat.dht.protocol.ContactIntroducerData
@@ -583,6 +586,11 @@ internal class DirectMessageRepository(
                     chainKeyOut = slot.nextChainKey
                 )
 
+                val packetType = if (VectorSketchCodec.isVectorSketchWireText(text)) {
+                    TransportPacketType.VECTOR_GRAPHIC
+                } else {
+                    TransportPacketType.SMALL_TEXT
+                }
                 ctx.enqueueCodedFrame(
                     target = slot.target,
                     frame = frame,
@@ -592,6 +600,7 @@ internal class DirectMessageRepository(
                     seqNum = contact.counterOut,
                     messageId = msgId,
                     contactId = contactId,
+                    transportPacketType = packetType,
                     onSent = { success ->
                         if (success) {
                             ctx.decoyTargetPool.registerPopulatedTarget(slot.target)
@@ -657,6 +666,11 @@ internal class DirectMessageRepository(
             val tStart = System.currentTimeMillis()
             var success = false
             val isLiveDht = ctx.isLiveMainlineDht
+            val packetType = if (VectorSketchCodec.isVectorSketchWireText(text)) {
+                TransportPacketType.VECTOR_GRAPHIC
+            } else {
+                TransportPacketType.SMALL_TEXT
+            }
             val maxPutAttempts = if (ctx.isFastTestMode || isLiveDht) 3 else 1
             withContext(NonCancellable) {
                 for (attempt in 1..maxPutAttempts) {
@@ -666,7 +680,8 @@ internal class DirectMessageRepository(
                             frame = frame,
                             seq = DhtClient.DEFAULT_MUTABLE_SEQ,
                             seed = slot.edPrivateKeySeed,
-                            skipLocalStore = true
+                            skipLocalStore = true,
+                            packetType = packetType
                         )
                     } ?: false
                     if (success) break
@@ -714,7 +729,8 @@ internal class DirectMessageRepository(
                                         frame = frame,
                                         seq = DhtClient.DEFAULT_MUTABLE_SEQ,
                                         seed = slot.edPrivateKeySeed,
-                                        skipLocalStore = true
+                                        skipLocalStore = true,
+                                        packetType = packetType
                                     )
                                 }
                             }
@@ -972,6 +988,7 @@ internal class DirectMessageRepository(
                     seqNum = contact.counterOut,
                     messageId = msgId,
                     contactId = contactId,
+                    transportPacketType = TransportPacketType.SMALL_TEXT,
                     onSent = { success ->
                         if (success) {
                             ctx.decoyTargetPool.registerPopulatedTarget(slot.target)
@@ -1130,6 +1147,7 @@ internal class DirectMessageRepository(
                     seqNum = contact.counterOut,
                     messageId = msgId,
                     contactId = contactId,
+                    transportPacketType = TransportPacketType.SMALL_TEXT,
                     onSent = { success ->
                         if (success) {
                             ctx.decoyTargetPool.registerPopulatedTarget(slot.target)
@@ -1763,7 +1781,16 @@ internal class DirectMessageRepository(
                         async {
                             val chunkTarget = ChunkingEngine.deriveChunkTarget(currentSlot.edPrivateKeySeed, probeIdx)
                             val tChunkStart = System.currentTimeMillis()
-                            val chunkItem = ctx.dhtLeafNode.getMutable(chunkTarget, skipLocalStore = isSelf)
+                            val dhtClient = ctx.dhtLeafNode
+                            val chunkItem = if (dhtClient is DualStackDhtClient) {
+                                dhtClient.getMutableForPacketType(
+                                    target = chunkTarget,
+                                    skipLocalStore = isSelf,
+                                    packetType = TransportPacketType.VECTOR_GRAPHIC
+                                )
+                            } else {
+                                dhtClient.getMutable(chunkTarget, skipLocalStore = isSelf)
+                            }
                             val chunkRttMs = System.currentTimeMillis() - tChunkStart
                             if (chunkItem != null) {
                                 ctx.researchTelemetry?.recordPacketEvent(

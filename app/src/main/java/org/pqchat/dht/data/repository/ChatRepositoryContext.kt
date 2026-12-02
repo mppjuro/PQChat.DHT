@@ -29,6 +29,7 @@ import org.pqchat.dht.dht.bencode.Bencode
 import org.pqchat.dht.dht.leaf.DhtClient
 import org.pqchat.dht.dht.leaf.DhtLeafNode
 import org.pqchat.dht.media.voice.VoiceSegmentAssembler
+import org.pqchat.dht.network.transport.TransportPacketType
 import org.pqchat.dht.protocol.ChunkingEngine
 import org.pqchat.dht.protocol.CoverAckProtocol
 import org.pqchat.dht.protocol.KeyRevocationManager
@@ -328,7 +329,8 @@ internal class ChatRepositoryContext(
         seq: Long,
         seed: ByteArray,
         skipLocalStore: Boolean = true,
-        coding: AttachmentCoding = currentRecordCoding()
+        coding: AttachmentCoding = currentRecordCoding(),
+        packetType: TransportPacketType = TransportPacketType.SMALL_TEXT
     ): Boolean = WholeRecordCoding.put(
         dht = dhtLeafNode,
         frame = frame,
@@ -337,7 +339,8 @@ internal class ChatRepositoryContext(
         seq = seq,
         dataShards = coding.dataShards,
         totalShards = coding.totalShards,
-        skipLocalStore = skipLocalStore
+        skipLocalStore = skipLocalStore,
+        packetType = packetType
     )
 
     suspend fun putCodedTombstones(
@@ -390,7 +393,8 @@ internal class ChatRepositoryContext(
         skipLocalStore: Boolean = true,
         timeoutMs: Long = DhtLeafNode.FAST_GET_TIMEOUT_MS,
         minSeq: Long = -1L,
-        discoveryEnabled: Boolean = isRecordCodingEnabled()
+        discoveryEnabled: Boolean = isRecordCodingEnabled(),
+        packetType: TransportPacketType = TransportPacketType.SMALL_TEXT
     ): DhtLeafNode.MutableItem? {
         val record = WholeRecordCoding.get(
             dht = dhtLeafNode,
@@ -399,7 +403,8 @@ internal class ChatRepositoryContext(
             discoveryEnabled = discoveryEnabled,
             timeoutMs = timeoutMs,
             minSeq = minSeq,
-            skipLocalStore = skipLocalStore
+            skipLocalStore = skipLocalStore,
+            packetType = packetType
         ) ?: return null
         record.originalItem?.let { return it }
         researchTelemetry?.recordAttachmentRecovery(
@@ -537,6 +542,7 @@ internal class ChatRepositoryContext(
         packetClass: PacketClass = PacketClass.DIRECT_MESSAGE,
         isCoverAck: Boolean = false,
         coding: AttachmentCoding = currentRecordCoding(),
+        transportPacketType: TransportPacketType = TransportPacketType.fromPacketClass(packetClass),
         onSent: (suspend (success: Boolean) -> Unit)? = null
     ) {
         if (coding.totalShards == 1) {
@@ -553,6 +559,7 @@ internal class ChatRepositoryContext(
                     contactId = contactId,
                     packetClass = packetClass,
                     isCoverAck = isCoverAck,
+                    transportPacketType = transportPacketType,
                     onSent = onSent
                 )
             )
@@ -592,6 +599,7 @@ internal class ChatRepositoryContext(
                         isCoverAck = isCoverAck,
                         preSignedPublicKey = pair.publicKey,
                         preSignedSig = sig,
+                        transportPacketType = transportPacketType,
                         onSent = { ok ->
                             if (ok) {
                                 decoyTargetPool.registerPopulatedTarget(shard.target)

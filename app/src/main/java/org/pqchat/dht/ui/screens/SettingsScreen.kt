@@ -27,6 +27,8 @@ import androidx.compose.ui.unit.sp
 import org.pqchat.dht.data.settings.*
 import org.pqchat.dht.network.tor.TorState
 import org.pqchat.dht.network.transport.TransportMode
+import org.pqchat.dht.network.transport.TransportPacketType
+import org.pqchat.dht.network.transport.TransportPathPreference
 import org.pqchat.dht.ui.theme.*
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.ui.text.font.FontFamily
@@ -109,6 +111,7 @@ fun SettingsScreen(
     val isReadReceiptsEnabled by viewModel.isReadReceiptsEnabled.collectAsState()
     val torState by viewModel.torState.collectAsState()
     val transportMode by viewModel.transportMode.collectAsState()
+    val transportPriorityPolicy by viewModel.transportPriorityPolicy.collectAsState()
     val activeTransportBackend by viewModel.activeTransportBackend.collectAsState()
     val autoNatStatus by viewModel.autoNatStatus.collectAsState()
 
@@ -926,6 +929,8 @@ fun SettingsScreen(
                             val (label, subtitle) = when (mode) {
                                 TransportMode.AUTO_FALLBACK ->
                                     "Auto Failover (Recommended)" to "Mainline BEP-44 primary with automatic libp2p Kademlia failover"
+                                TransportMode.PRIORITY_ROUTED ->
+                                    "Configurable Packet Priorities" to "Per-packet-type preferred path with automatic fallback (DHT for handshakes/text, direct libp2p for graphics & LPC-10 voice)"
                                 TransportMode.DUAL_STACK_RACE ->
                                     "Dual-Stack Race" to "Parallel writes and first-hit race reads across Mainline BEP-44 & libp2p"
                                 TransportMode.MAINLINE_BEP44_ONLY ->
@@ -962,6 +967,90 @@ fun SettingsScreen(
                                         style = MaterialTheme.typography.labelSmall,
                                         color = appColors.textSecondary
                                     )
+                                }
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("settings_transport_priorities_section"),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Per-Packet Transport Priorities (Auto-Fallback)",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = appColors.textPrimary,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(
+                                onClick = { viewModel.resetTransportPriorityPolicyToDefaults() },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                modifier = Modifier.testTag("settings_transport_priorities_reset")
+                            ) {
+                                Text(
+                                    text = "Reset Defaults",
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                            }
+                        }
+                        val configurableTypes = listOf(
+                            TransportPacketType.HANDSHAKE,
+                            TransportPacketType.SMALL_TEXT,
+                            TransportPacketType.VECTOR_GRAPHIC,
+                            TransportPacketType.VOICE_NOTE_LPC10
+                        )
+                        val selectablePreferences = listOf(
+                            TransportPathPreference.DHT_PRIMARY_LIBP2P_FALLBACK to "DHT -> libp2p",
+                            TransportPathPreference.LIBP2P_DIRECT_PRIMARY_DHT_FALLBACK to "libp2p Direct -> DHT",
+                            TransportPathPreference.DUAL_STACK_RACE to "Race Both"
+                        )
+                        configurableTypes.forEach { pktType ->
+                            val selectedPref = transportPriorityPolicy.preferenceFor(pktType)
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 4.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(appColors.border.copy(alpha = 0.25f))
+                                    .padding(horizontal = 8.dp, vertical = 6.dp)
+                                    .testTag("settings_priority_${pktType.name}")
+                            ) {
+                                Text(
+                                    text = pktType.displayName,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = appColors.textPrimary,
+                                    fontWeight = FontWeight.Medium
+                                )
+                                Text(
+                                    text = "Active policy: ${selectedPref.displayName}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = appColors.textSecondary,
+                                    modifier = Modifier.padding(bottom = 4.dp)
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    selectablePreferences.forEach { (pref, shortLabel) ->
+                                        val isPrefSelected = selectedPref == pref
+                                        FilterChip(
+                                            selected = isPrefSelected,
+                                            onClick = {
+                                                viewModel.setPacketTransportPreference(pktType, pref)
+                                            },
+                                            label = {
+                                                Text(
+                                                    text = shortLabel,
+                                                    style = MaterialTheme.typography.labelSmall
+                                                )
+                                            },
+                                            modifier = Modifier.testTag("settings_priority_${pktType.name}_${pref.name}")
+                                        )
+                                    }
                                 }
                             }
                         }

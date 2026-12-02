@@ -82,6 +82,7 @@ class PQChatApplication : Application() {
             primaryDht = dhtLeafNode,
             secondaryLibp2p = libp2pTransport,
             initialMode = settingsManager.transportMode.value,
+            initialPriorityPolicy = settingsManager.transportPriorityPolicy.value,
             onTransportOperation = { sample ->
                 if (::researchTelemetryManager.isInitialized) {
                     researchTelemetryManager.recordTransportOperation(sample)
@@ -140,6 +141,11 @@ class PQChatApplication : Application() {
         appScope.launch {
             settingsManager.transportMode.collect { mode ->
                 dualStackClient.setTransportMode(mode)
+            }
+        }
+        appScope.launch {
+            settingsManager.transportPriorityPolicy.collect { policy ->
+                dualStackClient.setPriorityPolicy(policy)
             }
         }
         appScope.launch {

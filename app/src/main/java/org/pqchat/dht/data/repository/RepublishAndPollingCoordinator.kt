@@ -25,6 +25,7 @@ import org.pqchat.dht.debug.MessageDebugLogger
 import org.pqchat.dht.dht.leaf.DhtClient
 import org.pqchat.dht.dht.leaf.DhtLeafNode
 import org.pqchat.dht.dht.leaf.TorTransportMode
+import org.pqchat.dht.network.transport.TransportPacketType
 import org.pqchat.dht.protocol.CompressedMicroDocData
 import org.pqchat.dht.protocol.ContactIntroducerData
 import org.pqchat.dht.protocol.CoverAckProtocol
@@ -169,7 +170,8 @@ internal class RepublishAndPollingCoordinator(
     internal suspend fun putGroupFrameWithRetries(
         target: ByteArray,
         frame: ByteArray,
-        signingKey: ByteArray
+        signingKey: ByteArray,
+        packetType: TransportPacketType = TransportPacketType.SMALL_TEXT
     ): Boolean {
         val attempts = if (ctx.isFastTestMode) 5 else ChatRepository.GROUP_PUT_MAX_ATTEMPTS
         repeat(attempts) { attempt ->
@@ -178,7 +180,8 @@ internal class RepublishAndPollingCoordinator(
                     frame = frame,
                     seq = DhtClient.DEFAULT_MUTABLE_SEQ,
                     seed = signingKey,
-                    skipLocalStore = true
+                    skipLocalStore = true,
+                    packetType = packetType
                 )
             ) {
                 return true

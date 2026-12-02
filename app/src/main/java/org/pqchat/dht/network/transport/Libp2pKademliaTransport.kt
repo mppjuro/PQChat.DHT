@@ -49,6 +49,7 @@ class Libp2pKademliaTransport(
 
     companion object {
         const val MAX_LOCAL_RECORDS = 256
+        const val MAX_DIRECT_INBOX_RECORDS = 512
         const val MAX_ROUTING_PEERS = 256
         val DEFAULT_LIBP2P_BOOTSTRAP_PEERS: List<Pair<String, Int>> = listOf(
             "bootstrap.libp2p.io" to 4001,
@@ -92,10 +93,17 @@ class Libp2pKademliaTransport(
         get() = serverSocket?.localPort ?: boundListenPort
 
     private val routingPeers = ConcurrentHashMap<String, Libp2pPeer>()
+    private val directPeers = ConcurrentHashMap<String, Libp2pPeer>()
     private val localStoreLock = Any()
     private val localRecordStore = object : LinkedHashMap<String, DhtLeafNode.MutableItem>(32, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, DhtLeafNode.MutableItem>?): Boolean {
             return size > MAX_LOCAL_RECORDS
+        }
+    }
+    private val directInboxLock = Any()
+    private val directInboxStore = object : LinkedHashMap<String, DhtLeafNode.MutableItem>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, DhtLeafNode.MutableItem>?): Boolean {
+            return size > MAX_DIRECT_INBOX_RECORDS
         }
     }
 
@@ -116,8 +124,21 @@ class Libp2pKademliaTransport(
     private var _replicationK: Int = DhtLeafNode.DEFAULT_K
 
     @Volatile
+    var directStreamEnabled: Boolean = true
+
+    @Volatile
     var lastOperationUsedRelay: Boolean = false
         private set
+
+    @Volatile
+    var lastOperationUsedDirectStream: Boolean = false
+        private set
+
+    @Volatile
+    var lastDirectStreamError: String? = null
+        private set
+
+    var onDirectFrameReceived: ((target: ByteArray, item: DhtLeafNode.MutableItem, packetType: TransportPacketType) -> Unit)? = null
 
     private val _autoNatStatus = MutableStateFlow(AutoNatStatus.UNKNOWN)
     val autoNatStatus: StateFlow<AutoNatStatus> = _autoNatStatus.asStateFlow()
@@ -127,6 +148,13 @@ class Libp2pKademliaTransport(
     private val _totalPutCalls = AtomicLong(0L)
     private val _totalBytesSent = AtomicLong(0L)
     private val _totalBytesReceived = AtomicLong(0L)
+    private val _totalDirectStreamPushes = AtomicLong(0L)
+    private val _totalDirectStreamHits = AtomicLong(0L)
+
+    val totalDirectStreamPushes: Long
+        get() = _totalDirectStreamPushes.get()
+    val totalDirectStreamHits: Long
+        get() = _totalDirectStreamHits.get()
 
     override val lastOperationMetrics: DhtOpMetrics
         get() = _lastOperationMetrics.get()
@@ -240,7 +268,37 @@ class Libp2pKademliaTransport(
 
     fun getPeers(): List<Libp2pPeer> = routingPeers.values.toList()
 
-    override fun getActivePeerCount(): Int = routingPeers.size
+    fun registerDirectPeer(peer: Libp2pPeer) {
+        directPeers[CryptoUtils.toHex(peer.nodeId)] = peer
+    }
+
+    fun unregisterDirectPeer(nodeId: ByteArray) {
+        directPeers.remove(CryptoUtils.toHex(nodeId))
+    }
+
+    fun getDirectPeers(): List<Libp2pPeer> = directPeers.values.toList()
+
+    /**
+     * Checks the local direct-stream inbox in O(1) for frames pushed directly over `/pqchat/direct/1.0.0`.
+     */
+    fun peekDirectInbox(
+        target: ByteArray,
+        salt: ByteArray? = null,
+        minSeq: Long = -1L
+    ): DhtLeafNode.MutableItem? {
+        val hex = CryptoUtils.toHex(target)
+        val item = synchronized(directInboxLock) { directInboxStore[hex] } ?: return null
+        if (minSeq >= 0L && item.seq <= minSeq) return null
+        if (salt != null && !(item.salt?.contentEquals(salt) == true)) return null
+        if (salt == null && item.salt != null) return null
+        return item
+    }
+
+    override fun getActivePeerCount(): Int {
+        val routingKeys = routingPeers.keys
+        val extraDirect = directPeers.keys.count { it !in routingKeys }
+        return routingPeers.size + extraDirect
+    }
 
     fun storeLocalRecordForTest(
         target: ByteArray,
@@ -286,7 +344,12 @@ class Libp2pKademliaTransport(
     // ==================== Stream Creation & Fail-Closed Tor ====================
 
     @Throws(IOException::class)
-    private fun openStream(host: String, port: Int): Socket {
+    private fun openStream(
+        host: String,
+        port: Int,
+        connectTimeoutOverrideMs: Int = connectTimeoutMs,
+        readTimeoutOverrideMs: Int = readTimeoutMs
+    ): Socket {
         if (port <= 0 || host.isBlank()) {
             throw IOException("Invalid libp2p destination endpoint: $host:$port")
         }
@@ -299,8 +362,8 @@ class Libp2pKademliaTransport(
                 val socks = Socks5Client(
                     proxyHost = tor.socksHost,
                     proxyPort = tor.socksPort,
-                    connectTimeoutMs = connectTimeoutMs,
-                    readTimeoutMs = readTimeoutMs
+                    connectTimeoutMs = connectTimeoutOverrideMs,
+                    readTimeoutMs = readTimeoutOverrideMs
                 )
                 socks.connectTcp(host, port)
             } catch (e: Exception) {
@@ -309,16 +372,20 @@ class Libp2pKademliaTransport(
         }
 
         val socket = Socket()
-        socket.soTimeout = readTimeoutMs
-        socket.connect(InetSocketAddress(host, port), connectTimeoutMs)
+        socket.soTimeout = readTimeoutOverrideMs
+        socket.connect(InetSocketAddress(host, port), connectTimeoutOverrideMs)
         return socket
     }
 
     @Throws(IOException::class)
-    private fun connectToPeerWithRelayFallback(peer: Libp2pPeer): Pair<Socket, Boolean> {
+    private fun connectToPeerWithRelayFallback(
+        peer: Libp2pPeer,
+        connectTimeoutOverrideMs: Int = connectTimeoutMs,
+        readTimeoutOverrideMs: Int = readTimeoutMs
+    ): Pair<Socket, Boolean> {
         if (peer.port > 0 && peer.host.isNotBlank()) {
             try {
-                val direct = openStream(peer.host, peer.port)
+                val direct = openStream(peer.host, peer.port, connectTimeoutOverrideMs, readTimeoutOverrideMs)
                 return direct to false
             } catch (directErr: IOException) {
                 val rHost = peer.relayHost ?: activeRelayPeer.get()?.host
@@ -326,7 +393,7 @@ class Libp2pKademliaTransport(
                 if (rHost.isNullOrBlank() || rPort <= 0) {
                     throw directErr
                 }
-                return openRelayedStream(rHost, rPort, peer.nodeId) to true
+                return openRelayedStream(rHost, rPort, peer.nodeId, connectTimeoutOverrideMs, readTimeoutOverrideMs) to true
             }
         }
         val rHost = peer.relayHost ?: activeRelayPeer.get()?.host
@@ -334,14 +401,20 @@ class Libp2pKademliaTransport(
         if (rHost.isNullOrBlank() || rPort <= 0) {
             throw IOException("No direct port or Circuit Relay v2 endpoint available for peer")
         }
-        return openRelayedStream(rHost, rPort, peer.nodeId) to true
+        return openRelayedStream(rHost, rPort, peer.nodeId, connectTimeoutOverrideMs, readTimeoutOverrideMs) to true
     }
 
     @Throws(IOException::class)
-    fun openRelayedStream(relayHost: String, relayPort: Int, targetNodeId: ByteArray): Socket {
-        val sock = openStream(relayHost, relayPort)
+    fun openRelayedStream(
+        relayHost: String,
+        relayPort: Int,
+        targetNodeId: ByteArray,
+        connectTimeoutOverrideMs: Int = connectTimeoutMs,
+        readTimeoutOverrideMs: Int = readTimeoutMs
+    ): Socket {
+        val sock = openStream(relayHost, relayPort, connectTimeoutOverrideMs, readTimeoutOverrideMs)
         try {
-            sock.soTimeout = readTimeoutMs
+            sock.soTimeout = readTimeoutOverrideMs
             val input = sock.getInputStream()
             val output = sock.getOutputStream()
             if (!Libp2pWireCodec.negotiateClient(input, output, Libp2pWireCodec.PROTOCOL_RELAY_HOP)) {
@@ -511,6 +584,7 @@ class Libp2pKademliaTransport(
             val output = socket.getOutputStream()
             val supported = buildSet {
                 add(Libp2pWireCodec.PROTOCOL_KAD)
+                add(Libp2pWireCodec.PROTOCOL_DIRECT_STREAM)
                 add(Libp2pWireCodec.PROTOCOL_AUTONAT)
                 add(Libp2pWireCodec.PROTOCOL_RELAY_STOP)
                 if (enableRelayHopService) add(Libp2pWireCodec.PROTOCOL_RELAY_HOP)
@@ -523,6 +597,9 @@ class Libp2pKademliaTransport(
             when (protocol) {
                 Libp2pWireCodec.PROTOCOL_KAD -> {
                     handleKadStream(socket, input, output)
+                }
+                Libp2pWireCodec.PROTOCOL_DIRECT_STREAM -> {
+                    handleDirectStream(socket, input, output)
                 }
                 Libp2pWireCodec.PROTOCOL_AUTONAT -> {
                     handleAutoNatStream(socket, input, output)
@@ -623,6 +700,116 @@ class Libp2pKademliaTransport(
                 }
                 sendWireFrame(output, Libp2pWireCodec.encodeKadRpc(resp))
             }
+        } finally {
+            try { socket.close() } catch (_: Exception) {}
+        }
+    }
+
+    private fun handleDirectStream(socket: Socket, input: InputStream, output: OutputStream) {
+        try {
+            val firstMsg = Libp2pWireCodec.decodeDirectStreamMessage(receiveWireFrame(input))
+            if (firstMsg.type != Libp2pWireCodec.DIRECT_STREAM_PUSH ||
+                firstMsg.totalFrames !in 1..Libp2pWireCodec.MAX_DIRECT_STREAM_FRAMES
+            ) {
+                sendWireFrame(
+                    output,
+                    Libp2pWireCodec.encodeDirectStreamMessage(
+                        Libp2pWireCodec.DirectStreamMessage(
+                            type = Libp2pWireCodec.DIRECT_STREAM_ACK,
+                            status = Libp2pWireCodec.DIRECT_STATUS_REJECTED_PAYLOAD,
+                            acceptedCount = 0
+                        )
+                    )
+                )
+                return
+            }
+
+            val total = firstMsg.totalFrames
+            val packetType = TransportPacketType.fromWireCode(firstMsg.packetTypeCode)
+            val messages = ArrayList<Libp2pWireCodec.DirectStreamMessage>(total).apply {
+                add(firstMsg)
+            }
+            for (idx in 1 until total) {
+                messages.add(Libp2pWireCodec.decodeDirectStreamMessage(receiveWireFrame(input)))
+            }
+
+            val verifiedItems = ArrayList<Pair<ByteArray, DhtLeafNode.MutableItem>>(total)
+            for (msg in messages) {
+                if (msg.type != Libp2pWireCodec.DIRECT_STREAM_PUSH || msg.target.size != 20) {
+                    sendWireFrame(
+                        output,
+                        Libp2pWireCodec.encodeDirectStreamMessage(
+                            Libp2pWireCodec.DirectStreamMessage(
+                                type = Libp2pWireCodec.DIRECT_STREAM_ACK,
+                                status = Libp2pWireCodec.DIRECT_STATUS_REJECTED_PAYLOAD,
+                                acceptedCount = 0
+                            )
+                        )
+                    )
+                    return
+                }
+                val decoded = Libp2pWireCodec.decodeAndVerifySignedRecordValue(msg.target, msg.recordValue)
+                if (decoded == null) {
+                    sendWireFrame(
+                        output,
+                        Libp2pWireCodec.encodeDirectStreamMessage(
+                            Libp2pWireCodec.DirectStreamMessage(
+                                type = Libp2pWireCodec.DIRECT_STREAM_ACK,
+                                status = Libp2pWireCodec.DIRECT_STATUS_REJECTED_SIGNATURE,
+                                acceptedCount = 0
+                            )
+                        )
+                    )
+                    return
+                }
+                verifiedItems.add(
+                    msg.target.copyOf() to DhtLeafNode.MutableItem(
+                        v = decoded.v,
+                        seq = decoded.seq,
+                        k = decoded.pk,
+                        sig = decoded.sig,
+                        salt = decoded.salt,
+                        token = null,
+                        nodesQueried = 1,
+                        nodesResponded = 1,
+                        lookupHops = 0
+                    )
+                )
+            }
+
+            for ((target, item) in verifiedItems) {
+                val hex = CryptoUtils.toHex(target)
+                synchronized(directInboxLock) {
+                    val existing = directInboxStore[hex]
+                    if (existing == null || item.seq >= existing.seq) {
+                        directInboxStore[hex] = item
+                    }
+                }
+                synchronized(localStoreLock) {
+                    val existing = localRecordStore[hex]
+                    if (existing == null || item.seq >= existing.seq) {
+                        localRecordStore[hex] = item
+                    }
+                }
+                try {
+                    onDirectFrameReceived?.invoke(target, item, packetType)
+                } catch (_: Throwable) {
+                }
+            }
+
+            sendWireFrame(
+                output,
+                Libp2pWireCodec.encodeDirectStreamMessage(
+                    Libp2pWireCodec.DirectStreamMessage(
+                        type = Libp2pWireCodec.DIRECT_STREAM_ACK,
+                        packetTypeCode = packetType.wireCode,
+                        totalFrames = total,
+                        status = Libp2pWireCodec.DIRECT_STATUS_OK,
+                        acceptedCount = total
+                    )
+                )
+            )
+        } catch (_: Exception) {
         } finally {
             try { socket.close() } catch (_: Exception) {}
         }
@@ -876,11 +1063,22 @@ class Libp2pKademliaTransport(
     ): DhtLeafNode.MutableItem? = withContext(Dispatchers.IO) {
         _totalGetCalls.incrementAndGet()
         lastOperationUsedRelay = false
+        lastOperationUsedDirectStream = false
         val targetHex = CryptoUtils.toHex(target)
 
         if (_torTransportMode == TorTransportMode.BLOCKED_ERROR) {
             _lastOperationMetrics.set(DhtOpMetrics(dhtError = "Tor blocked", isLiveNetwork = true))
             return@withContext null
+        }
+
+        if (!probeAllReplicas) {
+            val directItem = peekDirectInbox(target, salt, minSeq)
+            if (directItem != null) {
+                lastOperationUsedDirectStream = true
+                _totalDirectStreamHits.incrementAndGet()
+                _lastOperationMetrics.set(DhtOpMetrics(nodesQueried = 1, nodesResponded = 1, lookupHops = 0))
+                return@withContext directItem.copy(nodesQueried = 1, nodesResponded = 1, lookupHops = 0)
+            }
         }
 
         if (DhtLeafNode.isTestLoopbackMode && !skipLocalStore) {
@@ -1024,6 +1222,7 @@ class Libp2pKademliaTransport(
     ): Boolean = withContext(Dispatchers.IO) {
         _totalPutCalls.incrementAndGet()
         lastOperationUsedRelay = false
+        lastOperationUsedDirectStream = false
 
         if (v.size != BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES) {
             _lastOperationMetrics.set(DhtOpMetrics(dhtError = "Invalid payload size ${v.size}"))
@@ -1217,6 +1416,219 @@ class Libp2pKademliaTransport(
         val payload = Libp2pWireCodec.readLengthPrefixedBytes(input)
         _totalBytesReceived.addAndGet(payload.size.toLong())
         return payload
+    }
+
+    /**
+     * Convenience helper pushing a single pre-signed 900-byte record over `/pqchat/direct/1.0.0`.
+     */
+    suspend fun putDirectMutable(
+        target: ByteArray,
+        v: ByteArray,
+        seq: Long,
+        salt: ByteArray?,
+        pk: ByteArray,
+        sig: ByteArray,
+        packetType: TransportPacketType = TransportPacketType.VECTOR_GRAPHIC,
+        preferredPeer: Libp2pPeer? = null,
+        timeoutMs: Long = readTimeoutMs.toLong()
+    ): Boolean = sendDirectFrames(
+        frames = listOf(SignedFrameUnit(target = target, payload = v, seq = seq, salt = salt, publicKey = pk, signature = sig)),
+        packetType = packetType,
+        preferredPeer = preferredPeer,
+        timeoutMs = timeoutMs
+    )
+
+    /**
+     * Streams a batch of 1..N pre-signed 900-byte frames directly to a peer via `/pqchat/direct/1.0.0`
+     * (with Circuit Relay v2 and fail-closed Tor SOCKS5 support).
+     */
+    suspend fun sendDirectFrames(
+        frames: List<SignedFrameUnit>,
+        packetType: TransportPacketType,
+        preferredPeer: Libp2pPeer? = null,
+        timeoutMs: Long = readTimeoutMs.toLong()
+    ): Boolean = withContext(Dispatchers.IO) {
+        _totalPutCalls.incrementAndGet()
+        lastOperationUsedRelay = false
+        lastOperationUsedDirectStream = false
+        lastDirectStreamError = null
+
+        if (frames.isEmpty() || frames.size > Libp2pWireCodec.MAX_DIRECT_STREAM_FRAMES) {
+            val err = "Invalid direct stream batch size: ${frames.size}"
+            lastDirectStreamError = err
+            _lastOperationMetrics.set(DhtOpMetrics(dhtError = err))
+            return@withContext false
+        }
+
+        val encodedRecords = ArrayList<ByteArray>(frames.size)
+        for (unit in frames) {
+            if (unit.payload.size != BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES) {
+                val err = "Invalid payload size ${unit.payload.size}"
+                lastDirectStreamError = err
+                _lastOperationMetrics.set(DhtOpMetrics(dhtError = err))
+                return@withContext false
+            }
+            val signData = Bencode.encodeBep44SignData(unit.payload, unit.seq, unit.salt)
+            if (!Ed25519Engine.computeTarget(unit.publicKey).contentEquals(unit.target) ||
+                !Ed25519Engine.verify(unit.publicKey, signData, unit.signature)
+            ) {
+                val err = "Invalid Ed25519 signature"
+                lastDirectStreamError = err
+                _lastOperationMetrics.set(DhtOpMetrics(dhtError = err))
+                return@withContext false
+            }
+            encodedRecords.add(
+                Libp2pWireCodec.encodeSignedRecordValue(
+                    v = unit.payload,
+                    seq = unit.seq,
+                    pk = unit.publicKey,
+                    sig = unit.signature,
+                    salt = unit.salt
+                )
+            )
+        }
+
+        if (_torTransportMode == TorTransportMode.BLOCKED_ERROR) {
+            val err = "Tor blocked"
+            lastDirectStreamError = err
+            _lastOperationMetrics.set(DhtOpMetrics(dhtError = err, isLiveNetwork = true))
+            return@withContext false
+        }
+
+        if (!directStreamEnabled) {
+            val err = "Direct libp2p stream disabled"
+            lastDirectStreamError = err
+            _lastOperationMetrics.set(DhtOpMetrics(dhtError = err))
+            return@withContext false
+        }
+
+        val candidates = LinkedHashMap<String, Libp2pPeer>()
+        when {
+            preferredPeer != null -> candidates[preferredPeer.endpointKey] = preferredPeer
+            directPeers.isNotEmpty() -> directPeers.values.forEach { candidates.putIfAbsent(it.endpointKey, it) }
+            else -> selectClosestPeers(frames.first().target, count = 4).forEach {
+                candidates.putIfAbsent(it.endpointKey, it)
+            }
+        }
+
+        if (candidates.isEmpty()) {
+            val err = "No direct libp2p peers available"
+            lastDirectStreamError = err
+            _lastOperationMetrics.set(DhtOpMetrics(dhtError = err))
+            return@withContext false
+        }
+
+        val effectiveTimeout = timeoutMs.coerceAtLeast(100L)
+        val timeoutInt = effectiveTimeout.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+        val activeSocket = AtomicReference<Socket?>(null)
+        val attempted = AtomicInteger(0)
+        val lastErr = AtomicReference<String?>(null)
+        val delivered = AtomicBoolean(false)
+        val usedRelayRef = AtomicBoolean(false)
+
+        val completedWithinTimeout = withTimeoutOrNull(effectiveTimeout) {
+            for (peer in candidates.values) {
+                attempted.incrementAndGet()
+                var sock: Socket? = null
+                try {
+                    val (opened, usedRelay) = connectToPeerWithRelayFallback(
+                        peer = peer,
+                        connectTimeoutOverrideMs = minOf(connectTimeoutMs, timeoutInt),
+                        readTimeoutOverrideMs = minOf(readTimeoutMs, timeoutInt)
+                    )
+                    sock = opened
+                    activeSocket.set(opened)
+                    opened.soTimeout = timeoutInt
+                    val input = opened.getInputStream()
+                    val output = opened.getOutputStream()
+                    if (!Libp2pWireCodec.negotiateClient(input, output, Libp2pWireCodec.PROTOCOL_DIRECT_STREAM)) {
+                        throw IOException("Peer rejected ${Libp2pWireCodec.PROTOCOL_DIRECT_STREAM}")
+                    }
+                    for (idx in frames.indices) {
+                        val msgBytes = Libp2pWireCodec.encodeDirectStreamMessage(
+                            Libp2pWireCodec.DirectStreamMessage(
+                                type = Libp2pWireCodec.DIRECT_STREAM_PUSH,
+                                packetTypeCode = packetType.wireCode,
+                                totalFrames = frames.size,
+                                frameIndex = idx,
+                                target = frames[idx].target,
+                                recordValue = encodedRecords[idx]
+                            )
+                        )
+                        sendWireFrame(output, msgBytes)
+                    }
+                    val ack = Libp2pWireCodec.decodeDirectStreamMessage(receiveWireFrame(input))
+                    if (ack.type == Libp2pWireCodec.DIRECT_STREAM_ACK &&
+                        ack.status == Libp2pWireCodec.DIRECT_STATUS_OK &&
+                        ack.acceptedCount == frames.size
+                    ) {
+                        usedRelayRef.set(usedRelay)
+                        delivered.set(true)
+                        return@withTimeoutOrNull true
+                    }
+                    lastErr.set("Direct stream rejected with status=${ack.status}")
+                } catch (ce: CancellationException) {
+                    runCatching { sock?.close() }
+                    throw ce
+                } catch (e: Exception) {
+                    lastErr.set(e.message ?: "Direct libp2p stream failed")
+                } finally {
+                    activeSocket.compareAndSet(sock, null)
+                    runCatching { sock?.close() }
+                }
+            }
+            false
+        }
+
+        if (completedWithinTimeout == null) {
+            runCatching { activeSocket.getAndSet(null)?.close() }
+            val err = "Timeout waiting for direct libp2p stream (${effectiveTimeout}ms)"
+            lastDirectStreamError = err
+            _lastOperationMetrics.set(
+                DhtOpMetrics(
+                    nodesQueried = attempted.get(),
+                    nodesResponded = 0,
+                    lookupHops = 0,
+                    putNodesAttempted = attempted.get(),
+                    putNodesSucceeded = 0,
+                    dhtError = err,
+                    isLiveNetwork = candidates.values.any { it.host != "127.0.0.1" && it.host != "localhost" }
+                )
+            )
+            return@withContext false
+        }
+
+        val ok = delivered.get()
+        if (ok) {
+            lastOperationUsedDirectStream = true
+            lastOperationUsedRelay = usedRelayRef.get()
+            _totalDirectStreamPushes.incrementAndGet()
+            _lastOperationMetrics.set(
+                DhtOpMetrics(
+                    nodesQueried = 1,
+                    nodesResponded = 1,
+                    lookupHops = 0,
+                    putNodesAttempted = attempted.get(),
+                    putNodesSucceeded = 1,
+                    isLiveNetwork = candidates.values.any { it.host != "127.0.0.1" && it.host != "localhost" }
+                )
+            )
+        } else {
+            val err = lastErr.get() ?: "Direct libp2p stream failed"
+            lastDirectStreamError = err
+            _lastOperationMetrics.set(
+                DhtOpMetrics(
+                    nodesQueried = attempted.get(),
+                    nodesResponded = 0,
+                    lookupHops = 0,
+                    putNodesAttempted = attempted.get(),
+                    putNodesSucceeded = 0,
+                    dhtError = err,
+                    isLiveNetwork = candidates.values.any { it.host != "127.0.0.1" && it.host != "localhost" }
+                )
+            )
+        }
+        ok
     }
 
     private fun Libp2pPeer.toWirePeerInfo(): Libp2pWireCodec.KadPeerInfo {

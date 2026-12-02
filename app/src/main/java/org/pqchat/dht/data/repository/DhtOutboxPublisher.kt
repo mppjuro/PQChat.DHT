@@ -11,6 +11,7 @@ import kotlinx.coroutines.sync.withPermit
 import org.pqchat.dht.data.db.DhtOutboxDao
 import org.pqchat.dht.data.db.DhtOutboxRecord
 import org.pqchat.dht.dht.leaf.TorTransportMode
+import org.pqchat.dht.network.transport.TransportPacketType
 import org.pqchat.dht.traffic.OutboundPoissonFrame
 import org.pqchat.dht.traffic.PacketClass
 import org.pqchat.dht.traffic.putScheduledFrame
@@ -27,16 +28,24 @@ internal class DhtOutboxPublisher(private val ctx: ChatRepositoryContext) {
         synchronizeDbAccess: Boolean
     ): OutboundPoissonFrame {
         val retryGapMs = if (ctx.isFastTestMode) FAST_RETRY_GAP_MS else RETRY_GAP_MS
+        val packetClass = PacketClass.valueOf(record.packetClass)
+        val inferredPacketType = when {
+            record.id.contains("/vector") || record.id.startsWith("out/") -> TransportPacketType.VECTOR_GRAPHIC
+            record.id.contains("/voice") -> TransportPacketType.VOICE_NOTE_LPC10
+            record.id.startsWith("direct-ack/") -> TransportPacketType.COVER_AND_BACKGROUND
+            else -> TransportPacketType.fromPacketClass(packetClass)
+        }
         return OutboundPoissonFrame(
             target = record.target,
             payload = record.value.raw,
             seq = record.seq,
             sk = ByteArray(0),
             messageId = record.messageId,
-            packetClass = PacketClass.valueOf(record.packetClass),
+            packetClass = packetClass,
             isCoverAck = record.id.startsWith("direct-ack/"),
             preSignedPublicKey = record.publicKey,
             preSignedSig = record.signature,
+            transportPacketType = inferredPacketType,
             beforeSend = {
                 suspend fun claimRecord(): Boolean {
                     val attemptAt = System.currentTimeMillis()

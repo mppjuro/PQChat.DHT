@@ -28,9 +28,11 @@ object Libp2pWireCodec {
     const val PROTOCOL_RELAY_HOP = "/libp2p/circuit/relay/0.2.0/hop"
     const val PROTOCOL_RELAY_STOP = "/libp2p/circuit/relay/0.2.0/stop"
     const val PROTOCOL_AUTONAT = "/libp2p/autonat/1.0.0"
+    const val PROTOCOL_DIRECT_STREAM = "/pqchat/direct/1.0.0"
 
     const val MULTISTREAM_NA = "na"
     const val MAX_MESSAGE_BYTES = 65_536
+    const val MAX_DIRECT_STREAM_FRAMES = 256
     const val KEY_NAMESPACE_PREFIX = "/pqchat/bep44/"
     const val MAX_SALT_BYTES = 64
 
@@ -67,6 +69,14 @@ object Libp2pWireCodec {
     const val AUTONAT_OK = 0
     const val AUTONAT_E_DIAL_ERROR = 100
     const val AUTONAT_E_INTERNAL_ERROR = 300
+
+    // /pqchat/direct/1.0.0 DirectStreamMessage.Type & Status
+    const val DIRECT_STREAM_PUSH = 0
+    const val DIRECT_STREAM_ACK = 1
+    const val DIRECT_STATUS_OK = 100
+    const val DIRECT_STATUS_REJECTED_PAYLOAD = 400
+    const val DIRECT_STATUS_REJECTED_SIGNATURE = 401
+    const val DIRECT_STATUS_UNAVAILABLE = 503
 
     data class DecodedSignedRecord(
         val v: ByteArray,
@@ -117,6 +127,17 @@ object Libp2pWireCodec {
         val dialPort: Int = 0,
         val status: Int = AUTONAT_OK,
         val observedAddr: String = ""
+    )
+
+    data class DirectStreamMessage(
+        val type: Int,
+        val packetTypeCode: Int = TransportPacketType.SMALL_TEXT.wireCode,
+        val totalFrames: Int = 1,
+        val frameIndex: Int = 0,
+        val target: ByteArray = ByteArray(0),
+        val recordValue: ByteArray = ByteArray(0),
+        val status: Int = DIRECT_STATUS_OK,
+        val acceptedCount: Int = 0
     )
 
     // ==================== Bound-Safe Varint & Frame I/O ====================
@@ -697,5 +718,83 @@ object Libp2pWireCodec {
             }
         }
         return AutoNatMessage(type, dialHost, dialPort, status, observedAddr)
+    }
+
+    // ==================== /pqchat/direct/1.0.0 Direct Stream Codec ====================
+
+    fun encodeDirectStreamMessage(msg: DirectStreamMessage): ByteArray {
+        val out = ByteArrayOutputStream()
+        writeVarintField(out, 1, msg.type, writeZero = true)
+        writeVarintField(out, 2, msg.packetTypeCode, writeZero = true)
+        writeVarintField(out, 3, msg.totalFrames, writeZero = true)
+        writeVarintField(out, 4, msg.frameIndex, writeZero = true)
+        writeBytesField(out, 5, msg.target)
+        writeBytesField(out, 6, msg.recordValue)
+        writeVarintField(out, 7, msg.status, writeZero = true)
+        writeVarintField(out, 8, msg.acceptedCount, writeZero = true)
+        return out.toByteArray()
+    }
+
+    fun decodeDirectStreamMessage(data: ByteArray): DirectStreamMessage {
+        if (data.size > MAX_MESSAGE_BYTES) throw IOException("DirectStreamMessage exceeds MAX_MESSAGE_BYTES")
+        val reader = ProtoReader(data)
+        var type = 0
+        var packetTypeCode = TransportPacketType.SMALL_TEXT.wireCode
+        var totalFrames = 1
+        var frameIndex = 0
+        var target = ByteArray(0)
+        var recordValue = ByteArray(0)
+        var status = DIRECT_STATUS_OK
+        var acceptedCount = 0
+        while (reader.hasNext()) {
+            val tag = reader.readVarint32()
+            val fieldNum = tag ushr 3
+            val wireType = tag and 0x07
+            when (fieldNum) {
+                1 -> {
+                    if (wireType != WIRE_VARINT) throw IOException("Invalid DirectStream type wire type")
+                    type = reader.readVarint32()
+                }
+                2 -> {
+                    if (wireType != WIRE_VARINT) throw IOException("Invalid DirectStream packetTypeCode wire type")
+                    packetTypeCode = reader.readVarint32()
+                }
+                3 -> {
+                    if (wireType != WIRE_VARINT) throw IOException("Invalid DirectStream totalFrames wire type")
+                    totalFrames = reader.readVarint32()
+                }
+                4 -> {
+                    if (wireType != WIRE_VARINT) throw IOException("Invalid DirectStream frameIndex wire type")
+                    frameIndex = reader.readVarint32()
+                }
+                5 -> {
+                    if (wireType != WIRE_BYTES) throw IOException("Invalid DirectStream target wire type")
+                    target = reader.readBytes()
+                }
+                6 -> {
+                    if (wireType != WIRE_BYTES) throw IOException("Invalid DirectStream recordValue wire type")
+                    recordValue = reader.readBytes()
+                }
+                7 -> {
+                    if (wireType != WIRE_VARINT) throw IOException("Invalid DirectStream status wire type")
+                    status = reader.readVarint32()
+                }
+                8 -> {
+                    if (wireType != WIRE_VARINT) throw IOException("Invalid DirectStream acceptedCount wire type")
+                    acceptedCount = reader.readVarint32()
+                }
+                else -> reader.skipField(wireType)
+            }
+        }
+        return DirectStreamMessage(
+            type = type,
+            packetTypeCode = packetTypeCode,
+            totalFrames = totalFrames,
+            frameIndex = frameIndex,
+            target = target,
+            recordValue = recordValue,
+            status = status,
+            acceptedCount = acceptedCount
+        )
     }
 }

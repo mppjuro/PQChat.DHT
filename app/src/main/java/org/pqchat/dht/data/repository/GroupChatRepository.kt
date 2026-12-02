@@ -31,7 +31,9 @@ import org.pqchat.dht.data.db.PollVoteEntity
 import org.pqchat.dht.debug.MessageDebugLogger
 import org.pqchat.dht.dht.leaf.DhtClient
 import org.pqchat.dht.dht.leaf.DhtLeafNode
+import org.pqchat.dht.media.VectorSketchCodec
 import org.pqchat.dht.media.voice.VoiceCodec
+import org.pqchat.dht.network.transport.TransportPacketType
 import org.pqchat.dht.protocol.CompressedMicroDocData
 import org.pqchat.dht.protocol.ContactIntroducerData
 import org.pqchat.dht.protocol.CoverAckProtocol
@@ -2052,7 +2054,8 @@ internal class GroupChatRepository(
         message: MessageEntity,
         nextCounter: Int,
         nextChainKey: ByteArray,
-        frames: List<ChatRepository.CachedGroupOutboundFrame>
+        frames: List<ChatRepository.CachedGroupOutboundFrame>,
+        outboxTag: String = ""
     ): Long {
         val database = ctx.database
         suspend fun store(): Long {
@@ -2062,7 +2065,7 @@ internal class GroupChatRepository(
                 val deadline = minOf(message.rawExpiresAtTimestamp ?: Long.MAX_VALUE, now + GROUP_DELIVERY_WINDOW_MS)
                 database.dhtOutboxDao().insertAll(frames.flatMapIndexed { part, frame ->
                     ctx.buildCodedOutboxRecords(
-                        baseId = "group-data/${group.groupId}/${group.groupEpoch}/${message.seqNum}/$part",
+                        baseId = "group-data/${group.groupId}/${group.groupEpoch}/${message.seqNum}/$part$outboxTag",
                         messageId = id,
                         target = frame.target,
                         frame = frame.frame,
@@ -2185,6 +2188,8 @@ internal class GroupChatRepository(
                 replyToSeqNum = replyToSeqNum
             )
 
+            val isVector = VectorSketchCodec.isVectorSketchWireText(text)
+            val groupPacketType = if (isVector) TransportPacketType.VECTOR_GRAPHIC else TransportPacketType.SMALL_TEXT
             val cachedFrames = mutableListOf<ChatRepository.CachedGroupOutboundFrame>()
             val msgId = try {
                 for (slot in targetSlots) {
@@ -2207,7 +2212,14 @@ internal class GroupChatRepository(
                         slot.target, frame, slot.edPrivateKeySeed.copyOf(), System.currentTimeMillis()
                     ))
                 }
-                reserveGroupMessage(currentGroup, message, currentGroup.myCounterOut + 1, baseSlot.nextChainKey, cachedFrames)
+                reserveGroupMessage(
+                    group = currentGroup,
+                    message = message,
+                    nextCounter = currentGroup.myCounterOut + 1,
+                    nextChainKey = baseSlot.nextChainKey,
+                    frames = cachedFrames,
+                    outboxTag = if (isVector) "/vector" else ""
+                )
             } finally {
                 plaintext.fill(0)
                 if (durable) {
@@ -2245,6 +2257,7 @@ internal class GroupChatRepository(
                         messageId = msgId,
                         contactId = groupId,
                         packetClass = PacketClass.GROUP_MESSAGE,
+                        transportPacketType = groupPacketType,
                         onSent = { success ->
                             if (success) {
                                 anySuccess.set(true)
@@ -2290,7 +2303,12 @@ internal class GroupChatRepository(
                             val success = ctx.pollingCoordinator.putGroupFrameWithRetries(
                                 target = cached.target,
                                 frame = cached.frame,
-                                signingKey = cached.signingKey
+                                signingKey = cached.signingKey,
+                                packetType = if (VectorSketchCodec.isVectorSketchWireText(text)) {
+                                    TransportPacketType.VECTOR_GRAPHIC
+                                } else {
+                                    TransportPacketType.SMALL_TEXT
+                                }
                             )
                             val putRtt = System.currentTimeMillis() - putStart
                             ctx.researchTelemetry?.recordPacketEvent(
@@ -2323,7 +2341,12 @@ internal class GroupChatRepository(
                     val success = ctx.pollingCoordinator.putGroupFrameWithRetries(
                         target = cached.target,
                         frame = cached.frame,
-                        signingKey = cached.signingKey
+                        signingKey = cached.signingKey,
+                        packetType = if (VectorSketchCodec.isVectorSketchWireText(text)) {
+                            TransportPacketType.VECTOR_GRAPHIC
+                        } else {
+                            TransportPacketType.SMALL_TEXT
+                        }
                     )
                     val doneMs = System.currentTimeMillis()
                     if (firstCompletionMs == 0L) firstCompletionMs = doneMs
@@ -2940,7 +2963,7 @@ internal class GroupChatRepository(
                         plaintext.fill(0)
                     }
                 }
-                reserveGroupMessage(currentGroup, message, currentCounter, currentChainKey, cachedFrames)
+                reserveGroupMessage(currentGroup, message, currentCounter, currentChainKey, cachedFrames, outboxTag = "/voice")
             } finally {
                 if (durable) {
                     cachedFrames.forEach { it.signingKey.fill(0) }
@@ -2974,6 +2997,7 @@ internal class GroupChatRepository(
                         messageId = msgId,
                         contactId = groupId,
                         packetClass = PacketClass.GROUP_MESSAGE,
+                        transportPacketType = TransportPacketType.VOICE_NOTE_LPC10,
                         onSent = { success ->
                             if (success) {
                                 anySuccess.set(true)
@@ -3004,7 +3028,8 @@ internal class GroupChatRepository(
                     frame = frame,
                     seq = DhtClient.DEFAULT_MUTABLE_SEQ,
                     seed = slot.edPrivateKeySeed,
-                    skipLocalStore = true
+                    skipLocalStore = true,
+                    packetType = TransportPacketType.VOICE_NOTE_LPC10
                 )
                 if (success) {
                     ctx.decoyTargetPool.registerPopulatedTarget(slot.target)

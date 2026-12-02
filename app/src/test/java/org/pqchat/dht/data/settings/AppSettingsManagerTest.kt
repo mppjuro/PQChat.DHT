@@ -6,6 +6,9 @@ import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Before
 import org.junit.Test
+import org.pqchat.dht.network.transport.TransportPacketType
+import org.pqchat.dht.network.transport.TransportPathPreference
+import org.pqchat.dht.network.transport.TransportPriorityPolicy
 
 class AppSettingsManagerTest {
 
@@ -111,6 +114,31 @@ class AppSettingsManagerTest {
 
         standaloneManager.setTorEnabled(true)
         assertTrue(standaloneManager.isTorEnabled.value)
+    }
+
+    @Test
+    fun `transport priority policy defaults and per-packet persistence work as expected`() {
+        val defaultPolicy = settingsManager.transportPriorityPolicy.value
+        assertEquals(TransportPathPreference.DHT_PRIMARY_LIBP2P_FALLBACK, defaultPolicy.handshake)
+        assertEquals(TransportPathPreference.DHT_PRIMARY_LIBP2P_FALLBACK, defaultPolicy.smallText)
+        assertEquals(TransportPathPreference.LIBP2P_DIRECT_PRIMARY_DHT_FALLBACK, defaultPolicy.vectorGraphic)
+        assertEquals(TransportPathPreference.LIBP2P_DIRECT_PRIMARY_DHT_FALLBACK, defaultPolicy.voiceNoteLpc10)
+
+        settingsManager.setPacketTransportPreference(
+            TransportPacketType.SMALL_TEXT,
+            TransportPathPreference.LIBP2P_DIRECT_PRIMARY_DHT_FALLBACK
+        )
+        settingsManager.setPacketTransportPreference(
+            TransportPacketType.VOICE_NOTE_LPC10,
+            TransportPathPreference.DHT_PRIMARY_LIBP2P_FALLBACK
+        )
+
+        val restored = AppSettingsManager(sharedPreferences = fakePrefs).transportPriorityPolicy.value
+        assertEquals(TransportPathPreference.LIBP2P_DIRECT_PRIMARY_DHT_FALLBACK, restored.smallText)
+        assertEquals(TransportPathPreference.DHT_PRIMARY_LIBP2P_FALLBACK, restored.voiceNoteLpc10)
+
+        settingsManager.resetTransportPriorityPolicyToDefaults()
+        assertEquals(TransportPriorityPolicy.DEFAULT, settingsManager.transportPriorityPolicy.value)
     }
 
     /**

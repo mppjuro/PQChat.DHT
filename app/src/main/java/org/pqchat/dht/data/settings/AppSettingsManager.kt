@@ -7,6 +7,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import org.pqchat.dht.crypto.CryptoUtils
 import org.pqchat.dht.network.transport.TransportMode
+import org.pqchat.dht.network.transport.TransportPacketType
+import org.pqchat.dht.network.transport.TransportPathPreference
+import org.pqchat.dht.network.transport.TransportPriorityPolicy
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.PBEKeySpec
 
@@ -323,6 +326,32 @@ class AppSettingsManager(
         TransportMode.fromNameOrDefault(prefs?.getString(KEY_TRANSPORT_MODE, null))
     )
     val transportMode: StateFlow<TransportMode> = _transportMode.asStateFlow()
+
+    private val _transportPriorityPolicy = MutableStateFlow(loadTransportPriorityPolicy())
+    val transportPriorityPolicy: StateFlow<TransportPriorityPolicy> = _transportPriorityPolicy.asStateFlow()
+
+    private fun loadTransportPriorityPolicy(): TransportPriorityPolicy = TransportPriorityPolicy(
+        handshake = TransportPathPreference.fromNameOrDefault(
+            prefs?.getString(KEY_TRANSPORT_PRIORITY_HANDSHAKE, null),
+            TransportPriorityPolicy.DEFAULT.handshake
+        ),
+        smallText = TransportPathPreference.fromNameOrDefault(
+            prefs?.getString(KEY_TRANSPORT_PRIORITY_SMALL_TEXT, null),
+            TransportPriorityPolicy.DEFAULT.smallText
+        ),
+        vectorGraphic = TransportPathPreference.fromNameOrDefault(
+            prefs?.getString(KEY_TRANSPORT_PRIORITY_VECTOR_GRAPHIC, null),
+            TransportPriorityPolicy.DEFAULT.vectorGraphic
+        ),
+        voiceNoteLpc10 = TransportPathPreference.fromNameOrDefault(
+            prefs?.getString(KEY_TRANSPORT_PRIORITY_VOICE_LPC10, null),
+            TransportPriorityPolicy.DEFAULT.voiceNoteLpc10
+        ),
+        coverAndBackground = TransportPathPreference.fromNameOrDefault(
+            prefs?.getString(KEY_TRANSPORT_PRIORITY_COVER, null),
+            TransportPriorityPolicy.DEFAULT.coverAndBackground
+        )
+    )
 
     @Volatile
     private var cachedMasterSeed: ByteArray? = null
@@ -824,6 +853,28 @@ class AppSettingsManager(
         _transportMode.value = mode
     }
 
+    fun setTransportPriorityPolicy(policy: TransportPriorityPolicy) {
+        prefs?.edit()
+            ?.putString(KEY_TRANSPORT_PRIORITY_HANDSHAKE, policy.handshake.name)
+            ?.putString(KEY_TRANSPORT_PRIORITY_SMALL_TEXT, policy.smallText.name)
+            ?.putString(KEY_TRANSPORT_PRIORITY_VECTOR_GRAPHIC, policy.vectorGraphic.name)
+            ?.putString(KEY_TRANSPORT_PRIORITY_VOICE_LPC10, policy.voiceNoteLpc10.name)
+            ?.putString(KEY_TRANSPORT_PRIORITY_COVER, policy.coverAndBackground.name)
+            ?.apply()
+        _transportPriorityPolicy.value = policy
+    }
+
+    fun setPacketTransportPreference(
+        packetType: TransportPacketType,
+        preference: TransportPathPreference
+    ) {
+        setTransportPriorityPolicy(_transportPriorityPolicy.value.withPreference(packetType, preference))
+    }
+
+    fun resetTransportPriorityPolicyToDefaults() {
+        setTransportPriorityPolicy(TransportPriorityPolicy.DEFAULT)
+    }
+
     fun isDeadManSwitchExpired(): Boolean {
         if (!_isDeadManSwitchEnabled.value || _isCanaryTriggered.value) return false
         val timeoutMs = _deadManSwitchTimeoutHours.value * 3600_000L
@@ -882,6 +933,11 @@ class AppSettingsManager(
         private const val KEY_DEAD_MAN_LAST_ACTIVITY = "dead_man_last_activity"
         private const val KEY_CANARY_TRIGGERED = "canary_triggered"
         private const val KEY_TRANSPORT_MODE = "transport_mode"
+        private const val KEY_TRANSPORT_PRIORITY_HANDSHAKE = "transport_priority_handshake"
+        private const val KEY_TRANSPORT_PRIORITY_SMALL_TEXT = "transport_priority_small_text"
+        private const val KEY_TRANSPORT_PRIORITY_VECTOR_GRAPHIC = "transport_priority_vector_graphic"
+        private const val KEY_TRANSPORT_PRIORITY_VOICE_LPC10 = "transport_priority_voice_lpc10"
+        private const val KEY_TRANSPORT_PRIORITY_COVER = "transport_priority_cover"
         private const val KEY_MASTER_IDENTITY_SEED_ENC = "master_identity_seed_enc"
         private const val KEY_MASTER_IDENTITY_FP = "master_identity_fp"
         private const val KEY_VERIFIED_REVOCATION_ALERTS = "verified_revocation_alerts_json"
