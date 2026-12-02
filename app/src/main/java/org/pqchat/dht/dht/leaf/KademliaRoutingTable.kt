@@ -352,7 +352,7 @@ class KademliaRoutingTable(
 
     suspend fun rebootstrap(force: Boolean = false): Boolean = withContext(Dispatchers.IO) {
         val isLocalMode = DhtLeafNode.isLocalTestbedActive()
-        if (DhtLeafNode.isTestLoopbackMode || isLocalMode) return@withContext true
+        if (DhtLeafNode.isTestLoopbackMode || (isLocalMode && !force)) return@withContext true
         val now = System.currentTimeMillis()
         if (!force && routingTable.size >= DhtLeafNode.MIN_HEALTHY_ROUTING_TABLE_SIZE && (now - lastBootstrapTime.get()) < 20_000L) {
             return@withContext true
