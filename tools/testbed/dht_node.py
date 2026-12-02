@@ -106,7 +106,8 @@ class DhtNode:
         port: int,
         is_malicious: bool = False,
         logger: Optional[TelemetryLogger] = None,
-        byzantine_behavior: Optional[str] = None
+        byzantine_behavior: Optional[str] = None,
+        allow_dynamic_peers: bool = True
     ):
         self.node_id = node_id
         self.ip = ip
@@ -114,6 +115,7 @@ class DhtNode:
         self.is_malicious = is_malicious
         self.logger = logger
         self.byzantine_behavior = byzantine_behavior
+        self.allow_dynamic_peers = allow_dynamic_peers
 
         # Routing table: list of known DhtPeers
         self.peers: Dict[bytes, DhtPeer] = {}
@@ -243,9 +245,15 @@ class DhtNode:
             if not isinstance(args, dict):
                 args = {}
 
-            # Update routing table with sender's announced node ID
+            # Update routing table with sender's announced node ID (BEP 43: never add read-only leaf nodes)
+            is_read_only = msg.get("ro") == 1
             sender_node_id = args.get("id")
-            if isinstance(sender_node_id, bytes) and len(sender_node_id) == 20:
+            if (
+                self.allow_dynamic_peers
+                and not is_read_only
+                and isinstance(sender_node_id, bytes)
+                and len(sender_node_id) == 20
+            ):
                 self.add_peer(sender_node_id, sender_ip, sender_port)
 
             target_hex = ""

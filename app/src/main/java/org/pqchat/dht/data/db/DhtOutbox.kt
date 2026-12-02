@@ -75,7 +75,17 @@ interface DhtOutboxDao {
     @Query("""
         SELECT * FROM dht_outbox
         WHERE nextAttemptAt <= :now AND deadline > :now AND remainingAttempts > 0
-        ORDER BY nextAttemptAt, id LIMIT :limit
+        ORDER BY
+            CASE packetClass
+                WHEN 'URGENT_CONTROL' THEN 0
+                WHEN 'DIRECT_MESSAGE' THEN 1
+                WHEN 'GROUP_MESSAGE' THEN 2
+                WHEN 'IMAGE_CHUNK' THEN 3
+                ELSE 4
+            END,
+            nextAttemptAt,
+            id
+        LIMIT :limit
     """)
     suspend fun getDue(now: Long, limit: Int): List<DhtOutboxRecord>
 

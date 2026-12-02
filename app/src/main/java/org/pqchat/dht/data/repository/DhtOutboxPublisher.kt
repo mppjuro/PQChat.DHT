@@ -1,8 +1,15 @@
 package org.pqchat.dht.data.repository
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.joinAll
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
+import org.pqchat.dht.data.db.DhtOutboxDao
+import org.pqchat.dht.data.db.DhtOutboxRecord
 import org.pqchat.dht.dht.leaf.TorTransportMode
 import org.pqchat.dht.traffic.OutboundPoissonFrame
 import org.pqchat.dht.traffic.PacketClass
@@ -11,73 +18,124 @@ import java.util.concurrent.ConcurrentHashMap
 
 internal class DhtOutboxPublisher(private val ctx: ChatRepositoryContext) {
     private val lock = Mutex()
+    private val directSendSemaphore = Semaphore(DIRECT_SEND_CONCURRENCY)
     private val queuedIds = ConcurrentHashMap.newKeySet<String>()
+
+    private fun buildFrame(
+        dao: DhtOutboxDao,
+        record: DhtOutboxRecord,
+        synchronizeDbAccess: Boolean
+    ): OutboundPoissonFrame {
+        val retryGapMs = if (ctx.isFastTestMode) FAST_RETRY_GAP_MS else RETRY_GAP_MS
+        return OutboundPoissonFrame(
+            target = record.target,
+            payload = record.value.raw,
+            seq = record.seq,
+            sk = ByteArray(0),
+            messageId = record.messageId,
+            packetClass = PacketClass.valueOf(record.packetClass),
+            isCoverAck = record.id.startsWith("direct-ack/"),
+            preSignedPublicKey = record.publicKey,
+            preSignedSig = record.signature,
+            beforeSend = {
+                suspend fun claimRecord(): Boolean {
+                    val attemptAt = System.currentTimeMillis()
+                    return dao.claim(record.id, attemptAt, attemptAt + retryGapMs) == 1
+                }
+                if (synchronizeDbAccess) lock.withLock { claimRecord() } else claimRecord()
+            },
+            onSent = { sent ->
+                try {
+                    if (sent) {
+                        suspend fun finalizeRecord() {
+                            val groupData = record.id.startsWith("group-data/")
+                            if (groupData) record.messageId?.let { dao.markGroupPublished(it) }
+                            if (groupData || record.id.startsWith("direct-message/")) {
+                                dao.defer(record.id, System.currentTimeMillis() + MESSAGE_REFRESH_MS)
+                            } else {
+                                dao.delete(record.id)
+                            }
+                        }
+                        if (synchronizeDbAccess) lock.withLock { finalizeRecord() } else finalizeRecord()
+                    }
+                } finally {
+                    queuedIds.remove(record.id)
+                    record.value.zeroSensitiveMemory()
+                }
+            }
+        )
+    }
 
     suspend fun pushDue() {
         val dao = ctx.database?.dhtOutboxDao() ?: return
-        lock.withLock {
-            if (ctx.dhtLeafNode.torTransportMode == TorTransportMode.BLOCKED_ERROR) return
-            val now = System.currentTimeMillis()
-            dao.purgeUnavailable(now)
-            for (record in dao.getDue(now, MAX_PER_PASS)) {
-                if (!queuedIds.add(record.id)) {
-                    record.value.zeroSensitiveMemory()
-                    continue
-                }
-                val frame = OutboundPoissonFrame(
-                    target = record.target,
-                    payload = record.value.raw,
-                    seq = record.seq,
-                    sk = ByteArray(0),
-                    messageId = record.messageId,
-                    packetClass = PacketClass.valueOf(record.packetClass),
-                    isCoverAck = record.id.startsWith("direct-ack/"),
-                    preSignedPublicKey = record.publicKey,
-                    preSignedSig = record.signature,
-                    beforeSend = {
-                        val attemptAt = System.currentTimeMillis()
-                        dao.claim(record.id, attemptAt, attemptAt + RETRY_GAP_MS) == 1
-                    },
-                    onSent = { sent ->
-                        try {
-                            if (sent) {
-                                val groupData = record.id.startsWith("group-data/")
-                                if (groupData) record.messageId?.let { dao.markGroupPublished(it) }
-                                if (groupData || record.id.startsWith("direct-message/")) {
-                                    dao.defer(record.id, System.currentTimeMillis() + MESSAGE_REFRESH_MS)
-                                } else {
-                                    dao.delete(record.id)
-                                }
-                            }
-                        } finally {
-                            queuedIds.remove(record.id)
-                            record.value.zeroSensitiveMemory()
-                        }
+        if (ctx.isStrictPoissonShaping()) {
+            lock.withLock {
+                if (ctx.dhtLeafNode.torTransportMode == TorTransportMode.BLOCKED_ERROR) return
+                val now = System.currentTimeMillis()
+                dao.purgeUnavailable(now)
+                for (record in dao.getDue(now, MAX_PER_PASS)) {
+                    if (!queuedIds.add(record.id)) {
+                        record.value.zeroSensitiveMemory()
+                        continue
                     }
-                )
-                if (ctx.isStrictPoissonShaping()) {
-                    ctx.outboundPoissonQueue.enqueue(frame)
-                } else {
-                    var sent = false
-                    try {
-                        if (ctx.dhtLeafNode.torTransportMode != TorTransportMode.BLOCKED_ERROR) {
-                            sent = ctx.dhtLeafNode.putScheduledFrame(frame)
-                        }
-                        if (sent) ctx.decoyTargetPool.registerPopulatedTarget(frame.target)
-                    } catch (error: CancellationException) {
-                        throw error
-                    } catch (_: Exception) {
-                    } finally {
-                        frame.onSent?.invoke(sent)
-                    }
+                    ctx.outboundPoissonQueue.enqueue(buildFrame(dao, record, synchronizeDbAccess = false))
                 }
             }
+            return
+        }
+
+        for (pass in 0 until MAX_DIRECT_PASSES) {
+            var dueCount = 0
+            val batch = lock.withLock {
+                if (ctx.dhtLeafNode.torTransportMode == TorTransportMode.BLOCKED_ERROR) {
+                    return@withLock emptyList()
+                }
+                val now = System.currentTimeMillis()
+                dao.purgeUnavailable(now)
+                val due = dao.getDue(now, MAX_PER_PASS)
+                dueCount = due.size
+                due.filter { record ->
+                    val claimed = queuedIds.add(record.id)
+                    if (!claimed) {
+                        record.value.zeroSensitiveMemory()
+                    }
+                    claimed
+                }
+            }
+            if (batch.isEmpty()) break
+
+            coroutineScope {
+                batch.map { record ->
+                    launch {
+                        val frame = buildFrame(dao, record, synchronizeDbAccess = true)
+                        var sent = false
+                        try {
+                            directSendSemaphore.withPermit {
+                                if (ctx.dhtLeafNode.torTransportMode != TorTransportMode.BLOCKED_ERROR) {
+                                    sent = ctx.dhtLeafNode.putScheduledFrame(frame)
+                                }
+                                if (sent) ctx.decoyTargetPool.registerPopulatedTarget(frame.target)
+                            }
+                        } catch (error: CancellationException) {
+                            throw error
+                        } catch (e: Exception) {
+                            org.pqchat.dht.debug.SecureLog.w("DhtOutboxPublisher", "Outbox publish failed (${e.javaClass.simpleName}: ${e.message})")
+                        } finally {
+                            frame.onSent?.invoke(sent)
+                        }
+                    }
+                }.joinAll()
+            }
+            if (dueCount < MAX_PER_PASS) break
         }
     }
 
     companion object {
         private const val MAX_PER_PASS = 128
+        private const val MAX_DIRECT_PASSES = 8
+        private const val DIRECT_SEND_CONCURRENCY = 6
         private const val RETRY_GAP_MS = 15_000L
+        private const val FAST_RETRY_GAP_MS = 2_000L
         private const val MESSAGE_REFRESH_MS = 90 * 60 * 1000L
     }
 }

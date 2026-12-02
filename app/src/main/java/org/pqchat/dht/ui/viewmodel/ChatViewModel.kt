@@ -831,6 +831,7 @@ class ChatViewModel @JvmOverloads constructor(
                             repository.pollAllContactsIncoming()
                         }
                         repository.flushOutboundPoissonQueue()
+                        repository.publishPendingDhtWrites()
                         repository.drainAllOutboxes(force = true)
                         repository.republishUnacknowledgedMessages()
                         if (!retransmitRanInGroup) {

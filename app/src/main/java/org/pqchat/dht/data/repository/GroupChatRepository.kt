@@ -1359,6 +1359,7 @@ internal class GroupChatRepository(
         if (unconfirmed.isEmpty()) return@withContext retransmittedCount
 
         for (record in unconfirmed) {
+            if (!ctx.pendingGroupControls.containsKey(record.taskId)) continue
             val age = (currentTimeMs - record.timestamp).coerceAtLeast(0L)
             if (effectivePolicy.isExpired(age)) {
                 PollingWorker.unregisterRepublishTask(record.taskId)
@@ -1381,9 +1382,9 @@ internal class GroupChatRepository(
 
             if (timeSinceLast >= interval) {
                 val success = when (record.controlSubType) {
-                    BinaryFrameCodec.GROUP_SUBTYPE_INVITE -> retransmitGroupInviteToOfflineMember(record.groupId, record.contactId)
-                    BinaryFrameCodec.GROUP_SUBTYPE_REKEY -> retransmitGroupRekeyToOfflineMember(record.groupId, record.contactId)
-                    BinaryFrameCodec.GROUP_SUBTYPE_KEY_BUNDLE -> retransmitGroupKeysBundleToOfflineMember(record.groupId, record.contactId)
+                    BinaryFrameCodec.GROUP_SUBTYPE_INVITE,
+                    BinaryFrameCodec.GROUP_SUBTYPE_REKEY,
+                    BinaryFrameCodec.GROUP_SUBTYPE_KEY_BUNDLE -> retransmitPendingControlTasks(listOf(record))
                     else -> false
                 }
                 if (success) {

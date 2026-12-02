@@ -8,6 +8,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -17,18 +18,23 @@ import org.junit.Assert.*
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.pqchat.dht.crypto.BinaryFrameCodec
 import org.pqchat.dht.crypto.CryptoUtils
+import org.pqchat.dht.crypto.Ed25519Engine
 import org.pqchat.dht.crypto.KeystoreCrypto
 import org.pqchat.dht.data.db.AppDatabase
 import org.pqchat.dht.data.db.ContactEntity
 import org.pqchat.dht.data.db.DhtOutboxRecord
 import org.pqchat.dht.dht.FakeDht
 import org.pqchat.dht.dht.leaf.DhtClient
+import org.pqchat.dht.traffic.PacketClass
 import org.pqchat.dht.traffic.PoissonTrafficGenerator
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import java.util.Collections
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import javax.crypto.spec.SecretKeySpec
 import kotlin.random.Random
@@ -140,6 +146,95 @@ class DirectDhtOutboxRestartTest {
         assertEquals(0, sent.seqNum)
         assertEquals("DELIVERED", sent.status)
         assertEquals(1, alice.repository.getContact("bob")?.counterOut)
+    }
+
+    @Test
+    fun `direct outbox drains concurrently with priority`() = runBlocking {
+        val dbName = "p.db"
+        val db = Room.databaseBuilder(context, AppDatabase::class.java, dbName).build()
+        val putOrder = Collections.synchronizedList(mutableListOf<String>())
+        val inFlight = AtomicInteger(0)
+        val maxConcurrent = AtomicInteger(0)
+        val recordingTransport = object : DhtClient by dht {
+            override suspend fun putMutablePreSigned(
+                target: ByteArray,
+                v: ByteArray,
+                seq: Long,
+                salt: ByteArray?,
+                pk: ByteArray,
+                sig: ByteArray,
+                skipLocalStore: Boolean
+            ): Boolean {
+                val active = inFlight.incrementAndGet()
+                maxConcurrent.updateAndGet { prev -> maxOf(prev, active) }
+                putOrder.add(CryptoUtils.toHex(target))
+                try {
+                    delay(20)
+                    return dht.putMutablePreSigned(target, v, seq, salt, pk, sig, skipLocalStore)
+                } finally {
+                    inFlight.decrementAndGet()
+                }
+            }
+        }
+        val repo = ChatRepository(db, recordingTransport, isStrictPoissonShapingEnabled = false).apply {
+            enableDecoyGets = false
+            researchTelemetryProvider = { null }
+        }
+        try {
+            // Allow repository init's initial empty pushDue() to finish before seeding the outbox.
+            delay(100)
+            val payload = ByteArray(BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES) { 0x42 }
+            val records = mutableListOf<DhtOutboxRecord>()
+            for (i in 0 until 140) {
+                val seed = CryptoUtils.secureRandomBytes(32)
+                val kp = Ed25519Engine.generateKeyPairFromSeed(seed)
+                val target = Ed25519Engine.computeTarget(kp.publicKey)
+                records.add(
+                    DhtOutboxRecord.signed(
+                        id = "group-data/g1/1/$i/0",
+                        messageId = null,
+                        target = target,
+                        value = payload,
+                        seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                        seed = seed,
+                        packetClass = PacketClass.GROUP_MESSAGE.name,
+                        nextAttemptAt = 0L,
+                        deadline = System.currentTimeMillis() + 60_000L,
+                        remainingAttempts = 4
+                    )
+                )
+            }
+            val directSeed = CryptoUtils.secureRandomBytes(32)
+            val directKp = Ed25519Engine.generateKeyPairFromSeed(directSeed)
+            val directTarget = Ed25519Engine.computeTarget(directKp.publicKey)
+            val directTargetHex = CryptoUtils.toHex(directTarget)
+            records.add(
+                DhtOutboxRecord.signed(
+                    id = "direct-message/bob/999",
+                    messageId = null,
+                    target = directTarget,
+                    value = payload,
+                    seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                    seed = directSeed,
+                    packetClass = PacketClass.DIRECT_MESSAGE.name,
+                    nextAttemptAt = 10L,
+                    deadline = System.currentTimeMillis() + 60_000L,
+                    remainingAttempts = 4
+                )
+            )
+            db.dhtOutboxDao().insertAll(records)
+
+            repo.publishPendingDhtWrites()
+
+            assertEquals(141, putOrder.size)
+            assertEquals(directTargetHex, putOrder.first())
+            assertTrue("Expected concurrent direct outbox dispatch, got maxConcurrent=${maxConcurrent.get()}", maxConcurrent.get() > 1)
+            assertTrue("Direct outbox concurrency should remain bounded", maxConcurrent.get() <= 6)
+        } finally {
+            repo.closeAndJoin()
+            db.close()
+            context.deleteDatabase(dbName)
+        }
     }
 
     private fun openPeer(name: String): Peer {
