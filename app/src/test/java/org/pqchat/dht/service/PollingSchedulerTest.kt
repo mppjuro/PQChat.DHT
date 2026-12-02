@@ -15,6 +15,7 @@ import org.pqchat.dht.data.settings.AppSettingsManager
 import org.pqchat.dht.dht.leaf.DhtClient
 import org.pqchat.dht.dht.leaf.DhtLeafNode
 import org.pqchat.dht.traffic.AdaptivePollingManager
+import org.pqchat.dht.ui.util.NotificationHelper
 import java.security.Security
 
 class PollingSchedulerTest {
@@ -190,7 +191,8 @@ class PollingSchedulerTest {
         sched.onChatOpened("bob")
 
         // Incoming message from Alice
-        sched.handleIncomingMessageDelivered("alice", "Hey Bob is boring, talk to me", false)
+        val plaintext = "Hello_Bob_PQ_Direct_Message"
+        sched.handleIncomingMessageDelivered("alice", plaintext, false)
         var waited = 0
         while (notifiedContactId == null && waited < 1000) {
             delay(50)
@@ -198,7 +200,8 @@ class PollingSchedulerTest {
         }
 
         assertEquals("alice", notifiedContactId)
-        assertEquals("Hey Bob is boring, talk to me", notifiedPreview)
+        assertEquals(NotificationHelper.DEFAULT_ENCRYPTED_PREVIEW, notifiedPreview)
+        assertFalse(notifiedPreview!!.contains(plaintext))
     }
 
     @Test
