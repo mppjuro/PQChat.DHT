@@ -98,6 +98,9 @@ interface DhtOutboxDao {
     @Query("UPDATE dht_outbox SET nextAttemptAt = :nextAttemptAt WHERE id = :id")
     suspend fun defer(id: String, nextAttemptAt: Long)
 
+    @Query("UPDATE dht_outbox SET nextAttemptAt = :nextAttemptAt WHERE id LIKE :idPrefix AND nextAttemptAt <= :now")
+    suspend fun deferByIdPrefix(idPrefix: String, now: Long, nextAttemptAt: Long)
+
     @Query("UPDATE messages SET status = 'SENT_DHT' WHERE id = :id AND status IN ('SENDING', 'QUEUED_POISSON')")
     suspend fun markGroupPublished(id: Long)
 

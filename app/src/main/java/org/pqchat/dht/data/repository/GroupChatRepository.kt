@@ -64,6 +64,7 @@ internal class GroupChatRepository(
     private companion object {
         const val GROUP_DELIVERY_WINDOW_MS = 48 * 60 * 60 * 1_000L
         const val GROUP_DELIVERY_MAX_ATTEMPTS = 256
+        const val GROUP_POLL_LOOKAHEAD_WINDOW = 6
     }
 
     private enum class GroupSlotStepStatus {
@@ -112,7 +113,8 @@ internal class GroupChatRepository(
                     frame = frame,
                     seq = DhtClient.DEFAULT_MUTABLE_SEQ,
                     seed = edPrivateKeySeed,
-                    skipLocalStore = true
+                    skipLocalStore = true,
+                    packetType = TransportPacketType.HANDSHAKE
                 )
             } ?: false
             if (success) {
@@ -125,7 +127,8 @@ internal class GroupChatRepository(
                             frame = frame,
                             seq = DhtClient.DEFAULT_MUTABLE_SEQ,
                             seed = edPrivateKeySeed,
-                            skipLocalStore = true
+                            skipLocalStore = true,
+                            packetType = TransportPacketType.HANDSHAKE
                         )
                     }
                 }
@@ -161,7 +164,8 @@ internal class GroupChatRepository(
                                 frame = frameCopy,
                                 seq = DhtClient.DEFAULT_MUTABLE_SEQ,
                                 seed = seedCopy,
-                                skipLocalStore = true
+                                skipLocalStore = true,
+                                packetType = TransportPacketType.HANDSHAKE
                             )
                         }
                     } catch (_: Exception) {}
@@ -3563,6 +3567,14 @@ internal class GroupChatRepository(
             bitmap = ByteArray(128)
         )
 
+        val deferNow = System.currentTimeMillis()
+        val oldEpochDeferMs = if (ctx.isFastTestMode) 15_000L else 60_000L
+        ctx.database?.dhtOutboxDao()?.deferByIdPrefix(
+            idPrefix = "group-data/${group.groupId}/${group.groupEpoch}/%",
+            now = deferNow,
+            nextAttemptAt = deferNow + oldEpochDeferMs
+        )
+
         return PendingGroupRekeyBroadcast(
             groupId = group.groupId,
             groupName = group.rawGroupName,
@@ -4075,6 +4087,121 @@ internal class GroupChatRepository(
         return results.any { it }
     }
 
+    private suspend fun ingestGroupSlotItem(
+        groupId: String,
+        groupIdBytes: ByteArray,
+        memberId: String,
+        memberIdBytes: ByteArray,
+        capturedCounter: Int,
+        expectedEpoch: Long,
+        expectedChainKey: ByteArray,
+        slot: RatchetChain.SlotParameters,
+        item: DhtLeafNode.MutableItem
+    ): Pair<GroupSlotStepStatus, GroupMemberEntity?> {
+        val slotHex = CryptoUtils.toHex(slot.target)
+        var deliveryNotification: Pair<String, Boolean>? = null
+        var updatedMemberAfterStep: GroupMemberEntity? = null
+        val stepStatus = ctx.getGroupMutex(groupId).withLock {
+            ctx.getGroupMemberStateLock(groupId).withLock {
+                val freshMember = ctx.groupMemberDao?.getMember(groupId, memberId)
+                if (!isGroupMemberSlotValidForState(
+                        groupId = groupId,
+                        capturedCounter = capturedCounter,
+                        expectedEpoch = expectedEpoch,
+                        expectedChainKey = expectedChainKey,
+                        slotCounter = slot.counter,
+                        freshMember = freshMember
+                    )
+                ) {
+                    updatedMemberAfterStep = freshMember
+                    return@withLock GroupSlotStepStatus.STALE_RETRY
+                }
+                try {
+                    val frameMsg = BinaryFrameCodec.unpackGroupAeadFrame(
+                        key = slot.msgKey,
+                        frame = item.v,
+                        target = slot.target,
+                        groupId = groupIdBytes,
+                        senderMemberId = memberIdBytes
+                    )
+                    MessageDebugLogger.logIncomingMessage(
+                        contactId = groupId,
+                        target = slot.target,
+                        seq = item.seq,
+                        senderEdPublicKey = item.k,
+                        senderSignature = item.sig,
+                        frame = item.v,
+                        frameMsg = frameMsg
+                    )
+
+                    val bitmap = SlidingWindowBitmap(freshMember!!.receivedBitmapBase, 1024, freshMember.receivedBitmap)
+                    if (!bitmap.isReceived(slot.counter)) {
+                        deliveryNotification = ingestGroupMemberFramePayload(
+                            groupId = groupId,
+                            senderMember = freshMember,
+                            slot = slot,
+                            frameMsg = frameMsg
+                        )
+                    }
+
+                    updatedMemberAfterStep = advanceGroupMemberIncomingState(
+                        groupId = groupId,
+                        member = freshMember,
+                        bitmap = bitmap,
+                        receivedSlotCounter = slot.counter
+                    )
+                    GroupSlotStepStatus.PROCESSED
+                } catch (_: Exception) {
+                    GroupSlotStepStatus.FAILED
+                }
+            }
+        }
+
+        if (stepStatus == GroupSlotStepStatus.FAILED) {
+            ctx.pollingCoordinator.harvestUndecryptableItem(slot.target, item)
+            return Pair(GroupSlotStepStatus.FAILED, updatedMemberAfterStep)
+        }
+        if (stepStatus == GroupSlotStepStatus.STALE_RETRY) {
+            return Pair(GroupSlotStepStatus.STALE_RETRY, updatedMemberAfterStep)
+        }
+
+        deliveryNotification?.let { (text, isImage) ->
+            ctx.onIncomingMessageDelivered?.invoke(groupId, text, isImage)
+        }
+        val tombSeq = item.seq + 1
+        ctx.targetLastSeenSeq[slotHex] = maxOf(ctx.targetLastSeenSeq[slotHex] ?: 0L, tombSeq)
+        val targetCopy = slot.target.copyOf()
+        val edSeedCopy = slot.edPrivateKeySeed.copyOf()
+        if (ctx.isNetworkBackedDht) {
+            ctx.repositoryScope.launch {
+                try {
+                    ctx.putCodedTombstones(
+                        target = targetCopy,
+                        seq = tombSeq,
+                        seed = edSeedCopy,
+                        skipLocalStore = true
+                    )
+                } catch (_: Exception) {
+                } finally {
+                    edSeedCopy.fill(0)
+                }
+            }
+        } else {
+            try {
+                ctx.putCodedTombstones(
+                    target = targetCopy,
+                    seq = tombSeq,
+                    seed = edSeedCopy,
+                    skipLocalStore = true
+                )
+            } catch (_: Exception) {
+            } finally {
+                edSeedCopy.fill(0)
+            }
+        }
+        return Pair(GroupSlotStepStatus.PROCESSED, updatedMemberAfterStep)
+    }
+
     private suspend fun pollSingleGroupMemberSlotsInternal(
         groupId: String,
         myMemberIdBytes: ByteArray,
@@ -4116,66 +4243,79 @@ internal class GroupChatRepository(
 
             val slotHex = CryptoUtils.toHex(individualSlot.target)
             val minExpectedSeq = ctx.targetLastSeenSeq[slotHex] ?: -1L
-            val item = ctx.getCodedRecord(individualSlot.target, individualSlot.edPrivateKeySeed, skipLocalStore = false, minSeq = minExpectedSeq) ?: break
-            val activeSlot = individualSlot
-            val isIndividualSlot = true
-
-            var deliveryNotification: Pair<String, Boolean>? = null
-            var updatedMemberAfterStep: GroupMemberEntity? = null
-            val stepStatus = ctx.getGroupMutex(groupId).withLock {
-                ctx.getGroupMemberStateLock(groupId).withLock {
-                    val freshMember = ctx.groupMemberDao?.getMember(groupId, curMember.memberId)
-                    if (!isGroupMemberSlotValidForState(
-                            groupId = groupId,
-                            capturedCounter = capturedCounter,
-                            expectedEpoch = expectedEpoch,
-                            expectedChainKey = expectedChainKey,
-                            slotCounter = activeSlot.counter,
-                            freshMember = freshMember
-                        )
-                    ) {
-                        updatedMemberAfterStep = freshMember
-                        return@withLock GroupSlotStepStatus.STALE_RETRY
-                    }
+            val item = ctx.getCodedRecord(individualSlot.target, individualSlot.edPrivateKeySeed, skipLocalStore = false, minSeq = minExpectedSeq)
+            if (item == null) {
+                individualSlot.clearGroupSlot()
+                val curBitmap = SlidingWindowBitmap(curMember.receivedBitmapBase, 1024, curMember.receivedBitmap)
+                val lookaheadSlots = RatchetChain.computeGroupLookaheadSlots(
+                    startChainKey = expectedChainKey,
+                    startCounter = capturedCounter,
+                    groupId = groupIdBytes,
+                    senderMemberId = memberIdBytes,
+                    recipientMemberId = myMemberIdBytes,
+                    windowSize = GROUP_POLL_LOOKAHEAD_WINDOW
+                ).drop(1)
+                val pendingLookahead = lookaheadSlots.filter { !curBitmap.isReceived(it.counter) }
+                if (pendingLookahead.isNotEmpty()) {
                     try {
-                        val frameMsg = BinaryFrameCodec.unpackGroupAeadFrame(
-                            key = activeSlot.msgKey,
-                            frame = item.v,
-                            target = activeSlot.target,
-                            groupId = groupIdBytes,
-                            senderMemberId = memberIdBytes
-                        )
-                        MessageDebugLogger.logIncomingMessage(
-                            contactId = groupId,
-                            target = activeSlot.target,
-                            seq = item.seq,
-                            senderEdPublicKey = item.k,
-                            senderSignature = item.sig,
-                            frame = item.v,
-                            frameMsg = frameMsg
-                        )
-
-                        val bitmap = SlidingWindowBitmap(freshMember!!.receivedBitmapBase, 1024, freshMember.receivedBitmap)
-                        if (!bitmap.isReceived(activeSlot.counter)) {
-                            deliveryNotification = ingestGroupMemberFramePayload(
-                                groupId = groupId,
-                                senderMember = freshMember,
-                                slot = activeSlot,
-                                frameMsg = frameMsg
-                            )
+                        val lookaheadHits = coroutineScope {
+                            pendingLookahead.map { laSlot ->
+                                async {
+                                    val laHex = CryptoUtils.toHex(laSlot.target)
+                                    val laMinSeq = ctx.targetLastSeenSeq[laHex] ?: -1L
+                                    val laItem = ctx.getCodedRecord(
+                                        laSlot.target,
+                                        laSlot.edPrivateKeySeed,
+                                        skipLocalStore = false,
+                                        minSeq = laMinSeq
+                                    )
+                                    laSlot to laItem
+                                }
+                            }.awaitAll()
                         }
-
-                        updatedMemberAfterStep = advanceGroupMemberIncomingState(
-                            groupId = groupId,
-                            member = freshMember,
-                            bitmap = bitmap,
-                            receivedSlotCounter = activeSlot.counter
-                        )
-                        GroupSlotStepStatus.PROCESSED
-                    } catch (_: Exception) {
-                        GroupSlotStepStatus.FAILED
+                        for ((laSlot, laItem) in lookaheadHits.sortedBy { it.first.counter }) {
+                            if (laItem == null) continue
+                            val (status, updatedMember) = ingestGroupSlotItem(
+                                groupId = groupId,
+                                groupIdBytes = groupIdBytes,
+                                memberId = curMember.memberId,
+                                memberIdBytes = memberIdBytes,
+                                capturedCounter = curMember.counterIn,
+                                expectedEpoch = expectedEpoch,
+                                expectedChainKey = curMember.rawChainKeyIn.copyOf(),
+                                slot = laSlot,
+                                item = laItem
+                            )
+                            if (status == GroupSlotStepStatus.PROCESSED) {
+                                anyReceived = true
+                                if (updatedMember != null) {
+                                    curMember = updatedMember
+                                }
+                            }
+                        }
+                    } finally {
+                        lookaheadSlots.forEach { it.clearGroupSlot() }
                     }
+                } else {
+                    lookaheadSlots.forEach { it.clearGroupSlot() }
                 }
+                break
+            }
+
+            val (stepStatus, updatedMemberAfterStep) = try {
+                ingestGroupSlotItem(
+                    groupId = groupId,
+                    groupIdBytes = groupIdBytes,
+                    memberId = curMember.memberId,
+                    memberIdBytes = memberIdBytes,
+                    capturedCounter = capturedCounter,
+                    expectedEpoch = expectedEpoch,
+                    expectedChainKey = expectedChainKey,
+                    slot = individualSlot,
+                    item = item
+                )
+            } finally {
+                individualSlot.clearGroupSlot()
             }
 
             if (stepStatus == GroupSlotStepStatus.STALE_RETRY) {
@@ -4188,52 +4328,12 @@ internal class GroupChatRepository(
                 continue
             }
             if (stepStatus == GroupSlotStepStatus.FAILED) {
-                ctx.pollingCoordinator.harvestUndecryptableItem(activeSlot.target, item)
                 break
             }
 
-            deliveryNotification?.let { (text, isImage) ->
-                ctx.onIncomingMessageDelivered?.invoke(groupId, text, isImage)
-            }
             curMember = updatedMemberAfterStep ?: curMember
             anyReceived = true
             staleRetries = 0
-            ctx.targetLastSeenSeq[slotHex] = maxOf(ctx.targetLastSeenSeq[slotHex] ?: 0L, item.seq)
-
-            if (isIndividualSlot) {
-                val tombSeq = item.seq + 1
-                ctx.targetLastSeenSeq[slotHex] = maxOf(ctx.targetLastSeenSeq[slotHex] ?: 0L, tombSeq)
-                val targetCopy = activeSlot.target.copyOf()
-                val edSeedCopy = activeSlot.edPrivateKeySeed.copyOf()
-                if (ctx.isNetworkBackedDht) {
-                    ctx.repositoryScope.launch {
-                        try {
-                            ctx.putCodedTombstones(
-                                target = targetCopy,
-                                seq = tombSeq,
-                                seed = edSeedCopy,
-                                skipLocalStore = true
-                            )
-                        } catch (_: Exception) {
-                        } finally {
-                            edSeedCopy.fill(0)
-                        }
-                    }
-                } else {
-                    try {
-                        ctx.putCodedTombstones(
-                            target = targetCopy,
-                            seq = tombSeq,
-                            seed = edSeedCopy,
-                            skipLocalStore = true
-                        )
-                    } catch (_: Exception) {
-                    } finally {
-                        edSeedCopy.fill(0)
-                    }
-                }
-            }
-
             consecutive++
         }
         return anyReceived

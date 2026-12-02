@@ -2229,4 +2229,89 @@ class ThreeNodeGroupTest {
             dhtNode.stop()
         }
     }
+
+    @Test
+    fun testPollGroupIncomingReceivesOutOfOrderEpoch2SlotViaLookahead() = runBlocking {
+        fun uuidToBytes(uuidStr: String): ByteArray {
+            val u = java.util.UUID.fromString(uuidStr)
+            return java.nio.ByteBuffer.allocate(16)
+                .putLong(u.mostSignificantBits)
+                .putLong(u.leastSignificantBits)
+                .array()
+        }
+
+        val dhtNode = FakeDht(minDelayMs = 0L, maxDelayMs = 0L)
+        dhtNode.start()
+        val alice = createRegressionPeer(dhtNode)
+        val bob = createRegressionPeer(dhtNode)
+
+        try {
+            setupRegressionPairwiseChannel(alice, bob, "alice", "Alice", "bob", "Bob")
+
+            val group = alice.repo.createGroup("Epoch2_Lookahead_Group", listOf("bob"))
+            val groupId = group.groupId
+            val aliceMemberId = group.myMemberId
+
+            assertTrue(bob.repo.pollContactIncoming("alice"))
+            val bobGroup = bob.groupDao.getGroupById(groupId)!!
+
+            // Advance Alice through 50 Epoch 1 messages so the 51st message auto-rotates to Epoch 2.
+            for (i in 0 until 50) {
+                assertTrue(alice.repo.sendGroupMessage(groupId, "Epoch1_$i"))
+            }
+            assertTrue(bob.repo.pollGroupIncoming(groupId))
+            assertEquals(50, bob.groupMemberDao.getMember(groupId, aliceMemberId)!!.counterIn)
+
+            // Trigger Epoch 2 rotation and send 4 messages in Epoch 2 (counters 0, 1, 2, 3).
+            assertTrue(alice.repo.sendGroupMessage(groupId, "Epoch2_Msg_0"))
+            assertTrue(alice.repo.sendGroupMessage(groupId, "Epoch2_Msg_1"))
+            assertTrue(alice.repo.sendGroupMessage(groupId, "Epoch2_Msg_2"))
+            assertTrue(alice.repo.sendGroupMessage(groupId, "Epoch2_AutoRekey_Verified"))
+
+            // Bob ingests the Epoch 2 REKEY control (counterIn reset to 0 on Alice's member state).
+            assertTrue(bob.repo.pollContactIncoming("alice"))
+            val aliceOnBob = bob.groupMemberDao.getMember(groupId, aliceMemberId)!!
+            assertEquals(0, aliceOnBob.counterIn)
+
+            val groupIdBytes = uuidToBytes(groupId)
+            val aliceMemberIdBytes = uuidToBytes(aliceMemberId)
+            val bobMemberIdBytes = uuidToBytes(bobGroup.myMemberId)
+            val lookaheadSlots = RatchetChain.computeGroupLookaheadSlots(
+                startChainKey = aliceOnBob.rawChainKeyIn,
+                startCounter = 0,
+                groupId = groupIdBytes,
+                senderMemberId = aliceMemberIdBytes,
+                recipientMemberId = bobMemberIdBytes,
+                windowSize = 4
+            )
+            assertEquals(5, lookaheadSlots.size)
+
+            // Temporarily remove Epoch 2 slots 0, 1, 2 from DHT so only counter=3 is reachable.
+            val withheld = linkedMapOf<String, FakeDht.StoredEntry>()
+            for (idx in 0..2) {
+                val key = CryptoUtils.toHex(lookaheadSlots[idx].target)
+                withheld[key] = checkNotNull(dhtNode.storage.remove(key)) { "Missing DHT entry for slot $idx" }
+            }
+
+            // Lookahead in pollGroupIncoming must deliver counter=3 immediately despite earlier gap.
+            assertTrue(bob.repo.pollGroupIncoming(groupId))
+            assertEquals(
+                1,
+                bob.messageDao.messages.count { it.contactId == groupId && !it.isOutgoing && it.textContent?.raw == "Epoch2_AutoRekey_Verified" }
+            )
+
+            // Once slots 0, 1, 2 appear on DHT, Bob catches up without duplicating counter=3.
+            withheld.forEach { (k, v) -> dhtNode.storage[k] = v }
+            assertTrue(bob.repo.pollGroupIncoming(groupId))
+            assertEquals(4, bob.groupMemberDao.getMember(groupId, aliceMemberId)!!.counterIn)
+            assertEquals(1, bob.messageDao.messages.count { it.contactId == groupId && !it.isOutgoing && it.textContent?.raw == "Epoch2_Msg_0" })
+            assertEquals(1, bob.messageDao.messages.count { it.contactId == groupId && !it.isOutgoing && it.textContent?.raw == "Epoch2_Msg_1" })
+            assertEquals(1, bob.messageDao.messages.count { it.contactId == groupId && !it.isOutgoing && it.textContent?.raw == "Epoch2_Msg_2" })
+            assertEquals(1, bob.messageDao.messages.count { it.contactId == groupId && !it.isOutgoing && it.textContent?.raw == "Epoch2_AutoRekey_Verified" })
+        } finally {
+            alice.repo.close()
+            bob.repo.close()
+            dhtNode.stop()
+        }
+    }
 }

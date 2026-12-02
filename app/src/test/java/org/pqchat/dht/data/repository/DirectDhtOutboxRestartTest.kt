@@ -237,6 +237,90 @@ class DirectDhtOutboxRestartTest {
         }
     }
 
+    @Test
+    fun `epoch rotation defers old epoch outbox and drains new epoch without starvation`() = runBlocking {
+        val dbName = "epoch-defer.db"
+        val db = Room.databaseBuilder(context, AppDatabase::class.java, dbName).build()
+        val putOrder = Collections.synchronizedList(mutableListOf<String>())
+        val recordingTransport = object : DhtClient by dht {
+            override suspend fun putMutablePreSigned(
+                target: ByteArray,
+                v: ByteArray,
+                seq: Long,
+                salt: ByteArray?,
+                pk: ByteArray,
+                sig: ByteArray,
+                skipLocalStore: Boolean
+            ): Boolean {
+                putOrder.add(CryptoUtils.toHex(target))
+                delay(15)
+                return dht.putMutablePreSigned(target, v, seq, salt, pk, sig, skipLocalStore)
+            }
+        }
+        val repo = ChatRepository(db, recordingTransport, isStrictPoissonShapingEnabled = false).apply {
+            enableDecoyGets = false
+            researchTelemetryProvider = { null }
+        }
+        try {
+            delay(100)
+            val payload = ByteArray(BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES) { 0x42 }
+            val now = System.currentTimeMillis()
+            val epoch1Records = (0 until 140).map { i ->
+                val seed = CryptoUtils.secureRandomBytes(32)
+                val kp = Ed25519Engine.generateKeyPairFromSeed(seed)
+                val target = Ed25519Engine.computeTarget(kp.publicKey)
+                DhtOutboxRecord.signed(
+                    id = "group-data/g1/1/$i/0",
+                    messageId = null,
+                    target = target,
+                    value = payload,
+                    seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                    seed = seed,
+                    packetClass = PacketClass.GROUP_MESSAGE.name,
+                    nextAttemptAt = now - 1_000L,
+                    deadline = now + 60_000L,
+                    remainingAttempts = 4
+                )
+            }
+            db.dhtOutboxDao().insertAll(epoch1Records)
+            db.dhtOutboxDao().deferByIdPrefix("group-data/g1/1/%", now, now + 15_000L)
+
+            val epoch2Targets = mutableSetOf<String>()
+            val epoch2Records = (0 until 3).map { i ->
+                val seed = CryptoUtils.secureRandomBytes(32)
+                val kp = Ed25519Engine.generateKeyPairFromSeed(seed)
+                val target = Ed25519Engine.computeTarget(kp.publicKey)
+                epoch2Targets.add(CryptoUtils.toHex(target))
+                DhtOutboxRecord.signed(
+                    id = "group-data/g1/2/$i/0",
+                    messageId = null,
+                    target = target,
+                    value = payload,
+                    seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                    seed = seed,
+                    packetClass = PacketClass.GROUP_MESSAGE.name,
+                    nextAttemptAt = System.currentTimeMillis(),
+                    deadline = System.currentTimeMillis() + 60_000L,
+                    remainingAttempts = 4
+                )
+            }
+            db.dhtOutboxDao().insertAll(epoch2Records)
+
+            coroutineScope {
+                repeat(3) {
+                    launch { repo.publishPendingDhtWrites() }
+                }
+            }
+
+            assertEquals(3, putOrder.size)
+            assertEquals(epoch2Targets, putOrder.toSet())
+        } finally {
+            repo.closeAndJoin()
+            db.close()
+            context.deleteDatabase(dbName)
+        }
+    }
+
     private fun openPeer(name: String): Peer {
         val database = Room.databaseBuilder(context, AppDatabase::class.java, name).build()
         val transport = InterruptibleDht(dht)
