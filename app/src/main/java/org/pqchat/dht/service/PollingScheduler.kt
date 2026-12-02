@@ -257,14 +257,15 @@ class PollingScheduler(
                 val contact = repository.getContact(contactId)
                 val contactName = contact?.rawName ?: "PQChat"
                 val messagePreview = if (isImage) "📷 Encrypted image received" else textContent
+                val safePreview = NotificationHelper.sanitizeNotificationPreview(messagePreview)
                 if (notificationNotifier != null) {
-                    notificationNotifier?.invoke(contactId, contactName, messagePreview)
+                    notificationNotifier?.invoke(contactId, contactName, safePreview)
                 } else {
                     context?.let { ctx ->
                         NotificationHelper.showMessageNotification(
                             context = ctx,
                             contactName = contactName,
-                            messagePreview = messagePreview,
+                            messagePreview = safePreview,
                             notificationId = kotlin.math.abs(contactId.hashCode())
                         )
                     }
