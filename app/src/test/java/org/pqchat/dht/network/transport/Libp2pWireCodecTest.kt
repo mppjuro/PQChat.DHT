@@ -238,4 +238,35 @@ class Libp2pWireCodecTest {
         assertArrayEquals(target, Libp2pWireCodec.extractTargetFromKadKey(kadKey))
         assertNull(Libp2pWireCodec.extractTargetFromKadKey("/other/namespace/00".toByteArray()))
     }
+
+    @Test
+    fun `signed unchunked direct media envelope verifies valid media and rejects tampering or oversize`() {
+        val kp = Ed25519Engine.generateEphemeralKeyPair()
+        val target = Ed25519Engine.computeTarget(kp.publicKey)
+        val media = CryptoUtils.secureRandomBytes(8_192)
+        val seq = 1L
+        val sig = Ed25519Engine.sign(kp.seed, Bencode.encodeBep44SignData(media, seq, null))
+
+        val encoded = Libp2pWireCodec.encodeSignedMediaRecordValue(media, seq, kp.publicKey, sig, null)
+        val decoded = Libp2pWireCodec.decodeAndVerifySignedMediaRecordValue(target, encoded)
+        assertNotNull(decoded)
+        assertArrayEquals(media, decoded!!.v)
+        assertEquals(seq, decoded.seq)
+
+        // Tamper 1 media byte -> Ed25519 signature check must fail
+        val tampered = encoded.copyOf()
+        tampered[tampered.size - 15] = (tampered[tampered.size - 15].toInt() xor 0xFF).toByte()
+        assertNull(Libp2pWireCodec.decodeAndVerifySignedMediaRecordValue(target, tampered))
+
+        // Oversize > MAX_DIRECT_MEDIA_BYTES rejected
+        assertThrows(IllegalArgumentException::class.java) {
+            Libp2pWireCodec.encodeSignedMediaRecordValue(
+                ByteArray(Libp2pWireCodec.MAX_DIRECT_MEDIA_BYTES + 1),
+                seq,
+                kp.publicKey,
+                sig,
+                null
+            )
+        }
+    }
 }

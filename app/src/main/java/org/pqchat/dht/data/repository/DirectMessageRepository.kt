@@ -2064,6 +2064,16 @@ internal class DirectMessageRepository(
     ): Boolean = withContext(Dispatchers.IO) {
         val contact = ctx.contactDao.getContactById(contactId) ?: return@withContext false
 
+        if (item.v.size != BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES) {
+            return@withContext ctx.mediaTransferRepo.processIncomingDirectMediaItem(
+                contactId = contactId,
+                slot = slot,
+                item = item,
+                isSelf = isSelf,
+                contact = contact
+            )
+        }
+
         try {
             val frameMsg = BinaryFrameCodec.unpackAeadFrame(
                 key = slot.msgKey,

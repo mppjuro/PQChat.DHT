@@ -267,26 +267,44 @@ enum class TransportFailureReason {
     ISP_BLOCKED,
     TOR_BLOCKED,
     NO_PEERS,
-    REJECTED
+    REJECTED,
+    /** Authentication, authorization, signature, or BEP-44 write-token error on the transport path. */
+    AUTH_ERROR
 }
 
 /**
- * Classifies a raw transport error string / timeout flag into a [TransportFailureReason].
+ * Classifies a raw transport error string, timeout flag, and optional peer count into a [TransportFailureReason].
  */
-fun classifyTransportFailure(errorMessage: String?, timedOut: Boolean = false): TransportFailureReason {
+fun classifyTransportFailure(
+    errorMessage: String?,
+    timedOut: Boolean = false,
+    activePeerCount: Int = -1
+): TransportFailureReason {
     if (timedOut) return TransportFailureReason.TIMEOUT
     val msg = errorMessage?.lowercase()?.trim().orEmpty()
-    if (msg.isEmpty()) return TransportFailureReason.NONE
+    if (msg.isEmpty()) {
+        return if (activePeerCount == 0) TransportFailureReason.NO_PEERS else TransportFailureReason.NONE
+    }
     return when {
         "tor blocked" in msg || "fail-closed" in msg || "tor fail-closed" in msg -> TransportFailureReason.TOR_BLOCKED
+        "[203]" in msg || "[206]" in msg || "bad token" in msg || "invalid token" in msg ||
+            "token mismatch" in msg || "token expired" in msg || "tokenmap empty" in msg ||
+            "missing token" in msg || "unauthorized" in msg || "authentication" in msg ||
+            "auth error" in msg || "auth failed" in msg || "forbidden" in msg ||
+            "401" in msg || "403" in msg || "signature" in msg -> TransportFailureReason.AUTH_ERROR
         "timeout" in msg || "timed out" in msg || "deadline" in msg -> TransportFailureReason.TIMEOUT
         "isp" in msg || "blocked" in msg || "permission denied" in msg ||
             "network is unreachable" in msg || "host is unreachable" in msg ||
             "connection refused" in msg || "enetunreach" in msg || "econnrefused" in msg ||
             "ehostunreach" in msg -> TransportFailureReason.ISP_BLOCKED
         "no libp2p peers" in msg || "no dht peers" in msg || "no direct" in msg ||
-            "no peers" in msg || "routing table empty" in msg -> TransportFailureReason.NO_PEERS
-        "invalid" in msg || "rejected" in msg || "signature" in msg -> TransportFailureReason.REJECTED
+            "no peers" in msg || "no nodes" in msg || "zero peers" in msg ||
+            "routing table empty" in msg || "0 peers" in msg ||
+            "peer list empty" in msg -> TransportFailureReason.NO_PEERS
+        "invalid" in msg || "rejected" in msg || "malformed" in msg -> TransportFailureReason.REJECTED
+        activePeerCount == 0 &&
+            ("put failed" in msg || "zero acks" in msg || "transport put failed" in msg) ->
+            TransportFailureReason.NO_PEERS
         else -> TransportFailureReason.NETWORK_ERROR
     }
 }

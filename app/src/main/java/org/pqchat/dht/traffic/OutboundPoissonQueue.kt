@@ -67,6 +67,7 @@ enum class PacketClass(val priority: Int, val weight: Int) {
  * @property preSignedPublicKey Optional 32-byte Ed25519 public key for pre-signed records.
  * @property preSignedSig Optional 64-byte Ed25519 signature for pre-signed records.
  * @property transportPacketType Transport-layer classification used for dual-stack routing.
+ * @property forceDhtFallback When `true`, routes pre-signed chunk records directly to Mainline BEP-44 DHT without retrying direct libp2p streams.
  * @property beforeSend Optional suspending guard invoked immediately before transmission; returning `false` aborts send.
  * @property onSent Optional suspending callback invoked with transmission success status.
  */
@@ -88,6 +89,7 @@ data class OutboundPoissonFrame(
     val preSignedPublicKey: ByteArray? = null,
     val preSignedSig: ByteArray? = null,
     val transportPacketType: TransportPacketType = TransportPacketType.fromPacketClass(packetClass),
+    val forceDhtFallback: Boolean = false,
     val beforeSend: (suspend () -> Boolean)? = null,
     val onSent: (suspend (success: Boolean) -> Unit)? = null
 ) {
@@ -132,7 +134,18 @@ internal suspend fun DhtClient.putScheduledFrame(frame: OutboundPoissonFrame): B
     val publicKey = frame.preSignedPublicKey
     val signature = frame.preSignedSig
     return if (this is DualStackDhtClient) {
-        if (publicKey != null && signature != null) {
+        if (frame.forceDhtFallback && publicKey != null && signature != null) {
+            putFallbackChunkToDht(
+                target = frame.target,
+                v = frame.payload,
+                seq = frame.seq,
+                salt = frame.salt,
+                pk = publicKey,
+                sig = signature,
+                skipLocalStore = frame.skipLocalStore,
+                packetType = frame.transportPacketType
+            ).success
+        } else if (publicKey != null && signature != null) {
             putMutablePreSignedForPacketType(
                 target = frame.target,
                 v = frame.payload,

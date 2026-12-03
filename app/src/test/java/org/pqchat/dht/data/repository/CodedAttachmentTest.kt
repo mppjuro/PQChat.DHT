@@ -18,6 +18,10 @@ import org.pqchat.dht.data.db.AttachmentBudgetReservation
 import org.pqchat.dht.data.db.ContactEntity
 import org.pqchat.dht.data.settings.AttachmentCoding
 import org.pqchat.dht.dht.FakeDht
+import org.pqchat.dht.dht.leaf.DhtLeafNode
+import org.pqchat.dht.network.transport.DualStackDhtClient
+import org.pqchat.dht.network.transport.Libp2pKademliaTransport
+import org.pqchat.dht.network.transport.TransportMode
 import org.pqchat.dht.protocol.AttachmentCodingPlan
 import org.pqchat.dht.protocol.ChunkingEngine
 import org.pqchat.dht.protocol.RatchetChain
@@ -119,6 +123,70 @@ class CodedAttachmentTest {
             assertEquals("${coding.dataShards} of ${coding.totalShards}", coding.label)
             val plan = checkNotNull(AttachmentCodingPlan.create(4_000, coding.dataShards, coding.totalShards))
             assertTrue(plan.budgetedRecords <= AttachmentCodingPlan.MAX_RECORDS_PER_ATTACHMENT)
+        }
+    }
+
+    @Test
+    fun roomDbBackedMediaUsesDirectLibp2pFirstAndFallsBackToChunkedDhtOutbox() = runBlocking {
+        val savedLoopback = DhtLeafNode.isTestLoopbackMode
+        DhtLeafNode.isTestLoopbackMode = false
+        val aliceLib = Libp2pKademliaTransport(listenPort = 0, autoBootstrap = false, connectTimeoutMs = 400, readTimeoutMs = 400).apply { start() }
+        val bobLib = Libp2pKademliaTransport(listenPort = 0, autoBootstrap = false, connectTimeoutMs = 400, readTimeoutMs = 400).apply { start() }
+        aliceLib.registerDirectPeer(Libp2pKademliaTransport.Libp2pPeer(bobLib.myNodeId, "127.0.0.1", bobLib.localPort))
+        bobLib.registerDirectPeer(Libp2pKademliaTransport.Libp2pPeer(aliceLib.myNodeId, "127.0.0.1", aliceLib.localPort))
+
+        val aliceDual = DualStackDhtClient(primaryDht = dht, secondaryLibp2p = aliceLib, initialMode = TransportMode.PRIORITY_ROUTED)
+        val bobDual = DualStackDhtClient(primaryDht = dht, secondaryLibp2p = bobLib, initialMode = TransportMode.PRIORITY_ROUTED)
+        val aliceDualRepo = ChatRepository(aliceDb, aliceDual).apply {
+            enableDecoyGets = false; delayedPutMaxMs = 0L; decoyPutSlotsCount = 0
+        }
+        val bobDualRepo = ChatRepository(bobDb, bobDual).apply {
+            enableDecoyGets = false; delayedPutMaxMs = 0L; decoyPutSlotsCount = 0
+        }
+
+        try {
+            val aToB = CryptoUtils.secureRandomBytes(64)
+            val bToA = CryptoUtils.secureRandomBytes(64)
+            aliceDualRepo.addContact(ContactEntity("bob", "Bob", aToB, bToA, 0, 0, isInitiator = true))
+            bobDualRepo.addContact(ContactEntity("alice", "Alice", bToA, aToB, 0, 0, isInitiator = false))
+
+            // 1. Direct libp2p primary: zero DHT writes, zero DhtOutboxRecord chunk rows
+            val directPayload = kotlin.random.Random(901).nextBytes(10_240)
+            ChunkingEngine.PNG_MAGIC.copyInto(directPayload)
+            assertTrue(aliceDualRepo.sendImagePayload("bob", directPayload, AttachmentCoding.OFF))
+            val directRes = aliceDual.lastSendResult.value
+            assertNotNull(directRes)
+            assertTrue(directRes!!.usedDirectLibp2p)
+            assertFalse(directRes.usedFallback)
+            assertTrue(dht.storage.isEmpty())
+            assertTrue(aliceDb.dhtOutboxDao().getDue(Long.MAX_VALUE, 100).isEmpty())
+
+            assertTrue(bobDualRepo.pollContactIncoming("alice"))
+            val bobMsgsAfterDirect = bobDb.messageDao().getMessagesForContactFlow("alice").first()
+            assertEquals(1, bobMsgsAfterDirect.size)
+            assertArrayEquals(directPayload, bobMsgsAfterDirect[0].rawImageBytes)
+
+            // 2. Unregister direct peer -> fallback to ChunkingEngine + DhtOutboxDao + FakeDht (strict 900B chunks)
+            aliceLib.unregisterDirectPeer(bobLib.myNodeId)
+            val fallbackPayload = kotlin.random.Random(902).nextBytes(ChunkingEngine.CHUNK_SIZE * 3 + 42)
+            ChunkingEngine.PNG_MAGIC.copyInto(fallbackPayload)
+            assertTrue(aliceDualRepo.sendImagePayload("bob", fallbackPayload, AttachmentCoding.OFF))
+            withTimeout(10_000) {
+                while (dht.storage.size < 4) delay(10)
+            }
+            assertTrue(dht.storage.size >= 4)
+            assertTrue(dht.storage.values.all { it.item.v.size == 900 })
+
+            assertTrue(bobDualRepo.pollContactIncoming("alice"))
+            val bobMsgsAfterFallback = bobDb.messageDao().getMessagesForContactFlow("alice").first()
+            assertEquals(2, bobMsgsAfterFallback.size)
+            assertTrue(bobMsgsAfterFallback.any { it.rawImageBytes?.contentEquals(fallbackPayload) == true })
+        } finally {
+            aliceDualRepo.closeAndJoin()
+            bobDualRepo.closeAndJoin()
+            aliceDual.stop()
+            bobDual.stop()
+            DhtLeafNode.isTestLoopbackMode = savedLoopback
         }
     }
 }

@@ -71,7 +71,9 @@ class TransportPriorityFallbackTest {
         NONE,
         NETWORK_ERROR,
         ISP_BLOCKED,
-        TIMEOUT
+        TIMEOUT,
+        AUTH_ERROR,
+        NO_PEERS
     }
 
     private class FaultInjectableDhtClient(
@@ -133,6 +135,14 @@ class TransportPriorityFallbackTest {
                     lastOperationMetrics = DhtOpMetrics(dhtError = "Timeout waiting for KRPC response")
                     return null
                 }
+                FaultMode.AUTH_ERROR -> {
+                    lastOperationMetrics = DhtOpMetrics(dhtError = "[203] Bad token: unauthorized BEP-44 access")
+                    return null
+                }
+                FaultMode.NO_PEERS -> {
+                    lastOperationMetrics = DhtOpMetrics(dhtError = "No DHT peers available")
+                    return null
+                }
             }
             val item = store[CryptoUtils.toHex(target)]
             if (item == null || (minSeq >= 0L && item.seq <= minSeq)) {
@@ -184,6 +194,14 @@ class TransportPriorityFallbackTest {
                 FaultMode.TIMEOUT -> {
                     delay(hangDelayMs)
                     lastOperationMetrics = DhtOpMetrics(dhtError = "Timeout waiting for DHT write")
+                    return false
+                }
+                FaultMode.AUTH_ERROR -> {
+                    lastOperationMetrics = DhtOpMetrics(dhtError = "[203] Bad token: unauthorized BEP-44 write")
+                    return false
+                }
+                FaultMode.NO_PEERS -> {
+                    lastOperationMetrics = DhtOpMetrics(dhtError = "No DHT peers available")
                     return false
                 }
             }
@@ -441,6 +459,8 @@ class TransportPriorityFallbackTest {
                     FaultMode.NETWORK_ERROR -> TransportFailureReason.NETWORK_ERROR
                     FaultMode.ISP_BLOCKED -> TransportFailureReason.ISP_BLOCKED
                     FaultMode.TIMEOUT -> TransportFailureReason.TIMEOUT
+                    FaultMode.AUTH_ERROR -> TransportFailureReason.AUTH_ERROR
+                    FaultMode.NO_PEERS -> TransportFailureReason.NO_PEERS
                     FaultMode.NONE -> TransportFailureReason.NONE
                 }
                 assertEquals(expectedReason, res.primaryFailureReason)
@@ -508,7 +528,9 @@ class TransportPriorityFallbackTest {
                                 Libp2pKademliaTransport.Libp2pPeer(CryptoUtils.secureRandomBytes(20), "127.0.0.1", blackholeServer.localPort)
                             )
                         }
-                        FaultMode.NONE -> Unit
+                        FaultMode.NONE,
+                        FaultMode.AUTH_ERROR,
+                        FaultMode.NO_PEERS -> Unit
                     }
 
                     val dual = DualStackDhtClient(
@@ -810,5 +832,250 @@ class TransportPriorityFallbackTest {
         assertTrue(relaySender.lastOperationUsedRelay)
         assertTrue(relaySender.lastOperationUsedDirectStream)
         assertArrayEquals(relayedPayload, natReceiver.peekDirectInbox(relayedUnit.target)?.v)
+    }
+
+    @Test
+    @Timeout(value = 15, unit = TimeUnit.SECONDS)
+    fun `TransportPriorityFallback classifies AUTH_ERROR, NO_PEERS, TIMEOUT, and blocks fallback under Tor`() {
+        var fakeClock = 10_000L
+        val fallback = TransportPriorityFallback(
+            failoverThreshold = 2,
+            probeIntervalMs = 30_000L,
+            clockProvider = { fakeClock }
+        )
+
+        assertEquals(
+            TransportFailureReason.AUTH_ERROR,
+            fallback.classifyFailure("[203] Bad token: unauthorized BEP-44 write")
+        )
+        assertEquals(
+            TransportFailureReason.NO_PEERS,
+            fallback.classifyFailure(null, timedOut = false, activePeerCount = 0)
+        )
+        assertEquals(
+            TransportFailureReason.TIMEOUT,
+            fallback.classifyFailure("Operation aborted", timedOut = true)
+        )
+        assertEquals(
+            TransportFailureReason.TOR_BLOCKED,
+            fallback.classifyFailure("Tor fail-closed active")
+        )
+
+        assertFalse(fallback.shouldTriggerFallback(TransportFailureReason.TOR_BLOCKED, hasFallbackBackend = true))
+        assertTrue(fallback.shouldTriggerFallback(TransportFailureReason.AUTH_ERROR, hasFallbackBackend = true))
+        assertTrue(fallback.shouldTriggerFallback(TransportFailureReason.NO_PEERS, hasFallbackBackend = true))
+
+        // Immediate bypass when Mainline has 0 peers and secondary is ready
+        val zeroPeerPlan = fallback.planDhtPrimaryExecution(
+            preference = TransportPathPreference.DHT_PRIMARY_LIBP2P_FALLBACK,
+            primaryAvailable = false,
+            secondaryAvailable = true
+        )
+        assertFalse(zeroPeerPlan.tryPrimaryFirst)
+        assertEquals(TransportFailureReason.NO_PEERS, zeroPeerPlan.skipReason)
+        assertEquals(FallbackDirection.DHT_TO_LIBP2P_DIRECT, zeroPeerPlan.fallbackDirection)
+        assertTrue(zeroPeerPlan.preferDirectLibp2pStream)
+
+        // Circuit breaker opens at threshold 2, stays bypassed until probeIntervalMs elapses, then recovers
+        assertFalse(fallback.recordPrimaryFailure(secondaryAvailable = true))
+        assertTrue(fallback.recordPrimaryFailure(secondaryAvailable = true))
+        assertTrue(fallback.isPrimaryDhtDegraded.value)
+        assertEquals(1, fallback.primaryFailoverCount.value)
+
+        fakeClock += 5_000L
+        val openPlan = fallback.planDhtPrimaryExecution(
+            preference = TransportPathPreference.DHT_PRIMARY_LIBP2P_FALLBACK,
+            primaryAvailable = true,
+            secondaryAvailable = true
+        )
+        assertFalse(openPlan.tryPrimaryFirst)
+        assertEquals(TransportFailureReason.NETWORK_ERROR, openPlan.skipReason)
+
+        fakeClock += 30_000L
+        val probePlan = fallback.planDhtPrimaryExecution(
+            preference = TransportPathPreference.DHT_PRIMARY_LIBP2P_FALLBACK,
+            primaryAvailable = true,
+            secondaryAvailable = true
+        )
+        assertTrue(probePlan.tryPrimaryFirst)
+        assertTrue(probePlan.probeDue)
+        assertTrue(fallback.recordPrimaryRecovery())
+        assertFalse(fallback.isPrimaryDhtDegraded.value)
+        assertEquals(1, fallback.primaryRecoveryCount.value)
+    }
+
+    @Test
+    @Timeout(value = 25, unit = TimeUnit.SECONDS)
+    fun `handshakes and text automatically fail over to libp2p direct streams on auth error, timeout, and no peers`() = runBlocking {
+        val policy = TransportPriorityPolicy(
+            directAttemptTimeoutMs = 400L,
+            dhtAttemptTimeoutMs = 250L
+        )
+        val faults = listOf(FaultMode.AUTH_ERROR, FaultMode.TIMEOUT, FaultMode.NO_PEERS)
+
+        for (pktType in listOf(TransportPacketType.HANDSHAKE, TransportPacketType.SMALL_TEXT)) {
+            for (fault in faults) {
+                val mainDht = FaultInjectableDhtClient(
+                    faultMode = fault,
+                    activePeers = if (fault == FaultMode.NO_PEERS) 0 else 8,
+                    hangDelayMs = 2_000L
+                )
+                val receiverLib = startLibp2pNode(listenPort = 0)
+                val senderLib = startLibp2pNode(listenPort = -1).apply {
+                    registerDirectPeer(Libp2pKademliaTransport.Libp2pPeer(receiverLib.myNodeId, "127.0.0.1", receiverLib.localPort))
+                }
+                val dual = DualStackDhtClient(
+                    primaryDht = mainDht,
+                    secondaryLibp2p = senderLib,
+                    initialMode = TransportMode.PRIORITY_ROUTED,
+                    initialPriorityPolicy = policy
+                )
+
+                val (unit, payload) = makeSignedUnit()
+                val res = dual.putFramesForPacketType(listOf(unit), pktType)
+                assertTrue(res.success, "libp2p direct stream fallback must succeed for $pktType under $fault")
+                assertTrue(res.usedFallback)
+                assertTrue(res.usedDirectLibp2p, "Direction 1 fallback must prefer direct libp2p stream when reachable for $pktType under $fault")
+                assertEquals(TransportBackend.LIBP2P_KADEMLIA, res.finalBackend)
+
+                val expectedReason = when (fault) {
+                    FaultMode.AUTH_ERROR -> TransportFailureReason.AUTH_ERROR
+                    FaultMode.TIMEOUT -> TransportFailureReason.TIMEOUT
+                    FaultMode.NO_PEERS -> TransportFailureReason.NO_PEERS
+                    else -> TransportFailureReason.NETWORK_ERROR
+                }
+                assertEquals(expectedReason, res.primaryFailureReason)
+                if (fault == FaultMode.NO_PEERS) {
+                    assertEquals(0, mainDht.putCalls.get(), "Zero DHT peers must bypass Mainline PUT without wasting calls")
+                }
+
+                // Verify payload reached the receiver's direct inbox cleanly
+                val inboxItem = receiverLib.peekDirectInbox(unit.target)
+                assertNotNull(inboxItem)
+                assertArrayEquals(payload, inboxItem!!.v)
+            }
+        }
+
+        // If direct stream is disabled on libp2p, AUTH_ERROR fallback still degrades cleanly to libp2p Kademlia PUT_VALUE
+        val kadPeer = startLibp2pNode(listenPort = 0)
+        val senderLibNoDirect = startLibp2pNode(listenPort = -1).apply {
+            directStreamEnabled = false
+            addPeer(Libp2pKademliaTransport.Libp2pPeer(kadPeer.myNodeId, "127.0.0.1", kadPeer.localPort))
+        }
+        val mainAuthErr = FaultInjectableDhtClient(faultMode = FaultMode.AUTH_ERROR)
+        val dualKadFallback = DualStackDhtClient(
+            primaryDht = mainAuthErr,
+            secondaryLibp2p = senderLibNoDirect,
+            initialMode = TransportMode.PRIORITY_ROUTED,
+            initialPriorityPolicy = policy
+        )
+        val (kadUnit, kadPayload) = makeSignedUnit()
+        val kadRes = dualKadFallback.putFramesForPacketType(listOf(kadUnit), TransportPacketType.HANDSHAKE)
+        assertTrue(kadRes.success)
+        assertTrue(kadRes.usedFallback)
+        assertFalse(kadRes.usedDirectLibp2p)
+        assertEquals(TransportFailureReason.AUTH_ERROR, kadRes.primaryFailureReason)
+        assertArrayEquals(kadPayload, senderLibNoDirect.getMutable(kadUnit.target, skipLocalStore = true)?.v)
+    }
+
+    @Test
+    @Timeout(value = 25, unit = TimeUnit.SECONDS)
+    fun `MediaTransferRepository sends media unchunked over direct libp2p by default and falls back to ChunkingEngine in DHT`() = runBlocking {
+        val mainStore = ConcurrentHashMap<String, DhtLeafNode.MutableItem>()
+        val aliceMain = FaultInjectableDhtClient(mainStore)
+        val bobMain = FaultInjectableDhtClient(mainStore)
+
+        val aliceLib = startLibp2pNode(listenPort = 0)
+        val bobLib = startLibp2pNode(listenPort = 0)
+        val aliceDirectPeerForBob = Libp2pKademliaTransport.Libp2pPeer(bobLib.myNodeId, "127.0.0.1", bobLib.localPort)
+        aliceLib.registerDirectPeer(aliceDirectPeerForBob)
+        bobLib.registerDirectPeer(Libp2pKademliaTransport.Libp2pPeer(aliceLib.myNodeId, "127.0.0.1", aliceLib.localPort))
+
+        val policy = TransportPriorityPolicy(directAttemptTimeoutMs = 400L, dhtAttemptTimeoutMs = 400L)
+        val aliceDual = DualStackDhtClient(
+            primaryDht = aliceMain,
+            secondaryLibp2p = aliceLib,
+            initialMode = TransportMode.PRIORITY_ROUTED,
+            primaryProbeIntervalMs = 50L,
+            initialPriorityPolicy = policy
+        )
+        val bobDual = DualStackDhtClient(
+            primaryDht = bobMain,
+            secondaryLibp2p = bobLib,
+            initialMode = TransportMode.PRIORITY_ROUTED,
+            primaryProbeIntervalMs = 50L,
+            initialPriorityPolicy = policy
+        )
+
+        val aliceMsgDao = FakeMessageDao()
+        val bobMsgDao = FakeMessageDao()
+        val aliceRepo = ChatRepository(
+            contactDao = FakeContactDao(),
+            messageDao = aliceMsgDao,
+            chunkDao = FakeChunkDao(),
+            pendingRekeyOfferDao = FakePendingRekeyDao(),
+            skippedKeyDao = null,
+            dhtLeafNode = aliceDual,
+            outboundPoissonQueue = OutboundPoissonQueue()
+        ).apply {
+            delayedPutMaxMs = 0L; decoyPutSlotsCount = 0; enableDecoyGets = false; intraBatchJitterMinMs = 0L; intraBatchJitterMaxMs = 0L
+        }
+        val bobRepo = ChatRepository(
+            contactDao = FakeContactDao(),
+            messageDao = bobMsgDao,
+            chunkDao = FakeChunkDao(),
+            pendingRekeyOfferDao = FakePendingRekeyDao(),
+            skippedKeyDao = null,
+            dhtLeafNode = bobDual,
+            outboundPoissonQueue = OutboundPoissonQueue()
+        ).apply {
+            delayedPutMaxMs = 0L; decoyPutSlotsCount = 0; enableDecoyGets = false; intraBatchJitterMinMs = 0L; intraBatchJitterMaxMs = 0L
+        }
+
+        val a2bSeed = CryptoUtils.secureRandomBytes(64)
+        val b2aSeed = CryptoUtils.secureRandomBytes(64)
+        aliceRepo.addContact(ContactEntity(id = "bob", name = "Bob", chainKeyOut = a2bSeed, chainKeyIn = b2aSeed, counterOut = 0, counterIn = 0, isInitiator = true))
+        bobRepo.addContact(ContactEntity(id = "alice", name = "Alice", chainKeyOut = b2aSeed, chainKeyIn = a2bSeed, counterOut = 0, counterIn = 0, isInitiator = false))
+
+        // 1. Default media path: 16 KB image pushed unchunked over direct libp2p stream -> 0 Mainline DHT writes
+        val directMediaPayload = CryptoUtils.secureRandomBytes(16_384)
+        val putsBeforeDirect = aliceMain.putCalls.get()
+        assertTrue(aliceRepo.sendImagePayload("bob", directMediaPayload))
+        val directRes = aliceDual.lastSendResult.value
+        assertNotNull(directRes)
+        assertTrue(directRes!!.success)
+        assertTrue(directRes.usedDirectLibp2p)
+        assertFalse(directRes.usedFallback)
+        assertFalse(directRes.usedFragmentedDhtFallback)
+        assertEquals(TransportBackend.LIBP2P_KADEMLIA, directRes.finalBackend)
+        assertEquals(putsBeforeDirect, aliceMain.putCalls.get(), "Unchunked direct libp2p media must bypass Mainline DHT")
+        assertTrue(mainStore.isEmpty(), "Mainline DHT store must remain untouched when direct libp2p succeeds")
+
+        // Verify Bob receives and decrypts the full unchunked 16 KB media payload cleanly
+        assertTrue(bobRepo.pollContactIncoming("alice"))
+        val bobDirectMsgs = bobMsgDao.messages.filter { it.contactId == "alice" && it.imageBytes != null }
+        assertEquals(1, bobDirectMsgs.size)
+        assertArrayEquals(directMediaPayload, bobDirectMsgs[0].imageBytes!!.raw)
+
+        // 2. Disconnect direct libp2p peer -> sendImagePayload lazily chunks via ChunkingEngine into Mainline DHT
+        aliceLib.unregisterDirectPeer(bobLib.myNodeId)
+        val fallbackMediaPayload = CryptoUtils.secureRandomBytes(ChunkingEngine.CHUNK_SIZE * 4 + 99)
+        assertTrue(aliceRepo.sendImagePayload("bob", fallbackMediaPayload))
+        val fallbackRes = aliceDual.lastSendResult.value
+        assertNotNull(fallbackRes)
+        assertTrue(fallbackRes!!.success)
+        assertFalse(fallbackRes.usedDirectLibp2p)
+        assertTrue(fallbackRes.usedFallback)
+        assertTrue(fallbackRes.usedFragmentedDhtFallback)
+        assertEquals(TransportFailureReason.NO_PEERS, fallbackRes.primaryFailureReason)
+        assertEquals(TransportBackend.MAINLINE_BEP44, fallbackRes.finalBackend)
+        assertEquals(5, fallbackRes.framesDelivered)
+        assertTrue(mainStore.size >= 5)
+        assertTrue(mainStore.values.all { it.v.size == BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES })
+
+        assertTrue(bobRepo.pollContactIncoming("alice"))
+        val bobAllImages = bobMsgDao.messages.filter { it.contactId == "alice" && it.imageBytes != null }
+        assertEquals(2, bobAllImages.size)
+        assertTrue(bobAllImages.any { it.imageBytes?.raw?.contentEquals(fallbackMediaPayload) == true })
     }
 }

@@ -14,7 +14,6 @@ import org.pqchat.dht.dht.leaf.DhtOpMetrics
 import org.pqchat.dht.dht.leaf.TorProxyConfig
 import org.pqchat.dht.dht.leaf.TorTransportMode
 import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -54,6 +53,16 @@ class DualStackDhtClient(
 
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
+    /**
+     * Bidirectional fallback and circuit-breaker coordinator shared across text, handshake,
+     * and direct media transport paths.
+     */
+    val fallbackCoordinator: TransportPriorityFallback = TransportPriorityFallback(
+        failoverThreshold = failoverThreshold,
+        probeIntervalMs = primaryProbeIntervalMs,
+        clockProvider = clockProvider
+    )
+
     private val _transportMode = MutableStateFlow(initialMode)
     /** Currently active dual-stack routing strategy. */
     val transportMode: StateFlow<TransportMode> = _transportMode.asStateFlow()
@@ -68,38 +77,34 @@ class DualStackDhtClient(
     /** Backend currently preferred for new DHT operations. */
     val activeBackend: StateFlow<TransportBackend> = _activeBackend.asStateFlow()
 
-    private val _failoverCount = MutableStateFlow(0)
-    /** Total number of times the primary Mainline BEP-44 backend tripped its circuit breaker. */
-    val failoverCount: StateFlow<Int> = _failoverCount.asStateFlow()
-
-    private val _recoveryCount = MutableStateFlow(0)
-    /** Total number of times the primary Mainline BEP-44 backend recovered from degraded state. */
-    val recoveryCount: StateFlow<Int> = _recoveryCount.asStateFlow()
-
-    private val _isPrimaryDegraded = MutableStateFlow(false)
     /** Whether the primary Mainline BEP-44 backend is currently marked degraded by the circuit breaker. */
-    val isPrimaryDegraded: StateFlow<Boolean> = _isPrimaryDegraded.asStateFlow()
+    val isPrimaryDegraded: StateFlow<Boolean>
+        get() = fallbackCoordinator.isPrimaryDhtDegraded
 
-    private val _isLibp2pDegraded = MutableStateFlow(false)
+    /** Total number of times the primary Mainline BEP-44 backend tripped its circuit breaker. */
+    val failoverCount: StateFlow<Int>
+        get() = fallbackCoordinator.primaryFailoverCount
+
+    /** Total number of times the primary Mainline BEP-44 backend recovered from degraded state. */
+    val recoveryCount: StateFlow<Int>
+        get() = fallbackCoordinator.primaryRecoveryCount
+
     /** Whether the secondary libp2p direct-stream path is currently marked degraded by the circuit breaker. */
-    val isLibp2pDegraded: StateFlow<Boolean> = _isLibp2pDegraded.asStateFlow()
+    val isLibp2pDegraded: StateFlow<Boolean>
+        get() = fallbackCoordinator.isLibp2pDegraded
 
-    private val _libp2pFailoverCount = MutableStateFlow(0)
     /** Total number of times the libp2p backend tripped its circuit breaker. */
-    val libp2pFailoverCount: StateFlow<Int> = _libp2pFailoverCount.asStateFlow()
+    val libp2pFailoverCount: StateFlow<Int>
+        get() = fallbackCoordinator.libp2pFailoverCount
 
-    private val _libp2pRecoveryCount = MutableStateFlow(0)
     /** Total number of times the libp2p backend recovered from degraded state. */
-    val libp2pRecoveryCount: StateFlow<Int> = _libp2pRecoveryCount.asStateFlow()
+    val libp2pRecoveryCount: StateFlow<Int>
+        get() = fallbackCoordinator.libp2pRecoveryCount
 
     private val _lastSendResult = MutableStateFlow<TransportSendResult?>(null)
     /** Detailed outcome metadata from the most recent [putFramesForPacketType] invocation. */
     val lastSendResult: StateFlow<TransportSendResult?> = _lastSendResult.asStateFlow()
 
-    private val consecutivePrimaryFailures = AtomicInteger(0)
-    private val lastPrimaryProbeMs = AtomicLong(0L)
-    private val consecutiveLibp2pFailures = AtomicInteger(0)
-    private val lastLibp2pProbeMs = AtomicLong(0L)
     private val _lastOperationMetrics = AtomicReference(DhtOpMetrics())
 
     @Volatile
@@ -149,7 +154,7 @@ class DualStackDhtClient(
             TransportMode.DUAL_STACK_RACE -> lastSuccessfulBackend
             TransportMode.AUTO_FALLBACK,
             TransportMode.PRIORITY_ROUTED ->
-                if (_isPrimaryDegraded.value) TransportBackend.LIBP2P_KADEMLIA else TransportBackend.MAINLINE_BEP44
+                if (isPrimaryDegraded.value) TransportBackend.LIBP2P_KADEMLIA else TransportBackend.MAINLINE_BEP44
         }
     }
 
@@ -171,22 +176,27 @@ class DualStackDhtClient(
      * and the configured [priorityPolicy].
      */
     fun resolvePreferenceFor(packetType: TransportPacketType): TransportPathPreference =
-        when (_transportMode.value) {
-            TransportMode.MAINLINE_BEP44_ONLY -> TransportPathPreference.DHT_ONLY
-            TransportMode.LIBP2P_ONLY -> TransportPathPreference.LIBP2P_ONLY
-            TransportMode.DUAL_STACK_RACE -> TransportPathPreference.DUAL_STACK_RACE
-            TransportMode.AUTO_FALLBACK,
-            TransportMode.PRIORITY_ROUTED -> _priorityPolicy.value.preferenceFor(packetType)
-        }
+        fallbackCoordinator.resolvePreference(_transportMode.value, _priorityPolicy.value, packetType)
+
+    /**
+     * Returns true when media transfers for [packetType] should attempt unchunked direct libp2p
+     * streaming before splitting payloads for Mainline BEP-44 DHT fallback.
+     */
+    fun shouldAttemptDirectMediaFirst(
+        packetType: TransportPacketType = TransportPacketType.VECTOR_GRAPHIC
+    ): Boolean {
+        val torBlocked = torConfig?.enabled == true && torTransportMode == TorTransportMode.BLOCKED_ERROR
+        return fallbackCoordinator.shouldAttemptDirectMediaFirst(
+            mode = _transportMode.value,
+            policy = _priorityPolicy.value,
+            packetType = packetType,
+            torBlocked = torBlocked
+        )
+    }
 
     /** Clears circuit-breaker failure counters and degraded flags for both transport backends. */
     fun resetCircuitBreaker() {
-        consecutivePrimaryFailures.set(0)
-        lastPrimaryProbeMs.set(0L)
-        _isPrimaryDegraded.value = false
-        consecutiveLibp2pFailures.set(0)
-        lastLibp2pProbeMs.set(0L)
-        _isLibp2pDegraded.value = false
+        fallbackCoordinator.reset()
         if (_transportMode.value != TransportMode.LIBP2P_ONLY) {
             _activeBackend.value = TransportBackend.MAINLINE_BEP44
         }
@@ -625,6 +635,347 @@ class DualStackDhtClient(
         return result
     }
 
+    /**
+     * Attempts to push an unchunked [encryptedMediaPayload] directly over `/pqchat/direct/1.0.0`
+     * without touching Mainline BEP-44 DHT or splitting via `ChunkingEngine`.
+     */
+    suspend fun putDirectMediaOnly(
+        target: ByteArray,
+        encryptedMediaPayload: ByteArray,
+        seq: Long = DhtClient.DEFAULT_MUTABLE_SEQ,
+        salt: ByteArray? = null,
+        sk: ByteArray,
+        packetType: TransportPacketType = TransportPacketType.VECTOR_GRAPHIC,
+        preferredDirectPeer: Libp2pKademliaTransport.Libp2pPeer? = null
+    ): TransportSendResult {
+        val mode = _transportMode.value
+        val preference = resolvePreferenceFor(packetType)
+        if (torConfig?.enabled == true && torTransportMode == TorTransportMode.BLOCKED_ERROR) {
+            val errMetrics = DhtOpMetrics(dhtError = "Tor blocked", isLiveNetwork = true)
+            _lastOperationMetrics.set(errMetrics)
+            val blocked = TransportSendResult(
+                success = false,
+                packetType = packetType,
+                chosenPreference = preference,
+                finalBackend = null,
+                primaryFailureReason = TransportFailureReason.TOR_BLOCKED,
+                framesDelivered = 0,
+                totalFrames = 1
+            )
+            _lastSendResult.value = blocked
+            return blocked
+        }
+
+        val libp2p = secondaryLibp2p as? Libp2pKademliaTransport
+        if (libp2p == null) {
+            val noDirect = TransportSendResult(
+                success = false,
+                packetType = packetType,
+                chosenPreference = preference,
+                finalBackend = null,
+                primaryFailureReason = TransportFailureReason.NO_PEERS,
+                framesDelivered = 0,
+                totalFrames = 1
+            )
+            _lastSendResult.value = noDirect
+            return noDirect
+        }
+
+        val dhtReady = isPrimaryDhtAvailable()
+        val libp2pAvailable = libp2p.hasDirectPeerAvailable(preferredDirectPeer)
+        val plan = fallbackCoordinator.planLibp2pPrimaryExecution(
+            preference = preference,
+            libp2pAvailable = libp2pAvailable,
+            dhtAvailable = dhtReady
+        )
+        if (!plan.tryPrimaryFirst) {
+            if (dhtReady && plan.skipReason == TransportFailureReason.NO_PEERS) {
+                recordLibp2pFailure()
+            }
+            val skipped = TransportSendResult(
+                success = false,
+                packetType = packetType,
+                chosenPreference = preference,
+                finalBackend = null,
+                primaryFailureReason = plan.skipReason,
+                framesDelivered = 0,
+                totalFrames = 1
+            )
+            _lastSendResult.value = skipped
+            return skipped
+        }
+
+        if (plan.probeDue) {
+            fallbackCoordinator.markLibp2pProbeAttempted()
+        }
+
+        val kp = Ed25519Engine.generateKeyPairFromSeed(sk)
+        val sig = Ed25519Engine.sign(sk, Bencode.encodeBep44SignData(encryptedMediaPayload, seq, salt))
+        val targetPrefix = CryptoUtils.toHex(target).take(8)
+        val t0 = clockProvider()
+        var caughtErr: String? = null
+        val ok = try {
+            libp2p.sendDirectMediaPayload(
+                target = target,
+                encryptedPayload = encryptedMediaPayload,
+                seq = seq,
+                salt = salt,
+                pk = kp.publicKey,
+                sig = sig,
+                packetType = packetType,
+                preferredPeer = preferredDirectPeer,
+                timeoutMs = _priorityPolicy.value.directAttemptTimeoutMs
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            caughtErr = e.message ?: "Direct libp2p media stream failed"
+            false
+        } finally {
+            kp.seed.fill(0)
+        }
+        val rtt = (clockProvider() - t0).coerceAtLeast(0L)
+        val metrics = libp2p.lastOperationMetrics
+        _lastOperationMetrics.set(metrics)
+        val err = if (ok) null else (caughtErr ?: libp2p.lastDirectStreamError ?: metrics.dhtError ?: "Direct libp2p media stream failed")
+        emitSample(
+            backend = TransportBackend.LIBP2P_KADEMLIA,
+            mode = mode,
+            operation = "DIRECT_MEDIA_PUT",
+            targetPrefix = targetPrefix,
+            seq = seq,
+            payloadBytes = encryptedMediaPayload.size,
+            rttMs = rtt,
+            success = ok,
+            wasFallback = false,
+            raceWinner = false,
+            client = libp2p,
+            metricsOverride = metrics,
+            explicitErr = err,
+            packetType = packetType,
+            usedDirectStream = ok
+        )
+
+        val result = if (ok) {
+            recordLibp2pRecovery()
+            TransportSendResult(
+                success = true,
+                packetType = packetType,
+                chosenPreference = preference,
+                finalBackend = TransportBackend.LIBP2P_KADEMLIA,
+                usedDirectLibp2p = true,
+                usedFallback = false,
+                usedFragmentedDhtFallback = false,
+                framesDelivered = 1,
+                totalFrames = 1
+            )
+        } else {
+            val reason = fallbackCoordinator.classifyFailure(
+                errorMessage = err,
+                timedOut = err?.contains("Timeout", ignoreCase = true) == true,
+                activePeerCount = if (libp2p.hasDirectPeerAvailable(preferredDirectPeer)) 1 else 0
+            )
+            if (dhtReady && reason != TransportFailureReason.TOR_BLOCKED) {
+                recordLibp2pFailure()
+            }
+            TransportSendResult(
+                success = false,
+                packetType = packetType,
+                chosenPreference = preference,
+                finalBackend = null,
+                usedDirectLibp2p = false,
+                usedFallback = false,
+                usedFragmentedDhtFallback = false,
+                primaryFailureReason = reason,
+                framesDelivered = 0,
+                totalFrames = 1
+            )
+        }
+        _lastSendResult.value = result
+        return result
+    }
+
+    /**
+     * Routes a media payload via `/pqchat/direct/1.0.0` by default without chunking, and invokes
+     * [buildDhtFallbackChunks] lazily ONLY when the direct libp2p connection cannot be established
+     * (or when the active routing policy does not prefer direct libp2p).
+     */
+    suspend fun putDirectMediaOrFallback(
+        target: ByteArray,
+        encryptedMediaPayload: ByteArray,
+        seq: Long = DhtClient.DEFAULT_MUTABLE_SEQ,
+        salt: ByteArray? = null,
+        sk: ByteArray,
+        packetType: TransportPacketType = TransportPacketType.VECTOR_GRAPHIC,
+        skipLocalStore: Boolean = true,
+        preferredDirectPeer: Libp2pKademliaTransport.Libp2pPeer? = null,
+        buildDhtFallbackChunks: () -> List<SignedFrameUnit>
+    ): TransportSendResult {
+        val mode = _transportMode.value
+        val preference = resolvePreferenceFor(packetType)
+        if (torConfig?.enabled == true && torTransportMode == TorTransportMode.BLOCKED_ERROR) {
+            val errMetrics = DhtOpMetrics(dhtError = "Tor blocked", isLiveNetwork = true)
+            _lastOperationMetrics.set(errMetrics)
+            val blocked = TransportSendResult(
+                success = false,
+                packetType = packetType,
+                chosenPreference = preference,
+                finalBackend = null,
+                primaryFailureReason = TransportFailureReason.TOR_BLOCKED,
+                framesDelivered = 0,
+                totalFrames = 1
+            )
+            _lastSendResult.value = blocked
+            return blocked
+        }
+
+        if (preference == TransportPathPreference.LIBP2P_DIRECT_PRIMARY_DHT_FALLBACK ||
+            preference == TransportPathPreference.LIBP2P_ONLY
+        ) {
+            val directRes = putDirectMediaOnly(
+                target = target,
+                encryptedMediaPayload = encryptedMediaPayload,
+                seq = seq,
+                salt = salt,
+                sk = sk,
+                packetType = packetType,
+                preferredDirectPeer = preferredDirectPeer
+            )
+            if (directRes.success) {
+                return directRes
+            }
+            if (preference == TransportPathPreference.LIBP2P_ONLY ||
+                !fallbackCoordinator.shouldTriggerFallback(directRes.primaryFailureReason, isPrimaryDhtAvailable())
+            ) {
+                return directRes
+            }
+
+            val chunks = buildDhtFallbackChunks()
+            if (chunks.isEmpty()) {
+                val emptyChunks = TransportSendResult(
+                    success = false,
+                    packetType = packetType,
+                    chosenPreference = preference,
+                    finalBackend = null,
+                    primaryFailureReason = TransportFailureReason.REJECTED,
+                    framesDelivered = 0,
+                    totalFrames = 0
+                )
+                _lastSendResult.value = emptyChunks
+                return emptyChunks
+            }
+
+            val policy = _priorityPolicy.value
+            val (dhtOk, dhtDelivered, dhtErr) = executeBatchOnClient(
+                client = primaryDht,
+                backend = TransportBackend.MAINLINE_BEP44,
+                mode = mode,
+                packetType = packetType,
+                frames = chunks,
+                skipLocalStore = skipLocalStore,
+                wasFallback = true,
+                timeoutPerFrameMs = policy.dhtAttemptTimeoutMs,
+                operationName = "FRAGMENTED_DHT_PUT"
+            )
+            if (dhtOk) {
+                lastSuccessfulBackend = TransportBackend.MAINLINE_BEP44
+                _activeBackend.value = TransportBackend.MAINLINE_BEP44
+            }
+            val reason = if (directRes.primaryFailureReason != TransportFailureReason.NONE) {
+                directRes.primaryFailureReason
+            } else {
+                fallbackCoordinator.classifyFailure(dhtErr, activePeerCount = primaryDht.getActivePeerCount())
+            }
+            val fallbackRes = TransportSendResult(
+                success = dhtOk,
+                packetType = packetType,
+                chosenPreference = preference,
+                finalBackend = if (dhtOk) TransportBackend.MAINLINE_BEP44 else null,
+                usedDirectLibp2p = false,
+                usedFallback = true,
+                usedFragmentedDhtFallback = true,
+                primaryFailureReason = reason,
+                framesDelivered = dhtDelivered,
+                totalFrames = chunks.size
+            )
+            _lastSendResult.value = fallbackRes
+            return fallbackRes
+        }
+
+        val chunks = buildDhtFallbackChunks()
+        return putFramesForPacketType(
+            frames = chunks,
+            packetType = packetType,
+            skipLocalStore = skipLocalStore,
+            preferredDirectPeer = preferredDirectPeer
+        )
+    }
+
+    /**
+     * Publishes a pre-signed 900-byte chunk directly to Mainline BEP-44 DHT as part of an explicit
+     * chunked DHT fallback transfer without retrying direct libp2p first.
+     */
+    suspend fun putFallbackChunkToDht(
+        target: ByteArray,
+        v: ByteArray,
+        seq: Long = DhtClient.DEFAULT_MUTABLE_SEQ,
+        salt: ByteArray? = null,
+        pk: ByteArray,
+        sig: ByteArray,
+        skipLocalStore: Boolean = true,
+        packetType: TransportPacketType = TransportPacketType.VECTOR_GRAPHIC
+    ): TransportSendResult {
+        val mode = _transportMode.value
+        val preference = resolvePreferenceFor(packetType)
+        if (torConfig?.enabled == true && torTransportMode == TorTransportMode.BLOCKED_ERROR) {
+            val errMetrics = DhtOpMetrics(dhtError = "Tor blocked", isLiveNetwork = true)
+            _lastOperationMetrics.set(errMetrics)
+            val blocked = TransportSendResult(
+                success = false,
+                packetType = packetType,
+                chosenPreference = preference,
+                finalBackend = null,
+                primaryFailureReason = TransportFailureReason.TOR_BLOCKED,
+                framesDelivered = 0,
+                totalFrames = 1
+            )
+            _lastSendResult.value = blocked
+            return blocked
+        }
+        val (ok, delivered, err) = executeBatchOnClient(
+            client = primaryDht,
+            backend = TransportBackend.MAINLINE_BEP44,
+            mode = mode,
+            packetType = packetType,
+            frames = listOf(SignedFrameUnit(target, v, seq, salt, pk, sig)),
+            skipLocalStore = skipLocalStore,
+            wasFallback = true,
+            timeoutPerFrameMs = _priorityPolicy.value.dhtAttemptTimeoutMs,
+            operationName = "FRAGMENTED_DHT_PUT"
+        )
+        if (ok) {
+            lastSuccessfulBackend = TransportBackend.MAINLINE_BEP44
+            _activeBackend.value = TransportBackend.MAINLINE_BEP44
+        }
+        val result = TransportSendResult(
+            success = ok,
+            packetType = packetType,
+            chosenPreference = preference,
+            finalBackend = if (ok) TransportBackend.MAINLINE_BEP44 else null,
+            usedDirectLibp2p = false,
+            usedFallback = true,
+            usedFragmentedDhtFallback = true,
+            primaryFailureReason = if (ok) TransportFailureReason.NONE else fallbackCoordinator.classifyFailure(
+                errorMessage = err,
+                activePeerCount = primaryDht.getActivePeerCount()
+            ),
+            framesDelivered = delivered,
+            totalFrames = 1
+        )
+        _lastSendResult.value = result
+        return result
+    }
+
     override suspend fun sendCoverTrafficDummy(): ByteArray? {
         val kp = Ed25519Engine.generateEphemeralKeyPair()
         val target = Ed25519Engine.computeTarget(kp.publicKey)
@@ -655,7 +1006,7 @@ class DualStackDhtClient(
         }
         TransportMode.AUTO_FALLBACK,
         TransportMode.PRIORITY_ROUTED -> {
-            if (_isPrimaryDegraded.value) secondaryLibp2p.sendKeepalivePing()
+            if (isPrimaryDegraded.value) secondaryLibp2p.sendKeepalivePing()
             else primaryDht.sendKeepalivePing() || secondaryLibp2p.sendKeepalivePing()
         }
     }
@@ -1011,20 +1362,22 @@ class DualStackDhtClient(
         preferredDirectPeer: Libp2pKademliaTransport.Libp2pPeer?
     ): TransportSendResult {
         val policy = _priorityPolicy.value
-        val now = clockProvider()
-        val degraded = _isPrimaryDegraded.value
-        val probeDue = degraded && (now - lastPrimaryProbeMs.get()) >= primaryProbeIntervalMs
-        val secondaryReady = isSecondaryAvailable()
-        val shouldTryPrimaryFirst = !degraded || probeDue || !secondaryReady
+        val primaryReady = isPrimaryDhtAvailable()
+        val secondaryReady = isSecondaryAvailable() || preferredDirectPeer != null
+        val plan = fallbackCoordinator.planDhtPrimaryExecution(
+            preference = preference,
+            primaryAvailable = primaryReady,
+            secondaryAvailable = secondaryReady
+        )
         var triedPrimary = false
         var primaryFailureReason = TransportFailureReason.NONE
 
         val primaryTimeoutMs = if (secondaryReady) policy.dhtAttemptTimeoutMs else 0L
 
-        if (shouldTryPrimaryFirst) {
+        if (plan.tryPrimaryFirst) {
             triedPrimary = true
-            if (probeDue) {
-                lastPrimaryProbeMs.set(now)
+            if (plan.probeDue) {
+                fallbackCoordinator.markPrimaryProbeAttempted()
             }
             val (primaryOk, delivered, err) = executeBatchOnClient(
                 client = primaryDht,
@@ -1049,8 +1402,31 @@ class DualStackDhtClient(
                     totalFrames = frames.size
                 )
             }
-            primaryFailureReason = classifyTransportFailure(err, timedOut = err?.contains("Timeout", ignoreCase = true) == true)
-            recordPrimaryFailure()
+            primaryFailureReason = fallbackCoordinator.classifyFailure(
+                errorMessage = err,
+                timedOut = err?.contains("Timeout", ignoreCase = true) == true,
+                activePeerCount = primaryDht.getActivePeerCount()
+            )
+            if (primaryFailureReason != TransportFailureReason.TOR_BLOCKED) {
+                recordPrimaryFailure()
+            }
+            if (!fallbackCoordinator.shouldTriggerFallback(primaryFailureReason, secondaryReady)) {
+                return TransportSendResult(
+                    success = false,
+                    packetType = packetType,
+                    chosenPreference = preference,
+                    finalBackend = null,
+                    usedFallback = false,
+                    primaryFailureReason = primaryFailureReason,
+                    framesDelivered = 0,
+                    totalFrames = frames.size
+                )
+            }
+        } else {
+            primaryFailureReason = plan.skipReason
+            if (primaryFailureReason == TransportFailureReason.NO_PEERS) {
+                recordPrimaryFailure()
+            }
         }
 
         if (!secondaryReady) {
@@ -1066,7 +1442,35 @@ class DualStackDhtClient(
             )
         }
 
-        // Fallback execution on libp2p Kademlia (and direct stream fallback if Kademlia has no ACK)
+        // Fallback to libp2p: prioritize direct streams (/pqchat/direct/1.0.0) first, then Kademlia PUT_VALUE
+        val libp2p = secondaryLibp2p as? Libp2pKademliaTransport
+        if (libp2p != null && libp2p.directStreamEnabled) {
+            val (directOk, directCount, _) = tryDirectLibp2pStreamBatch(
+                mode = mode,
+                packetType = packetType,
+                frames = frames,
+                skipLocalStore = skipLocalStore,
+                preferredDirectPeer = preferredDirectPeer,
+                wasFallback = true,
+                timeoutMs = policy.directAttemptTimeoutMs
+            )
+            if (directOk) {
+                lastSuccessfulBackend = TransportBackend.LIBP2P_KADEMLIA
+                _activeBackend.value = TransportBackend.LIBP2P_KADEMLIA
+                return TransportSendResult(
+                    success = true,
+                    packetType = packetType,
+                    chosenPreference = preference,
+                    finalBackend = TransportBackend.LIBP2P_KADEMLIA,
+                    usedDirectLibp2p = true,
+                    usedFallback = true,
+                    primaryFailureReason = primaryFailureReason,
+                    framesDelivered = directCount,
+                    totalFrames = frames.size
+                )
+            }
+        }
+
         val (secOk, secDelivered, secErr) = executeBatchOnClient(
             client = secondaryLibp2p,
             backend = TransportBackend.LIBP2P_KADEMLIA,
@@ -1087,42 +1491,15 @@ class DualStackDhtClient(
                 finalBackend = TransportBackend.LIBP2P_KADEMLIA,
                 usedDirectLibp2p = false,
                 usedFallback = true,
-                primaryFailureReason = if (triedPrimary) primaryFailureReason else TransportFailureReason.NETWORK_ERROR,
+                primaryFailureReason = primaryFailureReason,
                 framesDelivered = secDelivered,
                 totalFrames = frames.size
             )
         }
 
-        if ((secondaryLibp2p as? Libp2pKademliaTransport)?.directPeersOrPreferredAvailable(preferredDirectPeer) == true) {
-            val (directOk, directCount, _) = tryDirectLibp2pStreamBatch(
-                mode = mode,
-                packetType = packetType,
-                frames = frames,
-                skipLocalStore = skipLocalStore,
-                preferredDirectPeer = preferredDirectPeer,
-                wasFallback = true,
-                timeoutMs = policy.directAttemptTimeoutMs
-            )
-            if (directOk) {
-                lastSuccessfulBackend = TransportBackend.LIBP2P_KADEMLIA
-                _activeBackend.value = TransportBackend.LIBP2P_KADEMLIA
-                return TransportSendResult(
-                    success = true,
-                    packetType = packetType,
-                    chosenPreference = preference,
-                    finalBackend = TransportBackend.LIBP2P_KADEMLIA,
-                    usedDirectLibp2p = true,
-                    usedFallback = true,
-                    primaryFailureReason = if (triedPrimary) primaryFailureReason else TransportFailureReason.NETWORK_ERROR,
-                    framesDelivered = directCount,
-                    totalFrames = frames.size
-                )
-            }
-        }
-
         // If primary was skipped via circuit breaker and secondary also failed, try primary as last resort
-        if (!triedPrimary) {
-            lastPrimaryProbeMs.set(clockProvider())
+        if (!triedPrimary && primaryReady) {
+            fallbackCoordinator.markPrimaryProbeAttempted()
             val (rescueOk, rescueCount, rescueErr) = executeBatchOnClient(
                 client = primaryDht,
                 backend = TransportBackend.MAINLINE_BEP44,
@@ -1145,9 +1522,9 @@ class DualStackDhtClient(
                     totalFrames = frames.size
                 )
             }
-            primaryFailureReason = classifyTransportFailure(rescueErr)
+            primaryFailureReason = fallbackCoordinator.classifyFailure(rescueErr, activePeerCount = primaryDht.getActivePeerCount())
         } else if (primaryFailureReason == TransportFailureReason.NONE) {
-            primaryFailureReason = classifyTransportFailure(secErr)
+            primaryFailureReason = fallbackCoordinator.classifyFailure(secErr, activePeerCount = secondaryLibp2p.getActivePeerCount())
         }
 
         return TransportSendResult(
@@ -1171,18 +1548,24 @@ class DualStackDhtClient(
         preferredDirectPeer: Libp2pKademliaTransport.Libp2pPeer?
     ): TransportSendResult {
         val policy = _priorityPolicy.value
-        val now = clockProvider()
-        val degraded = _isLibp2pDegraded.value
-        val probeDue = degraded && (now - lastLibp2pProbeMs.get()) >= primaryProbeIntervalMs
         val dhtReady = isPrimaryDhtAvailable()
-        val shouldTryLibp2pFirst = !degraded || probeDue || !dhtReady
+        val libp2pAvailable = when (val lib = secondaryLibp2p) {
+            is Libp2pKademliaTransport ->
+                lib.directStreamEnabled && (preferredDirectPeer != null || lib.getActivePeerCount() > 0)
+            else -> secondaryLibp2p.getActivePeerCount() > 0 || DhtLeafNode.isTestLoopbackMode
+        }
+        val plan = fallbackCoordinator.planLibp2pPrimaryExecution(
+            preference = preference,
+            libp2pAvailable = libp2pAvailable,
+            dhtAvailable = dhtReady
+        )
         var triedLibp2p = false
         var primaryFailureReason = TransportFailureReason.NONE
 
-        if (shouldTryLibp2pFirst) {
+        if (plan.tryPrimaryFirst) {
             triedLibp2p = true
-            if (probeDue) {
-                lastLibp2pProbeMs.set(now)
+            if (plan.probeDue) {
+                fallbackCoordinator.markLibp2pProbeAttempted()
             }
             val (directOk, directCount, directErr) = tryDirectLibp2pStreamBatch(
                 mode = mode,
@@ -1207,15 +1590,33 @@ class DualStackDhtClient(
                     totalFrames = frames.size
                 )
             }
-            primaryFailureReason = classifyTransportFailure(
-                directErr,
-                timedOut = directErr?.contains("Timeout", ignoreCase = true) == true
+            primaryFailureReason = fallbackCoordinator.classifyFailure(
+                errorMessage = directErr,
+                timedOut = directErr?.contains("Timeout", ignoreCase = true) == true,
+                activePeerCount = if (libp2pAvailable) secondaryLibp2p.getActivePeerCount() else 0
             )
-            if (dhtReady) {
+            if (dhtReady && primaryFailureReason != TransportFailureReason.TOR_BLOCKED) {
                 recordLibp2pFailure()
             }
+            if (!fallbackCoordinator.shouldTriggerFallback(primaryFailureReason, dhtReady)) {
+                return TransportSendResult(
+                    success = false,
+                    packetType = packetType,
+                    chosenPreference = preference,
+                    finalBackend = null,
+                    usedDirectLibp2p = false,
+                    usedFallback = false,
+                    usedFragmentedDhtFallback = false,
+                    primaryFailureReason = primaryFailureReason,
+                    framesDelivered = 0,
+                    totalFrames = frames.size
+                )
+            }
         } else {
-            primaryFailureReason = TransportFailureReason.NETWORK_ERROR
+            primaryFailureReason = plan.skipReason
+            if (dhtReady && primaryFailureReason == TransportFailureReason.NO_PEERS) {
+                recordLibp2pFailure()
+            }
         }
 
         if (!dhtReady) {
@@ -1263,8 +1664,8 @@ class DualStackDhtClient(
         }
 
         // If libp2p was skipped via circuit breaker and DHT also failed, rescue-probe direct libp2p once
-        if (!triedLibp2p) {
-            lastLibp2pProbeMs.set(clockProvider())
+        if (!triedLibp2p && libp2pAvailable) {
+            fallbackCoordinator.markLibp2pProbeAttempted()
             val (rescueOk, rescueCount, _) = tryDirectLibp2pStreamBatch(
                 mode = mode,
                 packetType = packetType,
@@ -1291,7 +1692,7 @@ class DualStackDhtClient(
         }
 
         if (primaryFailureReason == TransportFailureReason.NONE) {
-            primaryFailureReason = classifyTransportFailure(dhtErr)
+            primaryFailureReason = fallbackCoordinator.classifyFailure(dhtErr, activePeerCount = primaryDht.getActivePeerCount())
         }
         return TransportSendResult(
             success = false,
@@ -1522,17 +1923,20 @@ class DualStackDhtClient(
         minSeq: Long,
         packetType: TransportPacketType
     ): DhtLeafNode.MutableItem? {
-        val now = clockProvider()
-        val degraded = _isPrimaryDegraded.value
-        val probeDue = degraded && (now - lastPrimaryProbeMs.get()) >= primaryProbeIntervalMs
+        val preference = resolvePreferenceFor(packetType)
+        val primaryReady = isPrimaryDhtAvailable()
         val secondaryReady = isSecondaryAvailable()
-        val shouldTryPrimaryFirst = !degraded || probeDue || !secondaryReady
+        val plan = fallbackCoordinator.planDhtPrimaryExecution(
+            preference = preference,
+            primaryAvailable = primaryReady,
+            secondaryAvailable = secondaryReady
+        )
         var triedPrimary = false
 
-        if (shouldTryPrimaryFirst) {
+        if (plan.tryPrimaryFirst) {
             triedPrimary = true
-            if (probeDue) {
-                lastPrimaryProbeMs.set(now)
+            if (plan.probeDue) {
+                fallbackCoordinator.markPrimaryProbeAttempted()
             }
             val t0 = clockProvider()
             val pItem = try {
@@ -1580,8 +1984,8 @@ class DualStackDhtClient(
         if (secItem != null) return secItem
 
         // If primary was skipped via circuit breaker and secondary returned an error, try primary once
-        if (!triedPrimary && secondaryLibp2p.lastOperationMetrics.dhtError != null) {
-            lastPrimaryProbeMs.set(clockProvider())
+        if (!triedPrimary && primaryReady && secondaryLibp2p.lastOperationMetrics.dhtError != null) {
+            fallbackCoordinator.markPrimaryProbeAttempted()
             val t0 = clockProvider()
             val pItem = try {
                 primaryDht.getMutable(target, salt, skipLocalStore, timeoutMs, probeAllReplicas, minSeq)
@@ -1611,18 +2015,20 @@ class DualStackDhtClient(
         minSeq: Long,
         packetType: TransportPacketType
     ): DhtLeafNode.MutableItem? {
-        val now = clockProvider()
-        val degraded = _isLibp2pDegraded.value
-        val probeDue = degraded && (now - lastLibp2pProbeMs.get()) >= primaryProbeIntervalMs
+        val preference = resolvePreferenceFor(packetType)
         val dhtReady = isPrimaryDhtAvailable()
         val libReady = isSecondaryAvailable()
-        val shouldTryLibFirst = libReady && (!degraded || probeDue || !dhtReady)
+        val plan = fallbackCoordinator.planLibp2pPrimaryExecution(
+            preference = preference,
+            libp2pAvailable = libReady,
+            dhtAvailable = dhtReady
+        )
         var triedLib = false
 
-        if (shouldTryLibFirst) {
+        if (plan.tryPrimaryFirst && libReady) {
             triedLib = true
-            if (probeDue) {
-                lastLibp2pProbeMs.set(now)
+            if (plan.probeDue) {
+                fallbackCoordinator.markLibp2pProbeAttempted()
             }
             val t0 = clockProvider()
             val libItem = try {
@@ -1668,7 +2074,7 @@ class DualStackDhtClient(
         if (dhtItem != null) return dhtItem
 
         if (!triedLib && libReady && primaryDht.lastOperationMetrics.dhtError != null) {
-            lastLibp2pProbeMs.set(clockProvider())
+            fallbackCoordinator.markLibp2pProbeAttempted()
             val libItem = executeGetSingle(
                 client = secondaryLibp2p,
                 backend = TransportBackend.LIBP2P_KADEMLIA,
@@ -1698,49 +2104,27 @@ class DualStackDhtClient(
         primaryDht.getActivePeerCount() > 0 || DhtLeafNode.isTestLoopbackMode
 
     private fun recordPrimaryFailure() {
-        val count = consecutivePrimaryFailures.incrementAndGet()
-        if (count >= failoverThreshold && !_isPrimaryDegraded.value && isSecondaryAvailable()) {
-            _isPrimaryDegraded.value = true
-            lastPrimaryProbeMs.set(clockProvider())
-            _failoverCount.value += 1
+        if (fallbackCoordinator.recordPrimaryFailure(isSecondaryAvailable())) {
             _activeBackend.value = TransportBackend.LIBP2P_KADEMLIA
         }
     }
 
     private fun recordPrimaryRecovery() {
-        val wasDegraded = _isPrimaryDegraded.getAndSetFalseCompat()
-        consecutivePrimaryFailures.set(0)
+        fallbackCoordinator.recordPrimaryRecovery()
         lastSuccessfulBackend = TransportBackend.MAINLINE_BEP44
         _activeBackend.value = TransportBackend.MAINLINE_BEP44
-        if (wasDegraded) {
-            _recoveryCount.value += 1
-        }
     }
 
     private fun recordLibp2pFailure() {
-        val count = consecutiveLibp2pFailures.incrementAndGet()
-        if (count >= failoverThreshold && !_isLibp2pDegraded.value && isPrimaryDhtAvailable()) {
-            _isLibp2pDegraded.value = true
-            lastLibp2pProbeMs.set(clockProvider())
-            _libp2pFailoverCount.value += 1
+        if (fallbackCoordinator.recordLibp2pFailure(isPrimaryDhtAvailable())) {
             _activeBackend.value = TransportBackend.MAINLINE_BEP44
         }
     }
 
     private fun recordLibp2pRecovery() {
-        val wasDegraded = _isLibp2pDegraded.getAndSetFalseCompat()
-        consecutiveLibp2pFailures.set(0)
+        fallbackCoordinator.recordLibp2pRecovery()
         lastSuccessfulBackend = TransportBackend.LIBP2P_KADEMLIA
         _activeBackend.value = TransportBackend.LIBP2P_KADEMLIA
-        if (wasDegraded) {
-            _libp2pRecoveryCount.value += 1
-        }
-    }
-
-    private fun MutableStateFlow<Boolean>.getAndSetFalseCompat(): Boolean {
-        val prev = value
-        if (prev) value = false
-        return prev
     }
 
     private fun emitSample(

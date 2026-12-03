@@ -47,6 +47,12 @@ object Libp2pWireCodec {
     /** Maximum permitted length in bytes for any decoded libp2p wire message. */
     const val MAX_MESSAGE_BYTES = 65_536
 
+    /** Maximum permitted encrypted payload size in bytes for an unchunked direct media stream frame. */
+    const val MAX_DIRECT_MEDIA_BYTES = 262_144
+
+    /** Maximum wire message size in bytes enclosing an unchunked direct media stream record. */
+    const val MAX_DIRECT_MEDIA_MESSAGE_BYTES = MAX_DIRECT_MEDIA_BYTES + 4096
+
     /** Maximum number of 900-byte frames accepted in a single direct-stream batch. */
     const val MAX_DIRECT_STREAM_FRAMES = 256
 
@@ -58,6 +64,9 @@ object Libp2pWireCodec {
 
     // Magic "PQL1" identifying PQChat 900-byte signed BEP-44 record envelope inside libp2p KadRecord.value
     private val RECORD_MAGIC = byteArrayOf(0x50, 0x51, 0x4C, 0x31)
+
+    // Magic "PQM1" identifying variable-size signed media envelope carried exclusively on /pqchat/direct/1.0.0
+    private val MEDIA_RECORD_MAGIC = byteArrayOf(0x50, 0x51, 0x4D, 0x31)
 
     // Protobuf wire types
     private const val WIRE_VARINT = 0
@@ -128,6 +137,9 @@ object Libp2pWireCodec {
 
     /** Direct-stream acknowledgment reporting batch acceptance status and count. */
     const val DIRECT_STREAM_ACK = 1
+
+    /** Direct-stream message pushing an unchunked signed encrypted media payload. */
+    const val DIRECT_STREAM_MEDIA_PUSH = 2
 
     /** Direct-stream status code indicating all pushed frames were verified and accepted. */
     const val DIRECT_STATUS_OK = 100
@@ -295,9 +307,9 @@ object Libp2pWireCodec {
         throw IOException("Malformed varint (>5 bytes)")
     }
 
-    /** Writes a varint length prefix followed by [payload] and flushes [out]. */
-    fun writeLengthPrefixedBytes(out: OutputStream, payload: ByteArray) {
-        if (payload.size > MAX_MESSAGE_BYTES) {
+    /** Writes a varint length prefix followed by [payload] and flushes [out], enforcing [maxLen]. */
+    fun writeLengthPrefixedBytes(out: OutputStream, payload: ByteArray, maxLen: Int = MAX_MESSAGE_BYTES) {
+        if (payload.size > maxLen) {
             throw IOException("libp2p frame exceeds MAX_MESSAGE_BYTES: ${payload.size}")
         }
         writeVarint(out, payload.size)
@@ -472,6 +484,82 @@ object Libp2pWireCodec {
 
         val vLen = bb.short.toInt() and 0xFFFF
         if (vLen != BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES || bb.remaining() != vLen) return null
+        val v = ByteArray(vLen)
+        bb.get(v)
+
+        val computedTarget = Ed25519Engine.computeTarget(pk)
+        if (!computedTarget.contentEquals(expectedTarget)) return null
+
+        val signData = Bencode.encodeBep44SignData(v, seq, salt)
+        if (!Ed25519Engine.verify(pk, signData, sig)) return null
+
+        return DecodedSignedRecord(v = v, seq = seq, pk = pk, sig = sig, salt = salt)
+    }
+
+    /**
+     * Encapsulates a variable-size unchunked encrypted media payload (up to [MAX_DIRECT_MEDIA_BYTES])
+     * alongside its sequence number, Ed25519 public key, and signature for direct `/pqchat/direct/1.0.0`
+     * delivery without passing through Kademlia DHT storage.
+     */
+    fun encodeSignedMediaRecordValue(
+        v: ByteArray,
+        seq: Long,
+        pk: ByteArray,
+        sig: ByteArray,
+        salt: ByteArray? = null
+    ): ByteArray {
+        require(v.size in 1..MAX_DIRECT_MEDIA_BYTES) {
+            "Media payload must be between 1 and $MAX_DIRECT_MEDIA_BYTES bytes (got ${v.size})"
+        }
+        require(pk.size == Ed25519Engine.PUBLIC_KEY_SIZE) { "Invalid Ed25519 pk size: ${pk.size}" }
+        require(sig.size == Ed25519Engine.SIGNATURE_SIZE) { "Invalid Ed25519 sig size: ${sig.size}" }
+        val saltLen = salt?.size ?: 0
+        require(saltLen <= MAX_SALT_BYTES) { "Salt exceeds $MAX_SALT_BYTES bytes: $saltLen" }
+
+        val totalLen = 4 + 8 + 32 + 64 + 2 + saltLen + 4 + v.size
+        val bb = ByteBuffer.allocate(totalLen)
+        bb.put(MEDIA_RECORD_MAGIC)
+        bb.putLong(seq)
+        bb.put(pk)
+        bb.put(sig)
+        bb.putShort(saltLen.toShort())
+        if (salt != null && saltLen > 0) {
+            bb.put(salt)
+        }
+        bb.putInt(v.size)
+        bb.put(v)
+        return bb.array()
+    }
+
+    /**
+     * Decodes a `PQM1` signed media record envelope carried on `/pqchat/direct/1.0.0` and verifies
+     * its length bounds, `Target == SHA-1(pk)`, and Ed25519 signature over `(salt, seq, v)`.
+     */
+    fun decodeAndVerifySignedMediaRecordValue(expectedTarget: ByteArray, raw: ByteArray): DecodedSignedRecord? {
+        if (expectedTarget.size != 20) return null
+        val headerMinLen = 4 + 8 + 32 + 64 + 2 + 4
+        if (raw.size < headerMinLen + 1 || raw.size > headerMinLen + MAX_SALT_BYTES + MAX_DIRECT_MEDIA_BYTES) {
+            return null
+        }
+
+        val bb = ByteBuffer.wrap(raw)
+        val magic = ByteArray(4)
+        bb.get(magic)
+        if (!magic.contentEquals(MEDIA_RECORD_MAGIC)) return null
+
+        val seq = bb.long
+        if (seq < 0L) return null
+        val pk = ByteArray(Ed25519Engine.PUBLIC_KEY_SIZE)
+        bb.get(pk)
+        val sig = ByteArray(Ed25519Engine.SIGNATURE_SIZE)
+        bb.get(sig)
+
+        val saltLen = bb.short.toInt() and 0xFFFF
+        if (saltLen > MAX_SALT_BYTES || bb.remaining() < saltLen + 4) return null
+        val salt = if (saltLen > 0) ByteArray(saltLen).also { bb.get(it) } else null
+
+        val vLen = bb.int
+        if (vLen !in 1..MAX_DIRECT_MEDIA_BYTES || bb.remaining() != vLen) return null
         val v = ByteArray(vLen)
         bb.get(v)
 
@@ -875,9 +963,9 @@ object Libp2pWireCodec {
         return out.toByteArray()
     }
 
-    /** Decodes a protobuf-encoded `/pqchat/direct/1.0.0` [DirectStreamMessage] from [data]. */
-    fun decodeDirectStreamMessage(data: ByteArray): DirectStreamMessage {
-        if (data.size > MAX_MESSAGE_BYTES) throw IOException("DirectStreamMessage exceeds MAX_MESSAGE_BYTES")
+    /** Decodes a protobuf-encoded `/pqchat/direct/1.0.0` [DirectStreamMessage] from [data], enforcing [maxBytes]. */
+    fun decodeDirectStreamMessage(data: ByteArray, maxBytes: Int = MAX_MESSAGE_BYTES): DirectStreamMessage {
+        if (data.size > maxBytes) throw IOException("DirectStreamMessage exceeds maxBytes: ${data.size} > $maxBytes")
         val reader = ProtoReader(data)
         var type = 0
         var packetTypeCode = TransportPacketType.SMALL_TEXT.wireCode

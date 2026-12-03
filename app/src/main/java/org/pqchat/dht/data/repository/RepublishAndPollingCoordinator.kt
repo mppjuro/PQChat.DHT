@@ -169,6 +169,7 @@ internal class RepublishAndPollingCoordinator(
      * adds it to `BlindRepublishPool` if valid.
      */
     fun harvestUndecryptableItem(target: ByteArray, item: DhtLeafNode.MutableItem) {
+        if (item.v.size != org.pqchat.dht.crypto.BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES) return
         if (item.k.size != 32 || item.sig.size != 64) return
         ctx.blindRepublishPool.verifyAndAdd(
             target = target,

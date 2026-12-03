@@ -8,6 +8,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.pqchat.dht.crypto.AesGcmEngine
 import org.pqchat.dht.crypto.BinaryFrameCodec
 import org.pqchat.dht.crypto.CryptoUtils
 import org.pqchat.dht.crypto.Ed25519Engine
@@ -18,10 +19,15 @@ import org.pqchat.dht.data.db.PendingChunkTransferEntity
 import org.pqchat.dht.debug.MessageDebugLogger
 import org.pqchat.dht.dht.bencode.Bencode
 import org.pqchat.dht.dht.leaf.DhtClient
+import org.pqchat.dht.dht.leaf.DhtLeafNode
 import org.pqchat.dht.media.voice.VoiceCodec
 import org.pqchat.dht.network.transport.DualStackDhtClient
+import org.pqchat.dht.network.transport.Libp2pWireCodec
 import org.pqchat.dht.network.transport.SignedFrameUnit
+import org.pqchat.dht.network.transport.TransportFailureReason
 import org.pqchat.dht.network.transport.TransportPacketType
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import org.pqchat.dht.protocol.ChunkingEngine
 import org.pqchat.dht.protocol.AttachmentCodingPlan
 import org.pqchat.dht.data.db.AttachmentBudgetReservation
@@ -45,6 +51,144 @@ import java.util.concurrent.atomic.AtomicInteger
 internal class MediaTransferRepository(
     private val ctx: ChatRepositoryContext
 ) {
+    /**
+     * Direct-stream media envelope constants and AEAD packing/unpacking helpers for unchunked
+     * `/pqchat/direct/1.0.0` image transfers.
+     */
+    companion object {
+        private val DIRECT_MEDIA_MAGIC = byteArrayOf(0x50, 0x51, 0x4D, 0x44) // "PQMD"
+        private const val DIRECT_MEDIA_VERSION: Byte = 1
+        private const val DIRECT_MEDIA_HEADER_SIZE = 4 + 1 + 1 + 2 + 2 + 8 + 4 // 22 bytes
+
+        /** Media kind byte identifying an unchunked image attachment envelope. */
+        const val MEDIA_KIND_IMAGE: Byte = 1
+
+        /**
+         * Decoded metadata and raw attachment payload extracted from an AEAD direct media envelope.
+         */
+        data class DecodedDirectMedia(
+            /** Logical media kind identifier (e.g. [MEDIA_KIND_IMAGE]). */
+            val mediaKind: Byte,
+            /** Unwrapped 16-bit outgoing ratchet sequence number. */
+            val seqNum: Int,
+            /** Piggybacked 16-bit acknowledgment sequence number. */
+            val ackNum: Int,
+            /** Sender UTC epoch timestamp in milliseconds. */
+            val timestampUTC: Long,
+            /** Decrypted raw attachment payload bytes. */
+            val payload: ByteArray
+        )
+
+        /**
+         * Encrypts an unchunked attachment [rawBytes] into an AEAD envelope bound to [target] and
+         * [direction] for transmission over `/pqchat/direct/1.0.0`.
+         */
+        fun packDirectMediaEnvelope(
+            key: ByteArray,
+            rawBytes: ByteArray,
+            mediaKind: Byte = MEDIA_KIND_IMAGE,
+            seqNum: Int,
+            ackNum: Int,
+            timestampUTC: Long,
+            target: ByteArray,
+            direction: String
+        ): ByteArray {
+            val plaintext = ByteArray(DIRECT_MEDIA_HEADER_SIZE + rawBytes.size)
+            val iv = CryptoUtils.secureRandomBytes(AesGcmEngine.IV_SIZE_BYTES)
+            var tag: ByteArray? = null
+            var ciphertext: ByteArray? = null
+            try {
+                ByteBuffer.wrap(plaintext).order(ByteOrder.BIG_ENDIAN).apply {
+                    put(DIRECT_MEDIA_MAGIC)
+                    put(DIRECT_MEDIA_VERSION)
+                    put(mediaKind)
+                    putShort((seqNum and 0xFFFF).toShort())
+                    putShort((ackNum and 0xFFFF).toShort())
+                    putLong(timestampUTC)
+                    putInt(rawBytes.size)
+                    put(rawBytes)
+                }
+                val aad = BinaryFrameCodec.buildAad(target, direction)
+                val encrypted = AesGcmEngine.encrypt(key, iv, plaintext, aad)
+                tag = encrypted.first
+                ciphertext = encrypted.second
+
+                val out = ByteArray(iv.size + tag.size + ciphertext.size)
+                System.arraycopy(iv, 0, out, 0, iv.size)
+                System.arraycopy(tag, 0, out, iv.size, tag.size)
+                System.arraycopy(ciphertext, 0, out, iv.size + tag.size, ciphertext.size)
+                return out
+            } finally {
+                plaintext.fill(0)
+                iv.fill(0)
+                tag?.fill(0)
+                ciphertext?.fill(0)
+            }
+        }
+
+        /**
+         * Decrypts and validates an AEAD direct media envelope against [target] and [direction].
+         */
+        fun unpackDirectMediaEnvelope(
+            key: ByteArray,
+            encryptedBlob: ByteArray,
+            target: ByteArray,
+            direction: String
+        ): DecodedDirectMedia? {
+            val minEncryptedLen = AesGcmEngine.IV_SIZE_BYTES + AesGcmEngine.TAG_SIZE_BYTES + DIRECT_MEDIA_HEADER_SIZE + 1
+            if (encryptedBlob.size < minEncryptedLen) return null
+
+            val iv = ByteArray(AesGcmEngine.IV_SIZE_BYTES)
+            val tag = ByteArray(AesGcmEngine.TAG_SIZE_BYTES)
+            val ciphertext = ByteArray(encryptedBlob.size - iv.size - tag.size)
+            var plaintext: ByteArray? = null
+            return try {
+                System.arraycopy(encryptedBlob, 0, iv, 0, iv.size)
+                System.arraycopy(encryptedBlob, iv.size, tag, 0, tag.size)
+                System.arraycopy(encryptedBlob, iv.size + tag.size, ciphertext, 0, ciphertext.size)
+
+                val aad = BinaryFrameCodec.buildAad(target, direction)
+                val dec = AesGcmEngine.decrypt(key, iv, tag, ciphertext, aad).also { plaintext = it }
+                if (dec.size < DIRECT_MEDIA_HEADER_SIZE + 1) return null
+
+                val bb = ByteBuffer.wrap(dec).order(ByteOrder.BIG_ENDIAN)
+                val magic = ByteArray(4)
+                bb.get(magic)
+                if (!magic.contentEquals(DIRECT_MEDIA_MAGIC)) return null
+                val version = bb.get()
+                if (version != DIRECT_MEDIA_VERSION) return null
+                val kind = bb.get()
+                val seqNum = bb.short.toInt() and 0xFFFF
+                val ackNum = bb.short.toInt() and 0xFFFF
+                val ts = bb.long
+                val payloadLen = bb.int
+                if (payloadLen <= 0 || payloadLen != bb.remaining()) return null
+                val payload = ByteArray(payloadLen)
+                bb.get(payload)
+                DecodedDirectMedia(
+                    mediaKind = kind,
+                    seqNum = seqNum,
+                    ackNum = ackNum,
+                    timestampUTC = ts,
+                    payload = payload
+                )
+            } catch (_: Exception) {
+                null
+            } finally {
+                iv.fill(0)
+                tag.fill(0)
+                ciphertext.fill(0)
+                plaintext?.fill(0)
+            }
+        }
+    }
+
+    private enum class DirectMediaOutcome {
+        SENT,
+        FALLBACK_TO_DHT,
+        ABORT_TOR_BLOCKED
+    }
+
     /**
      * Loads persisted pending chunk transfers from the database and populates
      * `ctx.imageDownloadProgressFlow` with their current completion counts.
@@ -265,8 +409,9 @@ internal class MediaTransferRepository(
     }
 
     /**
-     * Transmits an image attachment `rawBytes` to `contactId` using either Reed-Solomon erasure
-     * `coding` or legacy Type `0x05` chunking, queuing or triggering a PQC rekey when required.
+     * Transmits an image attachment `rawBytes` to `contactId`, preferring an unchunked direct
+     * libp2p stream when available and falling back lazily to `ChunkingEngine` chunking (or
+     * Reed-Solomon `coding`) over Mainline BEP-44 DHT only when direct libp2p cannot connect.
      */
     suspend fun sendImagePayload(
         contactId: String,
@@ -274,12 +419,27 @@ internal class MediaTransferRepository(
         coding: org.pqchat.dht.data.settings.AttachmentCoding
     ): Boolean = withContext(Dispatchers.IO) {
         if (ctx.isIdentifierRevoked(contactId)) return@withContext false
-        if (coding != org.pqchat.dht.data.settings.AttachmentCoding.OFF) {
-            val plan = AttachmentCodingPlan.create(rawBytes.size, coding.dataShards, coding.totalShards)
+        val plan = if (coding != org.pqchat.dht.data.settings.AttachmentCoding.OFF) {
+            AttachmentCodingPlan.create(rawBytes.size, coding.dataShards, coding.totalShards)
                 ?: return@withContext false
-            return@withContext sendCodedImage(contactId, rawBytes, plan)
+        } else {
+            null
         }
         if (rawBytes.isEmpty() || rawBytes.size > ChunkingEngine.MAX_LEGACY_ATTACHMENT_BYTES) return@withContext false
+
+        val isSelf = contactId == ChatRepository.SELF_CONTACT_ID
+        val dualClient = ctx.dhtLeafNode as? DualStackDhtClient
+        val canTryDirectMedia = !isSelf &&
+            !ctx.isStrictPoissonShaping() &&
+            dualClient != null &&
+            dualClient.shouldAttemptDirectMediaFirst(TransportPacketType.VECTOR_GRAPHIC) &&
+            rawBytes.size <= Libp2pWireCodec.MAX_DIRECT_MEDIA_BYTES - DIRECT_MEDIA_HEADER_SIZE -
+            AesGcmEngine.IV_SIZE_BYTES - AesGcmEngine.TAG_SIZE_BYTES
+
+        if (!canTryDirectMedia && plan != null) {
+            return@withContext sendCodedImage(contactId, rawBytes, plan)
+        }
+
         ctx.getContactMutex(contactId).withLock {
             val contact = ctx.contactDao.getContactById(contactId) ?: return@withLock false
 
@@ -289,6 +449,7 @@ internal class MediaTransferRepository(
                 ctx.directMessageRepo.drainOutboxInternal(contactId, force = false)
                 val remaining = ctx.messageDao.getQueuedMessagesForContact(contactId)
                 if (remaining.isNotEmpty()) {
+                    if (plan != null) return@withLock false
                     val fullSeq = contact.counterOut + remaining.size
                     ctx.messageDao.insertMessage(
                         MessageEntity(
@@ -309,46 +470,216 @@ internal class MediaTransferRepository(
 
             // 2. Check if a PQC rekey offer is currently pending
             if (ctx.pendingRekeyOfferDao?.getPendingOffer(contactId) != null) {
-                ctx.messageDao.insertMessage(
-                    MessageEntity(
-                        contactId = contactId,
-                        isOutgoing = true,
-                        seqEpoch = contact.counterOut / 65536,
-                        seqNum = contact.counterOut,
-                        ackNum = contact.counterIn,
-                        timestamp = System.currentTimeMillis(),
-                        textContent = "[Image: ${rawBytes.size / 1024} KB]",
-                        imageBytes = rawBytes,
-                        status = "QUEUED"
+                if (plan == null) {
+                    ctx.messageDao.insertMessage(
+                        MessageEntity(
+                            contactId = contactId,
+                            isOutgoing = true,
+                            seqEpoch = contact.counterOut / 65536,
+                            seqNum = contact.counterOut,
+                            ackNum = contact.counterIn,
+                            timestamp = System.currentTimeMillis(),
+                            textContent = "[Image: ${rawBytes.size / 1024} KB]",
+                            imageBytes = rawBytes,
+                            status = "QUEUED"
+                        )
                     )
-                )
+                }
                 return@withLock false
             }
 
             // 3. Check if PQC rekey offer is due
             if (RekeyCoordinator.shouldOfferRekey(contact.counterOut)) {
                 ctx.handshakeRepo.sendRekeyOfferInternal(contact)
-                val updatedContact = ctx.contactDao.getContactById(contactId) ?: contact
-                ctx.messageDao.insertMessage(
-                    MessageEntity(
-                        contactId = contactId,
-                        isOutgoing = true,
-                        seqEpoch = updatedContact.counterOut / 65536,
-                        seqNum = updatedContact.counterOut,
-                        ackNum = updatedContact.counterIn,
-                        timestamp = System.currentTimeMillis(),
-                        textContent = "[Image: ${rawBytes.size / 1024} KB]",
-                        imageBytes = rawBytes,
-                        status = "QUEUED"
+                if (plan == null) {
+                    val updatedContact = ctx.contactDao.getContactById(contactId) ?: contact
+                    ctx.messageDao.insertMessage(
+                        MessageEntity(
+                            contactId = contactId,
+                            isOutgoing = true,
+                            seqEpoch = updatedContact.counterOut / 65536,
+                            seqNum = updatedContact.counterOut,
+                            ackNum = updatedContact.counterIn,
+                            timestamp = System.currentTimeMillis(),
+                            textContent = "[Image: ${rawBytes.size / 1024} KB]",
+                            imageBytes = rawBytes,
+                            status = "QUEUED"
+                        )
                     )
-                )
+                }
                 return@withLock false
             }
 
-            if (ctx.database != null && contact.id != ChatRepository.SELF_CONTACT_ID) {
-                val accepted = reservePersistedImage(contact, rawBytes, plan = null)
-                if (accepted) ctx.outboxPublisher.pushDue()
+            if (ctx.database != null && !isSelf) {
+                if (canTryDirectMedia) {
+                    when (trySendDirectPersistedImage(checkNotNull(dualClient), contact, rawBytes)) {
+                        DirectMediaOutcome.SENT -> return@withLock true
+                        DirectMediaOutcome.ABORT_TOR_BLOCKED -> return@withLock false
+                        DirectMediaOutcome.FALLBACK_TO_DHT -> {
+                            val accepted = reservePersistedImage(contact, rawBytes, plan = plan, dhtFallbackOnly = true)
+                            if (accepted) {
+                                if (plan != null) {
+                                    ctx.repositoryScope.launch { ctx.outboxPublisher.pushDue() }
+                                } else {
+                                    ctx.outboxPublisher.pushDue()
+                                }
+                            }
+                            return@withLock accepted
+                        }
+                    }
+                }
+                val accepted = reservePersistedImage(contact, rawBytes, plan = plan)
+                if (accepted) {
+                    if (plan != null) {
+                        ctx.repositoryScope.launch { ctx.outboxPublisher.pushDue() }
+                    } else {
+                        ctx.outboxPublisher.pushDue()
+                    }
+                }
                 return@withLock accepted
+            }
+
+            if (canTryDirectMedia) {
+                val activeDual = checkNotNull(dualClient)
+                val slot = RatchetChain.deriveSlot(contact.chainKeyOut, contact.counterOut)
+                val now = System.currentTimeMillis()
+                val encryptedMedia = packDirectMediaEnvelope(
+                    key = slot.msgKey,
+                    rawBytes = rawBytes,
+                    mediaKind = MEDIA_KIND_IMAGE,
+                    seqNum = contact.counterOut and 0xFFFF,
+                    ackNum = contact.counterIn and 0xFFFF,
+                    timestampUTC = now,
+                    target = slot.target,
+                    direction = contact.outboundDirection
+                )
+                val targetAck = CoverAckProtocol.computeAckTarget(slot.msgKey, "${contact.counterOut}")
+                var fallbackChunks: List<ChunkingEngine.ChunkItem> = emptyList()
+                try {
+                    val sendRes = activeDual.putDirectMediaOrFallback(
+                        target = slot.target,
+                        encryptedMediaPayload = encryptedMedia,
+                        seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                        sk = slot.edPrivateKeySeed,
+                        packetType = TransportPacketType.VECTOR_GRAPHIC,
+                        skipLocalStore = true,
+                        buildDhtFallbackChunks = {
+                            val chunks = ChunkingEngine.splitData(
+                                data = rawBytes,
+                                currentEdSeed = slot.edPrivateKeySeed,
+                                currentMsgKey = slot.msgKey,
+                                seqNum = contact.counterOut and 0xFFFF,
+                                ackNum = contact.counterIn and 0xFFFF,
+                                direction = contact.outboundDirection
+                            )
+                            fallbackChunks = chunks
+                            chunks.map { c ->
+                                MessageDebugLogger.logOutgoingChunkData(
+                                    contactId = contactId,
+                                    transferId = c.transferId,
+                                    chunkIndex = c.chunkIndex,
+                                    totalChunks = c.totalChunks,
+                                    dataSize = c.frame.size,
+                                    target = c.target,
+                                    seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                                    frame = c.frame
+                                )
+                                val kp = Ed25519Engine.generateKeyPairFromSeed(c.edPrivateKeySeed)
+                                val signData = Bencode.encodeBep44SignData(c.frame, DhtClient.DEFAULT_MUTABLE_SEQ, null)
+                                val sig = Ed25519Engine.sign(c.edPrivateKeySeed, signData)
+                                kp.seed.fill(0)
+                                SignedFrameUnit(
+                                    target = c.target,
+                                    payload = c.frame,
+                                    seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                                    salt = null,
+                                    publicKey = kp.publicKey,
+                                    signature = sig
+                                )
+                            }
+                        }
+                    )
+
+                    if (sendRes.success) {
+                        val textLabel = if (fallbackChunks.isNotEmpty()) {
+                            "[Image: ${rawBytes.size / 1024} KB (${fallbackChunks.size} chunks)]"
+                        } else {
+                            "[Image: ${rawBytes.size / 1024} KB]"
+                        }
+                        val msgId = ctx.messageDao.insertMessage(
+                            MessageEntity(
+                                contactId = contactId,
+                                isOutgoing = true,
+                                seqEpoch = contact.counterOut / 65536,
+                                seqNum = contact.counterOut,
+                                ackNum = contact.counterIn,
+                                timestamp = now,
+                                textContent = textLabel,
+                                imageBytes = rawBytes,
+                                status = "PENDING_DELIVERY",
+                                ackTarget = targetAck,
+                                ackRatchetKey = slot.msgKey.copyOf(),
+                                slotTarget = slot.target.copyOf(),
+                                slotEdSeed = slot.edPrivateKeySeed.copyOf()
+                            )
+                        )
+                        ctx.pendingAckQueue.removeForContact(contactId, contact.counterIn)
+                        if (sendRes.usedFragmentedDhtFallback && fallbackChunks.isNotEmpty()) {
+                            for (c in fallbackChunks) {
+                                ctx.decoyTargetPool.registerPopulatedTarget(c.target)
+                            }
+                            val firstChunk = fallbackChunks[0]
+                            PollingWorker.registerRepublishTask(
+                                PollingWorker.RepublishTask(
+                                    messageId = msgId,
+                                    contactId = contactId,
+                                    target = firstChunk.target.copyOf(),
+                                    payload = firstChunk.frame.copyOf(),
+                                    edPrivateKeySeed = firstChunk.edPrivateKeySeed.copyOf(),
+                                    initialSentTimestamp = now
+                                )
+                            )
+                            ctx.onRepublishTaskUpdated?.invoke()
+                        }
+                        ctx.contactDao.updateOutgoingState(
+                            id = contactId,
+                            counterOut = contact.counterOut + 1,
+                            chainKeyOut = slot.nextChainKey.copyOf()
+                        )
+                        return@withLock true
+                    }
+
+                    val textLabel = if (fallbackChunks.isNotEmpty()) {
+                        "[Image: ${rawBytes.size / 1024} KB (${fallbackChunks.size} chunks)]"
+                    } else {
+                        "[Image: ${rawBytes.size / 1024} KB]"
+                    }
+                    ctx.messageDao.insertMessage(
+                        MessageEntity(
+                            contactId = contactId,
+                            isOutgoing = true,
+                            seqEpoch = contact.counterOut / 65536,
+                            seqNum = contact.counterOut,
+                            ackNum = contact.counterIn,
+                            timestamp = now,
+                            textContent = textLabel,
+                            imageBytes = rawBytes,
+                            status = "QUEUED",
+                            retryCount = 1,
+                            ackTarget = targetAck,
+                            ackRatchetKey = slot.msgKey.copyOf(),
+                            slotTarget = slot.target.copyOf(),
+                            slotEdSeed = slot.edPrivateKeySeed.copyOf()
+                        )
+                    )
+                    return@withLock false
+                } finally {
+                    encryptedMedia.fill(0)
+                    fallbackChunks.forEach { it.edPrivateKeySeed.fill(0) }
+                    slot.msgKey.fill(0)
+                    slot.edPrivateKeySeed.fill(0)
+                    slot.nextChainKey.fill(0)
+                }
             }
 
             val slot = RatchetChain.deriveSlot(contact.chainKeyOut, contact.counterOut)
@@ -362,7 +693,6 @@ internal class MediaTransferRepository(
             )
 
             val targetAck = CoverAckProtocol.computeAckTarget(slot.msgKey, "${contact.counterOut}")
-            val isSelf = contactId == ChatRepository.SELF_CONTACT_ID
 
             if (ctx.isStrictPoissonShaping()) {
                 val msgId = ctx.messageDao.insertMessage(
@@ -471,7 +801,6 @@ internal class MediaTransferRepository(
             }
 
             var allSuccess = true
-            val dualClient = ctx.dhtLeafNode as? DualStackDhtClient
             if (dualClient != null) {
                 val units = chunks.map { c ->
                     MessageDebugLogger.logOutgoingChunkData(
@@ -586,11 +915,82 @@ internal class MediaTransferRepository(
         return accepted
     }
 
+    private suspend fun trySendDirectPersistedImage(
+        dualClient: DualStackDhtClient,
+        contact: ContactEntity,
+        rawBytes: ByteArray,
+        existing: MessageEntity? = null
+    ): DirectMediaOutcome {
+        val database = checkNotNull(ctx.database)
+        val now = System.currentTimeMillis()
+        val contactId = contact.id
+        val seq = contact.counterOut
+        val slot = RatchetChain.deriveSlot(contact.chainKeyOut, seq)
+        try {
+            val encryptedMedia = packDirectMediaEnvelope(
+                key = slot.msgKey,
+                rawBytes = rawBytes,
+                mediaKind = MEDIA_KIND_IMAGE,
+                seqNum = seq and 0xFFFF,
+                ackNum = contact.counterIn and 0xFFFF,
+                timestampUTC = existing?.timestamp ?: now,
+                target = slot.target,
+                direction = contact.outboundDirection
+            )
+            try {
+                val directRes = dualClient.putDirectMediaOnly(
+                    target = slot.target,
+                    encryptedMediaPayload = encryptedMedia,
+                    seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                    salt = null,
+                    sk = slot.edPrivateKeySeed,
+                    packetType = TransportPacketType.VECTOR_GRAPHIC
+                )
+                if (directRes.success) {
+                    database.withTransaction {
+                        ctx.messageDao.insertMessage(
+                            MessageEntity(
+                                id = existing?.id ?: 0,
+                                contactId = contactId,
+                                isOutgoing = true,
+                                seqEpoch = seq / 65536,
+                                seqNum = seq,
+                                ackNum = contact.counterIn,
+                                timestamp = existing?.timestamp ?: now,
+                                textContent = "[Image: ${rawBytes.size / 1024} KB]",
+                                imageBytes = rawBytes,
+                                status = "PENDING_DELIVERY",
+                                ackTarget = CoverAckProtocol.computeAckTarget(slot.msgKey, seq),
+                                ackRatchetKey = slot.msgKey.copyOf(),
+                                slotTarget = slot.target.copyOf(),
+                                slotEdSeed = slot.edPrivateKeySeed.copyOf()
+                            )
+                        )
+                        ctx.contactDao.updateOutgoingState(contactId, seq + 1, slot.nextChainKey.copyOf())
+                    }
+                    ctx.pendingAckQueue.removeForContact(contactId, contact.counterIn)
+                    return DirectMediaOutcome.SENT
+                }
+                if (directRes.primaryFailureReason == TransportFailureReason.TOR_BLOCKED) {
+                    return DirectMediaOutcome.ABORT_TOR_BLOCKED
+                }
+                return DirectMediaOutcome.FALLBACK_TO_DHT
+            } finally {
+                encryptedMedia.fill(0)
+            }
+        } finally {
+            slot.msgKey.fill(0)
+            slot.edPrivateKeySeed.fill(0)
+            slot.nextChainKey.fill(0)
+        }
+    }
+
     private suspend fun reservePersistedImage(
         contact: ContactEntity,
         bytes: ByteArray,
         plan: AttachmentCodingPlan?,
-        existing: MessageEntity? = null
+        existing: MessageEntity? = null,
+        dhtFallbackOnly: Boolean = false
     ): Boolean {
         val database = checkNotNull(ctx.database)
         if (bytes.isEmpty() || bytes.size > ChunkingEngine.MAX_LEGACY_ATTACHMENT_BYTES) return false
@@ -640,8 +1040,13 @@ internal class MediaTransferRepository(
                 val records = try {
                     shards.flatMap { shard ->
                         List(AttachmentCodingPlan.PUBLISH_ROUNDS) { round ->
+                            val recordId = if (dhtFallbackOnly) {
+                                "$reservationId/dht-fallback/${shard.chunkIndex}/$round"
+                            } else {
+                                "$reservationId/${shard.chunkIndex}/$round"
+                            }
                             DhtOutboxRecord.signed(
-                                id = "$reservationId/${shard.chunkIndex}/$round",
+                                id = recordId,
                                 messageId = id,
                                 target = shard.target,
                                 value = shard.frame,
@@ -677,12 +1082,112 @@ internal class MediaTransferRepository(
         isSelf: Boolean
     ): Boolean {
         val rawBytes = msg.imageBytes?.raw ?: return false
+        val dualClient = ctx.dhtLeafNode as? DualStackDhtClient
+        val canTryDirectMedia = !isSelf &&
+            !ctx.isStrictPoissonShaping() &&
+            dualClient != null &&
+            dualClient.shouldAttemptDirectMediaFirst(TransportPacketType.VECTOR_GRAPHIC) &&
+            rawBytes.size <= Libp2pWireCodec.MAX_DIRECT_MEDIA_BYTES - DIRECT_MEDIA_HEADER_SIZE -
+            AesGcmEngine.IV_SIZE_BYTES - AesGcmEngine.TAG_SIZE_BYTES
+
         if (ctx.database != null && !isSelf) {
+            if (canTryDirectMedia) {
+                when (trySendDirectPersistedImage(checkNotNull(dualClient), currentContact, rawBytes, existing = msg)) {
+                    DirectMediaOutcome.SENT -> return true
+                    DirectMediaOutcome.ABORT_TOR_BLOCKED -> return false
+                    DirectMediaOutcome.FALLBACK_TO_DHT -> {
+                        val accepted = reservePersistedImage(currentContact, rawBytes, plan = null, existing = msg, dhtFallbackOnly = true)
+                        if (accepted) ctx.outboxPublisher.pushDue()
+                        return accepted
+                    }
+                }
+            }
             val accepted = reservePersistedImage(currentContact, rawBytes, plan = null, existing = msg)
             if (accepted) ctx.outboxPublisher.pushDue()
             return accepted
         }
         val slot = RatchetChain.deriveSlot(currentContact.chainKeyOut, currentContact.counterOut)
+        if (canTryDirectMedia) {
+            val activeDual = checkNotNull(dualClient)
+            val encryptedMedia = packDirectMediaEnvelope(
+                key = slot.msgKey,
+                rawBytes = rawBytes,
+                mediaKind = MEDIA_KIND_IMAGE,
+                seqNum = currentContact.counterOut and 0xFFFF,
+                ackNum = currentContact.counterIn and 0xFFFF,
+                timestampUTC = msg.timestamp,
+                target = slot.target,
+                direction = currentContact.outboundDirection
+            )
+            var fallbackChunks: List<ChunkingEngine.ChunkItem> = emptyList()
+            try {
+                val sendRes = activeDual.putDirectMediaOrFallback(
+                    target = slot.target,
+                    encryptedMediaPayload = encryptedMedia,
+                    seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                    sk = slot.edPrivateKeySeed,
+                    packetType = TransportPacketType.VECTOR_GRAPHIC,
+                    skipLocalStore = true,
+                    buildDhtFallbackChunks = {
+                        val chunks = ChunkingEngine.splitData(
+                            data = rawBytes,
+                            currentEdSeed = slot.edPrivateKeySeed,
+                            currentMsgKey = slot.msgKey,
+                            seqNum = currentContact.counterOut and 0xFFFF,
+                            ackNum = currentContact.counterIn and 0xFFFF,
+                            direction = currentContact.outboundDirection
+                        )
+                        fallbackChunks = chunks
+                        chunks.map { c ->
+                            val kp = Ed25519Engine.generateKeyPairFromSeed(c.edPrivateKeySeed)
+                            val signData = Bencode.encodeBep44SignData(c.frame, DhtClient.DEFAULT_MUTABLE_SEQ, null)
+                            val sig = Ed25519Engine.sign(c.edPrivateKeySeed, signData)
+                            kp.seed.fill(0)
+                            SignedFrameUnit(
+                                target = c.target,
+                                payload = c.frame,
+                                seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                                salt = null,
+                                publicKey = kp.publicKey,
+                                signature = sig
+                            )
+                        }
+                    }
+                )
+                if (sendRes.success) {
+                    ctx.pendingAckQueue.removeForContact(contactId, currentContact.counterIn)
+                    ctx.messageDao.updateMessageStatusAndSeq(msg.id, "PENDING_DELIVERY", currentContact.counterOut)
+                    if (sendRes.usedFragmentedDhtFallback && fallbackChunks.isNotEmpty()) {
+                        val firstChunk = fallbackChunks[0]
+                        PollingWorker.registerRepublishTask(
+                            PollingWorker.RepublishTask(
+                                messageId = msg.id,
+                                contactId = contactId,
+                                target = firstChunk.target.copyOf(),
+                                payload = firstChunk.frame.copyOf(),
+                                edPrivateKeySeed = firstChunk.edPrivateKeySeed.copyOf(),
+                                initialSentTimestamp = msg.timestamp
+                            )
+                        )
+                        ctx.onRepublishTaskUpdated?.invoke()
+                    }
+                    ctx.contactDao.updateOutgoingState(
+                        id = contactId,
+                        counterOut = currentContact.counterOut + 1,
+                        chainKeyOut = slot.nextChainKey.copyOf()
+                    )
+                    return true
+                }
+                ctx.messageDao.updateMessageRetry(msg.id, "QUEUED", msg.retryCount + 1, System.currentTimeMillis())
+                return false
+            } finally {
+                encryptedMedia.fill(0)
+                fallbackChunks.forEach { it.edPrivateKeySeed.fill(0) }
+                slot.msgKey.fill(0)
+                slot.edPrivateKeySeed.fill(0)
+                slot.nextChainKey.fill(0)
+            }
+        }
         val chunks = ChunkingEngine.splitData(
             data = rawBytes,
             currentEdSeed = slot.edPrivateKeySeed,
@@ -749,7 +1254,6 @@ internal class MediaTransferRepository(
         }
 
         var allSuccess = true
-        val dualClient = ctx.dhtLeafNode as? DualStackDhtClient
         if (dualClient != null) {
             val units = chunks.map { c ->
                 val kp = Ed25519Engine.generateKeyPairFromSeed(c.edPrivateKeySeed)
@@ -1168,5 +1672,101 @@ internal class MediaTransferRepository(
             }
         }
         return@withContext anyCompleted
+    }
+
+    /**
+     * Decrypts, authenticates, deduplicates, and persists an unchunked direct media payload received
+     * at the expected ratchet slot over `/pqchat/direct/1.0.0`.
+     */
+    internal suspend fun processIncomingDirectMediaItem(
+        contactId: String,
+        slot: RatchetChain.SlotParameters,
+        item: DhtLeafNode.MutableItem,
+        isSelf: Boolean,
+        contact: ContactEntity
+    ): Boolean {
+        val decoded = unpackDirectMediaEnvelope(
+            key = slot.msgKey,
+            encryptedBlob = item.v,
+            target = slot.target,
+            direction = contact.inboundDirection
+        ) ?: return false
+
+        val bitmap = SlidingWindowBitmap(contact.receivedBitmapBase, 1024, contact.receivedBitmap)
+        if (!isSelf && bitmap.isReceived(slot.counter)) {
+            ctx.researchTelemetry?.recordAdversarialEvent(
+                anomalyType = "REPLAY_ATTACK_ATTEMPT",
+                target = slot.target,
+                details = "Blocked duplicate direct media slot counter=${slot.counter} via sliding window",
+                mitigated = true
+            )
+            return true
+        }
+
+        if (!isSelf && ctx.isIdentifierRevoked(contactId)) {
+            bitmap.markReceived(slot.counter)
+            ctx.contactDao.updateIncomingStateWithBitmap(
+                id = contactId,
+                counterIn = slot.counter + 1,
+                chainKeyIn = slot.nextChainKey,
+                bitmapBase = bitmap.windowBase,
+                bitmap = bitmap.toByteArray()
+            )
+            ctx.logW("KeyRevocation", "Dropped incoming direct media from revoked contactId=$contactId")
+            return true
+        }
+
+        if (decoded.seqNum != (slot.counter and 0xFFFF)) return false
+
+        bitmap.markReceived(slot.counter)
+        if (isSelf) {
+            ctx.messageDao.updateMessageStatusAndDirection(
+                contactId = contactId,
+                seqNum = slot.counter,
+                isOutgoing = false,
+                status = "CONFIRMED_DHT"
+            )
+            ctx.contactDao.updateIncomingStateWithBitmap(
+                id = contactId,
+                counterIn = slot.counter + 1,
+                chainKeyIn = slot.nextChainKey,
+                bitmapBase = bitmap.windowBase,
+                bitmap = bitmap.toByteArray()
+            )
+            ctx.preWarmNextIncomingTarget(slot.nextChainKey, slot.counter + 1)
+        } else {
+            val seqEpoch = slot.counter / 65536
+            ctx.messageDao.insertMessage(
+                MessageEntity(
+                    contactId = contactId,
+                    isOutgoing = false,
+                    seqEpoch = seqEpoch,
+                    seqNum = slot.counter,
+                    ackNum = decoded.ackNum,
+                    timestamp = decoded.timestampUTC,
+                    textContent = "[Image File - ${decoded.payload.size} bytes]",
+                    imageBytes = decoded.payload,
+                    status = "DELIVERED"
+                )
+            )
+            ctx.contactDao.updateIncomingStateWithBitmap(
+                id = contactId,
+                counterIn = slot.counter + 1,
+                chainKeyIn = slot.nextChainKey,
+                bitmapBase = bitmap.windowBase,
+                bitmap = bitmap.toByteArray()
+            )
+            ctx.preWarmNextIncomingTarget(slot.nextChainKey, slot.counter + 1)
+            ctx.onIncomingMessageDelivered?.invoke(contactId, "[Image File - ${decoded.payload.size} bytes]", true)
+            ctx.pendingAckQueue.enqueue(
+                PendingAck(
+                    contactId = contactId,
+                    messageId = "${slot.counter}",
+                    ratchetKey = slot.msgKey.copyOf(),
+                    seqNum = slot.counter
+                )
+            )
+        }
+        return true
     }
 }

@@ -991,7 +991,7 @@ class ChatViewModel @JvmOverloads constructor(
         repository.settingsManager = settingsManager
         trafficGenerator.safetyCanaryProvider = { repository.pollPendingSafetyCanary() }
         if (app == null && customDhtLeafNode == null) {
-            dhtLeafNode.start()
+            transportClient.start()
             trafficGenerator.start()
         }
         if (app == null) {
@@ -1011,7 +1011,7 @@ class ChatViewModel @JvmOverloads constructor(
         // Monitor DHT peers count
         viewModelScope.launch {
             while (true) {
-                _dhtPeerCount.value = dhtLeafNode.getActivePeerCount()
+                _dhtPeerCount.value = transportClient.getActivePeerCount()
                 delay(2000L)
             }
         }
@@ -1673,12 +1673,12 @@ class ChatViewModel @JvmOverloads constructor(
         val aliceInit = HandshakeManager.aliceCreateHandshake()
         _aliceHandshakeState.value = aliceInit
         _isHandshaking.value = true
-        dhtLeafNode.preWarmTargetAsync(aliceInit.target0)
+        transportClient.preWarmTargetAsync(aliceInit.target0)
         val target0Seed = HandshakeManager.computeTarget0Seed(aliceInit.seedInit)
         val initialCoding = settingsManager.attachmentCoding.value
         if (initialCoding != AttachmentCoding.OFF) {
             for (index in 1 until initialCoding.totalShards) {
-                dhtLeafNode.preWarmTargetAsync(WholeRecordCoding.target(aliceInit.target0, target0Seed, index))
+                transportClient.preWarmTargetAsync(WholeRecordCoding.target(aliceInit.target0, target0Seed, index))
             }
         }
 
@@ -1696,12 +1696,12 @@ class ChatViewModel @JvmOverloads constructor(
                     if (attempts % 2 == 0) {
                         dhtLeafNode.targetRouteCache.remove(aliceInit.target0)
                     }
-                    if (isLive && attempts % 4 == 0 && dhtLeafNode.getActivePeerCount() < org.pqchat.dht.dht.leaf.DhtLeafNode.MIN_HEALTHY_ROUTING_TABLE_SIZE) {
-                        dhtLeafNode.rebootstrap(force = true)
+                    if (isLive && attempts % 4 == 0 && transportClient.getActivePeerCount() < org.pqchat.dht.dht.leaf.DhtLeafNode.MIN_HEALTHY_ROUTING_TABLE_SIZE) {
+                        transportClient.rebootstrap(force = true)
                     }
                     val coding = settingsManager.attachmentCoding.value
                     val record = WholeRecordCoding.get(
-                        dht = dhtLeafNode,
+                        dht = transportClient,
                         baseTarget = aliceInit.target0,
                         baseSeed = target0Seed,
                         discoveryEnabled = coding != AttachmentCoding.OFF,
@@ -1834,10 +1834,10 @@ class ChatViewModel @JvmOverloads constructor(
                         val cm = app?.getSystemService(android.content.Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager
                         val isMobile = cm?.getNetworkCapabilities(cm.activeNetwork)
                             ?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR) == true
-                        dhtLeafNode.setAdaptiveK(isMobile)
+                        transportClient.setAdaptiveK(isMobile)
                     } catch (_: Throwable) {}
 
-                    dhtLeafNode.preWarmTarget(bobResult.target0)
+                    transportClient.preWarmTarget(bobResult.target0)
 
                     org.pqchat.dht.debug.MessageDebugLogger.logOutgoingBobHandshake(
                         seq = DhtClient.DEFAULT_MUTABLE_SEQ,
@@ -1848,7 +1848,7 @@ class ChatViewModel @JvmOverloads constructor(
                     val coding = settingsManager.attachmentCoding.value
                     val tStart = System.currentTimeMillis()
                     val success = WholeRecordCoding.put(
-                        dht = dhtLeafNode,
+                        dht = transportClient,
                         frame = bobResult.frame,
                         baseTarget = bobResult.target0,
                         baseSeed = bobResult.edPrivateKeySeed,
@@ -1865,30 +1865,30 @@ class ChatViewModel @JvmOverloads constructor(
                         seqNum = 0L,
                         payloadBytes = bobResult.frame.size,
                         rttMs = rttMs,
-                        nodesQueried = dhtLeafNode.lastNodesQueried,
-                        nodesResponded = dhtLeafNode.lastNodesResponded,
-                        lookupHops = dhtLeafNode.lastLookupHops,
+                        nodesQueried = transportClient.lastNodesQueried,
+                        nodesResponded = transportClient.lastNodesResponded,
+                        lookupHops = transportClient.lastLookupHops,
                         success = success,
                         republishAttempt = 0
                     )
 
-                    val isLive = dhtLeafNode.isLastOperationOnLiveNetwork
-                    val putAck = dhtLeafNode.lastPutNodesSucceeded
-                    val nodesResponded = dhtLeafNode.lastNodesResponded
-                    val lookupHops = dhtLeafNode.lastLookupHops
+                    val isLive = transportClient.isLastOperationOnLiveNetwork
+                    val putAck = transportClient.lastPutNodesSucceeded
+                    val nodesResponded = transportClient.lastNodesResponded
+                    val lookupHops = transportClient.lastLookupHops
                     val isWeakPut = isLive && (putAck <= 1 || nodesResponded <= 2 || lookupHops <= 1)
                     if (isWeakPut) {
                         org.pqchat.dht.debug.SecureLog.w("BobHandshake", "Initial PUT weakly replicated: putAck=$putAck, responded=$nodesResponded, hops=$lookupHops. Refreshing routing table...")
-                        dhtLeafNode.rebootstrap(force = true)
+                        transportClient.rebootstrap(force = true)
                     }
 
                     if (!success) {
-                        val q = dhtLeafNode.lastNodesQueried
-                        val r = dhtLeafNode.lastNodesResponded
-                        val h = dhtLeafNode.lastLookupHops
-                        val tokens = dhtLeafNode.lastTokensReceived
-                        val putSent = dhtLeafNode.lastPutNodesAttempted
-                        val lastErr = dhtLeafNode.lastDhtError
+                        val q = transportClient.lastNodesQueried
+                        val r = transportClient.lastNodesResponded
+                        val h = transportClient.lastLookupHops
+                        val tokens = transportClient.lastTokensReceived
+                        val putSent = transportClient.lastPutNodesAttempted
+                        val lastErr = transportClient.lastDhtError
                         val tor = settingsManager.isTorEnabled.value
                         _bobHandshakeDetail.value = "Put failed - retrying (attempt 1) [Q:$q R:$r H:$h T:$tokens P:$putSent A:$putAck Err:${lastErr ?: "none"} Tor:$tor]"
                         setBobHandshakeStatus(BobHandshakeStatus.PUT_FAILED_RETRYING)
@@ -1902,7 +1902,7 @@ class ChatViewModel @JvmOverloads constructor(
                     setBobHandshakeStatus(BobHandshakeStatus.VERIFYING_DHT)
 
                     val verified = WholeRecordCoding.get(
-                        dht = dhtLeafNode,
+                        dht = transportClient,
                         baseTarget = bobResult.target0,
                         baseSeed = bobResult.edPrivateKeySeed,
                         discoveryEnabled = coding != AttachmentCoding.OFF,
@@ -1910,24 +1910,24 @@ class ChatViewModel @JvmOverloads constructor(
                         packetType = org.pqchat.dht.network.transport.TransportPacketType.HANDSHAKE
                     )
 
-                    val isGetLive = dhtLeafNode.isLastOperationOnLiveNetwork
+                    val isGetLive = transportClient.isLastOperationOnLiveNetwork
                     val isShallowFalsePositive = isGetLive &&
                         verified != null &&
-                        (verified.lookupHops <= 1 || dhtLeafNode.lastLookupHops <= 1) &&
-                        (verified.nodesResponded <= 1 || dhtLeafNode.lastNodesResponded <= 1) &&
+                        (verified.lookupHops <= 1 || transportClient.lastLookupHops <= 1) &&
+                        (verified.nodesResponded <= 1 || transportClient.lastNodesResponded <= 1) &&
                         putAck <= 1
 
                     if (verified == null || isShallowFalsePositive) {
                         if (isShallowFalsePositive) {
-                            org.pqchat.dht.debug.SecureLog.w("BobHandshake", "GET verified only on 1 shallow hop (hops=${dhtLeafNode.lastLookupHops}, responded=${dhtLeafNode.lastNodesResponded}, putAck=$putAck) - treating as unpropagated and continuing republish loop")
-                            dhtLeafNode.rebootstrap(force = true)
+                            org.pqchat.dht.debug.SecureLog.w("BobHandshake", "GET verified only on 1 shallow hop (hops=${transportClient.lastLookupHops}, responded=${transportClient.lastNodesResponded}, putAck=$putAck) - treating as unpropagated and continuing republish loop")
+                            transportClient.rebootstrap(force = true)
                         }
-                        val q = dhtLeafNode.lastNodesQueried
-                        val r = dhtLeafNode.lastNodesResponded
-                        val h = dhtLeafNode.lastLookupHops
-                        val tokens = dhtLeafNode.lastTokensReceived
-                        val putSent = dhtLeafNode.lastPutNodesAttempted
-                        val lastErr = dhtLeafNode.lastDhtError
+                        val q = transportClient.lastNodesQueried
+                        val r = transportClient.lastNodesResponded
+                        val h = transportClient.lastLookupHops
+                        val tokens = transportClient.lastTokensReceived
+                        val putSent = transportClient.lastPutNodesAttempted
+                        val lastErr = transportClient.lastDhtError
                         val tor = settingsManager.isTorEnabled.value
                         _bobHandshakeDetail.value = "Put weakly replicated - retrying (attempt 1) [Q:$q R:$r H:$h T:$tokens P:$putSent A:$putAck Err:${lastErr ?: "none"} Tor:$tor]"
                         setBobHandshakeStatus(BobHandshakeStatus.PUT_FAILED_RETRYING)
@@ -1984,7 +1984,7 @@ class ChatViewModel @JvmOverloads constructor(
                                     delay(delayMs)
                                     val extraSeq = DhtClient.DEFAULT_MUTABLE_SEQ + (idx + 1).toLong()
                                     WholeRecordCoding.put(
-                                        dht = dhtLeafNode,
+                                        dht = transportClient,
                                         frame = frameCopy,
                                         baseTarget = target0Copy,
                                         baseSeed = edPrivateKeySeedCopy,
@@ -2041,13 +2041,13 @@ class ChatViewModel @JvmOverloads constructor(
                     delay(intervalMs)
                     if (!isActive) break
                     republishCount++
-                    if (dhtLeafNode.getActivePeerCount() < 16) {
-                        dhtLeafNode.rebootstrap(force = true)
+                    if (transportClient.getActivePeerCount() < 16) {
+                        transportClient.rebootstrap(force = true)
                     }
                     val tRepubStart = System.currentTimeMillis()
                     val repSeq = DhtClient.DEFAULT_MUTABLE_SEQ + republishCount.toLong()
                     val repOk = WholeRecordCoding.put(
-                        dht = dhtLeafNode,
+                        dht = transportClient,
                         frame = bobResult.frame,
                         baseTarget = bobResult.target0,
                         baseSeed = bobResult.edPrivateKeySeed,
@@ -2063,15 +2063,15 @@ class ChatViewModel @JvmOverloads constructor(
                         seqNum = 0L,
                         payloadBytes = bobResult.frame.size,
                         rttMs = repRtt,
-                        nodesQueried = dhtLeafNode.lastNodesQueried,
-                        nodesResponded = dhtLeafNode.lastNodesResponded,
-                        lookupHops = dhtLeafNode.lastLookupHops,
+                        nodesQueried = transportClient.lastNodesQueried,
+                        nodesResponded = transportClient.lastNodesResponded,
+                        lookupHops = transportClient.lastLookupHops,
                         success = repOk,
                         republishAttempt = republishCount
                     )
 
                     val visible = WholeRecordCoding.get(
-                        dht = dhtLeafNode,
+                        dht = transportClient,
                         baseTarget = bobResult.target0,
                         baseSeed = bobResult.edPrivateKeySeed,
                         discoveryEnabled = coding != AttachmentCoding.OFF,
@@ -2080,16 +2080,16 @@ class ChatViewModel @JvmOverloads constructor(
                     )
                     org.pqchat.dht.debug.SecureLog.i("BobHandshake", "attempt=$republishCount put=$repOk visibleInNetwork=${visible != null}")
 
-                    val isRepubGetLive = dhtLeafNode.isLastOperationOnLiveNetwork
+                    val isRepubGetLive = transportClient.isLastOperationOnLiveNetwork
                     val isRepubShallow = isRepubGetLive &&
                         visible != null &&
-                        (visible.lookupHops <= 1 || dhtLeafNode.lastLookupHops <= 1) &&
-                        (visible.nodesResponded <= 1 || dhtLeafNode.lastNodesResponded <= 1) &&
-                        dhtLeafNode.lastPutNodesSucceeded <= 1
+                        (visible.lookupHops <= 1 || transportClient.lastLookupHops <= 1) &&
+                        (visible.nodesResponded <= 1 || transportClient.lastNodesResponded <= 1) &&
+                        transportClient.lastPutNodesSucceeded <= 1
 
                     if (isRepubShallow) {
                         org.pqchat.dht.debug.SecureLog.w("BobHandshake", "Republish attempt=$republishCount visible only on 1 shallow hop, continuing republish")
-                        dhtLeafNode.rebootstrap(force = true)
+                        transportClient.rebootstrap(force = true)
                     }
 
                     if (visible != null && !isRepubShallow) {
@@ -2121,13 +2121,13 @@ class ChatViewModel @JvmOverloads constructor(
                         _statusNotification.value = "Connected! SAS: ${bobResult.sas}. Post-quantum ratcheting active."
                         break
                     } else {
-                        val q = dhtLeafNode.lastNodesQueried
-                        val r = dhtLeafNode.lastNodesResponded
-                        val h = dhtLeafNode.lastLookupHops
-                        val tokens = dhtLeafNode.lastTokensReceived
-                        val putSent = dhtLeafNode.lastPutNodesAttempted
-                        val putAck = dhtLeafNode.lastPutNodesSucceeded
-                        val lastErr = dhtLeafNode.lastDhtError
+                        val q = transportClient.lastNodesQueried
+                        val r = transportClient.lastNodesResponded
+                        val h = transportClient.lastLookupHops
+                        val tokens = transportClient.lastTokensReceived
+                        val putSent = transportClient.lastPutNodesAttempted
+                        val putAck = transportClient.lastPutNodesSucceeded
+                        val lastErr = transportClient.lastDhtError
                         val tor = settingsManager.isTorEnabled.value
                         val attempt = republishCount + 1
                         _bobHandshakeDetail.value = "Put failed - retrying (attempt $attempt) [Q:$q R:$r H:$h T:$tokens P:$putSent A:$putAck Err:${lastErr ?: "none"} Tor:$tor]"
@@ -2458,7 +2458,7 @@ class ChatViewModel @JvmOverloads constructor(
         handshakeRepublishScope.cancel()
         resetHandshakeState()
         if (app == null) {
-            dhtLeafNode.stop()
+            transportClient.stop()
             trafficGenerator.stop()
             pollingScheduler.stop()
         }
