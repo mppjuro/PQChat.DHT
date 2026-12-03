@@ -9,7 +9,7 @@ This document serves as the authoritative architectural index, security invarian
 1. **Zero Centralization & Leaf-Only Operation:** Fully serverless Android messenger (100% Kotlin, Jetpack Compose, Room, Coroutines) using the public BitTorrent Mainline Kademlia DHT (BEP-44) as an ephemeral 24–72h store-and-forward buffer. No push brokers (no FCM/APNs), no user accounts, and strict leaf-node mode (never routes third-party traffic or stores external DHT records).
 2. **Fail-Closed Tor Transport:** When Tor routing is enabled, all DHT KRPC traffic is tunneled through an embedded Tor SOCKS5/TCP-tunnel circuit (`EmbeddedTorManager` $\rightarrow$ `TorSocketFactory`). Direct UDP fallback is strictly forbidden (fail-closed on circuit or proxy failure).
 3. **Post-Quantum & Hybrid Cryptography:** Handshake and periodic rekeying (every 50 messages) use hybrid `X25519 + ML-KEM-512` (FIPS 203, $pk = 832\text{ B}$, $ct = 800\text{ B}$, $SS = 32\text{ B}$). Symmetric payloads use `AES-256-GCM` with `HKDF-SHA512` dual unidirectional ratchet chains ($A \to B$ and $B \to A$) and one-time ephemeral `Ed25519` keys per DHT slot ($\text{Target}_i = \text{SHA-1}(pk_i)$).
-4. **Rigid 900-Byte Frame Invariant:** Every BEP-44 value (`v`) written to the DHT—including messages (`0x01`–`0x0B`), cover-traffic ACKs, dummy cover packets, and post-receipt secure tombstones (`seq = DEFAULT_MUTABLE_SEQ + 1`)—must be padded with CSPRNG noise to **exactly 900 bytes** (904 bytes Bencode-encoded, $\le 1000\text{ B}$ BEP-44 limit).
+4. **Rigid 900-Byte Frame Invariant:** Every BEP-44 value (`v`) written to the DHT—including messages (`0x01`–`0x0F`), cover-traffic ACKs, dummy cover packets, and post-receipt secure tombstones (`seq = DEFAULT_MUTABLE_SEQ + 1`)—must be padded with CSPRNG noise to **exactly 900 bytes** (904 bytes Bencode-encoded, $\le 1000\text{ B}$ BEP-44 limit).
 5. **Poisson Cover Traffic & Stratified Polling:** Outbound writes follow a memoryless Poisson process ($\Delta t = -\ln(U)/\lambda$) scheduled across a 5-class Weighted Fair Queue (`OutboundPoissonQueue`). Inbound polling uses a constant budget ($N_{\text{poll}} = 8$ targets per cycle) padded with `DecoyTargetPool` addresses across 4 lifecycle states (`FOREGROUND_CHAT` 10s, `APP_ACTIVE_OTHER` 1m, `BACKGROUND_IDLE` 5m, `DOZE_SLEEP` 15m).
 6. **Row-Bound Storage & Duress Wipe:** SQLite sensitive columns are encrypted via Android Keystore `AES-256-GCM` (`MAGIC_ROW_BOUND_V2 = 0x52`) with AAD bound to `table+id+column`. Group frames bind $\text{AAD} = \text{Target} \parallel \text{GroupID} \parallel \text{SenderMemberID}$ and rotate sender keys every 50 messages or upon member leave. Entering the Duress PIN deletes the hardware master key (`KeystoreCrypto.deleteMasterKey`), zeroes RAM caches, and transitions to `DecoyNotesScreen`.
 7. **Zero Metadata / Key Leakage & Memory Hygiene:** Ephemeral key `ByteArray` buffers must be zeroed (`fill(0)`) immediately after use. Never log plaintext messages, cryptographic keys, seeds, nonces, or raw contact identifiers via `Log.*` or `println`. All repository code, comments, and documentation must remain 100% in English (`scripts/check_language_unification.py`).
@@ -35,11 +35,11 @@ Use the routing table and detailed subsystem flows below to navigate directly to
 | **3.2** | **Group Chat, Invites & Multi-Node Sync** | `crypto`, `data/repository`, `data/db`, `ui/viewmodel` | `0x06`/`0x0A` frames, per-member slot derivation, epoch rekey |
 | **3.3** | **PQ Cryptography, Double Ratchet & Rekeying** | `crypto`, `protocol` | Hybrid `X25519 + ML-KEM-512`, HKDF chains, Keystore AAD, Duress wipe |
 | **3.4** | **Kademlia DHT (BEP-44), Leaf Node & Bencode** | `dht/bencode`, `dht/krpc`, `dht/leaf` | Bencode codec, KRPC UDP messages, iterative `get`/`put`, Sybil defense |
-| **3.5** | **Tor Transport & Fail-Closed Tunneling** | `network/tor` | Embedded Tor lifecycle, SOCKS5 handshake, TCP tunnel, fail-closed policy |
+| **3.5** | **Tor & Dual-Stack Transport** | `network/tor`, `network/transport` | Embedded Tor lifecycle, SOCKS5/TCP tunnel, fail-closed policy, libp2p fallback |
 | **3.6** | **Poisson Cover Traffic, Adaptive Polling & Republish** | `traffic`, `protocol` | WFQ scheduling, cover ACKs, 4-state polling, blind republish |
-| **3.7** | **Chunking, Media & Steganography** | `protocol`, `media`, `media/voice` | Sliding-window chunk transfer, PNG8 quantization/stego, LPC-10 voice |
+| **3.7** | **Chunking, Erasure Coding, Media & Stego** | `protocol`, `media`, `media/voice` | Chunk transfer, RS erasure coding, PNG8/VectorSketch, LPC-10 voice |
 | **3.8** | **Background Services & Android Lifecycle** | `service`, `traffic` | `ProcessLifecycleOwner`, screen state, WorkManager/AlarmManager, FGS |
-| **3.9** | **Multi-Emulator E2E Harness** | `tools/`, `app/src/androidTest`, `app/src/test/.../e2e` | Full two-emulator UI Automator & loopback E2E verification |
+| **3.9** | **Research Telemetry & Multi-Emulator E2E** | `research`, `tools/`, `app/src/androidTest` | Privacy-preserving export, CSVs, UI Automator & loopback E2E |
 
 ---
 
@@ -119,7 +119,7 @@ Use the routing table and detailed subsystem flows below to navigate directly to
   4. `app/src/main/java/org/pqchat/dht/traffic/AdaptivePollingManager.kt`
   5. `app/src/main/java/org/pqchat/dht/traffic/RepublishPolicy.kt`
   6. `app/src/main/java/org/pqchat/dht/traffic/BlindRepublishPool.kt`
-* **Key Responsibilities:** Exponential inter-arrival shaping ($\Delta t = -\ln(U)/\lambda$), 8-slot WFQ scheduling (`[DIRECT, GROUP, DIRECT, GROUP, DIRECT, IMAGE, DIRECT, COVER]`), covert `0x0B` Safety Canary injection into dummy slots, noise-indistinguishable `CoverAckProtocol` ACKs, $N_{\text{poll}} = 8$ stratified polling with decoy padding, and TTL-aware blind republishing.
+* **Key Responsibilities:** Exponential inter-arrival shaping ($\Delta t = -\ln(U)/\lambda$), preemptive `URGENT_CONTROL` + 8-slot WFQ scheduling (`[DIRECT_MESSAGE, GROUP_MESSAGE, DIRECT_MESSAGE, IMAGE_CHUNK, DIRECT_MESSAGE, GROUP_MESSAGE, DIRECT_MESSAGE, BACKGROUND_COVER]`), covert `0x0B` Safety Canary injection into dummy slots, noise-indistinguishable `CoverAckProtocol` ACKs, $N_{\text{poll}} = 8$ stratified polling with decoy padding, and TTL-aware blind republishing.
 * **Targeted JVM Unit Tests:**
   ```bash
   ./gradlew testDebugUnitTest --tests "org.pqchat.dht.traffic.StrictPoissonTrafficShapingTest" --tests "org.pqchat.dht.traffic.CoverTrafficAckTest" --tests "org.pqchat.dht.traffic.AdaptivePollingStateMachineTest" --tests "org.pqchat.dht.traffic.RepublishAndKeepaliveTest"

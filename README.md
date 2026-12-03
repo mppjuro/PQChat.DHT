@@ -19,7 +19,7 @@
     <img src="https://img.shields.io/badge/Cryptography-FIPS_203_(ML--KEM--512)-green.svg" alt="FIPS 203 ML-KEM" />
   </a>
   <a href="docs/formal/">
-    <img src="https://img.shields.io/badge/Verification-32_Lemmas_ProVerif_Verified-purple.svg" alt="ProVerif Verified" />
+    <img src="https://img.shields.io/badge/Verification-62_Queries_ProVerif_Verified-purple.svg" alt="ProVerif Verified" />
   </a>
   <a href="https://github.com/mppjuro/PQChat.DHT/actions/workflows/formal_verification.yml">
     <img src="https://github.com/mppjuro/PQChat.DHT/actions/workflows/formal_verification.yml/badge.svg" alt="Formal Verification" />
@@ -43,7 +43,7 @@ Traditional secure messaging platforms rely on centralized directory and signali
 2. **Serverless P2P Storage**: Storage and discovery via BitTorrent Mainline DHT using signed mutable items (**BEP 44** / Kademlia).
 3. **Statistical Traffic Masking**: Shaping network traffic using Poisson-distributed cover traffic, constant-budget stratified polling, and decoy queries to defeat side-channel and timing correlation attacks.
 4. **Network Obfuscation**: Optional embedded SOCKS5 routing through the Tor network.
-5. **Formal Verification**: Verified protocol invariants using **ProVerif 2.05+** symbolic analysis across 8 models and 32 security lemmas.
+5. **Formal Verification**: Verified protocol invariants using **ProVerif 2.05+** symbolic analysis across 10 models and 62 security and reachability queries.
 
 > [!WARNING]
 > **Alpha Status**: This project is an academic research prototype. While the core protocol has been formally verified with ProVerif, the Android implementation has not undergone independent professional cryptographic and application security audits. Do not rely on it for operational life-critical communications.
@@ -70,15 +70,17 @@ flowchart TB
 
     subgraph Traffic_Layer [Traffic Shaping & Metadata Defense]
         STRAT[Constant-Budget Stratified Polling N=8]
-        WFQ[Outbound Poisson WFQ Queue 5 Priority Classes]
+        WFQ[Outbound Poisson WFQ Queue: URGENT_CONTROL + 8-Slot Cycle]
         DECOY_POOL[Decoy Target Pool & Blind Republish]
-        COVER[Cover ACK Protocol in Noise]
+        COVER[Cover ACK & Read-Receipt Protocol in Noise]
     end
 
-    subgraph Transport_Layer [Network & P2P Transport]
-        TOR[Embedded Tor SOCKS5 Client]
+    subgraph Transport_Layer [Network & Dual-Stack P2P Transport]
+        DUAL[DualStackDhtClient: Auto Fallback & Priority Routing]
+        TOR[Embedded Tor SOCKS5 / TCP Tunnel Fail-Closed]
         DHT[BEP 44 Leaf Node ro=1 & Monotonic seq]
-        KRPC[Bencode / KRPC UDP Engine /24 Subnet Bucketing]
+        LIBP2P[libp2p Kademlia /ipfs/kad/1.0.0 & Direct Stream + Relay v2]
+        KRPC[Bencode / KRPC UDP Engine /24 & /48 Bucketing]
     end
 
     UI --> KS
@@ -92,9 +94,12 @@ flowchart TB
     WFQ --> STRAT
     STRAT --> DECOY_POOL
     DECOY_POOL --> COVER
-    COVER --> TOR
-    COVER --> DHT
+    COVER --> DUAL
+    DUAL --> DHT
+    DUAL --> LIBP2P
     DHT --> KRPC
+    DHT -.-> TOR
+    LIBP2P -.-> TOR
 ```
 
 ---
@@ -103,44 +108,52 @@ flowchart TB
 
 ### 1. Post-Quantum End-to-End Cryptography
 
-* **Hybrid ML-KEM-512 + X25519 (FIPS 203 + RFC 7748)**: High-performance lattice-based key encapsulation mechanism paired with X25519 protecting against both classical and quantum adversaries (`MLKemEngine.kt`, `PqcEngine.kt`).
+* **Hybrid ML-KEM-512 + X25519 (FIPS 203 + RFC 7748)**: High-performance lattice-based key encapsulation mechanism paired with X25519 protecting against both classical and quantum adversaries (`MLKemEngine.kt`, `HybridKemEngine.kt`).
 * **Hardware-Backed Identity & Master Key**: Ed25519 signing keys and AES-256-GCM master keys anchored in the Android hardware-backed Keystore with StrongBox HSM / Titan M prioritization (`KeystoreCrypto.kt`, `Ed25519Engine.kt`).
 * **Dual Unidirectional Ratchet Chains**: Independent monotonically incremented chains for outbound and inbound tracks preventing state race conditions (`RatchetChain.kt`, `RekeyCoordinator.kt`).
-* **Database Row/Column Binding (`MAGIC_ROW_BOUND_V2` = `0x52`)**: SQLite fields encrypted with AES-256-GCM with AAD bound to `table + "+" + id + "+" + column`, preventing row and column swap attacks.
+* **Database Row/Column Binding (`MAGIC_ROW_BOUND_V2` = `0x52`)**: SQLite fields across Room schema v21 (14 entities) encrypted with AES-256-GCM with AAD bound to `table + "+" + id + "+" + column`, preventing row and column swap attacks and strictly rejecting legacy V1 downgrades.
 * **Duress PIN & Hardware Wipe**: Entering an emergency PIN irrevocably purges the Keystore master key from hardware, rendering database ciphertexts permanent noise ($P < 2^{-256}$), and seamlessly displays `DecoyNotesScreen` for plausible deniability.
+* **Offline Master Seed Backup & Recovery**: Threshold backup via Shamir's Secret Sharing over $\text{GF}(256)$ (`ShamirSecretSharing.kt`, `PQSS`, 2-of-3 QR shares) and password-encrypted PNG-8 steganographic identity/contact backup (`StegoIdentityBackup.kt`, `PQBK`, PBKDF2-HMAC-SHA512 210,000 iterations).
 
-### 2. Decentralized BEP 44 DHT Transport
+### 2. Decentralized Dual-Stack DHT Transport (BEP 44 & libp2p)
 
-* **Zero Infrastructure**: Operates on the public BitTorrent Mainline DHT network with no central servers, relays, or STUN/TURN infrastructure.
-* **Lightweight Client-Only Leaf Node (`ro=1`)**: Never routes third-party traffic or stores third-party blobs in RAM; strictly enforces read-only flag per BEP 43 (`DhtLeafNode.kt`, `DhtClient.kt`).
+* **Zero Infrastructure**: Operates on the public BitTorrent Mainline DHT network with optional/fallback **libp2p Kademlia** (`/ipfs/kad/1.0.0`, `/pqchat/direct/1.0.0`, Circuit Relay v2, AutoNAT) managed by `DualStackDhtClient.kt` across 5 modes (`MAINLINE_BEP44_ONLY`, `LIBP2P_ONLY`, `DUAL_STACK_RACE`, `AUTO_FALLBACK`, and `PRIORITY_ROUTED`).
+* **Lightweight Client-Only Leaf Node (`ro=1`)**: Never routes third-party traffic or stores third-party blobs in RAM; strictly enforces read-only flag per BEP 43 (`DhtLeafNode.kt`, `DhtClient.kt`) and `/24` IPv4 / `/48` IPv6 subnet bucketing.
 * **Monotonic Sequence Enforcement & Anti-Replay**: BEP 44 mutable sequence numbers strictly advance (`seq`), backed by 1024-bit sliding anti-replay bitmaps (`SlidingWindowBitmap.kt`).
-* **Rigid 900 B Records & Safe Tombstones**: Every record is exactly 900 bytes (904 B in Bencode). Consumed message slots are overwritten with 900 B of pure CSPRNG noise (`BinaryFrameCodec.createTombstonePayload`), eliminating delivery acknowledgement timing leakage.
+* **Rigid 900 B Records & Safe Tombstones**: Every frame (`0x01`–`0x0F`) is exactly 900 bytes (904 B in Bencode). Consumed message slots are overwritten with 900 B of pure CSPRNG noise (`BinaryFrameCodec.createTombstonePayload`), eliminating delivery acknowledgement timing leakage.
 
 ### 3. Traffic Analysis Countermeasures
 
 * **Constant-Budget Stratified Polling ($N_{\text{poll}} = 8$)**: Every polling cycle queries exactly 8 DHT targets, using Weighted Fair Stratified Sampling when active tracks exceed 8, and padding with `DecoyTargetPool` decoys when fewer, preventing traffic volume side channels.
-* **Weighted Fair Queuing (WFQ) Outbound Poisson Traffic**: 5 priority classes (`DIRECT_TEXT`, `DIRECT_ACK`, `GROUP_TEXT`, `IMAGE_CHUNK`, `COVER_DUMMY`) scheduled over a deterministic 8-slot frame `[DIRECT, GROUP, DIRECT, GROUP, DIRECT, IMAGE, DIRECT, COVER]` via `OutboundPoissonQueue.kt`.
-* **Cover ACKs Concealed in Noise**: Acknowledgments transmitted at symmetrical $\text{Target}_{ACK}$ concealed within 900 B noise records (`CoverAckProtocol.kt`).
-* **Adaptive Polling Lifecycle**: Centralized state coordinator (`PollingLifecycleCoordinator.kt`) dynamically switches between 10s, 1m, 5m, and 15m intervals across Android Doze and Cached App Freezer states.
+* **Weighted Fair Queuing (WFQ) Outbound Poisson Traffic**: 5 `PacketClass` levels (`URGENT_CONTROL` strict priority preempting the cycle, followed by `DIRECT_MESSAGE`, `GROUP_MESSAGE`, `IMAGE_CHUNK`, and `BACKGROUND_COVER`) scheduled over the deterministic 8-slot `WFQ_CYCLE` `[DIRECT_MESSAGE, GROUP_MESSAGE, DIRECT_MESSAGE, IMAGE_CHUNK, DIRECT_MESSAGE, GROUP_MESSAGE, DIRECT_MESSAGE, BACKGROUND_COVER]` via `OutboundPoissonQueue.kt`.
+* **Cover ACKs & Read Receipts Concealed in Noise**: Acknowledgments (`"PQAC"`) transmitted at symmetrical $\text{Target}_{ACK}$ concealed within 900 B noise records, optionally piggybacking a 64-bit `"PQRR"` read-receipt bitmap (`CoverAckProtocol.kt`).
+* **Adaptive Polling Lifecycle**: Centralized state coordinator (`PollingLifecycleCoordinator.kt`) dynamically switches between 10s, 1m, 5m, and 15m intervals across Android Doze and Cached App Freezer states, while `RepublishWorker` (75m ± 15m) and `BlindRepublishPool` preserve record availability.
 
-### 4. Anonymity, Media & Steganography
+### 4. Anonymity, Media, Voice & Steganography
 
 * **Handshake Steganography (`Png8Compressor.kt`)**: In-flight steganographic embedding of QR handshake material into 8-bit indexed PNG palettes (`STEG_MAGIC = "PQST"`, CRC32).
-* **Embedded Tor Routing**: Built-in Tor daemon and SOCKS5 proxy factory (`EmbeddedTorManager.kt`, `TorSocketFactory.kt`).
-* **Chunked Binary Transfers**: Reliable binary file slicing and transfer protocol for compressed images (`ChunkingEngine.kt`, Type `0x05`).
+* **Fail-Closed Embedded Tor Routing**: Built-in Tor daemon and SOCKS5/TCP-tunnel proxy factory (`EmbeddedTorManager.kt`, `TorSocketFactory.kt`, `TorTcpTunnelClient.kt`) that blocks clearnet fallback whenever Tor is enabled and degraded.
+* **Chunked Binary Transfers & Reed–Solomon Erasure Coding**: Reliable binary file slicing (`ChunkingEngine.kt`, Type `0x05`) with optional systematic Cauchy Reed–Solomon stripes (`2/3`, `3/4`, `3/5` via `ErasureCodingEngine.kt` and `WholeRecordCoding.kt`) and per-attachment/per-recipient 24h budgets.
+* **Single-Frame Vector Sketches (`VectorSketchCodec.kt`)**: Ramer-Douglas-Peucker simplification and Deflate compression fitting multi-stroke sketches into a single 900 B Type `0x02` frame (`pqsketch:v1:`).
+* **Ultra-Low-Bitrate Micro-Voice Notes (Type `0x09`)**: Pure-Kotlin 7th-order LPC-10 parametric vocoder (`VoiceCodec.kt`, `VoiceSegmentAssembler.kt`) encoding 8 kHz mono PCM at **1280 bps** (4 bytes / 25 ms frame) across 1–3 segments (up to ~15.75 seconds of speech) with optional micro-reply and ephemeral TTL metadata.
 
-### 5. Micro-Payloads & Ephemeral Communications
+### 5. Micro-Payloads, Ephemeral Controls & Resilient Recovery
 
-* **Message Reactions (Type `0x07`)**: Compact emoji reaction frames bound to target message epoch and sequence number (`TYPE_REACTION`).
+* **Message Reactions (Type `0x07`)**: Compact emoji reaction frames (`0..64` B UTF-8) bound to target message epoch, sequence number, and MSB author bit (`TYPE_REACTION`).
 * **Location Pins & Safety Status (Type `0x08`)**: Latitude, longitude, altitude, accuracy, and emergency status notes (`TYPE_LOCATION_PIN`).
-* **Ephemeral Self-Destructing Messages (`MAGIC_EPHEMERAL`)**: Overhead-free self-destructing message header (`0x5051435F4550484DL`) with configurable TTL in seconds.
+* **Ephemeral Self-Destructing Messages (`MAGIC_EPHEMERAL`) & Micro-Replies (`MAGIC_REPLY`)**: 12-byte self-destructing trailer (`0x5051435F4550484DL` + 4 B TTL) and 8-byte inline reply header (`0x5250` + 2 B epoch + 4 B seqNum) across `0x02`/`0x09`.
+* **Covert Safety Canary / Dead Man's Switch (Type `0x0B`)**: Triggered by inactivity timeout (`CANARY_REASON_DEAD_MAN_TIMEOUT`), Duress PIN (`CANARY_REASON_DURESS_PIN`), or manual SOS (`CANARY_REASON_MANUAL_SOS`); dispatched by substituting a scheduled dummy-cover slot in `PoissonTrafficGenerator.emitDummyCover` with zero additional UDP packets.
+* **Compressed Micro-Docs & Trusted Contact Introducer (Type `0x0C`)**: Subtype `0x01` packs Deflate-compressed Markdown/code up to 8 KB (Zip-Bomb protected); Subtype `0x02` losslessly packs an 864-byte friend QR payload into 845 bytes via base-3329 ML-KEM polynomial packing for single-frame QR-less introductions.
+* **Ratchet Desync Recovery (Type `0x0E`)**: Separate per-direction 64-byte `resyncRootKeyOut`/`In` rendezvous beacons (`TYPE_RATCHET_RESYNC`) allowing bounded chain fast-forwarding and optional hybrid rekeying without QR re-pairing.
+* **Decentralized Key Revocation (Type `0x0F`)**: Offline Master Ed25519 key signed revocation frames (`TYPE_KEY_REVOCATION`, `KeyRevocationManager.kt`) enforcing fail-closed peer quarantine and group eviction until a fresh QR handshake completes.
 
-### 6. Decentralized Post-Quantum Group Messaging (Sender Keys over BEP 44)
+### 6. Decentralized Post-Quantum Group Messaging & Polls (Sender Keys over BEP 44)
 
 * **Metadata-Free Group Addressing (`deriveGroupRecipientSlot`)**: For each broadcast, the sender derives unique recipient slots:
   $$\text{Target}_{slot} = \text{RatchetChain.deriveGroupRecipientSlot}(ChainKey, Counter, GroupID, RecipientMemberID)$$
   eliminating Group Follower Correlation and preventing eavesdroppers from discovering group membership.
-* **AAD Context Binding**: Group payloads bound to $\text{AAD} = \text{Target} \parallel GroupID \parallel SenderMemberID$.
+* **Control & Zero-Metadata Invites (`0x06` & `0x0D`)**: Supports `GROUP_SUBTYPE_INVITE`, `REKEY`, `LEAVE`, and `KEY_BUNDLE` (`0x06`) as well as single-frame AES-256-GCM **Sealed Group Invites** (`0x0D`) hiding third-party member lists.
+* **Single-Frame Cryptographic Group Polls (Type `0x0A`)**: `POLL_SUBTYPE_CREATE` (`0x01`, 2–8 options, single/multi-choice), `POLL_SUBTYPE_VOTE` (`0x02`, 1-byte bitmask), and `POLL_SUBTYPE_CLOSE` (`0x03`) authenticated with Group AAD ($\text{AAD} = \text{Target} \parallel GroupID \parallel SenderMemberID$).
 * **Forward Secrecy & Post-Compromise Security (PCS)**: Automatic epoch rotation every 50 messages, and instant forced rekeying upon member leave (`GROUP_SUBTYPE_LEAVE`) isolating departed members from all future frames.
 
 ---
@@ -399,18 +412,20 @@ Detailed message layouts, frame headers, and serialization rules are specified i
 
 The core cryptographic protocol is formally verified using **[ProVerif](https://bblanche.gitlabpages.inria.fr/proverif/)** symbolic protocol analyzer. All verification scripts and proof models are unified in the [`docs/formal/`](docs/formal/) directory.
 
-The formal suite encompasses dual-defense **Hybrid KEM (ML-KEM-512 + X25519)**, **Anti-Grinding SAS**, **Dual Unidirectional Chains**, **900-byte CSPRNG safe tombstones**, **Decentralized Post-Quantum Group Messaging**, **Micro-Payload AAD Binding**, and **Duress Wipe Irreversibility** (32 lemmas verified across 8 models):
+The formal suite encompasses dual-defense **Hybrid KEM (ML-KEM-512 + X25519)**, **Anti-Grinding SAS**, **Dual Unidirectional Chains**, **900-byte CSPRNG safe tombstones & Blind Republishing**, **Decentralized Post-Quantum Group Messaging**, **Micro-Payload AAD Binding**, **Public BEP-44 Reachability**, **Negative Control Falsification**, and **Duress Wipe Irreversibility** (62 queries verified across 10 models):
 
 | Property | Model File | Verified Security Guarantee | Status |
 | --- | --- | --- | --- |
-| **Unified Protocol** | `pqchat_protocol.pv` | MasterKey, dual chain keys, AAD-bound payloads, SAS binding, micro-payloads (0x07, 0x08) | `RESULT: True` (12/12) |
+| **Unified Protocol** | `pqchat_protocol.pv` | MasterKey, dual chains, AAD payloads, SAS, `0x07`/`0x08`/`0x0C`/`0x0E`, Cover-ACK `PQRR`, Micro-Reply `0x5250` | `RESULT: True` (25/25) |
 | **Secrecy & Confirmation** | `pqchat_secrecy.pv` | Payload secrecy & injective mutual authentication under Hybrid KEM | `RESULT: True` (5/5) |
 | **Forward Secrecy** | `pqchat_forward_secrecy.pv` | Past messages protected upon ratchet state compromise in RAM | `RESULT: True` (2/2) |
 | **Post-Compromise (PCS)** | `pqchat_post_compromise.pv` | Session recovery & self-healing after breach via Hybrid KEM rekey | `RESULT: True` (2/2) |
 | **Replay Protection** | `pqchat_replay.pv` | Injective packet correspondences & safe tombstone slot invalidation | `RESULT: True` (2/2) |
-| **Unlinkability & Tombstones** | `pqchat_unlinkability.pv` | Target unlinkability (diff-equivalence) & 900B tombstone indistinguishability | `RESULT: True` (1/1) |
+| **Unlinkability & Tombstones** | `pqchat_unlinkability.pv` | Target/NodeID unlinkability & 900B real/cover/blind-republish/tombstone equivalence | `RESULT: True` (1/1) |
 | **Group Protocol & PCS/FS** | `pqchat_group_protocol.pv` | Group sender keys distribution, AAD binding, and group PCS/FS on member leave | `RESULT: True` (4/4) |
-| **Duress Wipe & Row Binding** | `pqchat_duress_wipe.pv` | Irreversibility of master key erasure, decoy transition, and SQLite row/column swap resistance | `RESULT: True` (4/4) |
+| **Duress Wipe & Row Binding** | `pqchat_duress_wipe.pv` | Irreversibility of key erasure, decoy mode, SQLite row/column swap resistance (`messages`, `polls`, `poll_votes`) | `RESULT: True` (12/12) |
+| **Public BEP-44 & Reachability** | `pqchat_dht_public_ops_and_reachability.pv` | Public BEP-44 `get`/`put`, group & `0x0E` resync, plus reachability sanity checks | `RESULT: True` (8/8) |
+| **Negative Control Model** | `pqchat_control_weakened_assumption.pv` | Weakened `pk == expected_pk` falsification proving model non-vacuity | `RESULT: True` (1/1) |
 
 To reproduce the formal verification suite locally:
 
@@ -453,39 +468,72 @@ pip install -r requirements.txt
 python threat_simulator.py
 ```
 
+### Academic Research Telemetry Architecture
+
+* **Local-First, Opt-In Telemetry (`ResearchTelemetryManager.kt`)**: Disabled by default; stores zero message plaintext, zero cryptographic keys, and only 8-character target prefixes. Records empirical survival, traffic intervals, resource snapshots (`AndroidResourceProfiler.kt`), and dual-stack benchmarks into **9 core CSV files** (`CORE_RESEARCH_CSV_FILENAMES`):
+  1. `research_telemetry_master.csv`
+  2. `research_packet_events.csv`
+  3. `research_ttl_samples.csv`
+  4. `research_republish_analysis.csv`
+  5. `research_resource_profile.csv`
+  6. `research_group_events.csv`
+  7. `research_traffic_intervals.csv`
+  8. `research_kademlia_convergence.csv`
+  9. `research_adversarial_events.csv`
+  alongside optional transport benchmark/calibration CSVs and JSON manifests (`session_manifest.json`, `dht_retention_stats.json`, `libp2p_correlation_logs.json`), packaged into an AES-256 passphrase-encrypted `blinded_private_dht_experiment.zip` archive.
+* **Privacy-Preserving Export & Cloud Sync (`PrivacyPreservingResearchExport.kt`, `FirebaseResearchSync.kt`)**: Exports strictly coarse latency/offline histograms, delivery totals, and resource averages (enforcing `FORBIDDEN_EXPORT_FIELDS` against target/group/message prefixes and exact wall-clock timestamps), with optional Wi-Fi-only Firebase Firestore batch sync.
+* **Statistical & LaTeX Pipeline (`tools/research_analyzer.py`)**: Reassembles exported bundles, verifies SHA-256 manifests, and computes Kaplan-Meier survival curves, Anderson-Darling / Kolmogorov-Smirnov / KL-divergence tests against $\text{Exp}(\lambda)$, Group Masking Coefficients, and publication-ready LaTeX booktabs tables and plots.
+
 ---
 
 ## 📂 Repository Layout
 
 ```text
 PQChat.DHT/
-├── .github/workflows/       # CI: commit_tests.yml, nightly.yml, formal_verification.yml
+├── .github/workflows/       # CI: commit_tests.yml, dht_retention_24h.yml, docs.yml,
+│                            #     formal_verification.yml, libp2p_interop.yml, nightly.yml, release.yml
 ├── app/
 │   └── src/
 │       ├── main/java/org/pqchat/dht/
-│       │   ├── crypto/      # ML-KEM, Ed25519, AES-GCM, HKDF, Keystore wrappers
-│       │   ├── data/        # Room Database, Repositories, Preferences
+│       │   ├── crypto/      # ML-KEM, Hybrid KEM, Ed25519, AES-GCM, HKDF, Shamir, Keystore
+│       │   ├── data/        # Room v21 Database, Repositories, Settings & Attachment Coding
 │       │   ├── dht/         # BEP 44 client, Kademlia leaf node, KRPC, Bencode
-│       │   ├── media/       # PNG-8 quantizer, compressor & steganography
-│       │   ├── network/tor/ # Embedded Tor daemon & SOCKS5 socket factory
-│       │   ├── protocol/    # Handshake, Ratchet chains, Chunking, Cover ACKs
-│       │   ├── research/    # Research telemetry, Firebase sync, TTL sampling
-│       │   ├── service/     # Lifecycle coordinator, Alarm receivers, WorkManager
-│       │   ├── traffic/     # Poisson generator, Outbound WFQ, Decoy pools
-│       │   └── ui/          # Compose screens (Chat, Contacts, DecoyNotes), ViewModels
-│       └── test/java/       # KAT tests, Jazzer fuzzing, Concurrency & Property tests
+│       │   ├── media/       # PNG-8 quantizer & stego, VectorSketchCodec, LPC-10 voice/
+│       │   ├── network/     # tor/ (Embedded Tor & SOCKS5) + transport/ (Dual-Stack & libp2p)
+│       │   ├── protocol/    # Handshake, Ratchet chains, Chunking, RS Erasure, Cover ACKs, Revocation
+│       │   ├── research/    # ResearchTelemetryManager, PrivacyPreservingExport, Firebase sync
+│       │   ├── service/     # Lifecycle coordinator, Alarm receivers, ChatHeadService
+│       │   ├── traffic/     # Poisson generator, Outbound WFQ, Decoy pools, Workers
+│       │   └── ui/          # Compose screens (Chat, Contacts, DecoyNotes, Export), ViewModels
+│       └── test/java/       # KAT tests, Jazzer fuzzing, Interop, Concurrency & Property tests
 ├── docs/                    # Technical documentation, PROTOCOL.md, Threat Model
 │   ├── android_lifecycle_background_execution.md # Lifecycle state machine & Doze
-│   ├── formal/              # ProVerif formal verification models (.pv) & scripts
+│   ├── formal/              # ProVerif formal verification models (.pv), verify_lemmas.py & scripts
+│   ├── measurements/        # Loopback CSVs, blinded private-DHT report & methodology
 │   └── dht_retention_report.md # Experimental retention metrics & analysis
-├── scripts/
-│   └── check_language_unification.py # 100% English unified language checker
+├── scripts/                 # check_language_unification.py, audit_logcat_security.py,
+│                            # generate_changelog.py, verify_release_apk.py, requirements-docs.txt
 └── tools/
-    ├── dht_harness/         # P2P loopback benchmarking scripts & raw CSV metrics
-    ├── testbed/             # 150-node isolated Kademlia cluster testbed runner
-    ├── threat_sim/          # Python Monte-Carlo anonymity vs. battery simulator
+    ├── dht_harness/         # P2P loopback benchmarking scripts & live 24h retention CLI
+    ├── libp2p_interop/      # Independent Go go-libp2p interop bootstrap peer
+    ├── testbed/             # 150-node isolated Kademlia cluster & blinded experiment runner
+    ├── threat_sim/          # Python Monte-Carlo anonymity & erasure recovery simulators
+    ├── research_analyzer.py # Statistical thesis analyzer, Kaplan-Meier & LaTeX table generator
+    ├── republish_study.py   # Offline-interval republishing trade-off evaluator
     └── e2e_emulator_orchestrator.py # Multi-device Android emulator orchestrator
 ```
+
+### GitHub Actions CI Workflows
+
+| Workflow | Trigger | Purpose |
+| :--- | :--- | :--- |
+| `commit_tests.yml` | Push / PR / Dispatch | Fast unit tests, lint, Dual-Stack/libp2p check, English linter, Room schema check, emulator UI Automator & E2E |
+| `dht_retention_24h.yml` | Hourly cron (`0 * * * *`) | Live BitTorrent Mainline DHT 24h retention probe (`N=300`) stored on `metrics-retention` |
+| `docs.yml` | Push / PR on code/docs config | Builds Kotlin (`Dokka 2.3.0`) & Python (`pydoctor`) API HTML portal and uploads artifacts |
+| `formal_verification.yml` | Push / PR / Dispatch | Builds/caches ProVerif 2.05 and verifies all 10 models (62/62 queries) |
+| `libp2p_interop.yml` | Push / PR on `network/**` | Spins up 2-node Go `go-libp2p` cluster and runs Android interop & Tor fail-closed tests |
+| `nightly.yml` | Daily 22:00 UTC (`0 22 * * *`) | Full slow/statistical/remote DHT suites, 150-node testbed, Jazzer fuzzing, chaos E2E & nightly APK |
+| `release.yml` | Manual `workflow_dispatch` | Signed APK build, cert & in-place upgrade verification (`verify_release_apk.py`), GitHub Release |
 
 ---
 
@@ -494,10 +542,11 @@ PQChat.DHT/
 ### Prerequisites
 
 * **JDK 17** or **JDK 21**
-* **Android SDK** (minSdk 26, targetSdk 34)
+* **Android SDK** (`compileSdk 37` with minor API level 2, `targetSdk 35`, `minSdk 26`)
 * **Android Studio Ladybug** (2024.2+) or CLI Gradle
+* **Python 3.11+** (for verification scripts and `pydoctor` API docs)
 
-### Build Instructions
+### Build & Documentation Instructions
 
 ```bash
 # Clone the repository
@@ -507,11 +556,15 @@ cd PQChat.DHT
 # Verify language unification
 python scripts/check_language_unification.py
 
-# Verify formal ProVerif models (32 lemmas)
+# Verify formal ProVerif models (62 queries across 10 models)
 bash docs/formal/run_verification.sh
 
 # Run unit tests and crypto KATs
 ./gradlew testDebugUnitTest
+
+# Generate Kotlin (Dokka) & Python (pydoctor) API documentation
+pip install -r scripts/requirements-docs.txt
+./gradlew generateDocs
 
 # Build the debug APK
 ./gradlew assembleDebug

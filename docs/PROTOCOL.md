@@ -21,7 +21,7 @@ This document provides the complete technical specification of the **PQChat.DHT*
 > $$QR = pk_A \ (832\text{ B}) \parallel Seed_{init} \ (32\text{ B}) \quad (\text{total } 864\text{ bytes})$$
 > The protocol **does not assume confidentiality** of the QR code against physical observers (e.g., shoulder surfing or surveillance cameras).
 > * $Seed_{init}$ is used exclusively for one-time deterministic derivation of the DHT rendezvous point:
->   $$\text{Target}_0 = \text{SHA-1}(\text{HMAC-SHA512}(Seed_{init}, \text{"handshake\_rendezvous"}))$$
+>   $$EdSeed_{hs} = \text{HKDF-Derive}(\text{null}, Seed_{init}, \text{"hs\_ed25519"}, 32), \quad pk_{hs} = \text{Ed25519}(EdSeed_{hs}).publicKey, \quad \text{Target}_0 = \text{SHA-1}(pk_{hs})$$
 >   as well as for transcript binding and collision avoidance.
 > * Even if an adversary learns $pk_A$ and $Seed_{init}$, **they cannot decrypt messages or determine the shared secret**, because secrecy relies strictly on the hardness of ML-KEM-512 (Module Learning With Errors — M-LWE) and X25519 ECDH (Discrete Logarithm Problem).
 > * Man-in-the-Middle attacks (tampering with DHT responses) are prevented by the **Key Confirmation Tag** and **Short Authentication String (SAS)**.
@@ -45,7 +45,8 @@ The pairing workflow consists of 3 steps: QR/steganographic image generation by 
          |                                                    |
   1. Generates (pk_A, sk_A)                                   |
      Seed_init <- CSPRNG(32)                                  |
-     Target_0 = SHA-1(...)                                    |
+     EdSeed_hs = HKDF(null, Seed_init, "hs_ed25519", 32)      |
+     Target_0 = SHA-1(Ed25519(EdSeed_hs).pk)                  |
      Presents QR / PNG8: pk_A || Seed_init                    |
          | ---------------- Scan QR / PNG8 (OOB) ------------>|
          |                                                    |
@@ -76,8 +77,9 @@ The pairing workflow consists of 3 steps: QR/steganographic image generation by 
 1. Keypair Generation: $(pk_A, sk_A) \leftarrow \text{Hybrid-KEM.KeyGen}()$ (832 B public key: 800 B ML-KEM-512 + 32 B X25519).
 2. Random Seed Generation: $Seed_{init} \leftarrow \text{CSPRNG}(32\text{ bytes})$.
 3. Rendezvous Address Derivation ($Target_0$):
-   $$HMAC_0 = \text{HMAC-SHA512}(Seed_{init}, \text{"handshake\_rendezvous"})$$
-   $$Target_0 = \text{SHA-1}(HMAC_0)$$
+   $$EdSeed_{hs} = \text{HKDF-Derive}(\text{null}, Seed_{init}, \text{"hs\_ed25519"}, 32)$$
+   $$pk_{hs} = \text{Ed25519.KeyGen}(EdSeed_{hs}).publicKey$$
+   $$Target_0 = \text{SHA-1}(pk_{hs})$$
 4. Payload Presentation (strict 864 bytes size):
    $$Payload_{raw} = pk_A \ (832\text{ B}) \parallel Seed_{init} \ (32\text{ B})$$
    Presented either as a dense QR code or embedded into an innocent-looking 256-color PNG8 image via median-cut color quantization steganography.
@@ -285,12 +287,12 @@ According to BitTorrent BEP 44, the total size of the value field `'v'` after Be
 |                                                               |
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 ```
-1. `MsgType` (1 B, UInt8): Message type identifier (`0x01`–`0x0B`).
+1. `MsgType` (1 B, UInt8): Message type identifier (`0x01`–`0x0F`).
 2. `SeqNum` (2 B, UInt16 Big-Endian): Sender monotonic sequence counter $Counter_{out}$.
 3. `AckNum` (2 B, UInt16 Big-Endian): Last acknowledged recipient sequence number.
-4. `TimestampUTC` (8 B, Int64 Big-Endian): Unix epoch transmission timestamp in milliseconds.
+4. `TimestampUTC` (8 B, Int64 Big-Endian): Unix epoch transmission timestamp in milliseconds. When timestamp obfuscation is enabled (`obfuscateTimestamp = true`, `BinaryFrameCodec.obfuscateTimestamp`), the timestamp is quantized to 1-second boundaries (`TIMESTAMP_QUANTUM_MS = 1000`) and shifted by symmetric uniform random jitter in `[-2s, +2s]` (`DEFAULT_TIMESTAMP_JITTER_SECONDS = 2`) to strip sub-second clock-skew fingerprints.
 
-### 7.4. Complete Bit and Byte Specification for Types 0x01 to 0x0B
+### 7.4. Complete Bit and Byte Specification for Types 0x01 to 0x0F
 
 Total available space after the 13-byte header is $872 - 13 = 859\text{ bytes}$.
 
@@ -308,14 +310,21 @@ Total available space after the 13-byte header is $872 - 13 = 859\text{ bytes}$.
 
 #### Type 0x02: Standard Text Message (`TYPE_TEXT_MESSAGE`)
 ```
-+───────────────┬───────────────────────────────────────┬──────────────+
-|  TextLength   |           UTF-8 Text Payload          | CSPRNG Noise |
-| 2 bytes (BE)  |        L bytes (0 <= L <= 857)        | 857 - L bytes|
-+───────────────┴───────────────────────────────────────┴──────────────+
++-----------------------------------+---------------+------------------+-----------------------------------------+---------------+
+| Optional Micro-Reply Header (8 B) |  TextLength   | UTF-8 Text       | Optional Ephemeral Trailer (12 B)       | CSPRNG Noise  |
+| MAGIC_REPLY (2B) + Epoch(2) + Seq | 2 bytes (BE)  | L bytes          | MAGIC_EPHEMERAL (8B) + TTL_Sec (4B BE)  | Padding       |
++-----------------------------------+---------------+------------------+-----------------------------------------+---------------+
 ```
-* `TextLength` ($L$, 2 B, UInt16 Big-Endian): Length of UTF-8 encoded string ($L \le 857$).
-* `UTF-8 Text Payload` ($L$ B): Message string content.
-* `CSPRNG Noise` ($857 - L$ B): Pure cryptographic noise padding to exactly 859 bytes.
+* `Optional Micro-Reply Header` (8 bytes, present only when replying inline):
+  * `MAGIC_REPLY` (2 B, Int16 Big-Endian): Constant `0x5250` (`"RP"`).
+  * `ReplyToSeqEpoch` (2 B, UInt16 Big-Endian): Sequence epoch of the referenced message.
+  * `ReplyToSeqNum` (4 B, Int32 Big-Endian): Non-negative sequence number of the referenced message.
+* `TextLength` ($L$, 2 B, UInt16 Big-Endian): Length of UTF-8 encoded string. Maximum $L$ is `T2_MAX_TEXT_SIZE = 857` (or `T2_MAX_TEXT_WITH_REPLY_SIZE = 849` with reply header; reduced by a further `12` bytes to `845` or `837` when `MAGIC_EPHEMERAL` is appended).
+* `UTF-8 Text Payload` ($L$ B): Message string content. Backwards-compatible single-frame vector sketches (`VectorSketchCodec`) use the prefix `"[Vector Sketch]\npqsketch:v1:<base64url>"` (`<= 828` B) inside this text payload.
+* `Optional Ephemeral Header` (12 bytes total, present only when $TTL > 0$):
+  * `MAGIC_EPHEMERAL` (8 B, Int64 Big-Endian): Constant `0x5051435F4550484DL` (`"PQC_EPHM"`).
+  * `EphemeralTtlSeconds` (4 B, UInt32 Big-Endian): Expiration time-to-live in seconds.
+* `CSPRNG Noise` ($859 - \text{used}$ B): Pure cryptographic noise padding to exactly 859 bytes.
 
 #### Type 0x03: PQC Rekey Offer (`TYPE_REKEY_OFFER`)
 ```
@@ -339,19 +348,20 @@ Total available space after the 13-byte header is $872 - 13 = 859\text{ bytes}$.
 * `Hybrid Ciphertext` (800 B): 768 B ML-KEM-512 encapsulation ciphertext + 32 B X25519 ephemeral public key.
 * `CSPRNG Noise` (55 B): Padding to 859 bytes ($859 - 804 = 55\text{ B}$).
 
-#### Type 0x05: Binary Chunk Transfer (`TYPE_CHUNK_TRANSFER`)
+#### Type 0x05: Binary Chunk Transfer (`TYPE_CHUNK_DATA`)
 ```
-+──────────────┬────────────┬─────────────┬─────────────┬─────────────┬──────────────+
-|  TransferID  | ChunkIndex | TotalChunks | ChunkLength | Binary Data | CSPRNG Noise |
-|   16 bytes   | 2 bytes BE | 2 bytes BE  | 2 bytes BE  |   C bytes   | 837 - C bytes|
-+──────────────┴────────────┴─────────────┴─────────────┴─────────────┴──────────────+
++──────────────┬────────────┬─────────────┬─────────────┬─────────────┬───────────────────────────────────────┬──────────────+
+|  TransferID  | ChunkIndex | TotalChunks | ChunkLength | Binary Data | Optional Ephemeral (12 B)             | CSPRNG Noise |
+|   16 bytes   | 2 bytes BE | 2 bytes BE  | 2 bytes BE  |   C bytes   | MAGIC_EPHEMERAL (8B) + TTL_Sec (4B)   | Padding      |
++──────────────┴────────────┴─────────────┴─────────────┴─────────────┴───────────────────────────────────────┴──────────────+
 ```
 * `TransferID` (16 B): Unique Transfer UUID (Big-Endian).
-* `ChunkIndex` (2 B, UInt16 Big-Endian): 0-based chunk sequence index.
-* `TotalChunks` (2 B, UInt16 Big-Endian): Total chunk count in transfer ($TotalChunks \le 1000$).
-* `ChunkLength` ($C$, 2 B, UInt16 Big-Endian): Byte size of this chunk ($C \le 837$).
-* `Binary Data` ($C$ B): Raw chunk data (e.g. PNG8 image fragment).
-* `CSPRNG Noise` ($837 - C$ B): Random noise padding up to 859 bytes.
+* `ChunkIndex` (2 B, UInt16 Big-Endian): 0-based chunk or erasure shard index.
+* `TotalChunks` (2 B, UInt16 Big-Endian): Total chunk count in transfer (`MAX_LEGACY_CHUNKS = 256` at `CHUNK_SIZE = 800` B raw per segment; coded attachments cap at `MAX_RECORDS_PER_ATTACHMENT = 256`).
+* `ChunkLength` ($C$, 2 B, UInt16 Big-Endian): Byte size of this chunk (`C <= T5_MAX_CHUNK_SIZE = 837`, or `825` when `MAGIC_EPHEMERAL` is appended).
+* `Binary Data` ($C$ B): Raw chunk data (e.g. PNG8 image fragment) or, when Reed–Solomon erasure coding (`ErasureCodingEngine` over $\text{GF}(256)$, presets `2/3`, `3/4`, `3/5`) is enabled via `ChunkingEngine.splitCoded`, a 6-byte coding header (`dataShards:1B | totalShards:1B | payloadBytes:4B BE`) followed by the erasure shard bytes. Whole-record redundancy (`WholeRecordCoding`, magic `0x50514352` `"PQCR"`) can also protect arbitrary 900 B frames across up to 8 private shard aliases.
+* `Optional Ephemeral Header` (12 B): `MAGIC_EPHEMERAL` (`0x5051435F4550484DL`) + `EphemeralTtlSeconds` (4 B BE) when $TTL > 0$.
+* `CSPRNG Noise`: Random noise padding up to 859 bytes.
 
 #### Type 0x06: Group Control Frame (`TYPE_GROUP_CONTROL`)
 ```
@@ -369,6 +379,7 @@ Total available space after the 13-byte header is $872 - 13 = 859\text{ bytes}$.
   * `0x01` = `GROUP_SUBTYPE_INVITE`: Group invitation and roster.
   * `0x02` = `GROUP_SUBTYPE_REKEY`: Automatic or forced key rotation.
   * `0x03` = `GROUP_SUBTYPE_LEAVE`: Departure notice from leaving member.
+  * `0x04` = `GROUP_SUBTYPE_KEY_BUNDLE`: Bundled distribution of up to 9 `GroupMemberKey` records (`MemberID 16B | Counter 4B BE | ChainKey 64B` = 84 B each) for onboarding or multi-member key synchronization.
 * `GroupID` (16 B): Unique group UUID.
 * `GroupEpoch` (4 B, UInt32 Big-Endian): Monotonic group key epoch.
 * `SenderMemberID` (16 B): UUID of the sending member.
@@ -389,7 +400,7 @@ Total available space after the 13-byte header is $872 - 13 = 859\text{ bytes}$.
 ```
 * `TargetSeqEpoch` (4 B, UInt32 Big-Endian): Sequence epoch of the target message. In a direct chat, the most significant bit is set when the sender of the reaction also authored the target message. A clear bit identifies a message authored by the recipient of the reaction. Group reactions keep the original epoch encoding.
 * `TargetSeqNum` (2 B, UInt16 Big-Endian): Low 16 bits of the target message's sequence counter. Direct-chat recipients combine these bits with the sequence epoch to recover the full counter, then use the author bit to select the corresponding direction.
-* `EmojiLength` ($E$, 1 B, UInt8): Length of UTF-8 emoji string ($1 \le E \le 64$).
+* `EmojiLength` ($E$, 1 B, UInt8): Length of UTF-8 emoji string ($0 \le E \le 64$; length 0 clears a reaction).
 * `Emoji UTF-8` ($E$ B): UTF-8 emoji characters (e.g. 👍, ❤️, 🔥).
 * `CSPRNG Noise Padding` ($852 - E$ B): Random noise padding up to 859 bytes.
 
@@ -417,23 +428,24 @@ Legacy direct-chat reactions carry a clear author bit. Updated recipients interp
 
 #### Type 0x09: Ultra-Low-Bitrate Micro-Voice Note (`TYPE_VOICE_NOTE`)
 ```
-+──────────────┬────────────┬─────────────┬─────────────┬───────────┬──────────────┬──────────────┬─────────────┬──────────────+
-| VoiceClipId  | SegmentIdx | TotalSegs   | DurationMs  | CodecMode | EphemeralTTL | VoiceDataLen | Voice Bytes | CSPRNG Noise |
-| 8 bytes (BE) |   1 byte   |   1 byte    | 2 bytes BE  |  1 byte   |  4 bytes BE  |  2 bytes BE  |   V bytes   | 840 - V bytes|
-+──────────────┴────────────┴─────────────┴─────────────┴───────────┴──────────────┴──────────────┴─────────────┴──────────────+
++-------------------------------+--------------+------------+-----------+------------+-----------+--------------+--------------+-------------+--------------+
+| Optional Micro-Reply (8 B)    | VoiceClipId  | SegmentIdx | TotalSegs | DurationMs | CodecMode | EphemeralTTL | VoiceDataLen | Voice Bytes | CSPRNG Noise |
+| MAGIC_REPLY (2B) + Epoch+Seq  | 8 bytes (BE) |   1 byte   |  1 byte   | 2 bytes BE |  1 byte   |  4 bytes BE  |  2 bytes BE  |   V bytes   | Padding      |
++-------------------------------+--------------+------------+-----------+------------+-----------+--------------+--------------+-------------+--------------+
 ```
+* `Optional Micro-Reply Header` (8 B, optional): `MAGIC_REPLY` (`0x5250`, 2 B) + `ReplyToSeqEpoch` (2 B BE) + `ReplyToSeqNum` (4 B BE). When absent, `encodeVoiceNote` clears bit 63 of `voiceClipId` if its top 16 bits equal `0x5250` to prevent header collision.
 * `VoiceClipId` (8 B, Int64 Big-Endian): Unique 64-bit random identifier for the voice recording clip.
 * `SegmentIndex` (1 B, UInt8): 0-based segment sequence index ($0 \le SegmentIndex \le 2$).
 * `TotalSegments` (1 B, UInt8): Total segments for this voice clip ($1 \le TotalSegments \le 3$).
 * `DurationMs` (2 B, UInt16 Big-Endian): Duration of this audio segment in milliseconds.
 * `CodecMode` (1 B, UInt8): Codec mode identifier (`0x01` = `CODEC_MODE_LPC10_COMPACT`, 8 kHz mono 16-bit PCM, 25 ms frame = 200 samples, 4 bytes/frame = 1280 bps / 160 B/s).
 * `EphemeralTtlSeconds` (4 B, UInt32 Big-Endian): Ephemeral message time-to-live in seconds (0 = persistent until manually deleted).
-* `VoiceDataLength` ($V$, 2 B, UInt16 Big-Endian): Number of compressed parametric voice bytes in this segment ($V \le 840$).
+* `VoiceDataLength` ($V$, 2 B, UInt16 Big-Endian): Number of compressed parametric voice bytes in this segment (`V <= T9_MAX_VOICE_SIZE = 840`, or `T9_MAX_VOICE_SIZE_WITH_REPLY = 832` when replying).
 * `Voice Bytes` ($V$ B): Raw stream of 4-byte parametric vocoder frames (up to 840 bytes = 210 frames = ~5.25 seconds per BEP 44 frame). Across 3 segments, allows up to 2520 bytes = 630 frames = ~15.75 seconds of speech.
-* `CSPRNG Noise Padding` ($840 - V$ B): Cryptographically secure random padding ensuring rigid 859-byte inner payload size.
+* `CSPRNG Noise Padding`: Cryptographically secure random padding ensuring rigid 859-byte inner payload size.
 
 #### Type 0x0A: Single-Frame Cryptographic Group Poll (`TYPE_GROUP_POLL`)
-Encrypted using AEAD with Group AAD ($\text{AAD} = \text{Target} \parallel GroupID \parallel SenderMemberID$) to cryptographically tie each vote/creation to the verified sender within the group.
+Encrypted using AEAD with Group AAD ($\text{AAD} = \text{Target} \parallel GroupID \parallel SenderMemberID$) to cryptographically tie each poll action to the verified sender within the group.
 
 ##### Subtype 0x01: Poll Create (`POLL_SUBTYPE_CREATE`)
 ```
@@ -465,23 +477,68 @@ Encrypted using AEAD with Group AAD ($\text{AAD} = \text{Target} \parallel Group
 * `VoteTimestamp` (8 B, Int64 Big-Endian): UTC timestamp of vote cast.
 * `CSPRNG Noise Padding` (833 B): Cryptographically secure random padding ensuring rigid 859-byte inner payload size.
 
+##### Subtype 0x03: Poll Close (`POLL_SUBTYPE_CLOSE`)
+```
++─────────┬──────────┬─────────────────┬──────────────────────────────+
+| SubType |  PollId  | ClosedTimestamp |     CSPRNG Noise Padding     |
+| 1 byte  | 16 bytes |   8 bytes BE    |          834 bytes           |
++─────────┴──────────┴─────────────────┴──────────────────────────────+
+```
+* `PollSubType` (1 B, UInt8): `0x03` (`POLL_SUBTYPE_CLOSE`).
+* `PollID` (16 B): UUID of target poll.
+* `ClosedTimestamp` (8 B, Int64 Big-Endian): UTC timestamp when the poll creator closed voting.
+* `CSPRNG Noise Padding` (834 B): Random padding to 859 bytes.
+
 #### Type 0x0B: Safety Canary / Dead Man's Switch (`TYPE_SAFETY_CANARY`)
 Covert emergency alert packet dispatched strictly within normal background `PoissonTrafficGenerator` intervals by substituting a dummy CSPRNG cover traffic frame (`emitDummyCover`). Produces zero additional UDP packets and zero traffic analysis signature.
 
 ```
-+──────────────┬──────────────────┬──────────────────┬─────────────────┬─────────────────────+
-| CanaryReason | TriggerTimestamp | EmergencyNoteLen | Emergency Note  | CSPRNG Noise Padding|
-|    1 byte    |    8 bytes BE    |    2 bytes BE    |     N bytes     |    848 - N bytes    |
-+──────────────┴──────────────────┴──────────────────┴─────────────────┴─────────────────────+
++---------------+----------+------------------+--------------+---------------+---------+-------------+------------------+
+| TriggerReason | CanaryId | TriggerTimestamp |   Latitude   |   Longitude   | NoteLen | Note (UTF-8)| CSPRNG Noise     |
+|    1 byte     | 16 bytes |    8 bytes BE    | 8 bytes (D)  |  8 bytes (D)  | 2 B BE  | N <= 300 B  | 816 - N bytes    |
++---------------+----------+------------------+--------------+---------------+---------+-------------+------------------+
 ```
-* `CanaryReason` (1 B, UInt8):
-  * `0x01` = `DEAD_MAN_TIMEOUT`: Dead Man's Switch expired without user activity / check-in.
-  * `0x02` = `DURESS_PIN`: Hardware Keystore panic wipe was triggered via Duress PIN.
-  * `0x03` = `MANUAL_SOS`: Explicit user-triggered emergency broadcast.
+* `TriggerReason` (1 B, UInt8):
+  * `0x01` = `CANARY_REASON_DEAD_MAN_TIMEOUT`: Dead Man's Switch expired without user activity / check-in.
+  * `0x02` = `CANARY_REASON_DURESS_PIN`: Hardware Keystore panic wipe was triggered via Duress PIN.
+  * `0x03` = `CANARY_REASON_MANUAL_SOS`: Explicit user-triggered emergency broadcast.
+* `CanaryId` (16 B): Unique alert UUID.
 * `TriggerTimestamp` (8 B, Int64 Big-Endian): UTC timestamp when emergency canary was triggered.
-* `EmergencyNoteLength` ($N$, 2 B, UInt16 Big-Endian): Length of user's custom emergency note in UTF-8 ($N \le 848$).
-* `Emergency Note` ($N$ B): Custom emergency note or status description.
-* `CSPRNG Noise Padding` ($848 - N$ B): Cryptographically secure random padding ensuring rigid 859-byte inner payload size.
+* `Latitude` / `Longitude` (8 B each, IEEE 754 Double Big-Endian): Optional last-known coordinates (`0.0` if unavailable).
+* `NoteLength` ($N$, 2 B, UInt16 Big-Endian): Length of emergency note ($N \le \text{CANARY\_MAX\_NOTE\_SIZE} = 300$).
+* `Note` ($N$ B): Emergency status description in UTF-8.
+* `CSPRNG Noise Padding` ($816 - N$ B): Cryptographically secure random padding ensuring rigid 859-byte inner payload size.
+
+#### Type 0x0C: Compressed Micro-Doc & Trusted Contact Introducer (`TYPE_COMPRESSED_MICRO_DOC`)
+##### Subtype 0x01: Deflate Markdown Micro-Doc (`MICRO_DOC_SUBTYPE_MARKDOWN`)
+* Layout: `SubType (1B = 0x01) | Alg (1B: 0x00 None, 0x01 Deflate) | UncompressedLen (2B BE <= 8192) | EncodedLen (2B BE <= 849) | EphemeralTTL (4B BE) | EncodedBytes (titleLen 2B + title <=128B + body) | CSPRNG Padding`. Enforces bounded `inflateBounded` against Zip-Bomb amplification (`MICRO_DOC_MAX_DECOMPRESSED_BYTES = 8192`).
+
+##### Subtype 0x02: Trusted Contact Introducer (`MICRO_DOC_SUBTYPE_INTRODUCER`)
+* Layout: `SubType (1B = 0x02) | Alg (1B = 0x02 Base-3329) | NameLen (1B <= 11) | Name | PackedQR (845 B) | CSPRNG Padding`.
+* `packIntroducerQrPayload` losslessly packs the 512 12-bit ML-KEM-512 coefficients ($q = 3329$) from `768 B` into `749 B` in radix 3329, appended with the `96 B` high-entropy tail (`32 B rho + 32 B X25519 pk + 32 B Seed_init`), allowing a full 864-byte handshake card to be transmitted inside a single 900-byte frame.
+
+#### Type 0x0D: Sealed Group Invite (`TYPE_SEALED_GROUP_INVITE`)
+* Single-frame zero-metadata group invite delivering an AES-256-GCM sealed group key solely to `recipientMemberId` without exposing any third-party member roster.
+* Fixed 95-byte header: `Version(1B=1) | Flags(1B) | GroupId(16B) | GroupEpoch(4B BE) | InviterMemberId(16B) | RecipientMemberId(16B) | CurrentCounter(4B BE) | DhtChannelSalt(16B) | ReplicationK(1B) | TtlHours(2B BE) | TransportFlags(1B) | SealedKeyNonce(12B) | SealedKeyLen(2B BE) | GroupNameLen(1B) | DhtHintLen(2B BE)`, followed by `SealedGroupKey` (`48..160` B, AAD `"PQCHAT_SEALED_GROUP_INVITE_V1"` + parameters), `GroupName` (`<=64` B), `DhtBootstrapHint` (`<=256` B), and CSPRNG padding to 859 B.
+
+#### Type 0x0E: Ratchet Resynchronization Beacon (`TYPE_RATCHET_RESYNC`)
+* Fixed 20-byte header (`RATCHET_RESYNC_HEADER_SIZE`): `Version(1B=1) | Flags(1B: 0x01 RESYNC_FLAG_HAS_HYBRID_PK) | ResyncEpoch(4B BE) | SenderCounterOut(4B BE) | ResyncTimestampUtc(8B BE) | HybridPkLen(2B BE)`, followed by optional 832-byte Hybrid KEM public key (`T3_PUBLIC_KEY_SIZE`) and CSPRNG padding to 859 B. Keyed and addressed from `resyncRootKey` per §6.4.
+
+#### Type 0x0F: Decentralized Key Revocation (`TYPE_KEY_REVOCATION`)
+* Fixed 165-byte header (`KEY_REVOCATION_FIXED_HEADER_SIZE`): `Version(1B=1) | Flags(1B: 0x01 REQUIRE_QR_REHANDSHAKE, 0x02 GROUP_SCOPED) | ReasonCode(1B: 0x01..0x04) | RevokedEpoch(8B BE) | RevokedAtTimestampUtc(8B BE) | GroupId(16B) | CompromisedIdentityHash(32B) | OfflineMasterPublicKey(32B) | OfflineMasterSignature(64B) | IdLen(1B) | NoteLen(1B)`, followed by `RevokedIdentifier` (`<=64` B), `Note` (`<=160` B), and CSPRNG padding to 859 B. Signature binds `"PQCHAT_KEY_REVOCATION_FRAME_V1"` over all fields (`BinaryFrameCodec.buildKeyRevocationTranscript`).
+
+### 7.5. Cover ACK & Read-Receipt Protocol (`CoverAckProtocol`)
+* **Addressing & Keying:** For a target message (`messageId` / `seqNum`) under `ratchetKey`:
+  $$\text{EdSeed}_{ACK} = \text{HMAC-SHA256}(ratchetKey, \text{"ACK"} \parallel messageId), \quad \text{Target}_{ACK} = \text{SHA-1}(\text{Ed25519}(EdSeed_{ACK}).pk)$$
+  $$\text{AesKey}_{ACK} = \text{HMAC-SHA256}(ratchetKey, \text{"ACK\_AES\_"} \parallel messageId), \quad \text{AAD} = \text{Target}_{ACK} \parallel \text{"ACK"}$$
+* **872-Byte Inner Plaintext Layout:** `ACK_MAGIC ("PQAC", 4B) | SeqNum (4B BE) | TimestampUTC (8B BE) | MsgIdLen (2B BE) | MsgId (<=64B) | Optional Read-Receipt Block (16B: READ_RECEIPT_MAGIC "PQRR" 4B + readBaseSeq 4B BE + readSeqBitmap 8B BE 64-bit window) | CSPRNG Noise`, AEAD-wrapped to **900 bytes**.
+
+### 7.6. Dual-Stack Transport (`DualStackDhtClient`) & libp2p Fallback
+`DualStackDhtClient` coordinates BitTorrent Mainline BEP-44 (`primaryDht`) and `Libp2pKademliaTransport` (`secondaryLibp2p`, speaking `/ipfs/kad/1.0.0`, `/pqchat/direct/1.0.0`, Circuit Relay v2, and AutoNAT) across 5 `TransportMode` policies (`MAINLINE_BEP44_ONLY`, `LIBP2P_ONLY`, `DUAL_STACK_RACE`, `AUTO_FALLBACK` default with 3-failure circuit breaker, and `PRIORITY_ROUTED` using `TransportPriorityPolicy` so handshakes/small text prefer Mainline DHT with libp2p fallback while vector sketches and LPC-10 voice notes prefer direct libp2p streams with fragmented DHT fallback). When Tor is enabled, both stacks operate fail-closed through `EmbeddedTorManager` (`SOCKS5` / `TorTcpTunnelClient`).
+
+### 7.7. Offline Master Seed Backup (`ShamirSecretSharing` & `StegoIdentityBackup`)
+* **Threshold QR Shares (`PQSS`):** Splits the 32-byte Master Identity Seed over $\text{GF}(256)$ (AES polynomial `0x11B`, constant-time arithmetic, default $k=2, n=3$). Binary share layout: `"PQSS"(4B) | Ver(1B) | k(1B) | n(1B) | Idx(1B) | SecretId(4B) | Len(2B) | ShareData | CRC32(4B)`, QR prefix `"PQCHAT-SSS-V1:"`.
+* **Steganographic PNG-8 Backup (`PQBK`):** Compresses identity, contacts, and settings with bounded Deflate, derives an AES-256-GCM key via PBKDF2-HMAC-SHA512 (default 210,000 iterations, 32 B salt, 12 B IV, 54 B header bound as AAD), and embeds the ciphertext into procedural PNG-8 cover art under `STEG_BACKUP_MAGIC = "PQBK"`.
 
 ---
 
@@ -548,7 +605,7 @@ The 864-byte pairing payload ($pk_A \ (832\text{ B}) \parallel Seed_{init} \ (32
    * The 874-byte envelope bitstream is embedded into the least significant bits (LSB) of the palette color entries or indexed pixel stream.
    * Palette colors are perturbed by at most $\pm 1$ per channel, rendering visual differences invisible to human inspection and statistical image tests.
 3. **Extraction & Verification:**
-   * `Png8Compressor.extractPayload` reads the indexed stream, validates `STEG_MAGIC` and `CRC32`.
+   * `Png8Compressor.extractStegoFromPng8` reads the indexed stream, validates `STEG_MAGIC` (`"PQST"` for handshakes, or `STEG_BACKUP_MAGIC = "PQBK"` for identity backups) and `CRC32`.
    * If the image has been recompressed or altered, the CRC32 check fails gracefully, allowing the app to fall back to QR code scanning.
 
 ---
@@ -565,36 +622,43 @@ Variable query frequencies in DHT polling leak the number of active contacts and
 * **Anonymity Guarantee:** An observer monitoring the smartphone's UDP emission sees a completely invariant rate of 8 queries per interval, leaking zero information about contact count or chat activity.
 
 ### 10.2. Outbound Poisson WFQ Queue (`OutboundPoissonQueue`)
-All outbound DHT packets (direct messages, group broadcasts, chunk transfers, acknowledgments, and cover noise) pass through an 8-slot cyclic Weighted Fair Queueing scheduler:
+All outbound DHT packets pass through `OutboundPoissonQueue`, which enforces **strict priority** for `URGENT_CONTROL` ahead of an **8-slot cyclic Weighted Fair Queueing (WFQ)** scheduler across the remaining 4 traffic classes (`WFQ_CYCLE`):
+```text
+Strict Priority (preempts cycle):
+  URGENT_CONTROL   (Priority 1, weight 8) -> Handshakes (0x01), Rekeys (0x03/0x04), Group Control (0x06),
+                                             Safety Canary (0x0B), Sealed Invite (0x0D), Resync (0x0E), Key Revocation (0x0F)
+
+8-Slot Cyclic WFQ Schedule (WFQ_CYCLE):
+Slot:     [ 0 ]           [ 1 ]          [ 2 ]           [ 3 ]         [ 4 ]           [ 5 ]          [ 6 ]           [ 7 ]
+Class:   DIRECT_MESSAGE  GROUP_MESSAGE  DIRECT_MESSAGE  IMAGE_CHUNK   DIRECT_MESSAGE  GROUP_MESSAGE  DIRECT_MESSAGE  BACKGROUND_COVER
+Ratio:        50%             25%            50%           12.5%           50%             25%            50%            12.5%
 ```
-Slot:     [ 0 ]     [ 1 ]     [ 2 ]     [ 3 ]     [ 4 ]     [ 5 ]     [ 6 ]     [ 7 ]
-Class:   DIRECT    GROUP     DIRECT    GROUP     DIRECT    IMAGE     DIRECT    COVER
-Ratio:    50%       25%       50%       25%       50%      12.5%      50%      12.5%
-```
-* **Traffic Classes:**
-  1. `DIRECT` (Priority 4): 1-on-1 text messages, handshake finalize frames, rekey packets.
-  2. `GROUP` (Priority 3): Group chat messages and member control frames.
-  3. `IMAGE` (Priority 2): PNG8 media chunk packets.
-  4. `ACK` (Priority 1): Symmetrically encrypted cover acknowledgments.
-  5. `COVER` (Priority 0): CSPRNG Poisson dummy traffic.
-* **Anti-Starvation Guarantee:** Even under heavy user texting or image uploads, the `COVER` traffic slot executes every 8th cycle, maintaining continuous Poisson background traffic and preventing metadata leakage.
+* **5 `PacketClass` Definitions:**
+  1. `URGENT_CONTROL` (Priority 1, weight 8): Preempts the 8-slot cycle so handshakes, rekeys, and emergency controls suffer zero head-of-line delay.
+  2. `DIRECT_MESSAGE` (Priority 2, weight 4): 1-on-1 text (`0x02`), reactions (`0x07`), location pins (`0x08`), voice notes (`0x09`).
+  3. `GROUP_MESSAGE` (Priority 3, weight 2): Group chat messages (`0x02`/`0x07`/`0x08`/`0x09` when `isGroup = true`) and group polls (`0x0A`).
+  4. `IMAGE_CHUNK` (Priority 4, weight 1): Chunked binary / PNG-8 / RS-coded transfers (`0x05`).
+  5. `BACKGROUND_COVER` (Priority 5, weight 1): Cover ACKs, Blind Republish frames, and CSPRNG dummy cover traffic.
+* **Anti-Starvation Guarantee:** Even under heavy user texting or image uploads, slot 7 (`BACKGROUND_COVER`) executes every 8th cycle (invoking the cover provider if empty), maintaining continuous Poisson background traffic and preventing metadata leakage.
 
 ---
 
 ## 11. Formal Security Verification (docs/formal/)
 
-All fundamental protocol security guarantees have been symbolically verified using **ProVerif 2.05** under `docs/formal/` (32 lemmas across 8 models):
+All fundamental protocol security guarantees have been symbolically verified using **ProVerif 2.05** under `docs/formal/` (**62/62 queries across 10 models**, see `docs/formal/verification_summary.md`):
 
 | Security Property | Model File | Verified Cryptographic Guarantees | ProVerif Outcome |
 | :--- | :--- | :--- | :--- |
-| **Unified Protocol** | `pqchat_protocol.pv` | MasterKey, tracks $A \to B$ and $B \to A$, AAD payloads, SAS transcript, micro-payloads (`0x07`, `0x08`), and anti-replay | `RESULT: True` (12/12) |
+| **Unified Protocol** | `pqchat_protocol.pv` | MasterKey, tracks $A \to B$ and $B \to A$, AAD payloads, SAS transcript, `0x07`/`0x08`/`0x0C`/`0x0E`, Cover-ACK `PQRR`, Micro-Reply `0x5250`, anti-replay | `RESULT: True` (25/25) |
 | **Secrecy and Confirmation** | `pqchat_secrecy.pv` | Payload confidentiality and injective authentication in Hybrid KEM (ML-KEM-512 + X25519) | `RESULT: True` (5/5) |
 | **Forward Secrecy (FS)** | `pqchat_forward_secrecy.pv` | Past message protection upon chain state compromise in RAM | `RESULT: True` (2/2) |
 | **Self-Healing (PCS)** | `pqchat_post_compromise.pv` | Secrecy restoration after key compromise via asymmetric KEM rotation | `RESULT: True` (2/2) |
 | **Anti-Replay Protection** | `pqchat_replay.pv` | Injective packet acceptance and monotonic slot invalidation via tombstones | `RESULT: True` (2/2) |
-| **Unlinkability & Tombstones** | `pqchat_unlinkability.pv` | Observational equivalence of target addresses and indistinguishability of 900-byte tombstones | `RESULT: True` (1/1) |
+| **Unlinkability & Tombstones** | `pqchat_unlinkability.pv` | Observational equivalence of target addresses, rotated NodeIDs, real/cover/blind-republish packets, and 900-byte tombstones | `RESULT: True` (1/1) |
 | **Group Protocol and PCS/FS** | `pqchat_group_protocol.pv` | Sender key distribution, AAD binding, and group PCS/FS on member leave | `RESULT: True` (4/4) |
-| **Duress Wipe & Row-Bound V2**| `pqchat_duress_wipe.pv` | Hardware master key erasure irreversibility, decoy screen activation, and SQLite row/column swap resistance (`MAGIC_ROW_BOUND_V2`) | `RESULT: True` (4/4) |
+| **Duress Wipe & Row-Bound V2**| `pqchat_duress_wipe.pv` | Hardware master key erasure irreversibility, decoy screen activation, and SQLite row/column swap resistance (`messages`, `polls`, `poll_votes`) | `RESULT: True` (12/12) |
+| **Public BEP-44 & Reachability** | `pqchat_dht_public_ops_and_reachability.pv` | Public BEP-44 `get`/`put`, group & `0x0E` resync, plus non-vacuity reachability checks | `RESULT: True` (8/8) |
+| **Negative Control Model** | `pqchat_control_weakened_assumption.pv` | Weakened `pk == expected_pk` falsification proving model soundness | `RESULT: True` (1/1) |
 
 To run the automated formal verification suite:
 ```bash
@@ -612,7 +676,7 @@ In accordance with project guidelines, tests are structured into two categories:
    * Completes in under two minutes, automatically skipping tests annotated with `@Tag("slow")`.
 2. **Slow Integration & Statistical Tests (Nightly CI):**
    * Repository tests (`org.pqchat.dht.data.repository.*`), Monte Carlo statistical tests (`TrafficThreatModelStatisticalTest`), and loopback measurements (`LoopbackMeasurementHarnessTest`) are tagged with `@Tag("slow")`.
-   * Executed in a dedicated GitHub Actions nightly workflow (`.github/workflows/nightly.yml`) at 02:00 UTC or on-demand locally:
+   * Executed in a dedicated GitHub Actions nightly workflow (`.github/workflows/nightly.yml`) at **22:00 UTC** daily or on-demand locally:
      ```bash
      .\gradlew.bat testDebugUnitTest -DrunSlowTests=true
      # or

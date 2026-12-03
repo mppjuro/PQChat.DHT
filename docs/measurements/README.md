@@ -38,13 +38,13 @@ Measurements were executed across three representative network profiles:
 
 ### 3.1. Self-Notes Loopback Architecture
 Each `runLoopbackIteration`:
-1. Generates a one-time ephemeral seed (32 bytes CSPRNG) and Ed25519 keypair $`(pk_i, sk_i)`$.
-2. Computes the rendezvous address in DHT space: $`	ext{Target}_i = 	ext{SHA-1}(pk_i)`$.
+1. Generates a one-time ephemeral seed (32 bytes CSPRNG) and Ed25519 keypair $(pk_i, sk_i)$.
+2. Computes the rendezvous address in DHT space: $\text{Target}_i = \text{SHA-1}(pk_i)$.
 3. Prepares a test payload of **rigid size of exactly 900 bytes** (`BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES`).
-   - In Bencode encoding, the payload encodes as `"900:"` + 900 B = **904 bytes**, satisfying the rigid BEP 44 limit ($`\le 1000`$ B).
+   - In Bencode encoding, the payload encodes as `"900:"` + 900 B = **904 bytes**, satisfying the rigid BEP 44 limit ($\le 1000$ B).
 4. Executes `putMutable` with flag **`skipLocalStore = true`**, bypassing local RAM cache and forcing live KRPC transmission to public DHT nodes.
 5. Queries the record with `getMutable` (`skipLocalStore = true`), verifies the Ed25519 signature and bitwise payload integrity.
-6. Records $`	ext{RTT}_{	ext{PUT}}`$, $`	ext{RTT}_{	ext{GET}}`$, $`	ext{RTT}_{	ext{TOTAL}}`$ and validates responding node quorum.
+6. Records $\text{RTT}_{\text{PUT}}$, $\text{RTT}_{\text{GET}}$, $\text{RTT}_{\text{TOTAL}}$ and validates responding node quorum.
 
 ### 3.2. Data Retention Evaluation (Retention Scenarios)
 Retention evaluation in `evaluateRetentionScenarios`:

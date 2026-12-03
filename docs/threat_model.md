@@ -9,8 +9,8 @@ It defines the adversary profile, mathematical metadata leakage mechanisms, impl
 ## 1. Introduction and Transport Architecture
 
 PQChat.DHT is a fully decentralized (*serverless*), post-quantum mobile messenger for the Android platform, leveraging the BitTorrent Mainline DHT (Kademlia KRPC UDP) as an ephemeral *Store-and-Forward* buffer for 24–72 hours:
-- **Asymmetric Layer (KEM):** ML-KEM-512 (FIPS 203 / Kyber-512) for shared secret agreement during QR pairing and periodic key rotation (*Rekeying* every 50 messages).
-- **Symmetric Layer (AEAD):** AES-256-GCM with a 256-bit key, 12-byte IV, 16-byte authentication tag, and AAD bound to the target address, frame type, and transmission direction.
+- **Asymmetric Layer (Hybrid KEM):** Hybrid **ML-KEM-512 + X25519** (FIPS 203 + RFC 7748; $pk = 832\text{ B}$, $ct = 800\text{ B}$) for shared secret agreement during QR pairing and periodic key rotation (*Rekeying* every 50 messages).
+- **Symmetric Layer (AEAD):** AES-256-GCM with a 256-bit key, 12-byte IV, 16-byte authentication tag, and AAD bound to `Target || Direction` for 1-on-1 frames or `Target || GroupID || SenderMemberID` for group frames (while `msgType`, `seqNum`, `ackNum`, and `timestampUTC` sit inside the authenticated 13-byte encrypted header).
 - **BEP 44 Transport:** Messages are published as mutable records at target address $\text{Target} = \text{SHA-1}(pk_{\text{Ed25519}})$, with a strict fixed payload size of exactly 900 bytes (`MAX_FRAME_PAYLOAD_BYTES = 900`). Encoded in Bencode format (`900:...`), the record is exactly 904 bytes, strictly satisfying the BEP 44 limit ($\le 1000$ B; a raw 1000 B payload encoded in Bencode would produce 1005 B and be rejected by DHT nodes). Unused payload space is padded with CSPRNG cryptographic noise (`SecureRandom` padding).
 - **Deterministic Track Separation (Dual Unidirectional Chains):** Independent tracks $A \to B$ and $B \to A$ driven by separate sequence counters ($Counter_{\text{out}}$, $Counter_{\text{in}}$).
 - **Key Hopping (Ephemeral Address Hopping):** Each message $i$ is published at a unique target address:
@@ -128,7 +128,7 @@ In the application, `AdaptivePollingManager` implements 4 energy states:
 2. `APP_ACTIVE_OTHER` ($T = 60\text{ s} / 1\text{ min}$): App in foreground, other screens, cover traffic active.
 3. `BACKGROUND_IDLE` ($T = 300\text{ s} / 5\text{ min}$): Screen on, app backgrounded, cover traffic active.
 4. `DOZE_SLEEP` ($T = 900\text{ s} / 15\text{ min}$): Device locked / sleeping.
-   - **Key Principle:** In Doze mode, background execution is throttled by the OS. **Poisson cover traffic is disabled**, and wakeups occur strictly periodically via `WorkManager` / `AlarmManager.setAndAllowWhileIdle`. This prevents battery drain and process termination by the Android LMK.
+   - **Key Principle:** In Doze mode, the continuous in-process coroutine loop is paused by the OS. Instead, wakeups occur strictly periodically via `WorkManager` (`PollingWorker`) and `AlarmManager.setAndAllowWhileIdle` (`DhtAlarmReceiver`), which coalesce **1–2 bounded Poisson ticks** (`executeDozePoissonPass` / `processCoverTrafficTick`) into the existing wake window (suppressed whenever Tor is in `BLOCKED_ERROR`). This preserves cover-traffic liveness without triggering continuous modem drain or LMK termination.
 
 ### 3.6. Metadata Leakage Vector via Tombstone Records (Slot Cleanup)
 In BEP 44-compliant distributed DHT stores, after a message is received and acknowledged via an ACK, the sender overwrites the original transmission slot to prevent recovery of archival ciphertexts from Kademlia nodes (Forward Secrecy at the DHT storage level).
@@ -155,7 +155,7 @@ In a serverless, zero-account messaging architecture without central PKI or revo
    - `KeyRevocationManager.deriveOfflineMasterKeyPair` deterministically derives a dedicated Ed25519 Offline Master Key via HKDF-SHA512 (`salt = "PQCHAT_OFFLINE_MASTER_KEY_SALT_V1"`, `info = "ed25519-offline-revocation-key-v1"`). The private signing seed is never transmitted over the DHT and is zeroed from RAM immediately after signing.
 2. **Type `0x0F` (`TYPE_KEY_REVOCATION`) 900-Byte Frame:**
    - The revocation certificate carries `version` (1 B), `flags` (1 B: `GROUP_SCOPED`, `REQUIRE_QR_REHANDSHAKE`), `reasonCode` (1 B), monotonic `revokedEpoch` (8 B), `revokedAtTimestampUtc` (8 B), `groupId` (16 B), `compromisedIdentityHash` (32 B), `offlineMasterPublicKey` (32 B), `offlineMasterSignature` (64 B), and length-delimited `revokedIdentifier` and `note`, padded with CSPRNG noise to **exactly 900 bytes** (`MAX_FRAME_PAYLOAD_BYTES`, 904 B Bencode) so external DHT observers cannot distinguish revocations from normal traffic or cover chaff.
-   - The Ed25519 signature binds a domain-separated transcript (`"PQCHAT_FRAME_0F_KEY_REVOCATION_V1" || version || flags || reasonCode || revokedEpoch || timestamp || groupId || compromisedIdentityHash || revokedIdentifier || note`).
+   - The Ed25519 signature binds a domain-separated transcript (`"PQCHAT_KEY_REVOCATION_FRAME_V1" || version || flags || reasonCode || revokedEpoch || revokedAtTimestampUtc || groupId || compromisedIdentityHash || offlineMasterPublicKey || idLen || revokedIdentifier || noteLen || note`).
 3. **Verified Compromise Warning & Fail-Closed Quarantine:**
    - Upon receiving a `0x0F` frame, `KeyRevocationManager.verifyKeyRevocationFrame` enforces version bounds, pinned Offline Master Public Key matching (when bound), Ed25519 signature verification, and monotonic `revokedEpoch` replay rejection. Forged frames are dropped and logged as `FORGED_KEY_REVOCATION` adversarial telemetry.
    - Verified revocations trigger a persistent **Verified Compromise Warning** in `ChatRepository` and `ChatScreen`:
@@ -178,9 +178,12 @@ In a serverless, zero-account messaging architecture without central PKI or revo
 │ 5. Poisson Cover Traffic  │ 900 B CSPRNG records via lambda rate       │
 │ 6. Uniform Tombstones     │ 900 B CSPRNG at seq+1 (zero ACK leakage)   │
 │ 7. Stratified Polling     │ Constant-budget (N_poll = 8) target sample │
-│ 8. WFQ Poisson Queue      │ 5-class deterministic 8-slot queue frame   │
-│ 9. Lifecycle Adaptation   │ Noise disabled in Doze, intervals to 15m   │
-│10. Key Revocation (0x0F)  │ Offline Master Key signed 900B quarantine  │
+│ 8. WFQ Poisson Queue      │ Preemptive URGENT_CONTROL + 8-slot WFQ   │
+│ 9. Lifecycle Adaptation   │ Coroutine loop paused in Doze; coalesced │
+│                           │ 1-2 Poisson ticks in 15m wake windows    │
+│10. Key Revocation (0x0F)  │ Offline Master Key signed 900B quarantine│
+│11. Dual-Stack Fail-Closed │ Tor enforced across BEP-44 & libp2p      │
+│12. RS Coding Budget Caps  │ Max 256 records/attachment, 512/peer/24h │
 └───────────────────────────┴────────────────────────────────────────────┘
 ```
 
@@ -270,7 +273,7 @@ Even under an aggressive Sybil attack where the adversary controls 50% of the Ka
 | **10s Foreground Chat** | 10 s | Active | 9.5% | 200.2 KB/h | 522.8 mWh/h |
 | **1m App Active** | 60 s | Active | 12.9% | 57.4 KB/h | 133.1 mWh/h |
 | **5m Background Idle** | 300 s | Active | 16.1% | 34.5 KB/h | 70.8 mWh/h |
-| **15m Doze Sleep** | 900 s | **Disabled** | **11.2%** | **22.9 KB/h** | **41.3 mWh/h** |
+| **15m Doze Sleep** | 900 s | **Coalesced (Wake Windows Only)** | **11.2%** | **22.9 KB/h** | **41.3 mWh/h** |
 
 *Interpretation:* In deep Doze mode, disabling the noise generator reduces energy consumption by **92%** (from 522.8 mWh to 41.3 mWh), while bandwidth overhead drops to a nominal 22.9 KB/h, maintaining correlation at just 11.2%.
 
@@ -327,9 +330,10 @@ The following plot (generated on the 150-node cluster by `tools/testbed/testbed_
 #### D. Continuous Verification in GitHub Actions (Nightly & Workflow Dispatch)
 To guarantee continuous verification of correlation resistance without prolonging the local development cycle, the full testbed suite was integrated as an automated CI workflow:
 - Workflow file: [`.github/workflows/nightly.yml`](../.github/workflows/nightly.yml)
-- Schedule: runs nightly at **02:00 UTC** (`cron: '0 2 * * *'`).
-- Manual trigger: `workflow_dispatch` with configurable Monte Carlo iterations (`runs`), cluster size (`nodes`), and fast mode (`quick: true`).
+- Schedule: runs nightly at **22:00 UTC** (`cron: '0 22 * * *'`).
+- Manual trigger: `workflow_dispatch` with configurable release skipping (`skip_release`), fast smoke mode (`quick`), fake-DHT toggle (`use_fake_dht`), and emulator count (`nodes`).
 - Artifacts: automatic publication of CSV reports (`metrics_testbed_correlation.csv`, `metrics_threat_sim.csv`) and PNG plots as GitHub Actions artifacts.
+- See also the held-out **Blinded Private-DHT Traffic Analysis Experiment** (`docs/measurements/blinded_private_dht_experiment.md`), which evaluates `SILENCE`, `VANILLA_DHT`, `NO_MASKING`, `CONSTANT_POISSON`, and `EPOCH_POLICY` across `ACCESS_OPERATOR`, `DHT_NODE`, and `GLOBAL_TESTBED_OBSERVER` perspectives in `NORMAL` and `DOZE` regimes.
 
 ---
 
@@ -350,25 +354,35 @@ To protect user data from local attacks (physical extraction, on-device spyware,
 
 ### 7.1. Room Encryption Architecture: V2 Row/Column Binding and Swap Attack Mitigation
 
-Room database (SQLite) implements a hybrid security architecture combining hardware-backed AES-256-GCM and cryptographic context binding:
-1. **Encrypted Sensitive Payloads and Keys (Zero Plaintext at Rest):**
-   - All ratchet keys (`chainKeyOut`, `chainKeyIn`, `msgKey`), KEM keys (`skNew`), private Ed25519 seeds (`edPrivateKeySeed`), message texts, and binary files (`textContent`, `imageBytes`, `chunks`) are encrypted with a hardware AES-256-GCM master key from **Android Keystore**.
+Room database (SQLite, schema **v21** across **14 entities**) implements a hybrid security architecture combining hardware-backed AES-256-GCM and cryptographic context binding:
+1. **Encrypted Sensitive Payloads, Metadata, and Keys (Zero Sensitive Plaintext at Rest):**
+   - All sensitive columns are wrapped in `EncryptedBlob`, `EncryptedText`, or `EncryptedLong` and encrypted under the hardware AES-256-GCM master key from **Android Keystore**:
+     - `contacts` (`ContactEntity`): `name`, `chainKeyOut`, `chainKeyIn`, `sas`, `fingerprint`, `resyncRootKeyOut`, `resyncRootKeyIn`.
+     - `messages` (`MessageEntity`, row ID `${contactId}_${seqEpoch}_${seqNum}_${isOutgoing}`): `textContent`, `imageBytes`, `ackRatchetKey`, `slotEdSeed`, `senderMemberId`, `senderName`, `ephemeralTtlSeconds`, `expiresAtTimestamp`, `reaction`, `voiceBytes`, `replyToSeqEpoch`, `replyToSeqNum`.
+     - `skipped_keys` (`SkippedKeyEntity`): `msgKey`, `edPrivateKeySeed`.
+     - `pending_rekey_offers` (`PendingRekeyOfferEntity`): `skNew`.
+     - `chunks` (`ChunkEntity`) & `pending_chunk_transfers` (`PendingChunkTransferEntity`): `data`, `missingIndices`, `baseEdSeed`, `baseMsgKey`.
+     - `groups` (`GroupEntity`) & `group_members` (`GroupMemberEntity`): `groupName`, `myChainKeyOut`, `memberName`, `chainKeyIn`.
+     - `polls` (`PollEntity`) & `poll_votes` (`PollVoteEntity`): `creatorMemberId`, `creatorName`, `question`, `optionsJson`, `memberName`, `selectedBitmask`, `voteTimestamp`.
+     - `dht_outbox` (`DhtOutboxRecord`): `value` (900 B pre-signed frame).
+     - `restored_peers` (`RestoredPeer`): `name`.
 2. **Row/Column Swap Attack Mitigation (`MAGIC_ROW_BOUND_V2` = `0x52`):**
-   - *Vulnerability Vector in V1 Binding:* In early V1 designs (`AAD = table + id`), an attacker with physical or root access to SQLite could swap two ciphertext columns within the same row (e.g., swapping `chainKeyOut` and `chainKeyIn` in `contacts`, or swapping `textContent` with a draft field) without triggering an AEAD tag mismatch.
-   - *V2 Hardening:* The database engine enforces `MAGIC_ROW_BOUND_V2` (`0x52`, ASCII `'R'`). The binary header encapsulates:
+   - *Vulnerability Vector in V1 Binding:* In early V1 designs (`MAGIC_ROW_BOUND = 0x51`, `AAD = table + id`), an attacker with physical or root access to SQLite could swap two ciphertext columns within the same row (e.g., swapping `chainKeyOut` and `chainKeyIn` in `contacts`, or swapping `textContent` with another text column) without triggering an AEAD tag mismatch.
+   - *V2 Hardening & Anti-Downgrade:* The database engine enforces `MAGIC_ROW_BOUND_V2` (`0x52`, ASCII `'R'`) and `KeystoreConverters` strictly rejects legacy V1 (`0x51`) or unheaded ciphertext downgrades. The binary header encapsulates:
      `[MAGIC 1B (0x52)] + [tableLen 1B] + [table] + [idLen 2B BE] + [id] + [colLen 1B] + [col] + [IV 12B] + [Ciphertext + Tag 16B]`
      and verifies Additional Authenticated Data:
      $$\text{AAD} = table + \text{"+"} + id + \text{"+"} + column$$
-   - *Security Guarantee:* Any attempt to swap ciphertexts across rows or across columns produces an immediate `AEADBadTagException`. Formally proven in ProVerif (`pqchat_duress_wipe.pv`, Lemma 3 & 4).
-3. **Plaintext Relational Metadata (Contact Names, Timestamps, Ephemeral DHT Targets):**
-   - Relational and indexed fields (`ContactEntity.name`, `timestamp`, `ContactEntity.lastActive`, `MessageEntity.slotTarget`, `MessageEntity.ackTarget`, `status`, `seqNum`) remain as plaintext SQLite columns.
+   - *Security Guarantee:* Any attempt to swap ciphertexts across rows, columns, or tables produces an immediate `AEADBadTagException`. Formally proven in ProVerif (`pqchat_duress_wipe.pv`, 12/12 lemmas).
+3. **Plaintext Structural & Indexing Columns:**
+   - Only non-secret relational/routing and SQLite indexing fields remain plaintext: primary/foreign keys (`id`, `contactId`, `groupId`, `memberId`, `pollId`, `transferId`, `backupContactId`), timestamps & delivery state (`timestamp`, `lastActive`, `createdAt`, `expiresAt`, `status`, `retryCount`, `lastAttemptTimestamp`), sequence/bitmap state (`seqEpoch`, `seqNum`, `ackNum`, `counterOut`, `counterIn`, `rekeyEpoch`, `receivedBitmapBase`, `receivedBitmap`, `isInitiator`, `isVerified`, `isOutgoing`, `isActive`, `isMultiChoice`, `isClosed`, `voiceDurationMs`), ephemeral public DHT routing metadata (`slotTarget`, `ackTarget`, `dht_node_cache`, `dht_outbox` scheduling columns, `attachment_budgets`, `pkNew`), and `PendingRekeyOfferEntity.pkNew`.
    - **Architectural Rationale:**
-     - *Query and Indexing Requirements:* SQLite B-trees require plaintext values for efficient sorting (`ORDER BY timestamp ASC/DESC`), pagination, and composite queries `(contactId, seqEpoch, seqNum)`. Block encryption with random IVs precludes sorting and fast indexing inside SQLite. Deterministic encryption (e.g., AES-SIV) would introduce frequency analysis and statistical correlation vulnerabilities.
-     - *Elimination of Native C/C++ Libraries:* Full page-level database encryption (e.g., SQLCipher) requires bundling compiled native binaries (`.so`), which would violate the core architectural rule of the project (**AGENTS.md §2: 100% pure Kotlin, zero C++/JNI**).
+     - *Query and Indexing Requirements:* SQLite B-trees require plaintext keys and ordering timestamps (`ORDER BY timestamp ASC/DESC`) for efficient pagination and composite queries `(contactId, seqEpoch, seqNum)`, while random-IV AEAD (`MAGIC_ROW_BOUND_V2`) protects contact names, group/member names, SAS codes, fingerprints, ephemeral TTLs, reactions, replies, polls, and message contents without deterministic encryption leakage.
+     - *Elimination of Native C/C++ Libraries:* Full page-level database encryption (e.g., SQLCipher) requires bundling compiled native binaries (`.so`), which violates the core architectural rule of the project (`AGENTS.md §1`: 100% pure Kotlin, zero C++/JNI).
    - **Residual Risk Assessment:**
-     - Metadata exposure risk is limited to an adversary possessing root privileges or performing forensic memory extraction on a powered-off device.
-     - In such a scenario, the adversary learns contact labels and transmission timestamps, but **cannot recover a single byte of message text or session keys** (the master key in Keystore is hardware-protected).
+     - Metadata exposure under root/offline flash extraction is strictly limited to opaque contact/group UUIDs, message counts, sequence numbers, and timestamps; **contact names, group names, SAS codes, fingerprints, ephemeral TTLs, reactions, poll questions/votes, message plaintexts, and all session keys remain encrypted under `MAGIC_ROW_BOUND_V2`**.
      - Ephemerality of DHT targets: addresses `slotTarget` and `ackTarget` undergo *Key Hopping* (changing every message) and expire in the public DHT network after 24–72 hours, preventing long-term external correlation.
+4. **Privacy-Preserving Research Telemetry Export (`PrivacyPreservingResearchExport`):**
+   - Optional research exports enforce `FORBIDDEN_EXPORT_FIELDS`, stripping all target prefixes, group IDs/prefixes, message prefixes, and exact wall-clock timestamps and exporting only coarse latency/offline histograms and aggregate counts.
 
 ### 7.2. Physical Coercion, Duress PIN, and Plausible Deniability
 
@@ -376,11 +390,12 @@ Under physical coercion (*rubber-hose cryptanalysis* or forced device unlock):
 1. **Duress PIN Activation (`KeystoreCrypto.deleteMasterKey`):**
    - The user enters a dedicated emergency Duress PIN instead of their normal PIN.
    - The application immediately invokes `KeystoreCrypto.deleteMasterKey()`, triggering an irreversible hardware-level erasure of the AES-256-GCM master key from the Android Keystore (StrongBox Keymaster / Titan M chip or TEE).
-   - In-memory master key caches and active session secrets are wiped immediately (`MasterKeyHolder.clear()`).
+   - In-memory sensitive key buffers and entity secrets are wiped immediately via `zeroSensitiveMemory()` / `fill(0)`.
+   - Clearnet fallback is blocked fail-closed across both Mainline BEP-44 and libp2p transports whenever embedded Tor is enabled and degraded.
 2. **Cryptographic Irreversibility:**
    - Without the Keystore master key, all local ciphertexts in Room SQLite become indistinguishable from pure cryptographic noise. The probability of recovering any message, ratchet key, or KEM secret is bounded by AES-256 security:
      $$P_{\text{recover}} < 2^{-256}$$
-   - Formally proved in ProVerif (`pqchat_duress_wipe.pv`, Lemma 1 & 2).
+   - Formally proved in ProVerif (`pqchat_duress_wipe.pv`, 12/12 lemmas).
 3. **Plausible Deniability via `DecoyNotesScreen`:**
    - Instead of displaying a suspicious crash or wiped screen, the app seamlessly launches `DecoyNotesScreen`, displaying a harmless personal note-taking interface populated with benign decoy notes.
    - To an adversary inspecting the device, the app appears to be an innocent utility, protecting the user from punitive consequences.
@@ -401,7 +416,7 @@ Master key management in `KeystoreCrypto`:
 ### 7.4. Enforcement of `ro=1` Flag (BEP 43) in All Leaf Node Queries
 
 Per BitTorrent BEP 43 (*Read-only DHT Nodes*):
-- PQChat.DHT operates exclusively in **Client-Only Leaf Node** mode (`AGENTS.md §1.4`) — the device never routes third-party queries or buffers third-party data.
+- PQChat.DHT operates exclusively in **Client-Only Leaf Node** mode (`AGENTS.md §1`) — the device never routes third-party queries or buffers third-party data.
 - The `ro=1` flag is strictly enforced in **all** KRPC queries sent by the client, including `find_node`, `get`, `ping`, and **`put` (BEP 44)**.
 - **Rationale for PUT Queries:** Even when a smartphone stores a mutable record (`put`), it does not become a routing node. Nodes receiving a `put` packet with `ro=1` store the record at the destination target, but **do not add the smartphone's IP and port to their Kademlia routing tables**. This shields the smartphone from unwanted incoming traffic, reflection/amplification attacks, and network topology mapping.
 
@@ -409,14 +424,14 @@ Per BitTorrent BEP 43 (*Read-only DHT Nodes*):
 
 Windows handling sensitive material enforce `FLAG_SECURE` (`WindowManager.LayoutParams.FLAG_SECURE`):
 1. **HandshakeScreen (QR Key Exchange):**
-   - The QR code displays the ML-KEM-512 public key ($pk_A$, 800 B) and secret initialization seed ($Seed_{\text{init}}$, 32 B).
+   - The QR code displays the Hybrid KEM public key ($pk_A$, 832 B: 800 B ML-KEM-512 + 32 B X25519) and public initialization seed ($Seed_{\text{init}}$, 32 B) = 864 B total.
    - Enabling `FLAG_SECURE` prevents malicious background apps (e.g., screen recording tools, spyware) from capturing QR code frames during pairing.
 2. **ChatScreen (Active Conversation):**
    - `FLAG_SECURE` blocks screenshots and hides chat previews in the Android system Recent Apps switcher, protecting against content leakage when the phone is temporarily unlocked by a third party.
 
 ### 7.6. Memory Hygiene and Elimination of Sensitive Data from Logs
 
-Per `AGENTS.md §8.1`:
+Per `AGENTS.md §1`:
 - All diagnostic modules (`MessageDebugLogger`, `ChatViewModel`, `ChatRepository`) are free of any logging of plaintext message content (`text`), private Ed25519 seeds (`edPrivateKeySeed`), secret handshake seeds (`seedInit`), and symmetric session keys (`msgKey`, `kHs`).
 - Diagnostic logs contain solely protocol metadata (event identifiers, frame types, sequence counters, payload sizes, and public target hashes).
 - In production builds (`release`), diagnostic logging is stripped at compile time (`BuildConfig.DEBUG == false`).

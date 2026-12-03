@@ -17,7 +17,7 @@ The protocol combines:
 * **Database Row-Bound AEAD (`MAGIC_ROW_BOUND_V2`):** SQLite database encryption where AAD strictly binds to $\text{table} \parallel \text{id} \parallel \text{column}$, mathematically defeating row/column swap attacks.
 * **Duress Hardware Key Purge:** Cryptographic deletion of Android Keystore master keys (`KeystoreCrypto.deleteMasterKey`) and deterministic activation of Decoy Notes mode upon duress PIN entry.
 
-Eight fundamental security pillars were formally verified:
+Eight fundamental security pillars plus public BEP-44 reachability and negative control falsification were formally verified (62 queries across 10 models):
 
 ### (1) Secrecy
 * **Secrecy of Master Key and Ratchet Chains (`pqchat_protocol.pv`, `pqchat_secrecy.pv`):**
@@ -30,6 +30,11 @@ Eight fundamental security pillars were formally verified:
   * `Query not attacker(secret_msg_B2A[]) is true`
   * `Query not attacker(secret_reaction_emoji[]) is true` (Type `0x07` Reaction)
   * `Query not attacker(secret_location_pin[]) is true` (Type `0x08` Location Pin)
+  * `Query not attacker(secret_micro_doc[]) is true` (Type `0x0C` Compressed Micro-Doc)
+  * `Query not attacker(secret_introducer_card[]) is true` & `secret_introducer_seed_C[]` (Type `0x0C` Trusted Contact Introducer)
+  * `Query not attacker(secret_read_bitmap[]) is true` & `secret_read_base_seq[]` (Cover-ACK `"PQRR"` Read Receipt)
+  * `Query not attacker(secret_resync_counter[]) is true` (Type `0x0E` Ratchet Resync)
+  * `Query not attacker(secret_reply_ref[]) is true` (Micro-Reply `0x5250`)
   * All payload contents exchanged in both directions are unreachable by a Dolev-Yao adversary.
 
 ### (2) Mutual Authentication and Transcript Binding (Authentication & SAS Binding)
@@ -66,7 +71,7 @@ Eight fundamental security pillars were formally verified:
   * `Query Observational equivalence is true`
   * DHT nodes observing queries to $\text{Target}_i = \text{SHA-1}(pk_i)$ cannot distinguish queries of session $(Alice, Bob)$ from queries of session $(Charlie, Dave)$ (Metadata-Free Rendezvous).
   * Ephemeral leaf `myNodeId` rotations emitted across network interface transitions (Wi-Fi / LTE / Tor circuits) remain unlinkable across sessions.
-  * The rigid 900-byte Tombstone record (CSPRNG noise) written upon message receipt is mathematically indistinguishable from normal 900-byte AES-256-GCM ciphertexts and from 900-byte Poisson cover traffic dummy packets.
+  * The rigid 900-byte Tombstone record (CSPRNG noise) written upon message receipt is mathematically indistinguishable from normal 900-byte AES-256-GCM ciphertexts, Blind Republish frames, and 900-byte Poisson cover traffic dummy packets.
 
 ### (7) Group Chat Protocol and Key Rotation (Group Protocol & PCS/FS)
 * **Secrecy of Group Sender Chain Key (`pqchat_group_protocol.pv`):**
@@ -92,10 +97,17 @@ Eight fundamental security pillars were formally verified:
   * `Query not event(SwappedRecordDecrypted(secret_db_payload[])) is true`
   * `Query not event(SwappedRecordDecrypted(secret_poll_payload[])) is true`
   * `Query not event(SwappedRecordDecrypted(secret_vote_bitmask[])) is true`
+  * `Query not event(SwappedRecordDecrypted(secret_reply_ref[])) is true` (`messages` micro-reply reference)
   * Tampering with or swapping database ciphertext blocks across different tables, rows, or columns (`messages`, `polls`, `poll_votes`) fails decryption (`AEADBadTagException`) due to cryptographic context binding to $AAD = \text{table} \parallel \text{id} \parallel \text{column}$.
 * **Strict `MAGIC_ROW_BOUND_V2` Anti-Downgrade Enforcement:**
   * `Query not event(LegacyDowngradeAccepted(secret_v1_plaintext[])) is true`
   * Room `KeystoreConverters` reject legacy V1 (`0x51`) and unheaded raw ciphertext downgrades.
+
+### (9) Public BEP-44 Ops & Reachability Sanity (`pqchat_dht_public_ops_and_reachability.pv`)
+* Models public BEP-44 `get`/`put` operations, `target`/`value`/`seq` equality checks, group messaging, and Type `0x0E` ratchet resync alongside 3 non-vacuous reachability sanity checks proving authentication events (`not event(...) is false`) are actually reachable (`8/8` PASS).
+
+### (10) Negative Control Falsification (`pqchat_control_weakened_assumption.pv`)
+* Deliberately weakens the `pk == expected_pk` check on BEP-44 probe verification so ProVerif **must falsify** authentication (`1/1` PASS), proving the formal model is non-vacuous and catches broken assumptions.
 
 ---
 
@@ -103,17 +115,22 @@ Eight fundamental security pillars were formally verified:
 
 | File | Description and Verified Properties |
 | :--- | :--- |
-| `pqchat_protocol.pv` | **Main Unified Protocol Model:** Proves secrecy of master key and chains, message payloads, injective mutual authentication with SAS and transcript binding, bidirectional exchange with AAD, micro-payloads (`0x07` Reaction, `0x08` Location Pin) authenticity, replay resistance, and 900-byte secure tombstones. (12 lemmas) |
-| `pqchat_secrecy.pv` | **Dedicated Secrecy & Key Confirmation Model:** Verification of $ChainKey_{A \to B}, ChainKey_{B \to A}$, payload secrecy, and injective agreement with hybrid X25519 + ML-KEM-512 handshake. (5 lemmas) |
-| `pqchat_forward_secrecy.pv` | **Forward Secrecy Model:** Formal proof protecting past messages upon compromise of subsequent chain states in device RAM. (2 lemmas) |
-| `pqchat_post_compromise.pv` | **Post-Compromise Security (PCS) Model:** Formal proof of self-healing state recovery following hybrid X25519 + ML-KEM-512 rotation. (2 lemmas) |
-| `pqchat_replay.pv` | **Anti-Replay Model:** Proof of injective packet acceptance for handshake and data transmission with slot invalidation. (2 lemmas) |
-| `pqchat_unlinkability.pv` | **Unlinkability & Tombstones Model:** Proof of observational equivalence (`diff-equivalence`) for target hopping, ephemeral `myNodeId` rotation, and indistinguishability of 900-byte tombstones from normal frames and cover traffic. (1 lemma) |
-| `pqchat_group_protocol.pv` | **Group Chat Protocol & Key Rotation Model:** Proof of secrecy of group sender key distribution in `0x06` frame via 1-on-1 channel (ML-KEM-512 + X25519), authenticity of group messages with AAD binding ($Target \parallel GroupID \parallel SenderMemberID$), and Forward Secrecy / Post-Compromise Security upon member departure ($groupEpoch + 1$). (4 lemmas) |
-| `pqchat_duress_wipe.pv` | **Duress Wipe & Row-Bound V2 Model:** Formal proof of master key erasure irreversibility, decoy mode activation correspondence, row/column swap resistance across all encrypted tables (`messages`, `polls`, `poll_votes`) with AAD context binding ($AAD = table \parallel id \parallel col$), and strict `MAGIC_ROW_BOUND_V2` anti-downgrade enforcement. (10 lemmas) |
-| `verify_lemmas.py` | Python validator automating regex verification of all 38 lemmas against ProVerif output. |
-| `run_verification.sh` | Shell script automating execution of proofs in ProVerif across all 8 models, result aggregation, verification of all 38 lemmas, and generating `report.txt`. |
+| `pqchat_protocol.pv` | **Main Unified Protocol Model:** Master key and chains, bidirectional AAD payloads, SAS binding, micro-payloads (`0x07`, `0x08`), `0x0C` Compressed Micro-Doc & Trusted Contact Introducer, Cover-ACK Read Receipts (`PQRR`), `0x0E` Ratchet Resync, `0x5250` Micro-Reply secrecy & injective authenticity, and 900-byte tombstones. (**25/25**) |
+| `pqchat_secrecy.pv` | **Dedicated Secrecy & Key Confirmation Model:** Verification of $ChainKey_{A \to B}, ChainKey_{B \to A}$, payload secrecy, and injective agreement with hybrid X25519 + ML-KEM-512 handshake. (**5/5**) |
+| `pqchat_forward_secrecy.pv` | **Forward Secrecy Model:** Formal proof protecting past messages upon compromise of subsequent chain states in device RAM. (**2/2**) |
+| `pqchat_post_compromise.pv` | **Post-Compromise Security (PCS) Model:** Formal proof of self-healing state recovery following hybrid X25519 + ML-KEM-512 rotation. (**2/2**) |
+| `pqchat_replay.pv` | **Anti-Replay Model:** Proof of injective packet acceptance for handshake and data transmission with slot invalidation. (**2/2**) |
+| `pqchat_unlinkability.pv` | **Unlinkability & Tombstones Model:** Observational equivalence (`diff-equivalence`) for target hopping, ephemeral `myNodeId` rotation, and indistinguishability of 900-byte real, cover, Blind Republish, and tombstone frames. (**1/1**) |
+| `pqchat_group_protocol.pv` | **Group Chat Protocol & Key Rotation Model:** Secrecy of group sender key distribution in `0x06` frame via 1-on-1 channel (ML-KEM-512 + X25519), authenticity of group messages with AAD binding ($Target \parallel GroupID \parallel SenderMemberID$), and Forward Secrecy / PCS upon member departure ($groupEpoch + 1$). (**4/4**) |
+| `pqchat_duress_wipe.pv` | **Duress Wipe & Row-Bound V2 Model:** Master key erasure irreversibility, decoy mode activation correspondence, row/column swap resistance across encrypted tables (`messages`, `polls`, `poll_votes`, including micro-reply references) with AAD binding ($AAD = table \parallel id \parallel col$), and strict `MAGIC_ROW_BOUND_V2` anti-downgrade enforcement. (**12/12**) |
+| `pqchat_dht_public_ops_and_reachability.pv` | **Public BEP-44 & Reachability Model:** Public BEP-44 GET/PUT target/value/seq equality, group & `0x0E` resync, plus reachability sanity queries confirming authentication events are reachable. (**8/8**) |
+| `pqchat_control_weakened_assumption.pv` | **Negative Control Model:** Deliberately omits `pk == expected_pk` verification and expects falsification to prove non-vacuity. (**1/1**) |
+| `verify_lemmas.py` | Dynamic Python verifier parsing live ProVerif output across all 10 models, checking required lemma patterns, and generating `verification_summary.md` & `verification_summary.json` with Kotlin/JVM traceability. |
+| `run_verification.sh` | Shell script automating execution of proofs in ProVerif across all 10 models, invoking `verify_lemmas.py`, and generating `report.txt`. |
+| `verification_summary.md` | Auto-generated traceability table and live pass/fail verdict (**62/62 PASS across 10 models**). |
 | `report.txt` | Full Dolev-Yao verification report generated by ProVerif. |
+
+> **Timing & Traffic-Analysis Boundary:** ProVerif verifies symbolic cryptographic properties under the Dolev-Yao model and abstracts away wall-clock timing. Empirical timing, burstiness, group-size (`2..10`), and Android Doze resistance are evaluated separately in [`docs/measurements/blinded_private_dht_experiment.md`](../measurements/blinded_private_dht_experiment.md).
 
 ---
 
@@ -122,13 +139,13 @@ Eight fundamental security pillars were formally verified:
 Executing the formal models requires **ProVerif** (version $\ge 2.04$):
 
 ```bash
-# Execute full verification suite (38 lemmas across 8 models):
+# Execute full verification suite (62 queries across 10 models):
 bash docs/formal/run_verification.sh
 ```
 
 The script automatically:
 1. Detects ProVerif binaries in PATH, `/usr/local/bin`, WSL Ubuntu, or compiles from Inria sources in Linux/CI environments.
-2. Executes symbolic analysis across each of the 8 `.pv` models.
-3. Verifies exact lemma formulas (38/38 PASS).
+2. Executes symbolic analysis across each of the 10 `.pv` models.
+3. Invokes `verify_lemmas.py` to verify all 62 queries and emit `verification_summary.md` and `verification_summary.json` (62/62 PASS).
 4. Generates a detailed verification report in `docs/formal/report.txt`.
-5. Returns exit code `0` when all lemmas pass.
+5. Returns exit code `0` when all queries pass.
