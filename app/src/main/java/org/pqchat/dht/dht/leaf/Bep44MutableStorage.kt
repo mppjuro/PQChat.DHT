@@ -53,6 +53,61 @@ class Bep44MutableStorage(
     val lastDhtError = AtomicReference<String?>(null)
     val lastOperationMetrics = AtomicReference(DhtOpMetrics())
 
+    data class StorageOperationTelemetry(
+        val operation: String,
+        val targetPrefix: String,
+        val payloadBytes: Int,
+        val rttMs: Long,
+        val nodesQueried: Int,
+        val nodesResponded: Int,
+        val lookupHops: Int,
+        val putNodesAttempted: Int,
+        val putNodesSucceeded: Int,
+        val success: Boolean,
+        val timestampEpochMs: Long = System.currentTimeMillis()
+    )
+
+    @Volatile
+    var onStorageOperation: ((StorageOperationTelemetry) -> Unit)? = null
+
+    private val operationTelemetryRing = java.util.concurrent.ConcurrentLinkedQueue<StorageOperationTelemetry>()
+
+    fun getRecentStorageTelemetry(): List<StorageOperationTelemetry> = operationTelemetryRing.toList()
+
+    private fun recordStorageTelemetry(event: StorageOperationTelemetry) {
+        operationTelemetryRing.add(event)
+        while (operationTelemetryRing.size > 512) {
+            operationTelemetryRing.poll()
+        }
+        onStorageOperation?.invoke(event)
+    }
+
+    private fun emitStorageTelemetry(
+        operation: String,
+        targetHex: String,
+        payloadBytes: Int,
+        startMs: Long,
+        metrics: DhtOpMetrics,
+        success: Boolean
+    ) {
+        val now = System.currentTimeMillis()
+        recordStorageTelemetry(
+            StorageOperationTelemetry(
+                operation = operation,
+                targetPrefix = targetHex.take(8),
+                payloadBytes = payloadBytes,
+                rttMs = (now - startMs).coerceAtLeast(0L),
+                nodesQueried = metrics.nodesQueried,
+                nodesResponded = metrics.nodesResponded,
+                lookupHops = metrics.lookupHops,
+                putNodesAttempted = metrics.putNodesAttempted,
+                putNodesSucceeded = metrics.putNodesSucceeded,
+                success = success,
+                timestampEpochMs = now
+            )
+        )
+    }
+
     fun generateLocalWriteToken(sender: InetSocketAddress): ByteArray {
         val senderIpBytes = sender.address?.address ?: sender.hostString.toByteArray(StandardCharsets.UTF_8)
         return CryptoUtils.hmacSha256(localWriteTokenSecret, senderIpBytes).copyOf(8)
@@ -225,6 +280,7 @@ class Bep44MutableStorage(
         probeAllReplicas: Boolean = false,
         minSeq: Long = -1L
     ): DhtLeafNode.MutableItem? = withContext(Dispatchers.IO) {
+        val tStart = System.currentTimeMillis()
         _totalGetCalls.incrementAndGet()
         val targetHex = CryptoUtils.toHex(target)
 
@@ -233,16 +289,19 @@ class Bep44MutableStorage(
             if (localItem != null && (minSeq < 0L || localItem.seq > minSeq)) {
                 val metrics = DhtOpMetrics(nodesQueried = 1, nodesResponded = 1, lookupHops = 1, tokensReceived = 1, putNodesAttempted = 0, putNodesSucceeded = 0, dhtError = null)
                 lastOperationMetrics.set(metrics)
+                emitStorageTelemetry("GET", targetHex, localItem.v.size, tStart, metrics, true)
                 logInfo(DhtLeafNode.TAG, "[PQChat] Loopback GET found=true")
                 return@withContext localItem.copy(nodesQueried = 1, nodesResponded = 1, lookupHops = 1)
             } else if (localItem != null && minSeq >= 0L && localItem.seq <= minSeq) {
                 val metrics = DhtOpMetrics(nodesQueried = 1, nodesResponded = 1, lookupHops = 1, tokensReceived = 1, putNodesAttempted = 0, putNodesSucceeded = 0, dhtError = null)
                 lastOperationMetrics.set(metrics)
+                emitStorageTelemetry("GET", targetHex, 0, tStart, metrics, false)
                 logInfo(DhtLeafNode.TAG, "[PQChat] Loopback GET found=false (stale seq ${localItem.seq} <= minSeq $minSeq)")
                 return@withContext null
             } else {
                 val metrics = DhtOpMetrics(nodesQueried = 0, nodesResponded = 0, lookupHops = 0, tokensReceived = 0, putNodesAttempted = 0, putNodesSucceeded = 0, dhtError = null)
                 lastOperationMetrics.set(metrics)
+                emitStorageTelemetry("GET", targetHex, 0, tStart, metrics, false)
                 logInfo(DhtLeafNode.TAG, "[PQChat] Loopback GET found=false")
                 return@withContext null
             }
@@ -253,6 +312,7 @@ class Bep44MutableStorage(
             if (localItem != null && (minSeq < 0L || localItem.seq > minSeq)) {
                 val metrics = DhtOpMetrics(nodesQueried = 0, nodesResponded = 1, lookupHops = 0, tokensReceived = 0, putNodesAttempted = 0, putNodesSucceeded = 0, dhtError = null)
                 lastOperationMetrics.set(metrics)
+                emitStorageTelemetry("GET", targetHex, localItem.v.size, tStart, metrics, true)
                 return@withContext localItem.copy(nodesQueried = 0, nodesResponded = 1, lookupHops = 0)
             }
         }
@@ -308,17 +368,17 @@ class Bep44MutableStorage(
         }
 
         if (candidatePool.isEmpty() || transport.torTransportMode == TorTransportMode.BLOCKED_ERROR) {
-            lastOperationMetrics.set(
-                DhtOpMetrics(
-                    nodesQueried = 0,
-                    nodesResponded = 0,
-                    lookupHops = 0,
-                    tokensReceived = 0,
-                    putNodesAttempted = 0,
-                    putNodesSucceeded = 0,
-                    dhtError = if (transport.torTransportMode == TorTransportMode.BLOCKED_ERROR) "Tor blocked" else null
-                )
+            val metrics = DhtOpMetrics(
+                nodesQueried = 0,
+                nodesResponded = 0,
+                lookupHops = 0,
+                tokensReceived = 0,
+                putNodesAttempted = 0,
+                putNodesSucceeded = 0,
+                dhtError = if (transport.torTransportMode == TorTransportMode.BLOCKED_ERROR) "Tor blocked" else null
             )
+            lastOperationMetrics.set(metrics)
+            emitStorageTelemetry("GET", targetHex, 0, tStart, metrics, false)
             return@withContext null
         }
 
@@ -555,9 +615,11 @@ class Bep44MutableStorage(
         val sigValid = finalBestItem != null
         logInfo(DhtLeafNode.TAG, "[PQChat] getMutable skipLocal=$skipLocalStore, candidates=$totalQueried, responded=$totalResponded, hops=$hops, found=${finalBestItem != null}, vFoundSize=$vFoundSize, sigValid=$sigValid")
         if (finalBestItem != null && minSeq >= 0L && finalBestItem.seq <= minSeq) {
+            emitStorageTelemetry("GET", targetHex, 0, tStart, metrics, false)
             logInfo(DhtLeafNode.TAG, "[PQChat] getMutable returning null because best seq ${finalBestItem.seq} <= minSeq $minSeq")
             return@withContext null
         }
+        emitStorageTelemetry("GET", targetHex, vFoundSize, tStart, metrics, finalBestItem != null)
         finalBestItem
     }
 
@@ -608,13 +670,18 @@ class Bep44MutableStorage(
         val targetHex = CryptoUtils.toHex(target)
 
         if (DhtLeafNode.isTestLoopbackMode) {
+            val opName = if (sk == null) "PUT_PRESIGNED" else "PUT"
             if (v.size != BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES) {
-                lastOperationMetrics.set(DhtOpMetrics(nodesQueried = 0, nodesResponded = 0, lookupHops = 0, tokensReceived = 0, putNodesAttempted = 0, putNodesSucceeded = 0, dhtError = "Invalid BEP-44 value size"))
+                val errMetrics = DhtOpMetrics(nodesQueried = 0, nodesResponded = 0, lookupHops = 0, tokensReceived = 0, putNodesAttempted = 0, putNodesSucceeded = 0, dhtError = "Invalid BEP-44 value size")
+                lastOperationMetrics.set(errMetrics)
+                emitStorageTelemetry(opName, targetHex, v.size, tStart, errMetrics, false)
                 return@withContext false
             }
             val signData = Bencode.encodeBep44SignData(v, seq, salt)
             if (!Ed25519Engine.verify(pk, signData, sig)) {
-                lastOperationMetrics.set(DhtOpMetrics(nodesQueried = 0, nodesResponded = 0, lookupHops = 0, tokensReceived = 0, putNodesAttempted = 0, putNodesSucceeded = 0, dhtError = "Invalid Ed25519 signature"))
+                val errMetrics = DhtOpMetrics(nodesQueried = 0, nodesResponded = 0, lookupHops = 0, tokensReceived = 0, putNodesAttempted = 0, putNodesSucceeded = 0, dhtError = "Invalid Ed25519 signature")
+                lastOperationMetrics.set(errMetrics)
+                emitStorageTelemetry(opName, targetHex, v.size, tStart, errMetrics, false)
                 return@withContext false
             }
             val localItem = DhtLeafNode.MutableItem(v, seq, pk, sig, salt, null, null)
@@ -622,15 +689,20 @@ class Bep44MutableStorage(
             if (existing == null || seq >= existing.seq) {
                 localMutableStore[targetHex] = localItem
             }
-            lastOperationMetrics.set(DhtOpMetrics(nodesQueried = 1, nodesResponded = 1, lookupHops = 1, tokensReceived = 1, putNodesAttempted = 1, putNodesSucceeded = 1, dhtError = null))
+            val okMetrics = DhtOpMetrics(nodesQueried = 1, nodesResponded = 1, lookupHops = 1, tokensReceived = 1, putNodesAttempted = 1, putNodesSucceeded = 1, dhtError = null)
+            lastOperationMetrics.set(okMetrics)
+            emitStorageTelemetry(opName, targetHex, v.size, tStart, okMetrics, true)
             logInfo(DhtLeafNode.TAG, "[PQChat] Loopback PUT success=true")
             return@withContext true
         }
 
         if (transport.torTransportMode == TorTransportMode.BLOCKED_ERROR) {
+            val opName = if (sk == null) "PUT_PRESIGNED" else "PUT"
             logInfo(DhtLeafNode.TAG, "[PQChat] putMutablePreSigned blocked: Tor Fail-Closed active")
-            lastOperationMetrics.set(DhtOpMetrics(nodesQueried = 0, nodesResponded = 0, lookupHops = 0, tokensReceived = 0, putNodesAttempted = 0, putNodesSucceeded = 0, dhtError = "Tor blocked"))
+            val errMetrics = DhtOpMetrics(nodesQueried = 0, nodesResponded = 0, lookupHops = 0, tokensReceived = 0, putNodesAttempted = 0, putNodesSucceeded = 0, dhtError = "Tor blocked")
+            lastOperationMetrics.set(errMetrics)
             lastDhtError.set("Tor blocked")
+            emitStorageTelemetry(opName, targetHex, v.size, tStart, errMetrics, false)
             return@withContext false
         }
 
@@ -921,6 +993,7 @@ class Bep44MutableStorage(
                 lastDhtError.set(finalMetrics.dhtError)
             }
             val rttMs = System.currentTimeMillis() - tStart
+            emitStorageTelemetry(if (sk == null) "PUT_PRESIGNED" else "PUT", targetHex, v.size, tStart, finalMetrics, allowLocalStore)
             logInfo(DhtLeafNode.TAG, "[PQChat] PUT tokenMap empty (skipLocalStore=$skipLocalStore, queried=${queriesSent.get()}, responded=${responsesReceived.get()}) rtt=${rttMs}ms err=${finalMetrics.dhtError}")
             return@withContext allowLocalStore
         }
@@ -1043,6 +1116,7 @@ class Bep44MutableStorage(
         }
 
         val rttMs = System.currentTimeMillis() - tStart
+        emitStorageTelemetry(if (sk == null) "PUT_PRESIGNED" else "PUT", targetHex, v.size, tStart, finalMetrics, putSuccess)
         logInfo(DhtLeafNode.TAG, "[PQChat] PUT success=$putSuccess rtt=${rttMs}ms queried=${queriesSent.get()} responded=${responsesReceived.get()} tokens=${tokenMap.size} putSent=$putNodesAttemptedCount putAck=$putOkCount err=${finalMetrics.dhtError}")
 
         putSuccess

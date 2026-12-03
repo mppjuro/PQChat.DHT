@@ -474,6 +474,16 @@ def generate_latex_report(summary: Dict[str, Any], out_dir: str, compile_pdf: bo
     ])
 
     tables_tex = "\n".join(t_lines)
+    begin_marker = "% BEGIN AUTO-GENERATED LIBP2P & BEP44 CONVERGENCE TABLES (tools/research_analyzer.py)"
+    end_marker = "% END AUTO-GENERATED LIBP2P & BEP44 CONVERGENCE TABLES (tools/research_analyzer.py)"
+    if os.path.isfile(tables_path):
+        with open(tables_path, "r", encoding="utf-8") as existing_f:
+            existing_tex = existing_f.read()
+        if begin_marker in existing_tex and end_marker in existing_tex:
+            start_i = existing_tex.index(begin_marker)
+            end_i = existing_tex.index(end_marker, start_i) + len(end_marker)
+            preserved_block = existing_tex[start_i:end_i].strip()
+            tables_tex = tables_tex.rstrip() + "\n\n" + preserved_block + "\n"
     with open(tables_path, "w", encoding="utf-8") as f:
         f.write(tables_tex)
 

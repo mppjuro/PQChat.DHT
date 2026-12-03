@@ -78,6 +78,20 @@ CANONICAL_HORIZONS: List[Tuple[str, float, float, float]] = [
 
 REPUBLISH_MODES: List[str] = ["NO_REPUBLISH", "OWN_REPUBLISH", "CROWD_REPUBLISH"]
 
+BEP44_FRAME_BYTES: int = 900
+
+PACKET_SIZE_TIERS: List[Tuple[str, int, int]] = [
+    ("<=0.9 KB (1 chunk)", 0, 900),
+    ("0.9-3.6 KB (2-4 chunks)", 901, 3600),
+    ("3.6-14.4 KB (5-16 chunks)", 3601, 14400),
+    (">14.4 KB (>16 chunks)", 14401, 10**9),
+]
+
+CONVERGENCE_CHUNK_COUNTS: List[int] = [1, 2, 4, 8, 16, 32]
+
+REPUBLISH_TABLES_BEGIN = "% BEGIN AUTO-GENERATED LIBP2P & BEP44 CONVERGENCE TABLES (tools/research_analyzer.py)"
+REPUBLISH_TABLES_END = "% END AUTO-GENERATED LIBP2P & BEP44 CONVERGENCE TABLES (tools/research_analyzer.py)"
+
 
 def student_t_critical_95(degrees_of_freedom: int) -> float:
     """Returns two-sided 95% Student-t critical value for the given degrees of freedom."""
@@ -916,6 +930,128 @@ def compute_percentiles(values: List[float]) -> Dict[str, float]:
     }
 
 
+def compute_pearson_correlation(xs: List[float], ys: List[float]) -> Dict[str, float]:
+    """Computes Pearson correlation coefficient, R-squared, OLS slope in ms/KB, and two-sided p-value."""
+    pairs = [(float(x), float(y)) for x, y in zip(xs, ys) if math.isfinite(x) and math.isfinite(y)]
+    n = len(pairs)
+    if n < 2:
+        return {
+            "n": n,
+            "r": 0.0,
+            "r_squared": 0.0,
+            "slope_ms_per_kb": 0.0,
+            "intercept_ms": float(pairs[0][1]) if n == 1 else 0.0,
+            "t_stat": 0.0,
+            "p_value": 1.0,
+        }
+
+    mean_x = sum(x for x, _ in pairs) / n
+    mean_y = sum(y for _, y in pairs) / n
+    sxx = sum((x - mean_x) ** 2 for x, _ in pairs)
+    syy = sum((y - mean_y) ** 2 for _, y in pairs)
+    sxy = sum((x - mean_x) * (y - mean_y) for x, y in pairs)
+
+    if sxx <= 1e-12:
+        return {
+            "n": n,
+            "r": 0.0,
+            "r_squared": 0.0,
+            "slope_ms_per_kb": 0.0,
+            "intercept_ms": mean_y,
+            "t_stat": 0.0,
+            "p_value": 1.0,
+        }
+
+    slope_per_byte = sxy / sxx
+    intercept_ms = mean_y - slope_per_byte * mean_x
+    slope_ms_per_kb = slope_per_byte * 1024.0
+    if syy <= 1e-12:
+        return {
+            "n": n,
+            "r": 0.0,
+            "r_squared": 0.0,
+            "slope_ms_per_kb": slope_ms_per_kb,
+            "intercept_ms": intercept_ms,
+            "t_stat": 0.0,
+            "p_value": 1.0,
+        }
+
+    r = max(-1.0, min(1.0, sxy / math.sqrt(sxx * syy)))
+    r_sq = r * r
+    if n >= 3 and abs(r) >= 1.0 - 1e-12:
+        t_stat = float("inf") if r > 0 else float("-inf")
+        p_val = 0.0
+    elif n >= 3:
+        t_stat = r * math.sqrt((n - 2) / max(1e-15, 1.0 - r_sq))
+        p_val = max(0.0, min(1.0, math.erfc(abs(t_stat) / math.sqrt(2.0))))
+    else:
+        t_stat = 0.0
+        p_val = 1.0
+
+    return {
+        "n": n,
+        "r": r,
+        "r_squared": r_sq,
+        "slope_ms_per_kb": slope_ms_per_kb,
+        "intercept_ms": intercept_ms,
+        "t_stat": t_stat if math.isfinite(t_stat) else 999.0,
+        "p_value": p_val,
+    }
+
+
+def _rank_with_ties(values: List[float]) -> List[float]:
+    """Assigns average 1-based ranks for Spearman rank correlation."""
+    n = len(values)
+    indexed = sorted(enumerate(values), key=lambda item: item[1])
+    ranks = [0.0] * n
+    i = 0
+    while i < n:
+        j = i
+        while j + 1 < n and indexed[j + 1][1] == indexed[i][1]:
+            j += 1
+        avg_rank = (i + j) / 2.0 + 1.0
+        for k in range(i, j + 1):
+            ranks[indexed[k][0]] = avg_rank
+        i = j + 1
+    return ranks
+
+
+def compute_spearman_correlation(xs: List[float], ys: List[float]) -> Dict[str, float]:
+    """Computes Spearman rank correlation rho and approximate two-sided p-value."""
+    pairs = [(float(x), float(y)) for x, y in zip(xs, ys) if math.isfinite(x) and math.isfinite(y)]
+    n = len(pairs)
+    if n < 2:
+        return {"n": n, "rho": 0.0, "p_value": 1.0}
+    rx = _rank_with_ties([x for x, _ in pairs])
+    ry = _rank_with_ties([y for _, y in pairs])
+    res = compute_pearson_correlation(rx, ry)
+    return {"n": n, "rho": res["r"], "p_value": res["p_value"]}
+
+
+def compute_empirical_cdf_curve(
+    values: List[float],
+    thresholds_ms: Optional[List[float]] = None,
+) -> List[Dict[str, float]]:
+    """Computes empirical latency convergence CDF fractions at fixed millisecond thresholds."""
+    grid = thresholds_ms or [50.0, 100.0, 200.0, 350.0, 500.0, 750.0, 1000.0, 1500.0, 2500.0, 5000.0, 10000.0]
+    clean = sorted(float(v) for v in values if math.isfinite(v) and v >= 0.0)
+    n = len(clean)
+    curve: List[Dict[str, float]] = []
+    for t in grid:
+        if n == 0:
+            frac = 0.0
+        else:
+            cnt = sum(1 for v in clean if v <= t)
+            frac = cnt / n
+        curve.append({
+            "threshold_ms": float(t),
+            "converged_fraction": frac,
+            "converged_pct": frac * 100.0,
+            "sample_count": n,
+        })
+    return curve
+
+
 def _parse_bool(val: Any, default: bool = False) -> bool:
     """Parses string or boolean value reliably."""
     if isinstance(val, bool):
@@ -1283,6 +1419,10 @@ class ResearchDataset:
         self.testbed_correlation_rows: List[Dict[str, Any]] = []
         self.adversarial_sim_rows: List[Dict[str, Any]] = []
         self.transport_benchmarks: List[Dict[str, Any]] = []
+        self.libp2p_correlation_logs: List[Dict[str, Any]] = []
+        self.transport_republish_calibrations: List[Dict[str, Any]] = []
+        self.republish_observations: List[Dict[str, Any]] = []
+        self.dht_retention_stats_reports: List[Dict[str, Any]] = []
         self.manifest: Optional[Dict[str, Any]] = None
         self.manifests: List[Dict[str, Any]] = []
         self.chunk_manifests: List[Dict[str, Any]] = []
@@ -1476,11 +1616,39 @@ class ResearchDataset:
             content = data_bytes.decode("utf-8", errors="replace")
             self._parse_file_content(name, content)
 
+    def _ingest_json_object(self, filename: str, data: Any) -> bool:
+        """Ingests structured offline telemetry JSON objects such as libp2p correlation logs and retention stats."""
+        if not isinstance(data, dict):
+            return False
+        handled = False
+        if "correlationLogs" in data and isinstance(data["correlationLogs"], list):
+            for entry in data["correlationLogs"]:
+                if isinstance(entry, dict):
+                    self._append_unique(
+                        "libp2p_correlation_logs",
+                        self.libp2p_correlation_logs,
+                        entry,
+                        ("eventId", "event_id"),
+                    )
+                    self._append_unique(
+                        "transport_benchmarks",
+                        self.transport_benchmarks,
+                        entry,
+                        ("eventId", "event_id"),
+                    )
+            handled = True
+        if "dhtRetentionAndConvergence" in data:
+            self.dht_retention_stats_reports.append(data)
+            handled = True
+        return handled
+
     def _load_from_json_file(self, json_path: str):
         with open(json_path, "r", encoding="utf-8", errors="replace") as f:
             content = f.read()
         try:
             data = json.loads(content)
+            if self._ingest_json_object(os.path.basename(json_path), data):
+                return
             if isinstance(data, dict) and "documents" in data and isinstance(data["documents"], list):
                 self.load_from_firestore_documents(data["documents"])
                 return
@@ -1605,6 +1773,14 @@ class ResearchDataset:
                 self.integrity_errors.append(f"Invalid session_manifest.json: {exc}")
             return
 
+        if filename.endswith(".json"):
+            try:
+                data = json.loads(content)
+                self._ingest_json_object(filename, data)
+            except Exception as exc:
+                self.integrity_errors.append(f"Invalid JSON file {filename}: {exc}")
+            return
+
         lines = content.strip().splitlines()
         if not lines:
             return
@@ -1664,14 +1840,35 @@ class ResearchDataset:
                 if key not in self._seen_keys["adversarial_sim_rows"]:
                     self._seen_keys["adversarial_sim_rows"].add(key)
                     self.adversarial_sim_rows.append(row)
-        elif "transport_benchmark" in filename or "dual_stack" in filename:
+        elif "transport_benchmark" in filename or "transport_comparison" in filename or "dual_stack" in filename:
             for idx, row in enumerate(reader):
-                self._append_unique("transport_benchmarks", self.transport_benchmarks, row, ("event_id", "eventId"))
-                if not (row.get("event_id") or row.get("eventId")):
+                if row.get("event_id") or row.get("eventId"):
+                    self._append_unique("transport_benchmarks", self.transport_benchmarks, row, ("event_id", "eventId"))
+                else:
                     key = f"{row.get('transportBackend') or row.get('transport_backend', '')}|{row.get('operation', '')}|{row.get('timestampEpochMs') or row.get('timestamp_epoch_ms') or idx}"
                     if key not in self._seen_keys["transport_benchmarks"]:
                         self._seen_keys["transport_benchmarks"].add(key)
                         self.transport_benchmarks.append(row)
+        elif "transport_republish_calibration" in filename:
+            for idx, row in enumerate(reader):
+                key = (
+                    f"{row.get('session_id') or row.get('sessionId', '')}|"
+                    f"{row.get('target_prefix') or row.get('targetPrefix', '')}|"
+                    f"{row.get('transport_backend') or row.get('transportBackend', '')}|"
+                    f"{row.get('initial_sent_epoch_ms') or row.get('initialSentEpochMs', idx)}"
+                )
+                if key not in self._seen_keys["transport_republish_calibrations"]:
+                    self._seen_keys["transport_republish_calibrations"].add(key)
+                    self.transport_republish_calibrations.append(row)
+        elif "republish_observations" in filename:
+            for idx, row in enumerate(reader):
+                key = (
+                    f"{row.get('trial_id', idx)}|{row.get('block_id', '')}|"
+                    f"{row.get('profile', '')}|{row.get('offline_hours', '')}"
+                )
+                if key not in self._seen_keys["republish_observations"]:
+                    self._seen_keys["republish_observations"].add(key)
+                    self.republish_observations.append(row)
         elif "master" in filename:
             for row in reader:
                 rec_type = row.get("record_type", "")
@@ -1681,6 +1878,22 @@ class ResearchDataset:
                     self._append_unique("ttl_samples", self.ttl_samples, row, ("record_id", "sample_id"))
                 elif rec_type == "GROUP_EVENT":
                     self._append_unique("group_events", self.group_events, row, ("record_id", "event_id"))
+                elif rec_type == "TRANSPORT_BENCHMARK":
+                    meta = row.get("error_or_status") or ""
+                    parsed_row = dict(row)
+                    for part in meta.split(";"):
+                        if "=" in part:
+                            mk, mv = part.split("=", 1)
+                            if mk == "backend":
+                                parsed_row["transport_backend"] = mv
+                            elif mk == "direct":
+                                parsed_row["used_direct_stream"] = mv
+                            elif mk == "pktType":
+                                parsed_row["packet_type"] = mv
+                            elif mk == "chunks":
+                                parsed_row["chunk_count"] = mv
+                    parsed_row.setdefault("operation", row.get("packet_role", ""))
+                    self._append_unique("transport_benchmarks", self.transport_benchmarks, parsed_row, ("record_id", "event_id"))
 
 
 class ResearchAnalyzer:
@@ -2094,6 +2307,577 @@ class ResearchAnalyzer:
                 "mann_whitney_u": ret_mwu,
             },
         }
+
+    def _extract_propagation_records(self) -> List[Dict[str, Any]]:
+        """Extracts normalized multi-node packet propagation records across libp2p OOB, libp2p Kademlia, and BEP-44 DHT storage."""
+        records: List[Dict[str, Any]] = []
+        seen_ids = set()
+
+        for row in self.dataset.transport_benchmarks:
+            ev_id = str(row.get("event_id") or row.get("eventId") or "")
+            if ev_id and ev_id in seen_ids:
+                continue
+            if ev_id:
+                seen_ids.add(ev_id)
+
+            if not _parse_bool(row.get("success"), True):
+                continue
+            rtt_ms = _safe_float(row.get("rtt_ms") or row.get("rttMs"), 0.0)
+            if rtt_ms <= 0.0:
+                continue
+
+            backend = str(row.get("transport_backend") or row.get("transportBackend") or "").upper()
+            op = str(row.get("operation") or "").upper()
+            used_direct = _parse_bool(row.get("used_direct_stream") or row.get("usedDirectStream"), False)
+            used_relay = _parse_bool(row.get("used_circuit_relay") or row.get("usedCircuitRelay"), False)
+            payload_bytes = max(1, _safe_int(row.get("payload_bytes") or row.get("payloadBytes"), BEP44_FRAME_BYTES))
+            chunk_count = max(
+                1,
+                _safe_int(
+                    row.get("chunk_count") or row.get("chunkCount"),
+                    math.ceil(payload_bytes / float(BEP44_FRAME_BYTES)),
+                ),
+            )
+            node_id = str(
+                row.get("node_id")
+                or row.get("nodeId")
+                or row.get("cohort_tag")
+                or row.get("cohortTag")
+                or row.get("session_id")
+                or row.get("sessionId")
+                or "node_default"
+            )
+
+            if used_direct or op.startswith("DIRECT_"):
+                layer = "LIBP2P_OOB"
+            elif "LIBP2P" in backend:
+                layer = "LIBP2P_KADEMLIA"
+            elif "MAINLINE" in backend or "BEP44" in backend or "BEP_44" in backend:
+                layer = "BEP44_DHT_FRAGMENTATION"
+            else:
+                continue
+
+            records.append({
+                "layer": layer,
+                "node_id": node_id,
+                "payload_bytes": payload_bytes,
+                "chunk_count": chunk_count,
+                "latency_ms": rtt_ms,
+                "used_direct_stream": used_direct,
+                "used_circuit_relay": used_relay,
+                "packet_type": str(row.get("packet_type") or row.get("packetType") or "SMALL_TEXT"),
+                "source": "transport_benchmarks",
+            })
+
+        for row in self.dataset.packet_events:
+            ev_id = str(row.get("event_id") or row.get("eventId") or "")
+            if ev_id and ev_id in seen_ids:
+                continue
+            if not _parse_bool(row.get("success"), True):
+                continue
+            rtt_ms = _safe_float(row.get("rtt_ms") or row.get("rttMs"), 0.0)
+            if rtt_ms <= 0.0:
+                continue
+            payload_bytes = max(1, _safe_int(row.get("payload_bytes") or row.get("payloadBytes"), BEP44_FRAME_BYTES))
+            chunk_count = max(1, math.ceil(payload_bytes / float(BEP44_FRAME_BYTES)))
+            node_id = str(
+                row.get("node_id")
+                or row.get("nodeId")
+                or row.get("session_id")
+                or row.get("sessionId")
+                or "node_default"
+            )
+            records.append({
+                "layer": "BEP44_DHT_FRAGMENTATION",
+                "node_id": node_id,
+                "payload_bytes": payload_bytes,
+                "chunk_count": chunk_count,
+                "latency_ms": rtt_ms,
+                "used_direct_stream": False,
+                "used_circuit_relay": False,
+                "packet_type": str(row.get("role") or "PACKET_EVENT"),
+                "source": "packet_events",
+            })
+
+        for row in self.dataset.republish_observations:
+            if not _parse_bool(row.get("phone_delivered"), False):
+                continue
+            lat = _safe_float(row.get("delivery_latency_ms"), 0.0)
+            net_bytes = _safe_int(row.get("network_cost_bytes"), 0)
+            if lat <= 0.0 or net_bytes <= 0:
+                continue
+            block_id = str(row.get("block_id") or "0")
+            records.append({
+                "layer": "BEP44_DHT_FRAGMENTATION",
+                "node_id": f"testbed_block_{block_id}",
+                "payload_bytes": net_bytes,
+                "chunk_count": max(1, math.ceil(net_bytes / float(BEP44_FRAME_BYTES))),
+                "latency_ms": lat,
+                "used_direct_stream": False,
+                "used_circuit_relay": False,
+                "packet_type": str(row.get("profile") or "REPUBLISH_TRIAL"),
+                "source": "republish_observations",
+            })
+
+        for row in self.dataset.loopback_rows:
+            if str(row.get("data_source", "MEASURED")).upper() != "MEASURED":
+                continue
+            if not _parse_bool(row.get("delivery_success"), False):
+                continue
+            lat = _safe_float(row.get("rtt_total_ms"), 0.0)
+            if lat <= 0.0:
+                continue
+            env = str(row.get("network_environment") or "UNKNOWN")
+            records.append({
+                "layer": "BEP44_DHT_FRAGMENTATION",
+                "node_id": f"loopback_{env}",
+                "payload_bytes": BEP44_FRAME_BYTES,
+                "chunk_count": 1,
+                "latency_ms": lat,
+                "used_direct_stream": False,
+                "used_circuit_relay": False,
+                "packet_type": "LOOPBACK_PUT_GET",
+                "source": "loopback_measured",
+            })
+
+        return records
+
+    def analyze_chunk_propagation_correlation(self) -> Dict[str, Any]:
+        """Computes multi-node correlation between chunk propagation latency and packet payload size across transport layers."""
+        records = self._extract_propagation_records()
+        all_sizes = [float(r["payload_bytes"]) for r in records]
+        all_lats = [float(r["latency_ms"]) for r in records]
+        distinct_nodes = sorted({r["node_id"] for r in records})
+
+        node_means = []
+        by_node_all: Dict[str, List[float]] = defaultdict(list)
+        for r in records:
+            by_node_all[r["node_id"]].append(float(r["latency_ms"]))
+        for vals in by_node_all.values():
+            if vals:
+                node_means.append(sum(vals) / len(vals))
+        if len(node_means) >= 2:
+            nm_avg = sum(node_means) / len(node_means)
+            nm_var = sum((m - nm_avg) ** 2 for m in node_means) / (len(node_means) - 1)
+            inter_node_cv = (math.sqrt(nm_var) / nm_avg) if nm_avg > 0.0 else 0.0
+            inter_node_spread = max(node_means) - min(node_means)
+        else:
+            inter_node_cv = 0.0
+            inter_node_spread = 0.0
+
+        layers_order = ["LIBP2P_OOB", "LIBP2P_KADEMLIA", "BEP44_DHT_FRAGMENTATION"]
+        by_layer: Dict[str, Dict[str, Any]] = {}
+
+        for layer in layers_order:
+            l_recs = [r for r in records if r["layer"] == layer]
+            l_sizes = [float(r["payload_bytes"]) for r in l_recs]
+            l_lats = [float(r["latency_ms"]) for r in l_recs]
+            l_nodes = sorted({r["node_id"] for r in l_recs})
+            pct = compute_percentiles(l_lats)
+            pearson = compute_pearson_correlation(l_sizes, l_lats)
+            spearman = compute_spearman_correlation(l_sizes, l_lats)
+            total_bits = sum(r["payload_bytes"] * 8.0 for r in l_recs)
+            total_sec = sum(r["latency_ms"] / 1000.0 for r in l_recs)
+            throughput_kbps = (total_bits / 1000.0 / total_sec) if total_sec > 0.0 else 0.0
+
+            per_node_summary: Dict[str, Dict[str, Any]] = {}
+            node_groups: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+            for r in l_recs:
+                node_groups[r["node_id"]].append(r)
+            for nid, n_recs in sorted(node_groups.items()):
+                n_lats = [float(x["latency_ms"]) for x in n_recs]
+                n_sizes = [float(x["payload_bytes"]) for x in n_recs]
+                n_pct = compute_percentiles(n_lats)
+                per_node_summary[nid] = {
+                    "sample_count": len(n_recs),
+                    "mean_payload_bytes": sum(n_sizes) / len(n_sizes),
+                    "mean_latency_ms": n_pct["avg"],
+                    "ci95_half_ms": n_pct["ci95_half"],
+                    "p50_ms": n_pct["p50"],
+                    "p95_ms": n_pct["p95"],
+                }
+
+            size_buckets: List[Dict[str, Any]] = []
+            for label, min_b, max_b in PACKET_SIZE_TIERS:
+                b_recs = [r for r in l_recs if min_b <= r["payload_bytes"] <= max_b]
+                b_lats = [float(r["latency_ms"]) for r in b_recs]
+                b_sizes = [float(r["payload_bytes"]) for r in b_recs]
+                b_chunks = [float(r["chunk_count"]) for r in b_recs]
+                b_pct = compute_percentiles(b_lats)
+                b_bits = sum(r["payload_bytes"] * 8.0 for r in b_recs)
+                b_sec = sum(r["latency_ms"] / 1000.0 for r in b_recs)
+                size_buckets.append({
+                    "tier_label": label,
+                    "min_bytes": min_b,
+                    "max_bytes": max_b,
+                    "sample_count": len(b_recs),
+                    "distinct_nodes": len({r["node_id"] for r in b_recs}),
+                    "mean_payload_bytes": (sum(b_sizes) / len(b_sizes)) if b_sizes else 0.0,
+                    "mean_chunks": (sum(b_chunks) / len(b_chunks)) if b_chunks else 0.0,
+                    "mean_latency_ms": b_pct["avg"],
+                    "ci95_half_ms": b_pct["ci95_half"],
+                    "p50_ms": b_pct["p50"],
+                    "p95_ms": b_pct["p95"],
+                    "throughput_kbps": (b_bits / 1000.0 / b_sec) if b_sec > 0.0 else 0.0,
+                })
+
+            by_layer[layer] = {
+                "sample_count": len(l_recs),
+                "distinct_nodes": len(l_nodes),
+                "node_ids": l_nodes,
+                "min_payload_bytes": int(min(l_sizes)) if l_sizes else 0,
+                "max_payload_bytes": int(max(l_sizes)) if l_sizes else 0,
+                "mean_payload_bytes": (sum(l_sizes) / len(l_sizes)) if l_sizes else 0.0,
+                "mean_chunks": (sum(r["chunk_count"] for r in l_recs) / len(l_recs)) if l_recs else 0.0,
+                "latency_percentiles": pct,
+                "pearson": pearson,
+                "spearman": spearman,
+                "throughput_kbps": throughput_kbps,
+                "per_node_summary": per_node_summary,
+                "size_buckets": size_buckets,
+            }
+
+        return {
+            "total_samples": len(records),
+            "distinct_nodes": len(distinct_nodes),
+            "node_ids": distinct_nodes,
+            "inter_node_latency_cv": inter_node_cv,
+            "inter_node_spread_ms": inter_node_spread,
+            "overall_pearson": compute_pearson_correlation(all_sizes, all_lats),
+            "overall_spearman": compute_spearman_correlation(all_sizes, all_lats),
+            "by_layer": by_layer,
+            "records": records,
+        }
+
+    def analyze_oob_vs_dht_convergence(
+        self,
+        chunk_corr: Optional[Dict[str, Any]] = None,
+        n_bootstrap: int = 1000,
+        seed: int = 42,
+    ) -> Dict[str, Any]:
+        """Generates latency convergence CDFs and chunk-scaling curves comparing libp2p out-of-band vs BEP-44 DHT fragmentation."""
+        corr = chunk_corr if chunk_corr is not None else self.analyze_chunk_propagation_correlation()
+        records = corr.get("records") or self._extract_propagation_records()
+
+        oob_recs = [r for r in records if r["layer"] == "LIBP2P_OOB"]
+        oob_effective_layer = "LIBP2P_OOB"
+        if not oob_recs:
+            oob_recs = [r for r in records if r["layer"] in ("LIBP2P_OOB", "LIBP2P_KADEMLIA")]
+            if oob_recs:
+                oob_effective_layer = "LIBP2P_KADEMLIA_FALLBACK"
+
+        dht_recs = [r for r in records if r["layer"] == "BEP44_DHT_FRAGMENTATION"]
+
+        oob_lats = [float(r["latency_ms"]) for r in oob_recs]
+        dht_lats = [float(r["latency_ms"]) for r in dht_recs]
+
+        oob_pct = compute_percentiles(oob_lats)
+        dht_pct = compute_percentiles(dht_lats)
+
+        def _milestones(pct: Dict[str, float], count: int) -> Dict[str, Any]:
+            return {
+                "sample_count": count,
+                "data_source": "MEASURED" if count > 0 else "NO_SAMPLES",
+                "t_conv_50_ms": pct["p50"],
+                "t_conv_90_ms": pct["p90"],
+                "t_conv_95_ms": pct["p95"],
+                "t_conv_99_ms": pct["p99"],
+                "mean_ms": pct["avg"],
+                "ci95_half_ms": pct["ci95_half"],
+            }
+
+        mwu = compute_mann_whitney_u(dht_lats, oob_lats)
+        diff_ci = compute_bootstrap_diff_ci95(dht_lats, oob_lats, n_bootstrap=n_bootstrap, seed=seed)
+
+        def _ratio(num: float, den: float) -> float:
+            return (num / den) if (num > 0.0 and den > 0.0) else 0.0
+
+        # Chunk-count latency convergence scaling across N in {1, 2, 4, 8, 16, 32}
+        oob_layer_stats = corr["by_layer"].get("LIBP2P_OOB", {})
+        if not oob_layer_stats.get("sample_count"):
+            oob_layer_stats = corr["by_layer"].get("LIBP2P_KADEMLIA", {})
+        dht_layer_stats = corr["by_layer"].get("BEP44_DHT_FRAGMENTATION", {})
+
+        def _project_or_measure(layer_recs: List[Dict[str, Any]], layer_stats: Dict[str, Any], n_chunks: int) -> Dict[str, Any]:
+            target_bytes = n_chunks * BEP44_FRAME_BYTES
+            lo_b = int(target_bytes * 0.65)
+            hi_b = int(target_bytes * 1.45)
+            matched = [float(r["latency_ms"]) for r in layer_recs if lo_b <= r["payload_bytes"] <= hi_b]
+            if matched:
+                mp = compute_percentiles(matched)
+                return {
+                    "sample_count": len(matched),
+                    "p50_ms": mp["p50"],
+                    "p95_ms": mp["p95"],
+                    "mean_ms": mp["avg"],
+                    "ci95_half_ms": mp["ci95_half"],
+                    "source": "MEASURED",
+                }
+            if not layer_recs:
+                return {
+                    "sample_count": 0,
+                    "p50_ms": None,
+                    "p95_ms": None,
+                    "mean_ms": None,
+                    "ci95_half_ms": None,
+                    "source": "NO_SAMPLES",
+                }
+            pearson = layer_stats.get("pearson", {})
+            slope_kb = float(pearson.get("slope_ms_per_kb", 0.0))
+            intercept = float(pearson.get("intercept_ms", 0.0))
+            base_p50 = float(layer_stats.get("latency_percentiles", {}).get("p50", 0.0))
+            base_p95 = float(layer_stats.get("latency_percentiles", {}).get("p95", 0.0))
+            payload_kb = target_bytes / 1024.0
+            est_mean = max(1.0, intercept + max(0.0, slope_kb) * payload_kb) if slope_kb > 0.0 else max(1.0, base_p50 * n_chunks)
+            ratio_95 = (base_p95 / base_p50) if base_p50 > 0.0 else 1.5
+            return {
+                "sample_count": 0,
+                "p50_ms": est_mean,
+                "p95_ms": est_mean * ratio_95,
+                "mean_ms": est_mean,
+                "ci95_half_ms": 0.0,
+                "source": "CALIBRATED_PROJECTION",
+            }
+
+        chunk_scaling_curve: List[Dict[str, Any]] = []
+        for n_chunks in CONVERGENCE_CHUNK_COUNTS:
+            payload_bytes = n_chunks * BEP44_FRAME_BYTES
+            oob_pt = _project_or_measure(oob_recs, oob_layer_stats, n_chunks)
+            dht_pt = _project_or_measure(dht_recs, dht_layer_stats, n_chunks)
+            oob_p50 = oob_pt["p50_ms"]
+            dht_p50 = dht_pt["p50_ms"]
+            ratio = _ratio(dht_p50 or 0.0, oob_p50 or 0.0)
+            chunk_scaling_curve.append({
+                "chunk_count": n_chunks,
+                "payload_bytes": payload_bytes,
+                "payload_kb": payload_bytes / 1024.0,
+                "libp2p_oob": oob_pt,
+                "bep44_dht": dht_pt,
+                "convergence_speedup_ratio": ratio,
+            })
+
+        thresholds = [50.0, 100.0, 200.0, 350.0, 500.0, 750.0, 1000.0, 1500.0, 2500.0, 5000.0, 10000.0]
+        return {
+            "oob_effective_layer": oob_effective_layer,
+            "cdf_curves": {
+                "libp2p_oob": compute_empirical_cdf_curve(oob_lats, thresholds),
+                "bep44_dht_fragmentation": compute_empirical_cdf_curve(dht_lats, thresholds),
+            },
+            "milestones": {
+                "libp2p_oob": _milestones(oob_pct, len(oob_lats)),
+                "bep44_dht_fragmentation": _milestones(dht_pct, len(dht_lats)),
+            },
+            "statistical_comparison": {
+                "mann_whitney_u": mwu,
+                "diff_bep44_minus_oob_ci95": diff_ci,
+                "speedup_ratio_p50": _ratio(dht_pct["p50"], oob_pct["p50"]),
+                "speedup_ratio_p90": _ratio(dht_pct["p90"], oob_pct["p90"]),
+                "speedup_ratio_p95": _ratio(dht_pct["p95"], oob_pct["p95"]),
+            },
+            "chunk_scaling_curve": chunk_scaling_curve,
+        }
+
+    def export_convergence_artifacts(
+        self,
+        oob_conv: Dict[str, Any],
+        chunk_corr: Dict[str, Any],
+    ) -> Tuple[str, str]:
+        """Exports latency convergence curves and multi-node chunk propagation correlation as CSV and JSON."""
+        csv_path = os.path.join(self.output_dir, "convergence_curves_libp2p_vs_bep44.csv")
+        json_path = os.path.join(self.output_dir, "convergence_curves_libp2p_vs_bep44.json")
+
+        oob_cdf = oob_conv.get("cdf_curves", {}).get("libp2p_oob", [])
+        dht_cdf = oob_conv.get("cdf_curves", {}).get("bep44_dht_fragmentation", [])
+        dht_by_thresh = {pt["threshold_ms"]: pt for pt in dht_cdf}
+
+        with open(csv_path, "w", encoding="utf-8", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow([
+                "curve_type",
+                "x_key",
+                "x_value",
+                "libp2p_oob_value",
+                "libp2p_oob_p95_or_pct",
+                "bep44_dht_value",
+                "bep44_dht_p95_or_pct",
+                "speedup_ratio",
+                "data_source",
+            ])
+            for pt in oob_cdf:
+                t_ms = pt["threshold_ms"]
+                d_pt = dht_by_thresh.get(t_ms, {"converged_fraction": 0.0, "converged_pct": 0.0})
+                writer.writerow([
+                    "CDF",
+                    "threshold_ms",
+                    f"{t_ms:.1f}",
+                    f"{pt['converged_fraction']:.6f}",
+                    f"{pt['converged_pct']:.2f}",
+                    f"{d_pt['converged_fraction']:.6f}",
+                    f"{d_pt['converged_pct']:.2f}",
+                    "",
+                    "MEASURED",
+                ])
+            for pt in oob_conv.get("chunk_scaling_curve", []):
+                oob_p = pt["libp2p_oob"]
+                dht_p = pt["bep44_dht"]
+                oob_v = f"{oob_p['p50_ms']:.3f}" if oob_p["p50_ms"] is not None else ""
+                oob_p95 = f"{oob_p['p95_ms']:.3f}" if oob_p["p95_ms"] is not None else ""
+                dht_v = f"{dht_p['p50_ms']:.3f}" if dht_p["p50_ms"] is not None else ""
+                dht_p95 = f"{dht_p['p95_ms']:.3f}" if dht_p["p95_ms"] is not None else ""
+                writer.writerow([
+                    "CHUNK_SCALING",
+                    "chunk_count",
+                    str(pt["chunk_count"]),
+                    oob_v,
+                    oob_p95,
+                    dht_v,
+                    dht_p95,
+                    f"{pt['convergence_speedup_ratio']:.3f}",
+                    f"{oob_p['source']}|{dht_p['source']}",
+                ])
+
+        clean_corr = {k: v for k, v in chunk_corr.items() if k != "records"}
+        with open(json_path, "w", encoding="utf-8") as jf:
+            json.dump(
+                {
+                    "chunk_propagation_correlation": clean_corr,
+                    "oob_vs_dht_convergence": oob_conv,
+                },
+                jf,
+                indent=2,
+            )
+        return csv_path, json_path
+
+    def build_libp2p_bep44_latex_tables(
+        self,
+        chunk_corr: Dict[str, Any],
+        oob_conv: Dict[str, Any],
+    ) -> str:
+        """Formats LaTeX booktabs tables for multi-node chunk propagation correlation and libp2p OOB vs BEP-44 convergence."""
+        lines: List[str] = [
+            REPUBLISH_TABLES_BEGIN,
+            "\\begin{table}[htbp]",
+            "\\centering\\small",
+            "\\caption{Multi-Node Chunk Propagation Time vs. Packet Size Correlation (\\texttt{libp2p} and \\texttt{Bep44MutableStorage})}",
+            "\\label{tab:chunk_propagation_correlation}",
+            "\\begin{tabular}{llrrrrrrr}",
+            "\\toprule",
+            "Layer & Size Tier & Nodes & $N$ & Mean Size [KB] & $p_{50}$ [ms] & $p_{95}$ [ms] & Pearson $r$ & Slope [ms/KB] \\\\",
+            "\\midrule",
+        ]
+
+        layer_labels = {
+            "LIBP2P_OOB": "libp2p OOB",
+            "LIBP2P_KADEMLIA": "libp2p Kademlia",
+            "BEP44_DHT_FRAGMENTATION": "BEP-44 DHT Frag.",
+        }
+        has_rows = False
+        for layer_key in ("LIBP2P_OOB", "LIBP2P_KADEMLIA", "BEP44_DHT_FRAGMENTATION"):
+            l_stats = chunk_corr.get("by_layer", {}).get(layer_key, {})
+            if not l_stats or l_stats.get("sample_count", 0) == 0:
+                continue
+            has_rows = True
+            lp = l_stats["latency_percentiles"]
+            pearson = l_stats["pearson"]
+            spearman = l_stats["spearman"]
+            lines.append(
+                f"{layer_labels[layer_key]} & All sizes ($\\rho={spearman['rho']:.3f}$) & "
+                f"{l_stats['distinct_nodes']} & {l_stats['sample_count']} & "
+                f"{l_stats['mean_payload_bytes'] / 1024.0:.2f} & {lp['p50']:.1f} & {lp['p95']:.1f} & "
+                f"{pearson['r']:.3f} & {pearson['slope_ms_per_kb']:.2f} \\\\"
+            )
+            for b in l_stats.get("size_buckets", []):
+                if b["sample_count"] == 0:
+                    continue
+                safe_tier = b["tier_label"].replace("<=", "$\\le$").replace(">", "$>$")
+                lines.append(
+                    f"\\quad Tier & {safe_tier} & {b['distinct_nodes']} & {b['sample_count']} & "
+                    f"{b['mean_payload_bytes'] / 1024.0:.2f} & {b['p50_ms']:.1f} & {b['p95_ms']:.1f} & -- & -- \\\\"
+                )
+
+        if not has_rows:
+            lines.append("No propagation samples & -- & 0 & 0 & 0.00 & -- & -- & -- & -- \\\\")
+
+        lines.extend([
+            "\\bottomrule",
+            "\\end{tabular}",
+            "\\end{table}",
+            "",
+            "\\begin{table}[htbp]",
+            "\\centering\\small",
+            "\\caption{Latency Convergence Curves: \\texttt{libp2p} Out-of-Band Transfer vs. \\texttt{Bep44MutableStorage} DHT Fragmentation}",
+            "\\label{tab:libp2p_oob_vs_dht_convergence}",
+            "\\begin{tabular}{rrrrrrr}",
+            "\\toprule",
+            "Chunks ($N$) & Payload [KB] & libp2p OOB $p_{50}$ [ms] & libp2p OOB $p_{95}$ [ms] & BEP-44 DHT $p_{50}$ [ms] & BEP-44 DHT $p_{95}$ [ms] & Speedup \\\\",
+            "\\midrule",
+        ])
+
+        for pt in oob_conv.get("chunk_scaling_curve", []):
+            oob_p = pt["libp2p_oob"]
+            dht_p = pt["bep44_dht"]
+            oob_50 = f"{oob_p['p50_ms']:.1f}" if oob_p["p50_ms"] is not None else "--"
+            oob_95 = f"{oob_p['p95_ms']:.1f}" if oob_p["p95_ms"] is not None else "--"
+            dht_50 = f"{dht_p['p50_ms']:.1f}" if dht_p["p50_ms"] is not None else "--"
+            dht_95 = f"{dht_p['p95_ms']:.1f}" if dht_p["p95_ms"] is not None else "--"
+            ratio_s = f"{pt['convergence_speedup_ratio']:.2f}$\\times$" if pt["convergence_speedup_ratio"] > 0.0 else "--"
+            lines.append(
+                f"{pt['chunk_count']} & {pt['payload_kb']:.2f} & {oob_50} & {oob_95} & {dht_50} & {dht_95} & {ratio_s} \\\\"
+            )
+
+        m_oob = oob_conv.get("milestones", {}).get("libp2p_oob", {})
+        m_dht = oob_conv.get("milestones", {}).get("bep44_dht_fragmentation", {})
+        stat_cmp = oob_conv.get("statistical_comparison", {})
+        mwu = stat_cmp.get("mann_whitney_u", {})
+        oob_m_str = (
+            f"$t_{{50}}={m_oob.get('t_conv_50_ms', 0.0):.1f}$, $t_{{90}}={m_oob.get('t_conv_90_ms', 0.0):.1f}$, $t_{{95}}={m_oob.get('t_conv_95_ms', 0.0):.1f}$ ms"
+            if m_oob.get("sample_count", 0) > 0 else "No samples"
+        )
+        dht_m_str = (
+            f"$t_{{50}}={m_dht.get('t_conv_50_ms', 0.0):.1f}$, $t_{{90}}={m_dht.get('t_conv_90_ms', 0.0):.1f}$, $t_{{95}}={m_dht.get('t_conv_95_ms', 0.0):.1f}$ ms"
+            if m_dht.get("sample_count", 0) > 0 else "No samples"
+        )
+        lines.extend([
+            "\\midrule",
+            f"\\multicolumn{{7}}{{l}}{{Empirical CDF Milestones — libp2p OOB ($n={m_oob.get('sample_count', 0)}$): {oob_m_str}}} \\\\",
+            f"\\multicolumn{{7}}{{l}}{{Empirical CDF Milestones — BEP-44 DHT ($n={m_dht.get('sample_count', 0)}$): {dht_m_str}; Mann-Whitney $p={mwu.get('p_value', 1.0):.4g}$}} \\\\",
+            "\\bottomrule",
+            "\\end{tabular}",
+            "\\end{table}",
+            REPUBLISH_TABLES_END,
+            "",
+        ])
+        return "\n".join(lines)
+
+    def export_republish_study_tables(
+        self,
+        target_tex_path: str,
+        chunk_corr: Dict[str, Any],
+        oob_conv: Dict[str, Any],
+    ) -> str:
+        """Idempotently injects or updates the libp2p and Bep44MutableStorage tables inside republish_study_tables.tex."""
+        block = self.build_libp2p_bep44_latex_tables(chunk_corr, oob_conv)
+        os.makedirs(os.path.dirname(os.path.abspath(target_tex_path)), exist_ok=True)
+        existing = ""
+        if os.path.isfile(target_tex_path):
+            with open(target_tex_path, "r", encoding="utf-8") as f:
+                existing = f.read()
+
+        if REPUBLISH_TABLES_BEGIN in existing and REPUBLISH_TABLES_END in existing:
+            start_idx = existing.index(REPUBLISH_TABLES_BEGIN)
+            end_idx = existing.index(REPUBLISH_TABLES_END, start_idx) + len(REPUBLISH_TABLES_END)
+            prefix = existing[:start_idx].rstrip()
+            suffix = existing[end_idx:].lstrip()
+            parts = [p for p in (prefix, block.strip(), suffix) if p]
+            updated = "\n\n".join(parts) + "\n"
+        elif existing.strip():
+            updated = existing.rstrip() + "\n\n" + block.strip() + "\n"
+        else:
+            updated = block.strip() + "\n"
+
+        with open(target_tex_path, "w", encoding="utf-8") as f:
+            f.write(updated)
+        return target_tex_path
 
     def analyze_adversary_roc(self, num_runs: int = 20, base_seed: int = 1000) -> List[Dict[str, Any]]:
         """Computes adversary classifier ROC curves and AUC metrics via threat_simulator."""
@@ -2557,8 +3341,12 @@ class ResearchAnalyzer:
         convergence: Dict[str, Any],
         adversarial: Dict[str, Any],
         hardware: Dict[str, Any],
+        chunk_corr: Optional[Dict[str, Any]] = None,
+        oob_conv: Optional[Dict[str, Any]] = None,
     ):
         """Generates publication-ready booktabs LaTeX tables with 95% confidence intervals."""
+        chunk_corr_data = chunk_corr if chunk_corr is not None else self.analyze_chunk_propagation_correlation()
+        oob_conv_data = oob_conv if oob_conv is not None else self.analyze_oob_vs_dht_convergence(chunk_corr=chunk_corr_data)
         # 1. Traffic Shaping & Anonymity Resistance Table (booktabs + 95% CI)
         table_traffic = os.path.join(self.output_dir, "table_traffic_shaping.tex")
         iv_ci = traffic["interval_ci95"]
@@ -2811,6 +3599,12 @@ class ResearchAnalyzer:
 
                 f.write("\\bottomrule\n\\end{tabular}\n\\end{table}\n")
 
+        # 11. libp2p Out-of-Band vs Bep44MutableStorage Chunk Correlation & Convergence Tables
+        table_libp2p_bep44 = os.path.join(self.output_dir, "table_libp2p_bep44_convergence.tex")
+        with open(table_libp2p_bep44, "w", encoding="utf-8") as f:
+            f.write("% Requires \\usepackage{booktabs} in LaTeX preamble\n")
+            f.write(self.build_libp2p_bep44_latex_tables(chunk_corr_data, oob_conv_data))
+
     def _save_figure(self, fig: Any, base_name: str) -> List[str]:
         """Saves a matplotlib figure in both vector PDF and 300 DPI PNG formats."""
         saved = []
@@ -2830,6 +3624,8 @@ class ResearchAnalyzer:
         convergence: Dict[str, Any],
         hardware: Dict[str, Any],
         km_curves: Optional[Dict[str, List[Dict[str, float]]]] = None,
+        chunk_corr: Optional[Dict[str, Any]] = None,
+        oob_conv: Optional[Dict[str, Any]] = None,
     ) -> List[str]:
         """Generates publication-ready PDF and PNG figures for the Master's Thesis."""
         if not HAS_MATPLOTLIB:
@@ -3077,6 +3873,71 @@ class ResearchAnalyzer:
 
         plt.tight_layout()
         generated_files.extend(self._save_figure(fig, "fig_correlation_and_group_masking"))
+
+        # 5. libp2p Out-of-Band vs BEP-44 DHT Fragmentation Convergence & Chunk Size Correlation
+        corr_data = chunk_corr if chunk_corr is not None else self.analyze_chunk_propagation_correlation()
+        conv_data = oob_conv if oob_conv is not None else self.analyze_oob_vs_dht_convergence(chunk_corr=corr_data)
+        recs = corr_data.get("records", [])
+        if recs:
+            fig, (ax_cdf_c, ax_scale) = plt.subplots(1, 2, figsize=(12.5, 4.8))
+
+            oob_cdf = conv_data["cdf_curves"]["libp2p_oob"]
+            dht_cdf = conv_data["cdf_curves"]["bep44_dht_fragmentation"]
+            ax_cdf_c.plot(
+                [p["threshold_ms"] for p in oob_cdf],
+                [p["converged_pct"] for p in oob_cdf],
+                marker="o",
+                linewidth=2.2,
+                color="#1565C0",
+                label=f"libp2p Out-of-Band (n={conv_data['milestones']['libp2p_oob']['sample_count']})",
+            )
+            ax_cdf_c.plot(
+                [p["threshold_ms"] for p in dht_cdf],
+                [p["converged_pct"] for p in dht_cdf],
+                marker="s",
+                linestyle="--",
+                linewidth=2.2,
+                color="#C62828",
+                label=f"BEP-44 DHT Fragmentation (n={conv_data['milestones']['bep44_dht_fragmentation']['sample_count']})",
+            )
+            ax_cdf_c.set_xscale("log")
+            ax_cdf_c.set_xlabel("Latency Threshold [ms, log scale]", fontsize=10, fontweight="bold")
+            ax_cdf_c.set_ylabel("Converged Transfers [%]", fontsize=10, fontweight="bold")
+            ax_cdf_c.set_title("A. Latency Convergence CDF (libp2p OOB vs BEP-44)", fontsize=10.5, fontweight="bold")
+            ax_cdf_c.set_ylim(-5, 105)
+            ax_cdf_c.grid(True, linestyle=":", alpha=0.6)
+            ax_cdf_c.legend(loc="lower right", fontsize=8.5, frameon=True)
+
+            oob_pts = [r for r in recs if r["layer"] in ("LIBP2P_OOB", "LIBP2P_KADEMLIA")]
+            dht_pts = [r for r in recs if r["layer"] == "BEP44_DHT_FRAGMENTATION"]
+            if oob_pts:
+                ax_scale.scatter(
+                    [r["payload_bytes"] / 1024.0 for r in oob_pts],
+                    [r["latency_ms"] for r in oob_pts],
+                    alpha=0.7,
+                    s=28,
+                    color="#1565C0",
+                    label="libp2p Samples",
+                )
+            if dht_pts:
+                ax_scale.scatter(
+                    [r["payload_bytes"] / 1024.0 for r in dht_pts],
+                    [r["latency_ms"] for r in dht_pts],
+                    alpha=0.55,
+                    s=24,
+                    color="#C62828",
+                    marker="^",
+                    label="BEP-44 DHT Samples",
+                )
+            ax_scale.set_xlabel("Packet / Payload Size [KB]", fontsize=10, fontweight="bold")
+            ax_scale.set_ylabel("Propagation Latency [ms]", fontsize=10, fontweight="bold")
+            ax_scale.set_title("B. Chunk Propagation vs Packet Size", fontsize=10.5, fontweight="bold")
+            ax_scale.grid(True, linestyle=":", alpha=0.6)
+            ax_scale.legend(loc="upper left", fontsize=8.5, frameon=True)
+
+            plt.tight_layout()
+            generated_files.extend(self._save_figure(fig, "fig_libp2p_oob_vs_dht_convergence"))
+
         return generated_files
 
 
@@ -3106,6 +3967,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--latex", action="store_true", default=True, help="Generate LaTeX booktabs tables")
     parser.add_argument("--no-latex", action="store_false", dest="latex", help="Skip LaTeX table generation")
     parser.add_argument("--thesis-tex", type=str, default=None, help="Optional path to generate unified thesis statistical results .tex")
+    parser.add_argument(
+        "--republish-tables-tex",
+        type=str,
+        default=None,
+        help="Optional path to update republish_study_tables.tex with libp2p and Bep44MutableStorage tables",
+    )
+    parser.add_argument(
+        "--update-republish-tables",
+        action="store_true",
+        help="Update docs/measurements/republish_study/republish_study_tables.tex in place",
+    )
     parser.add_argument("--plots", action="store_true", default=True, help="Generate PDF and PNG publication plots")
     parser.add_argument("--no-plots", action="store_false", dest="plots", help="Skip plot generation")
     args = parser.parse_args(argv)
@@ -3154,9 +4026,29 @@ def main(argv: Optional[List[str]] = None) -> int:
     adversarial = analyzer.analyze_adversarial_threats()
     hardware = analyzer.analyze_hardware_battery()
     transport_cmp = analyzer.analyze_transport_comparison()
+    chunk_corr = analyzer.analyze_chunk_propagation_correlation()
+    oob_conv = analyzer.analyze_oob_vs_dht_convergence(chunk_corr=chunk_corr)
+    analyzer.export_convergence_artifacts(oob_conv, chunk_corr)
 
     if args.latex:
-        analyzer.generate_latex_tables(traffic, network, retention, group, convergence, adversarial, hardware)
+        analyzer.generate_latex_tables(
+            traffic,
+            network,
+            retention,
+            group,
+            convergence,
+            adversarial,
+            hardware,
+            chunk_corr=chunk_corr,
+            oob_conv=oob_conv,
+        )
+
+    republish_tex_target = args.republish_tables_tex
+    if args.update_republish_tables and not republish_tex_target:
+        repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+        republish_tex_target = os.path.join(repo_root, "docs", "measurements", "republish_study", "republish_study_tables.tex")
+    if republish_tex_target:
+        analyzer.export_republish_study_tables(republish_tex_target, chunk_corr, oob_conv)
 
     if args.thesis_tex:
         repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -3168,9 +4060,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     plot_files: List[str] = []
     if args.plots:
         plot_files = analyzer.generate_plots(
-            traffic, network, retention, group, convergence, hardware, km_curves=km_curves
+            traffic,
+            network,
+            retention,
+            group,
+            convergence,
+            hardware,
+            km_curves=km_curves,
+            chunk_corr=chunk_corr,
+            oob_conv=oob_conv,
         )
 
+    clean_chunk_corr = {k: v for k, v in chunk_corr.items() if k != "records"}
     summary_file = os.path.join(args.output_dir, "research_summary.json")
     with open(summary_file, "w", encoding="utf-8") as f:
         json.dump(
@@ -3185,6 +4086,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "adversarial": adversarial,
                 "hardware": hardware,
                 "transport_comparison": transport_cmp,
+                "chunk_propagation_correlation": clean_chunk_corr,
+                "oob_vs_dht_convergence": oob_conv,
                 "generated_plots": plot_files,
                 "ci_benchmarks": {
                     "loopback_rows": len(dataset.loopback_rows),

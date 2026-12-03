@@ -1085,6 +1085,7 @@ class ResearchTelemetryManager(
         val netType = detectCurrentNetworkType()
         val pollState = resourceProfiler?.getPollingState() ?: "UNKNOWN"
         val k = dhtClient?.replicationK ?: 8
+        val chunkCount = ((sample.payloadBytes.coerceAtLeast(1) + 899) / 900).coerceAtLeast(1)
         val event = TransportBenchmarkEvent(
             sessionId = sessionId,
             timestampEpochMs = sample.timestampEpochMs,
@@ -1108,7 +1109,10 @@ class ResearchTelemetryManager(
             networkType = netType,
             pollingState = pollState,
             replicationK = k,
-            errorCode = sample.errorCode
+            errorCode = sample.errorCode,
+            packetType = sample.packetType.name,
+            usedDirectStream = sample.usedDirectStream,
+            chunkCount = chunkCount
         )
         appendCsvRow(
             transportComparisonCsvFile,
@@ -1137,7 +1141,11 @@ class ResearchTelemetryManager(
             usedCircuitRelay = sample.usedCircuitRelay,
             torActive = sample.torActive,
             networkType = netType,
-            errorBucket = if (sample.success) null else classifyTransportError(sample.errorCode)
+            errorBucket = if (sample.success) null else classifyTransportError(sample.errorCode),
+            payloadBytes = sample.payloadBytes,
+            packetType = sample.packetType.name,
+            usedDirectStream = sample.usedDirectStream,
+            chunkCount = chunkCount
         )
         libp2pCorrelationLogs.add(correlationEntry)
         while (libp2pCorrelationLogs.size > MAX_LIBP2P_CORRELATION_LOG_ENTRIES) {

@@ -846,7 +846,10 @@ data class TransportBenchmarkEvent(
     val networkType: String = "UNKNOWN",
     val pollingState: String = "UNKNOWN",
     val replicationK: Int = 8,
-    val errorCode: String? = null
+    val errorCode: String? = null,
+    val packetType: String = "SMALL_TEXT",
+    val usedDirectStream: Boolean = false,
+    val chunkCount: Int = ((payloadBytes.coerceAtLeast(1) + 899) / 900).coerceAtLeast(1)
 ) {
     fun toMap(): Map<String, Any?> = mapOf(
         "eventId" to eventId,
@@ -873,22 +876,25 @@ data class TransportBenchmarkEvent(
         "networkType" to networkType,
         "pollingState" to pollingState,
         "replicationK" to replicationK,
-        "errorCode" to errorCode
+        "errorCode" to errorCode,
+        "packetType" to packetType,
+        "usedDirectStream" to usedDirectStream,
+        "chunkCount" to chunkCount
     )
 
     fun toCsvRow(): String {
         val safeErr = (errorCode ?: "").replace("\"", "\"\"")
-        return "$eventId,$sessionId,$timestampEpochMs,$isoTimestamp,$transportBackend,$configuredMode,$operation,$targetPrefix,$seqNum,$payloadBytes,$rttMs,$success,$wasFallback,$raceWinner,$nodesQueried,$nodesResponded,$lookupHops,$republishAttempt,$autoNatStatus,$usedCircuitRelay,$torActive,$networkType,$pollingState,$replicationK,\"$safeErr\""
+        return "$eventId,$sessionId,$timestampEpochMs,$isoTimestamp,$transportBackend,$configuredMode,$operation,$targetPrefix,$seqNum,$payloadBytes,$rttMs,$success,$wasFallback,$raceWinner,$nodesQueried,$nodesResponded,$lookupHops,$republishAttempt,$autoNatStatus,$usedCircuitRelay,$torActive,$networkType,$pollingState,$replicationK,\"$safeErr\",$packetType,$usedDirectStream,$chunkCount"
     }
 
     fun toMasterCsvRow(): String {
         val safeErr = (errorCode ?: "").replace("\"", "\"\"")
-        return "$eventId,$sessionId,$timestampEpochMs,$isoTimestamp,TRANSPORT_BENCHMARK,$operation,$targetPrefix,$seqNum,$payloadBytes,$rttMs,$nodesQueried,$nodesResponded,$lookupHops,$success,$republishAttempt,0,$networkType,$pollingState,$replicationK,0.0,0,100,false,$success,\"\",\"\",\"backend=$transportBackend;mode=$configuredMode;fallback=$wasFallback;raceWin=$raceWinner;relay=$usedCircuitRelay;err=$safeErr\""
+        return "$eventId,$sessionId,$timestampEpochMs,$isoTimestamp,TRANSPORT_BENCHMARK,$operation,$targetPrefix,$seqNum,$payloadBytes,$rttMs,$nodesQueried,$nodesResponded,$lookupHops,$success,$republishAttempt,0,$networkType,$pollingState,$replicationK,0.0,0,100,false,$success,\"\",\"\",\"backend=$transportBackend;mode=$configuredMode;fallback=$wasFallback;raceWin=$raceWinner;relay=$usedCircuitRelay;direct=$usedDirectStream;pktType=$packetType;chunks=$chunkCount;err=$safeErr\""
     }
 
     companion object {
         const val CSV_HEADER =
-            "event_id,session_id,timestamp_epoch_ms,iso_timestamp,transport_backend,configured_mode,operation,target_prefix,seq_num,payload_bytes,rtt_ms,success,was_fallback,race_winner,nodes_queried,nodes_responded,lookup_hops,republish_attempt,auto_nat_status,used_circuit_relay,tor_active,network_type,polling_state,replication_k,error_code"
+            "event_id,session_id,timestamp_epoch_ms,iso_timestamp,transport_backend,configured_mode,operation,target_prefix,seq_num,payload_bytes,rtt_ms,success,was_fallback,race_winner,nodes_queried,nodes_responded,lookup_hops,republish_attempt,auto_nat_status,used_circuit_relay,tor_active,network_type,polling_state,replication_k,error_code,packet_type,used_direct_stream,chunk_count"
     }
 }
 
@@ -1099,7 +1105,11 @@ data class Libp2pCorrelationLogEntry(
     val usedCircuitRelay: Boolean,
     val torActive: Boolean,
     val networkType: String,
-    val errorBucket: String?
+    val errorBucket: String?,
+    val payloadBytes: Int = 900,
+    val packetType: String = "SMALL_TEXT",
+    val usedDirectStream: Boolean = false,
+    val chunkCount: Int = ((payloadBytes.coerceAtLeast(1) + 899) / 900).coerceAtLeast(1)
 ) {
     fun toMap(): Map<String, Any?> = mapOf(
         "eventId" to eventId,
@@ -1121,7 +1131,11 @@ data class Libp2pCorrelationLogEntry(
         "usedCircuitRelay" to usedCircuitRelay,
         "torActive" to torActive,
         "networkType" to networkType,
-        "errorBucket" to errorBucket
+        "errorBucket" to errorBucket,
+        "payloadBytes" to payloadBytes,
+        "packetType" to packetType,
+        "usedDirectStream" to usedDirectStream,
+        "chunkCount" to chunkCount
     )
 }
 

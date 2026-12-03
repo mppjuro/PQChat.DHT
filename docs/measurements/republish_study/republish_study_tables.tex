@@ -46,3 +46,42 @@ ADAPTIVE\_HYBRID & 627.8 & 1519.7 & 207.9 & 104.78 \\
 \bottomrule
 \end{tabular}
 \end{table}
+
+% BEGIN AUTO-GENERATED LIBP2P & BEP44 CONVERGENCE TABLES (tools/research_analyzer.py)
+\begin{table}[htbp]
+\centering\small
+\caption{Multi-Node Chunk Propagation Time vs. Packet Size Correlation (\texttt{libp2p} and \texttt{Bep44MutableStorage})}
+\label{tab:chunk_propagation_correlation}
+\begin{tabular}{llrrrrrrr}
+\toprule
+Layer & Size Tier & Nodes & $N$ & Mean Size [KB] & $p_{50}$ [ms] & $p_{95}$ [ms] & Pearson $r$ & Slope [ms/KB] \\
+\midrule
+BEP-44 DHT Frag. & All sizes ($\rho=-0.742$) & 23 & 449 & 25.15 & 1818.2 & 7966.0 & -0.527 & -38.53 \\
+\quad Tier & $\le$0.9 KB (1 chunk) & 3 & 222 & 0.88 & 6814.0 & 8166.0 & -- & -- \\
+\quad Tier & 3.6-14.4 KB (5-16 chunks) & 9 & 9 & 10.97 & 536.6 & 705.2 & -- & -- \\
+\quad Tier & $>$14.4 KB ($>$16 chunks) & 20 & 218 & 50.45 & 629.6 & 1236.8 & -- & -- \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[htbp]
+\centering\small
+\caption{Latency Convergence Curves: \texttt{libp2p} Out-of-Band Transfer vs. \texttt{Bep44MutableStorage} DHT Fragmentation}
+\label{tab:libp2p_oob_vs_dht_convergence}
+\begin{tabular}{rrrrrrr}
+\toprule
+Chunks ($N$) & Payload [KB] & libp2p OOB $p_{50}$ [ms] & libp2p OOB $p_{95}$ [ms] & BEP-44 DHT $p_{50}$ [ms] & BEP-44 DHT $p_{95}$ [ms] & Speedup \\
+\midrule
+1 & 0.88 & -- & -- & 6814.0 & 8166.0 & -- \\
+2 & 1.76 & -- & -- & 3636.5 & 15932.0 & -- \\
+4 & 3.52 & -- & -- & 7273.0 & 31864.0 & -- \\
+8 & 7.03 & -- & -- & 477.3 & 705.2 & -- \\
+16 & 14.06 & -- & -- & 514.6 & 923.5 & -- \\
+32 & 28.12 & -- & -- & 567.6 & 992.1 & -- \\
+\midrule
+\multicolumn{7}{l}{Empirical CDF Milestones — libp2p OOB ($n=0$): No samples} \\
+\multicolumn{7}{l}{Empirical CDF Milestones — BEP-44 DHT ($n=449$): $t_{50}=1818.2$, $t_{90}=7376.0$, $t_{95}=7966.0$ ms; Mann-Whitney $p=1$} \\
+\bottomrule
+\end{tabular}
+\end{table}
+% END AUTO-GENERATED LIBP2P & BEP44 CONVERGENCE TABLES (tools/research_analyzer.py)

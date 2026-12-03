@@ -13,8 +13,11 @@ import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import org.pqchat.dht.crypto.BinaryFrameCodec
 import org.pqchat.dht.crypto.CryptoUtils
+import org.pqchat.dht.crypto.Ed25519Engine
 import org.pqchat.dht.data.settings.AppSettingsManager
+import org.pqchat.dht.dht.leaf.Bep44MutableStorage
 import org.pqchat.dht.dht.leaf.DhtClient
 import org.pqchat.dht.dht.leaf.DhtLeafNode
 import org.pqchat.dht.dht.leaf.DhtOpMetrics
@@ -22,6 +25,7 @@ import org.pqchat.dht.network.transport.AutoNatStatus
 import org.pqchat.dht.network.transport.TransportBackend
 import org.pqchat.dht.network.transport.TransportMode
 import org.pqchat.dht.network.transport.TransportOperationSample
+import org.pqchat.dht.network.transport.TransportPacketType
 import java.io.File
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicInteger
@@ -463,6 +467,94 @@ class BlindedOfflineExperimentExportTest {
             assertFalse(manager.isEnabled)
         } finally {
             manager.stop()
+        }
+    }
+
+    @Test
+    fun `transportComparisonCsv and libp2p correlation JSON record packetType, usedDirectStream, and chunkCount`() {
+        settingsManager.setOfflineExperimentEnabled(true)
+        val manager = ResearchTelemetryManager(
+            settingsManager = settingsManager,
+            dhtClient = MockDhtClient(),
+            firebaseSync = NoOpResearchSync(),
+            baseDir = tempDir
+        )
+        try {
+            val target = CryptoUtils.secureRandomBytes(20)
+            val targetPrefix = CryptoUtils.toHex(target).take(8)
+            manager.recordTransportOperation(
+                TransportOperationSample(
+                    operation = "DIRECT_PUT",
+                    configuredMode = TransportMode.PRIORITY_ROUTED,
+                    backend = TransportBackend.LIBP2P_KADEMLIA,
+                    targetPrefix = targetPrefix,
+                    payloadBytes = 3600,
+                    rttMs = 34L,
+                    success = true,
+                    packetType = TransportPacketType.VECTOR_GRAPHIC,
+                    usedDirectStream = true
+                )
+            )
+            manager.recordTransportOperation(
+                TransportOperationSample(
+                    operation = "PUT",
+                    configuredMode = TransportMode.PRIORITY_ROUTED,
+                    backend = TransportBackend.MAINLINE_BEP44,
+                    targetPrefix = targetPrefix,
+                    payloadBytes = 3600,
+                    rttMs = 380L,
+                    success = true,
+                    packetType = TransportPacketType.VECTOR_GRAPHIC,
+                    usedDirectStream = false
+                )
+            )
+
+            val csv = manager.transportComparisonCsvFile.readText(Charsets.UTF_8)
+            assertTrue(csv.contains("packet_type,used_direct_stream,chunk_count"))
+            assertTrue(csv.contains(",VECTOR_GRAPHIC,true,4"))
+            assertTrue(csv.contains(",VECTOR_GRAPHIC,false,4"))
+
+            val json = manager.buildLibp2pCorrelationLogsJson()
+            assertTrue(json.contains("\"packetType\": \"VECTOR_GRAPHIC\""))
+            assertTrue(json.contains("\"usedDirectStream\": true"))
+            assertTrue(json.contains("\"chunkCount\": 4"))
+        } finally {
+            manager.stop()
+        }
+    }
+
+    @Test
+    fun `Bep44MutableStorage records StorageOperationTelemetry on loopback PUT and GET`(): Unit = runBlocking {
+        val prevLoopback = DhtLeafNode.isTestLoopbackMode
+        DhtLeafNode.isTestLoopbackMode = true
+        val node = DhtLeafNode(port = 0, autoBootstrap = false)
+        val captured = mutableListOf<Bep44MutableStorage.StorageOperationTelemetry>()
+        node.bep44Storage.onStorageOperation = { captured.add(it) }
+        try {
+            val seed = CryptoUtils.secureRandomBytes(32)
+            val kp = Ed25519Engine.generateKeyPairFromSeed(seed)
+            val target = Ed25519Engine.computeTarget(kp.publicKey)
+            val payload = ByteArray(BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES) { 0x2A }
+
+            val putOk = node.putMutable(target = target, v = payload, seq = 1L, salt = null, sk = seed)
+            assertTrue(putOk)
+
+            val item = node.getMutable(target = target)
+            assertTrue(item != null)
+            assertEquals(BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES, item!!.v.size)
+
+            val recent = node.bep44Storage.getRecentStorageTelemetry()
+            assertEquals(2, captured.size)
+            assertEquals(2, recent.size)
+            assertEquals("PUT", recent[0].operation)
+            assertTrue(recent[0].success)
+            assertEquals(BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES, recent[0].payloadBytes)
+            assertEquals("GET", recent[1].operation)
+            assertTrue(recent[1].success)
+            assertEquals(BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES, recent[1].payloadBytes)
+        } finally {
+            DhtLeafNode.isTestLoopbackMode = prevLoopback
+            node.stop()
         }
     }
 }
