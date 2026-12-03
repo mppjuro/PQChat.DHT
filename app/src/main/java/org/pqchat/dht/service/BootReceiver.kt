@@ -20,6 +20,14 @@ import org.pqchat.dht.traffic.PollingWorker
  */
 class BootReceiver : BroadcastReceiver() {
 
+    /**
+     * Handles `ACTION_BOOT_COMPLETED` and `ACTION_MY_PACKAGE_REPLACED` broadcasts by
+     * re-enqueuing periodic WorkManager tasks, rescheduling the Doze polling alarm,
+     * and restoring the republish schedule asynchronously.
+     *
+     * @param context The application context receiving the broadcast.
+     * @param intent The broadcast intent containing the system boot or update action.
+     */
     override fun onReceive(context: Context, intent: Intent?) {
         val action = intent?.action ?: return
         SecureLog.i(TAG, "Received boot event broadcast: $action")
@@ -49,6 +57,7 @@ class BootReceiver : BroadcastReceiver() {
         }
     }
 
+    /** Companion constants for [BootReceiver]. */
     companion object {
         private const val TAG = "BootReceiver"
     }

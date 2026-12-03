@@ -37,6 +37,14 @@ import org.pqchat.dht.ui.viewmodel.ChatViewModel
 import java.text.SimpleDateFormat
 import java.util.*
 
+/**
+ * Cryptographic and network diagnostics screen displaying local DHT leaf-node identity,
+ * BEP 44 operation telemetry, adaptive polling profile, ratchet epochs, debug cover-traffic
+ * topology visualization, and empirical Android resource profiling controls.
+ *
+ * @param viewModel Shared [ChatViewModel] supplying live telemetry and profiler actions.
+ * @param onBack Callback invoked when navigating back to the previous screen.
+ */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun DiagnosticsScreen(
@@ -532,6 +540,12 @@ private fun OpenScienceExport(viewModel: ChatViewModel) {
     }
 }
 
+/**
+ * Reusable bordered card container with a titled header used on [DiagnosticsScreen].
+ *
+ * @param title Section heading displayed at the top of the card.
+ * @param content Column-scoped composable body rendered inside the card.
+ */
 @Composable
 fun SectionCard(
     title: String,

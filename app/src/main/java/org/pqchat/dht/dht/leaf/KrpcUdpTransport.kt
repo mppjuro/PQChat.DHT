@@ -35,26 +35,35 @@ class KrpcUdpTransport(
     private val onQueryError: (String) -> Unit,
     private val onIncomingKrpcMessage: (KrpcMessage, InetSocketAddress) -> Unit
 ) {
+    /** Local UDP port bound by [socket], or the requested port before initialization. */
     @Volatile
     var localPort: Int = port
         private set
 
+    /** Active clearnet UDP [DatagramSocket], or null if uninitialized or stopped. */
     @Volatile
     var socket: DatagramSocket? = null
         private set
 
+    /** Whether the transport receive loops are currently active. */
     @Volatile
     var isRunning: Boolean = false
         private set
 
+    /** Map from hex KRPC transaction ID to the awaiting response deferred. */
     val pendingTransactions = ConcurrentHashMap<String, CompletableDeferred<KrpcMessage.Response>>()
 
     private val _totalBytesSent = AtomicLong(0L)
+
+    /** Cumulative KRPC payload bytes transmitted over UDP or Tor SOCKS5. */
     val totalBytesSent: Long get() = _totalBytesSent.get()
 
     private val _totalBytesReceived = AtomicLong(0L)
+
+    /** Cumulative KRPC payload bytes received over UDP or Tor SOCKS5. */
     val totalBytesReceived: Long get() = _totalBytesReceived.get()
 
+    /** Active Tor SOCKS5 proxy configuration, or null when direct UDP is used. */
     @Volatile
     var torProxyConfig: TorProxyConfig? = null
         private set
@@ -65,24 +74,32 @@ class KrpcUdpTransport(
     @Volatile
     private var torTcpTunnelClient: TorTcpTunnelClient? = null
 
+    /** Current transport routing mode enforcing fail-closed Tor protection when enabled. */
     @Volatile
     var torTransportMode: TorTransportMode = TorTransportMode.DIRECT_UDP
         private set
 
+    /** Human-readable diagnostic status for the current Tor SOCKS5 transport state. */
     @Volatile
     var torDiagnosticMessage: String? = null
         private set
 
     private var torListenerJob: Job? = null
 
+    /** Whether KRPC traffic is actively routed through an established Tor SOCKS5 UDP or TCP tunnel. */
     val isTorRoutingActive: Boolean
         get() = torProxyConfig?.enabled == true &&
             ((torTransportMode == TorTransportMode.SOCKS5_UDP && torUdpAssociation?.isClosed == false) ||
                 torTransportMode == TorTransportMode.SOCKS5_TCP)
 
+    /** Whether either a bound UDP socket or an enabled Tor proxy configuration is present. */
     val hasActiveTransport: Boolean
         get() = socket != null || torProxyConfig?.enabled == true
 
+    /**
+     * Configures or clears Tor SOCKS5 proxy routing, switching between direct UDP,
+     * SOCKS5 UDP ASSOCIATE, SOCKS5 TCP tunneling, or fail-closed [TorTransportMode.BLOCKED_ERROR].
+     */
     @Synchronized
     fun setTorProxy(config: TorProxyConfig?) {
         val previousConfig = torProxyConfig
@@ -166,6 +183,9 @@ class KrpcUdpTransport(
         }
     }
 
+    /**
+     * Initializes and binds the local [DatagramSocket] if not already open, falling back to an ephemeral port on conflict.
+     */
     @Synchronized
     fun initSocket(): DatagramSocket {
         val existing = socket
@@ -205,12 +225,18 @@ class KrpcUdpTransport(
         return s
     }
 
+    /**
+     * Atomically transitions [isRunning] to `true`, returning `false` if already started.
+     */
     fun markStarted(): Boolean {
         if (isRunning) return false
         isRunning = true
         return true
     }
 
+    /**
+     * Continuously receives inbound UDP datagrams and dispatches parsed KRPC packets while [isRunning] is `true`.
+     */
     suspend fun listenLoop() = withContext(Dispatchers.IO) {
         val buffer = ByteArray(2048)
         while (isRunning) {
@@ -235,16 +261,25 @@ class KrpcUdpTransport(
         }
     }
 
+    /**
+     * Completes the pending transaction deferred identified by [txKey] with [msg].
+     */
     fun completePendingResponse(txKey: String, msg: KrpcMessage.Response) {
         val deferred = pendingTransactions.remove(txKey)
         deferred?.complete(msg)
     }
 
+    /**
+     * Completes the pending transaction identified by [txKey] exceptionally with a [DhtLeafNode.KrpcErrorException].
+     */
     fun failPendingError(txKey: String, code: Int, message: String) {
         val deferred = pendingTransactions.remove(txKey)
         deferred?.completeExceptionally(DhtLeafNode.KrpcErrorException(code, message))
     }
 
+    /**
+     * Sends a pre-encoded KRPC response [bencoded] to [recipient], respecting fail-closed Tor routing.
+     */
     fun sendKrpcResponse(bencoded: ByteArray, recipient: InetSocketAddress) {
         if (torProxyConfig?.enabled == true) {
             if (torTransportMode == TorTransportMode.SOCKS5_UDP) {
@@ -258,6 +293,10 @@ class KrpcUdpTransport(
         }
     }
 
+    /**
+     * Transmits [query] to [targetAddress] over the active transport (fail-closed Tor SOCKS5 or direct UDP)
+     * and awaits a correlated response up to [timeoutMs].
+     */
     suspend fun sendQueryWithResult(
         targetAddress: InetSocketAddress,
         query: KrpcMessage.Query,
@@ -358,6 +397,9 @@ class KrpcUdpTransport(
         }
     }
 
+    /**
+     * Stops the transport, cancels Tor relay listeners, closes sockets, and clears pending transactions.
+     */
     fun stop() {
         isRunning = false
         torListenerJob?.cancel()

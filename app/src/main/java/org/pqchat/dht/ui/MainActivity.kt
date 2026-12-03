@@ -32,11 +32,17 @@ import org.pqchat.dht.ui.util.BiometricAuthHelper
 import org.pqchat.dht.ui.util.NotificationHelper
 import org.pqchat.dht.ui.viewmodel.ChatViewModel
 
+/**
+ * Primary [FragmentActivity] hosting the Jetpack Compose UI, lock screen gate,
+ * biometric prompt integration, and top-level screen navigation.
+ */
 class MainActivity : FragmentActivity() {
 
+    /** Shared [ChatViewModel] scoped to this activity lifecycle. */
     val viewModel: ChatViewModel by viewModels()
     private var lockAppCallback: (() -> Unit)? = null
 
+    /** Locks the active UI session immediately if lock protection is currently configured. */
     fun lockApp() {
         lockAppCallback?.invoke()
     }
@@ -125,6 +131,15 @@ class MainActivity : FragmentActivity() {
     }
 }
 
+/**
+ * Top-level Compose navigation router managing runtime permissions, back-stack
+ * handling, and transitions between contact list, chat, handshake, diagnostics,
+ * settings, and research export screens.
+ *
+ * @param viewModel Shared [ChatViewModel] backing all screens.
+ * @param requiresLock Whether returning from sensitive settings re-locks the app.
+ * @param onLockRequested Callback invoked to lock the current unlocked session.
+ */
 @Composable
 fun MainAppNavigation(
     viewModel: ChatViewModel,
@@ -284,15 +299,39 @@ fun MainAppNavigation(
     }
 }
 
+/**
+ * Sealed navigation destination hierarchy persisted across configuration changes.
+ */
 sealed class Screen {
+    /** Main conversation list showing active contacts and groups. */
     object ContactList : Screen()
+
+    /** Application security, network, polling, and backup settings screen. */
     object Settings : Screen()
+
+    /** Research telemetry and encrypted experiment archive export screen. */
     object ExportResearchData : Screen()
+
+    /**
+     * Out-of-band ML-KEM-512 + X25519 QR/steganographic handshake screen.
+     *
+     * @property isBob `true` to open directly on the responder/scanner tab.
+     */
     data class Handshake(val isBob: Boolean) : Screen()
+
+    /**
+     * Active 1-on-1 or group conversation screen.
+     *
+     * @property contactId Contact or group identifier to display.
+     */
     data class Chat(val contactId: String) : Screen()
+
+    /** Live DHT, Tor, polling, and traffic diagnostics screen. */
     object Diagnostics : Screen()
 
+    /** State-saving companion for [Screen]. */
     companion object {
+        /** Compose [Saver] serializing [Screen] instances across process recreation. */
         val StateSaver: Saver<Screen, List<String>> = Saver(
             save = { screen ->
                 when (screen) {

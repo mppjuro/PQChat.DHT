@@ -9,6 +9,13 @@ import org.pqchat.dht.dht.bencode.Bencode
  *
  * Stores strictly the raw cryptographic parameters required to execute a BEP 44 `put` query.
  * Must NEVER hold any user identity, contact reference, Room entity, or decrypted data.
+ * @property target 20-byte BEP 44 target hash (`SHA-1(publicKey || salt)`).
+ * @property publicKey 32-byte Ed25519 public key used to verify the mutable record.
+ * @property seq Monotonic BEP 44 sequence number.
+ * @property v Raw encrypted payload bytes (up to 1000 bytes).
+ * @property sig 64-byte Ed25519 signature over the bencoded BEP 44 payload.
+ * @property salt Optional BEP 44 salt bytes associated with the mutable record.
+ * @property addedAt Timestamp in milliseconds when this entry was cached in the pool.
  */
 data class BlindRepublishEntry(
     val target: ByteArray,
@@ -19,6 +26,7 @@ data class BlindRepublishEntry(
     val salt: ByteArray? = null,
     val addedAt: Long = System.currentTimeMillis()
 ) {
+    /** Compares entries by target, public key, sequence number, value, signature, and salt contents. */
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
         if (other !is BlindRepublishEntry) return false
@@ -30,6 +38,7 @@ data class BlindRepublishEntry(
                 (salt == null && other.salt == null || (salt != null && other.salt != null && salt.contentEquals(other.salt)))
     }
 
+    /** Computes content-based hash code over all byte arrays and [seq]. */
     override fun hashCode(): Int {
         var result = target.contentHashCode()
         result = 31 * result + publicKey.contentHashCode()
@@ -48,11 +57,14 @@ data class BlindRepublishEntry(
  * decoy queries, or mailbox sweeps. These packets are periodically republished as substitute
  * for synthetic Poisson decoy traffic, assisting offline users in packet retention without
  * incurring synthetic traffic overhead or revealing message metadata.
+ * @property maxCapacity Maximum number of entries retained in the LRU cache.
+ * @property ttlMs Time-to-live in milliseconds before cached entries are evicted.
  */
 class BlindRepublishPool(
     val maxCapacity: Int = DEFAULT_MAX_CAPACITY,
     val ttlMs: Long = DEFAULT_TTL_MS
 ) {
+    /** Enables or disables caching and sampling within this pool. */
     @Volatile
     var isEnabled: Boolean = true
 
@@ -127,6 +139,13 @@ class BlindRepublishPool(
         return true
     }
 
+    /**
+     * Verifies and inserts a pre-constructed [BlindRepublishEntry] into the pool.
+     *
+     * @param entry Candidate BEP 44 record entry to verify and store.
+     * @param now Current timestamp in milliseconds for TTL evaluation.
+     * @return `true` if accepted and cached, `false` if rejected.
+     */
     fun verifyAndAdd(entry: BlindRepublishEntry, now: Long = System.currentTimeMillis()): Boolean {
         return verifyAndAdd(
             target = entry.target,
@@ -157,6 +176,13 @@ class BlindRepublishPool(
         }
     }
 
+    /**
+     * Retrieves a cached entry matching [target] after pruning expired entries.
+     *
+     * @param target 20-byte BEP 44 target hash.
+     * @param now Current timestamp in milliseconds for TTL evaluation.
+     * @return Matching [BlindRepublishEntry], or `null` if absent or expired.
+     */
     fun getEntry(target: ByteArray, now: Long = System.currentTimeMillis()): BlindRepublishEntry? {
         val targetHex = CryptoUtils.toHex(target)
         synchronized(lock) {
@@ -165,6 +191,12 @@ class BlindRepublishPool(
         }
     }
 
+    /**
+     * Returns all currently unexpired entries in the pool.
+     *
+     * @param now Current timestamp in milliseconds for TTL evaluation.
+     * @return Snapshot list of valid [BlindRepublishEntry] instances.
+     */
     fun getAllEntries(now: Long = System.currentTimeMillis()): List<BlindRepublishEntry> {
         synchronized(lock) {
             pruneExpiredLocked(now)
@@ -172,6 +204,12 @@ class BlindRepublishPool(
         }
     }
 
+    /**
+     * Returns the number of unexpired entries currently stored in the pool.
+     *
+     * @param now Current timestamp in milliseconds for TTL evaluation.
+     * @return Count of active entries.
+     */
     fun size(now: Long = System.currentTimeMillis()): Int {
         synchronized(lock) {
             pruneExpiredLocked(now)
@@ -179,6 +217,12 @@ class BlindRepublishPool(
         }
     }
 
+    /**
+     * Evicts all entries whose age exceeds [ttlMs] relative to [now].
+     *
+     * @param now Current timestamp in milliseconds.
+     * @return Number of expired entries removed.
+     */
     fun pruneExpired(now: Long = System.currentTimeMillis()): Int {
         synchronized(lock) {
             return pruneExpiredLocked(now)
@@ -198,14 +242,19 @@ class BlindRepublishPool(
         return pruned
     }
 
+    /** Removes all cached entries from the pool. */
     fun clear() {
         synchronized(lock) {
             storage.clear()
         }
     }
 
+    /** Default pool configuration and singleton instance. */
     companion object {
+        /** Default maximum number of cached third-party BEP 44 entries. */
         const val DEFAULT_MAX_CAPACITY = 50
+
+        /** Default cache retention window in milliseconds (2 hours). */
         const val DEFAULT_TTL_MS = 120 * 60 * 1000L // 120 minutes (2 hours)
 
         /** Global singleton pool instance */

@@ -42,33 +42,56 @@ else:
 
 @dataclass
 class PostureConfig:
+    """Configuration of defense mechanisms and adversary model for a testbed posture."""
+
+    #: Short uppercase identifier for the posture configuration.
     name: str
+    #: Human-readable posture label used in logs, tables, and plots.
     display_name: str
+    #: Maximum fractional jitter applied around the base polling interval.
     polling_jitter_ratio: float = 0.0
+    #: Mean number of decoy GET queries emitted per real poll tick.
     cover_get_ratio: float = 0.0
+    #: Maximum random hold delay in seconds applied before outbound PUT emission.
     put_delay_max_sec: float = 0.0
+    #: Number of decoy PUT slots published alongside each real message PUT.
     decoy_put_slots: int = 0
+    #: Poisson cover PUT arrival rate in events per second (0 disables cover PUTs).
     poisson_lambda: float = 0.0
+    #: Whether decoy GETs sample from the populated target pool instead of random hashes.
     use_populated_decoys: bool = True
+    #: Whether the adversary filters out GET targets that never observed a PUT.
     adversary_filters_zero_put: bool = False
+    #: Whether the adversary correlates pre-PUT lookahead GET queries.
     adversary_uses_lookahead: bool = True
+    #: Whether clients tunnel traffic through shared VPN/Tor exit gateways.
     vpn_enabled: bool = False
+    #: Fraction of malicious Sybil nodes in the DHT cluster.
     sybil_fraction: float = 0.0
 
 
 @dataclass
 class StatMetric:
+    """Summary statistics and 95% confidence interval across Monte Carlo runs."""
+
+    #: Sample arithmetic mean across runs.
     mean: float
+    #: Half-width of the normal-approximation 95% confidence interval.
     ci95_half: float
+    #: Sample standard deviation (ddof=1).
     std: float
+    #: Minimum observed value across runs.
     min_val: float
+    #: Maximum observed value across runs.
     max_val: float
 
     def format_pct(self) -> str:
+        """Formats the mean and 95% CI half-width as a percentage string."""
         return f"{self.mean * 100:5.1f}% ± {self.ci95_half * 100:4.1f}%"
 
 
 def compute_metric_stats(values: List[float]) -> StatMetric:
+    """Computes mean, sample std, min, max, and 95% CI half-width for a sample list."""
     n = len(values)
     if n == 0:
         return StatMetric(0.0, 0.0, 0.0, 0.0, 0.0)
@@ -95,11 +118,18 @@ class TestbedController:
         sim_duration_sec: float = 180.0,
         base_poll_sec: float = 10.0
     ):
+        """Initializes the testbed controller with cluster size and workload parameters."""
+        #: Number of communicating sender-receiver client pairs per trial.
         self.num_pairs = num_pairs
+        #: Number of virtual DHT nodes instantiated in each trial cluster.
         self.num_cluster_nodes = num_cluster_nodes
+        #: Target number of messages sent per communicating pair during a trial.
         self.msgs_per_pair = msgs_per_pair
+        #: Simulated trial duration in seconds.
         self.sim_duration_sec = sim_duration_sec
+        #: Nominal polling interval in seconds for receiving clients.
         self.base_poll_sec = base_poll_sec
+        #: Uniform random-guessing top-1 accuracy baseline (1 / num_pairs).
         self.baseline_guessing = 1.0 / num_pairs
 
     def run_single_trial(
@@ -300,6 +330,7 @@ class TestbedController:
 
 
 def _worker_run_trial(args: Tuple) -> Tuple[CorrelationEvaluationResult, int]:
+    """Process-pool worker wrapper that executes a single seeded testbed trial."""
     posture, seed, num_pairs, num_cluster_nodes, msgs_per_pair, sim_duration_sec, base_poll_sec = args
     ctrl = TestbedController(
         num_pairs=num_pairs,

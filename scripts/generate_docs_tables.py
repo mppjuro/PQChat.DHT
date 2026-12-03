@@ -22,6 +22,7 @@ import re
 import sys
 from typing import Any, Dict, List, Optional, Tuple
 
+#: Absolute path to the repository root directory for resolving CSV and doc paths.
 _REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
@@ -38,10 +39,12 @@ from tools.threat_sim.threat_simulator import evaluate_posture_roc_auc
 
 
 def _mean(values: List[float]) -> float:
+    """Computes the arithmetic mean of values, returning 0.0 for an empty list."""
     return (sum(values) / len(values)) if values else 0.0
 
 
 def _std_sample(values: List[float]) -> float:
+    """Computes the sample standard deviation (N-1 denominator), returning 0.0 when fewer than two values exist."""
     n = len(values)
     if n <= 1:
         return 0.0
@@ -50,6 +53,7 @@ def _std_sample(values: List[float]) -> float:
 
 
 def _percentile(values: List[float], pct: float) -> float:
+    """Computes a linearly interpolated percentile in [0, 100] from a numeric list."""
     if not values:
         return 0.0
     s = sorted(values)
@@ -86,6 +90,7 @@ def compute_ci95(values: List[float]) -> Tuple[float, float]:
 def generate_dht_retention_tables(
     repo_root: str, update_file: bool = True, measured_csv_path: Optional[str] = None
 ) -> str:
+    """Parses measured loopback CSV telemetry and optionally injects retention tables into docs/dht_retention_report.md."""
     csv_path = measured_csv_path
     if csv_path is None:
         csv_path = os.path.join(repo_root, "docs", "measurements", "loopback_all.csv")
@@ -225,6 +230,7 @@ def generate_dht_retention_tables(
 
 
 def generate_threat_model_tables(repo_root: str, update_file: bool = True) -> str:
+    """Aggregates measured testbed correlation CSV metrics and optionally updates docs/threat_model.md."""
     csv_path = os.path.join(repo_root, "docs", "measurements", "metrics_testbed_correlation.csv")
     if not os.path.isfile(csv_path):
         csv_path = os.path.join(repo_root, "docs", "metrics_testbed_correlation.csv")
@@ -319,12 +325,14 @@ def generate_threat_model_tables(repo_root: str, update_file: bool = True) -> st
 
 
 def _format_p_tex(p_val: float) -> str:
+    """Formats a statistical p-value as inline LaTeX math text."""
     if p_val < 0.0001:
         return "$< 0.0001$"
     return f"${p_val:.4f}$"
 
 
 def _latex_escape(text: str) -> str:
+    """Escapes special LaTeX characters in plain strings for safe insertion into booktabs tables."""
     return (
         text.replace("\\", "\\textbackslash{}")
         .replace("_", "\\_")
@@ -735,6 +743,7 @@ def generate_thesis_statistical_results(
 
 
 def main():
+    """CLI entry point updating Markdown measurement tables or generating thesis LaTeX artifacts."""
     parser = argparse.ArgumentParser(description="Refresh documentation tables from measured CSV telemetry.")
     parser.add_argument("--measured-csv", help="Refresh only the retention report using this loopback CSV")
     parser.add_argument("--thesis-tex", help="Generate unified thesis booktabs & macros LaTeX file (e.g. docs/thesis_statistical_results.tex)")

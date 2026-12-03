@@ -6,11 +6,17 @@ import java.io.File
  * Configuration parameters for the embedded Tor engine.
  */
 data class TorConfig(
+    /** Persistent Tor data directory for cached consensus and state files. */
     val dataDir: File,
+    /** Desired SOCKS5 port, or `0` to allocate a dynamic ephemeral port. */
     val socksPort: Int = 0, // 0 means dynamic ephemeral port
+    /** Desired Tor ControlPort, or `0` to allocate a dynamic ephemeral port. */
     val controlPort: Int = 0,
+    /** Optional Tor DNSPort, or `0` to omit `DNSPort` from the generated configuration. */
     val dnsPort: Int = 0,
+    /** Destination file path where the generated `torrc` configuration is written. */
     val torrcFile: File = File(dataDir, "torrc"),
+    /** Additional raw `torrc` lines appended after the standard client-only directives. */
     val customDirectives: List<String> = emptyList()
 ) {
     /**

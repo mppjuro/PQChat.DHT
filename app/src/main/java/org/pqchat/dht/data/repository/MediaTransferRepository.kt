@@ -45,6 +45,10 @@ import java.util.concurrent.atomic.AtomicInteger
 internal class MediaTransferRepository(
     private val ctx: ChatRepositoryContext
 ) {
+    /**
+     * Loads persisted pending chunk transfers from the database and populates
+     * `ctx.imageDownloadProgressFlow` with their current completion counts.
+     */
     suspend fun loadPendingTransfersProgress() {
         try {
             val pending = ctx.chunkDao.getAllPendingTransfers()
@@ -63,6 +67,10 @@ internal class MediaTransferRepository(
         } catch (_: Exception) {}
     }
 
+    /**
+     * Encodes `pcm16Samples` with the LPC-10 voice codec and sends the resulting micro-voice note
+     * to `contactId` with optional ephemeral TTL and reply metadata.
+     */
     suspend fun sendVoiceNote(
         contactId: String,
         pcm16Samples: ShortArray,
@@ -75,6 +83,10 @@ internal class MediaTransferRepository(
         sendVoiceNote(contactId, voiceBytes, durationMs, ephemeralTtlSeconds, replyToSeqEpoch, replyToSeqNum)
     }
 
+    /**
+     * Splits pre-encoded `voiceBytes` into 1-3 Type `0x09` voice segments and dispatches them to
+     * `contactId` via Poisson shaping, batch dual-stack transport, or coded DHT puts.
+     */
     suspend fun sendVoiceNote(
         contactId: String,
         voiceBytes: ByteArray,
@@ -252,6 +264,10 @@ internal class MediaTransferRepository(
         }
     }
 
+    /**
+     * Transmits an image attachment `rawBytes` to `contactId` using either Reed-Solomon erasure
+     * `coding` or legacy Type `0x05` chunking, queuing or triggering a PQC rekey when required.
+     */
     suspend fun sendImagePayload(
         contactId: String,
         rawBytes: ByteArray,
@@ -1002,6 +1018,10 @@ internal class MediaTransferRepository(
         }
     }
 
+    /**
+     * Fetches missing chunks for any persisted pending transfers belonging to `contactId` and
+     * assembles completed attachments into delivered messages.
+     */
     suspend fun resumePendingChunkTransfers(contactId: String): Boolean = withContext(Dispatchers.IO) {
         ctx.chunkDao.purgeExpiredTransfers()
         val pendingList = ctx.chunkDao.getPendingTransfersForContact(contactId)

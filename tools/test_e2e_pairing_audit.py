@@ -14,15 +14,22 @@ from e2e_pairing_audit import PairingAudit
 
 
 class PairingAuditTest(unittest.TestCase):
+    """Unit tests for synthetic pairing leak detection and E2E publication gating."""
+
     def setUp(self):
+        """Create synthetic pairing payload, audit instance, and temporary output dir."""
+        #: Synthetic 864-byte pairing QR payload for leak detection tests.
         self.payload = bytes((index * 17 + 3) % 256 for index in range(864))
+        #: ``PairingAudit`` tracker pre-populated with ``self.payload``.
         self.audit = PairingAudit()
         self.audit.register_invitation(self.payload)
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
+        #: Temporary artifact directory cleaned up after each test case.
         self.output_dir = Path(directory.name)
 
     def test_scans_pairing_fields_and_exact_values_in_logcat_and_artifacts(self):
+        """Verify logcat, markdown, and emulator logs containing pairing material are flagged."""
         logcat = self.output_dir / "alice_logcat.txt"
         report = self.output_dir / "report.md"
         emulator_log = self.output_dir / "alice_emulator.log"
@@ -36,6 +43,7 @@ class PairingAuditTest(unittest.TestCase):
                          [logcat, report, emulator_log])
 
     def test_rejects_pairing_qr_embedded_in_screenshot(self):
+        """Verify PNG screenshots embedding a 864-byte pairing QR code are rejected."""
         import zxingcpp
         from PIL import Image
 
@@ -47,12 +55,15 @@ class PairingAuditTest(unittest.TestCase):
         self.assertEqual(PairingAudit().find_leaks([screenshot]), [screenshot])
 
     def test_failed_orchestration_still_scans_and_blocks_publication(self):
+        """Verify failed E2E runs still scan logcats and withhold the audit marker on leak."""
         self.assert_failed_run_publication(leak=True)
 
     def test_failed_orchestration_can_publish_clean_diagnostics(self):
+        """Verify failed E2E runs write the audit marker when diagnostics contain no leaks."""
         self.assert_failed_run_publication(leak=False)
 
     def assert_failed_run_publication(self, leak: bool):
+        """Run a mocked failing orchestration and assert publication gate behavior."""
         args = argparse.Namespace(nodes=2, output_dir=str(self.output_dir), dry_run=True,
                                   alice="emulator-5554", bob="emulator-5556")
         orchestrator = MultiEmulatorOrchestrator(args)

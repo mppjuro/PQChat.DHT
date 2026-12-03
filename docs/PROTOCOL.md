@@ -37,7 +37,7 @@ This document provides the complete technical specification of the **PQChat.DHT*
 
 ## 2. Rendezvous Phase and Handshake
 
-The pairing workflow consists of 3 steps: QR/steganographic image generation by Alice, processing and publishing by Bob, and retrieval and verification by Alice.
+The pairing workflow consists of 3 steps: QR/steganographic image generation by Alice, processing and publishing by Bob, and retrieval and verification by Alice. For visual end-to-end architecture and per-feature protocol flow diagrams (delivery/read receipts, dual-stack libp2p fallback, groups, polls, reactions, voice notes, erasure coding, canary, revocation, and offline backups), see [Protocol Flow in README.md](../README.md#-protocol-flow).
 
 ```
        Alice                                                  Bob

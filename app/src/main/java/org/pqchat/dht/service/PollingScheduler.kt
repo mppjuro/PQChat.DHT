@@ -23,6 +23,9 @@ import java.util.concurrent.atomic.AtomicBoolean
  * Central coordinator for DHT polling intervals and background execution:
  * 10s (Foreground Chat) / 1m (App Active) / 5m (Background Idle) / 15m (Doze Sleep).
  * Orchestrates WorkManager, AlarmManager (setAndAllowWhileIdle), and optional ChatHeadService.
+ * @property repository Repository providing DHT contact/message polling and storage operations.
+ * @property dhtLeafNode Optional Kademlia DHT leaf client used for adaptive K tuning and keepalives.
+ * @property settingsManager Settings store providing user-configured polling and republish intervals.
  */
 class PollingScheduler(
     private val context: Context? = null,
@@ -32,6 +35,7 @@ class PollingScheduler(
 ) {
     private val schedulerScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
+    /** Adaptive polling state machine and interval controller managed by this scheduler. */
     val pollingManager: AdaptivePollingManager = AdaptivePollingManager(
         onPollRequested = { contactId ->
             repository.checkAndTriggerDeadManSwitch()
@@ -161,6 +165,10 @@ class PollingScheduler(
         }
     }
 
+    /**
+     * Starts periodic WorkManager polling, applies the initial republish schedule,
+     * activates the adaptive polling loop, and starts [ChatHeadService] if enabled.
+     */
     fun start() {
         if (!isStarted.compareAndSet(false, true)) return
 
@@ -184,6 +192,10 @@ class PollingScheduler(
         }
     }
 
+    /**
+     * Adjusts the DHT leaf node replication parameter `K` based on whether the active
+     * network transport is cellular (`TRANSPORT_CELLULAR`) or Wi-Fi/wired.
+     */
     fun updateNetworkAdaptiveK() {
         val ctx = context ?: return
         try {
@@ -204,29 +216,43 @@ class PollingScheduler(
         } catch (_: Exception) {}
     }
 
+    /**
+     * Notifies the polling manager that a specific conversation screen has been opened.
+     *
+     * @param contactId Identifier of the active chat contact or group.
+     */
     fun onChatOpened(contactId: String) {
         pollingManager.onChatOpened(contactId)
     }
 
+    /** Notifies the polling manager that the active conversation screen was closed. */
     fun onChatClosed() {
         pollingManager.onChatClosed()
     }
 
+    /** Transitions polling to foreground mode and cancels any pending Doze alarm. */
     fun onAppForegrounded() {
         pollingManager.onAppForegrounded()
         cancelDozeAlarm()
     }
 
+    /** Transitions polling to background idle mode and schedules the next Doze alarm. */
     fun onAppMinimized() {
         pollingManager.onAppMinimized()
         scheduleNextDozeAlarm()
     }
 
+    /** Transitions polling to Doze sleep mode when the screen turns off and schedules an alarm. */
     fun onDeviceScreenOff() {
         pollingManager.onDeviceScreenOff()
         scheduleNextDozeAlarm()
     }
 
+    /**
+     * Updates polling state when the device screen turns on.
+     *
+     * @param isAppForegrounded Optional override indicating whether the app is currently in the foreground.
+     */
     fun onDeviceScreenOn(isAppForegrounded: Boolean? = null) {
         if (isAppForegrounded != null) {
             pollingManager.updateInputs(
@@ -238,10 +264,15 @@ class PollingScheduler(
         }
     }
 
+    /** Triggers an immediate DHT poll cycle outside the regular timer cadence. */
     fun triggerImmediatePoll() {
         pollingManager.triggerImmediatePoll()
     }
 
+    /**
+     * Optional test or UI callback invoked instead of posting a system notification
+     * when a message arrives for a non-active chat: `(contactId, name, preview)`.
+     */
     var notificationNotifier: ((contactId: String, name: String, preview: String) -> Unit)? = null
 
     internal fun handleIncomingMessageDelivered(contactId: String, textContent: String, isImage: Boolean) {
@@ -274,6 +305,10 @@ class PollingScheduler(
         }
     }
 
+    /**
+     * Schedules the next Doze-compatible wakeup alarm via `AlarmManager.setAndAllowWhileIdle`
+     * using the configured `intervalDozeSleep` duration.
+     */
     fun scheduleNextDozeAlarm() {
         val ctx = context ?: return
         val alarmManager = ctx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
@@ -305,6 +340,7 @@ class PollingScheduler(
         }
     }
 
+    /** Cancels any pending [DhtAlarmReceiver] Doze wakeup alarm if one is registered. */
     fun cancelDozeAlarm() {
         val ctx = context ?: return
         val alarmManager = ctx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
@@ -323,6 +359,7 @@ class PollingScheduler(
         }
     }
 
+    /** Starts [ChatHeadService] as a foreground service if an Android [Context] is available. */
     fun startForegroundService() {
         val ctx = context ?: return
         val intent = Intent(ctx, ChatHeadService::class.java)
@@ -337,6 +374,7 @@ class PollingScheduler(
         }
     }
 
+    /** Stops [ChatHeadService] if an Android [Context] is available. */
     fun stopForegroundService() {
         val ctx = context ?: return
         val intent = Intent(ctx, ChatHeadService::class.java)
@@ -347,6 +385,11 @@ class PollingScheduler(
         }
     }
 
+    /**
+     * Persists the foreground service preference and immediately starts or stops [ChatHeadService].
+     *
+     * @param enabled `true` to enable and start the foreground service, `false` to disable and stop it.
+     */
     fun setForegroundServiceEnabled(enabled: Boolean) {
         settingsManager.setForegroundServiceEnabled(enabled)
         if (enabled) {
@@ -356,6 +399,7 @@ class PollingScheduler(
         }
     }
 
+    /** Stops polling, cancels scheduled Doze alarms and republish work, and shuts down the scheduler scope. */
     fun stop() {
         isStarted.set(false)
         pollingManager.stop()
@@ -457,7 +501,9 @@ class PollingScheduler(
         decision
     }
 
+    /** Companion constants for [PollingScheduler]. */
     companion object {
+        /** PendingIntent request code for the Doze maintenance polling alarm. */
         const val DOZE_ALARM_REQUEST_CODE = 4401
     }
 }

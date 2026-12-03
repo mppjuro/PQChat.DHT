@@ -58,9 +58,14 @@ import java.util.UUID
 internal class DirectMessageRepository(
     private val ctx: ChatRepositoryContext
 ) {
+    /** Returns a cold `Flow` of all messages for `contactId`, emitting an empty list on error. */
     fun getMessagesFlow(contactId: String): Flow<List<MessageEntity>> =
         ctx.messageDao.getMessagesForContactFlow(contactId).catch { emit(emptyList()) }
 
+    /**
+     * Encrypts and queues Type `0x0B` safety-canary alert frames for all trusted emergency contacts
+     * (or all contacts on duress/manual SOS if none are configured), returning the queued count.
+     */
     suspend fun triggerSafetyCanary(
         triggerReason: Byte,
         latitude: Double = 0.0,
@@ -135,6 +140,10 @@ internal class DirectMessageRepository(
         queuedCount
     }
 
+    /**
+     * Checks whether the Dead Man's Switch timer has expired and, if so, marks the canary as
+     * triggered and queues safety-canary frames for trusted contacts.
+     */
     suspend fun checkAndTriggerDeadManSwitch(): Boolean = withContext(Dispatchers.IO) {
         val sm = ctx.settingsManager ?: return@withContext false
         if (sm.isDeadManSwitchExpired()) {
@@ -360,6 +369,10 @@ internal class DirectMessageRepository(
         }
     }
 
+    /**
+     * Simplifies and encodes `sketch` into the wire-text budget and sends it to `contactId` via
+     * `sendTextMessage`, returning `false` if `sketch` has no strokes.
+     */
     suspend fun sendVectorSketch(
         contactId: String,
         sketch: org.pqchat.dht.media.VectorSketchCodec.VectorSketch,
@@ -378,6 +391,11 @@ internal class DirectMessageRepository(
         )
     }
 
+    /**
+     * Encrypts and transmits a Type `0x02` text message (or records a local self-note) to
+     * `contactId`, handling outbox draining, pending/periodic PQC rekeys, durable outbox writes,
+     * and Poisson shaping.
+     */
     suspend fun sendTextMessage(
         contactId: String,
         text: String,
@@ -763,6 +781,10 @@ internal class DirectMessageRepository(
         }
     }
 
+    /**
+     * Updates the local reaction on `targetMessage` and sends a Type `0x07` reaction frame to
+     * `contactId` unless `contactId` is revoked or self-notes.
+     */
     suspend fun sendReaction(
         contactId: String,
         targetMessage: MessageEntity,
@@ -776,6 +798,10 @@ internal class DirectMessageRepository(
         }
     }
 
+    /**
+     * Resolves the target message in `contactId` identified by `targetSeqEpoch` and `targetSeqNum`
+     * and sends a Type `0x07` reaction frame with `emoji`.
+     */
     suspend fun sendReaction(
         contactId: String,
         targetSeqEpoch: Int,
@@ -874,6 +900,10 @@ internal class DirectMessageRepository(
         ctx.messageDao.updateMessageReactionById(target.id, reaction.emoji)
     }
 
+    /**
+     * Encrypts and sends a Type `0x08` location pin message to `contactId` (or stores it locally
+     * for self-notes) with optional coordinates metadata and `ephemeralTtlSeconds`.
+     */
     suspend fun sendLocationPin(
         contactId: String,
         latitude: Double,
@@ -1018,6 +1048,10 @@ internal class DirectMessageRepository(
         }
     }
 
+    /**
+     * Compresses and sends a Type `0x0C` Markdown micro-document with `title` and `markdownBody`
+     * to `contactId`.
+     */
     suspend fun sendCompressedMicroDoc(
         contactId: String,
         title: String,
@@ -1038,6 +1072,10 @@ internal class DirectMessageRepository(
         }
     }
 
+    /**
+     * Sends a Type `0x0C` contact introducer frame carrying `introducedName` and `qrPayload` to
+     * `contactId`, returning `false` for self-notes.
+     */
     suspend fun sendContactIntroducer(
         contactId: String,
         introducedName: String,
@@ -1172,12 +1210,20 @@ internal class DirectMessageRepository(
         }
     }
 
+    /**
+     * Acquires `contactId`'s mutex and dispatches queued outgoing messages subject to exponential
+     * backoff unless `force` is `true`, returning the number of messages sent.
+     */
     suspend fun drainOutbox(contactId: String, force: Boolean = false): Int = withContext(Dispatchers.IO) {
         ctx.getContactMutex(contactId).withLock {
             drainOutboxInternal(contactId, force)
         }
     }
 
+    /**
+     * Drains queued outgoing messages across all contacts that currently have queued records,
+     * returning the total number of messages sent.
+     */
     suspend fun drainAllOutboxes(force: Boolean = false): Int = withContext(Dispatchers.IO) {
         val contactIds = ctx.messageDao.getAllQueuedMessages().map { it.contactId }.distinct()
         var totalSent = 0
@@ -1338,6 +1384,10 @@ internal class DirectMessageRepository(
         return sentCount
     }
 
+    /**
+     * Polls incoming DHT slots for `contactId` under its per-contact mutex (optionally skipping
+     * ACK checks when `skipAckCheck` is `true`), then drains deferred post-unlock group actions.
+     */
     suspend fun pollContactIncoming(contactId: String, skipAckCheck: Boolean = false): Boolean = withContext(Dispatchers.IO) {
         withTimeoutOrNull(if (ctx.isFastLocalTestbedMode) 15_000L else 40_000L) {
             val result = ctx.getContactMutex(contactId).withLock {
@@ -1915,12 +1965,20 @@ internal class DirectMessageRepository(
         return anyProcessed
     }
 
+    /**
+     * Launches an asynchronous lookahead window scan for `contactId` on `ctx.repositoryScope` to
+     * recover out-of-order frames.
+     */
     fun triggerLookaheadWindowAsync(contactId: String): Job {
         return ctx.repositoryScope.launch {
             checkLookaheadWindow(contactId)
         }
     }
 
+    /**
+     * Acquires `contactId`'s mutex, probes ahead of `counterIn` to ingest out-of-order frames and
+     * record skipped keys, then drains deferred post-unlock group actions.
+     */
     suspend fun checkLookaheadWindow(contactId: String) = withContext(Dispatchers.IO) {
         ctx.getContactMutex(contactId).withLock {
             checkLookaheadWindowInternal(contactId)
@@ -1994,6 +2052,10 @@ internal class DirectMessageRepository(
         ctx.groupChatRepo.drainDeferredGroupControlsInternal(contactId)
     }
 
+    /**
+     * Decrypts, authenticates, deduplicates via the sliding-window bitmap, and dispatches an
+     * incoming DHT mutable `item` for `contactId` at ratchet `slot`.
+     */
     suspend fun processIncomingItem(
         contactId: String,
         slot: RatchetChain.SlotParameters,
@@ -2515,6 +2577,10 @@ internal class DirectMessageRepository(
         }
     }
 
+    /**
+     * Re-encrypts and retransmits a failed, expired, or queued outgoing message identified by
+     * `messageId` under a fresh ratchet slot.
+     */
     suspend fun resendMessage(messageId: Long): Boolean = withContext(Dispatchers.IO) {
         val msg = ctx.messageDao.getMessageById(messageId) ?: return@withContext false
         if (!msg.isOutgoing) return@withContext false
@@ -2697,6 +2763,10 @@ internal class DirectMessageRepository(
         }
     }
 
+    /**
+     * Starts ephemeral TTL countdowns on unread incoming messages for `contactId` and attaches
+     * compressed read-receipt bitmaps to pending cover ACKs when enabled.
+     */
     suspend fun markIncomingMessagesAsRead(contactId: String) = withContext(Dispatchers.IO) {
         val unread = ctx.messageDao.getUnreadEphemeralMessagesForContact(contactId)
         val now = System.currentTimeMillis()
@@ -2735,10 +2805,18 @@ internal class DirectMessageRepository(
         ctx.lastPublishedReadBitmapByContact[contactId] = window
     }
 
+    /**
+     * Cryptographically overwrites, deletes, and schedules DHT tombstones for all messages whose
+     * ephemeral TTL has expired by `now`, returning the number of purged messages.
+     */
     suspend fun purgeExpiredMessages(now: Long = System.currentTimeMillis()): Int = withContext(Dispatchers.IO) {
         ctx.messageDao.getExpiredMessages(now).count { purgeStoredExpiredMessage(it) }
     }
 
+    /**
+     * Immediately wipes local storage and schedules DHT slot/ACK tombstones for a single expired
+     * message `msg`.
+     */
     suspend fun purgeSingleExpiredMessage(msg: MessageEntity) {
         withContext(Dispatchers.IO) { purgeStoredExpiredMessage(msg) }
     }

@@ -13,9 +13,16 @@ else:
     from testbed.ed25519 import compute_target, generate_keypair
 
 
+#: Size in bytes of the synthetic E2E pairing QR payload.
 QR_PAYLOAD_SIZE = 864
+
+#: Size in bytes of the trailing ``seed_init`` inside the pairing payload.
 PAIRING_SEED_SIZE = 32
+
+#: Marker file written in the artifact output directory after a clean pairing audit.
 AUDIT_MARKER = ".pairing-audit-passed"
+
+#: Regular expression matching serialized pairing field names and values in logs/artifacts.
 PAIRING_FIELD = re.compile(
     rb'\b(?:qr_payload_b64|seed_?init|target_?0)["\']?\s*[:=]\s*["\']?[A-Za-z0-9+_/=-]{20,}',
     re.IGNORECASE,
@@ -44,8 +51,12 @@ class PairingAudit:
     """Track synthetic invitations in memory and find their representations in artifacts."""
 
     def __init__(self):
+        """Initialize an empty pairing audit tracker with no registered invitations."""
+        #: Number of pairing invitations expected during the E2E run.
         self.expected_invitations = 0
+        #: Number of synthetic invitations registered with the audit tracker.
         self.registered_invitations = 0
+        #: Set of raw, hex, and base64-encoded secret/target byte patterns to detect.
         self._values: Set[bytes] = set()
 
     def register_invitation(self, payload: bytes) -> None:

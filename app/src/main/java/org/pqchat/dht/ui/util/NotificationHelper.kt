@@ -10,17 +10,32 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import org.pqchat.dht.ui.MainActivity
 
+/**
+ * Manages Android notification channels and OPSEC-hardened notifications that redact
+ * sender identities and plaintext previews from system notification surfaces.
+ */
 object NotificationHelper {
 
+    /** Notification channel ID for incoming encrypted message alerts. */
     const val CHANNEL_ID = "pqchat_messages"
     private const val CHANNEL_NAME = "Encrypted P2P Messages"
     private const val CHANNEL_DESC = "Notifications for post-quantum rendezvous messages on BitTorrent DHT"
+
+    /** Notification channel ID for persistent foreground listener and worker notifications. */
     const val FOREGROUND_CHANNEL_ID = "pqchat_foreground_service"
     private const val FOREGROUND_CHANNEL_NAME = "PQChat Background Listener"
     private const val FOREGROUND_CHANNEL_DESC = "Keeps post-quantum DHT listener active in low-latency mode"
+
+    /** Notification ID used by [org.pqchat.dht.service.ChatHeadService]. */
     const val FOREGROUND_NOTIFICATION_ID = 4402
+
+    /** Notification ID used when [org.pqchat.dht.traffic.PollingWorker] promotes to foreground. */
     const val POLLING_WORKER_NOTIFICATION_ID = 4403
+
+    /** Redacted notification body displayed for incoming encrypted text messages. */
     const val DEFAULT_ENCRYPTED_PREVIEW = "New post-quantum encrypted message received"
+
+    /** Redacted notification body displayed for incoming encrypted images. */
     const val ENCRYPTED_IMAGE_PREVIEW = "📷 Encrypted image received"
 
     /**
@@ -35,6 +50,12 @@ object NotificationHelper {
         }
     }
 
+    /**
+     * Registers the high-priority message channel and low-priority foreground service channel
+     * on Android O (API 26) and above.
+     *
+     * @param context Android context used to access [NotificationManager].
+     */
     fun createNotificationChannel(context: Context) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -59,6 +80,12 @@ object NotificationHelper {
         }
     }
 
+    /**
+     * Builds the persistent foreground service notification used by `ChatHeadService`.
+     *
+     * @param context Android context used to create the notification and launch intent.
+     * @return Configured ongoing [android.app.Notification].
+     */
     fun createForegroundNotification(context: Context): android.app.Notification {
         createNotificationChannel(context)
 
@@ -121,6 +148,15 @@ object NotificationHelper {
             .build()
     }
 
+    /**
+     * Posts a lock-screen-private notification for a received message while stripping
+     * [contactName] and plaintext [messagePreview] via [sanitizeNotificationPreview].
+     *
+     * @param context Android context used to post the notification.
+     * @param contactName Contact display name (intentionally omitted from OS notification payload).
+     * @param messagePreview Message hint used only to distinguish image vs text previews.
+     * @param notificationId Unique Android notification identifier.
+     */
     fun showMessageNotification(
         context: Context,
         contactName: String,

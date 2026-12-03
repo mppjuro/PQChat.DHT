@@ -32,9 +32,15 @@ def compare_distances(d1: bytes, d2: bytes) -> int:
 
 @dataclass
 class DhtPeer:
+    """Compact representation of a Kademlia DHT peer endpoint."""
+
+    #: 20-byte Kademlia node identifier.
     node_id: bytes
+    #: IPv4 address string of the peer.
     ip: str
+    #: UDP port number of the peer.
     port: int
+    #: Unix timestamp in seconds when the peer was last observed.
     last_seen: float = 0.0
 
     def to_compact(self) -> bytes:
@@ -46,6 +52,7 @@ class DhtPeer:
 
     @staticmethod
     def from_compact(data: bytes) -> "DhtPeer":
+        """Deserializes a 26-byte BEP 5 compact node entry into a DhtPeer."""
         import socket
         node_id = data[:20]
         ip = socket.inet_ntoa(data[20:24])
@@ -55,41 +62,67 @@ class DhtPeer:
 
 @dataclass
 class MutableRecord:
+    """BEP 44 mutable item stored by a virtual DHT node."""
+
+    #: Bencoded/raw mutable record value bytes (900 bytes for PQChat frames).
     v: bytes
+    #: Monotonic BEP 44 sequence number.
     seq: int
+    #: 32-byte Ed25519 public key controlling this slot.
     k: bytes
+    #: 64-byte Ed25519 signature over the BEP 44 sign payload.
     sig: bytes
+    #: Optional BEP 44 salt bytes used in target derivation.
     salt: Optional[bytes]
+    #: Virtual or wall-clock millisecond timestamp when the record was stored.
     updated_at_ms: int
 
 
 @dataclass
 class QueryLogEntry:
+    """Structured telemetry record for a KRPC query received by a DHT node."""
+
+    #: Observation timestamp in milliseconds.
     timestamp_ms: int
+    #: Source IPv4 address of the querying client.
     client_ip: str
+    #: Source UDP port of the querying client.
     client_port: int
+    #: Hex-encoded 20-byte node ID of the receiving DHT node.
     node_id_hex: str
+    #: UDP port of the receiving DHT node.
     node_port: int
+    #: KRPC query method name (ping, find_node, get, or put).
     query_type: str  # "ping", "find_node", "get", "put"
+    #: Hex-encoded 20-byte target hash for get/put queries, or empty string.
     target_hex: str  # hex of target if get/put or info_hash, else ""
+    #: Raw incoming KRPC UDP packet length in bytes.
     payload_size: int
+    #: BEP 44 sequence number for put/get queries, or -1 if inapplicable.
     seq: int
+    #: Whether the logging DHT node is flagged as a malicious observer.
     is_malicious: bool
+    #: Provenance label for the logged event (MEASURED or SIMULATED).
     data_source: str = "MEASURED"
 
 
 class TelemetryLogger:
     """Thread-safe collector for testbed telemetry logs."""
     def __init__(self):
+        """Initializes an empty list of logged KRPC query entries."""
+        #: Chronological list of captured QueryLogEntry records.
         self.entries: List[QueryLogEntry] = []
 
     def log(self, entry: QueryLogEntry):
+        """Appends a single QueryLogEntry to the telemetry log."""
         self.entries.append(entry)
 
     def clear(self):
+        """Removes all recorded entries from the telemetry log."""
         self.entries.clear()
 
     def get_entries(self) -> List[QueryLogEntry]:
+        """Returns a shallow copy of all recorded QueryLogEntry items."""
         return list(self.entries)
 
 
@@ -97,6 +130,7 @@ class DhtNode:
     """
     Virtual BEP 5 / BEP 44 DHT node.
     """
+    #: Number of closest peers returned and consulted per Kademlia lookup.
     K = 8  # Closest nodes factor per Kademlia specification
 
     def __init__(
@@ -109,23 +143,36 @@ class DhtNode:
         byzantine_behavior: Optional[str] = None,
         allow_dynamic_peers: bool = True
     ):
+        """Initializes a virtual BEP 5/BEP 44 DHT node with routing table and mutable storage."""
+        #: 20-byte Kademlia identifier of this node.
         self.node_id = node_id
+        #: IPv4 address bound to this node.
         self.ip = ip
+        #: UDP port number bound to this node.
         self.port = port
+        #: Whether this node acts as a malicious/Byzantine observer.
         self.is_malicious = is_malicious
+        #: Optional shared TelemetryLogger receiving KRPC query records.
         self.logger = logger
+        #: Optional Byzantine attack mode identifier (e.g., mitm_flip_v, drop_put).
         self.byzantine_behavior = byzantine_behavior
+        #: Whether non-read-only senders are automatically added to the routing table.
         self.allow_dynamic_peers = allow_dynamic_peers
 
         # Routing table: list of known DhtPeers
+        #: Routing table mapping 20-byte peer IDs to DhtPeer records.
         self.peers: Dict[bytes, DhtPeer] = {}
 
         # BEP 44 Mutable item storage: target_hex -> MutableRecord
+        #: BEP 44 mutable item store keyed by hex-encoded target hash.
         self.storage: Dict[str, MutableRecord] = {}
 
         # Optional set of target hex strings targeted by selective dropping / rekey blocking
+        #: Target hex strings selectively dropped when byzantine_behavior is selective_drop_put.
         self.selective_drop_targets: Set[str] = set()
+        #: Count of higher-seq tombstone PUTs suppressed by this node.
         self.suppressed_tombstone_count: int = 0
+        #: Count of incoming PUT requests dropped by this node.
         self.dropped_put_count: int = 0
 
     @staticmethod
@@ -194,6 +241,7 @@ class DhtNode:
         return b"".join(entries)
 
     def add_peer(self, peer_id: bytes, ip: str, port: int):
+        """Inserts or refreshes a peer in the node's routing table."""
         if peer_id == self.node_id:
             return
         self.peers[peer_id] = DhtPeer(node_id=peer_id, ip=ip, port=port, last_seen=time.time())
@@ -212,6 +260,7 @@ class DhtNode:
         return h[:8]
 
     def _validate_token(self, token: bytes, sender_ip: str) -> bool:
+        """Checks whether a BEP 44 write token matches the expected token for sender_ip."""
         expected = self._generate_token(sender_ip)
         return token == expected
 

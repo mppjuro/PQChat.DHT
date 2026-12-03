@@ -41,6 +41,7 @@ from typing import Any, List, Tuple, Dict, Optional
 
 try:
     import numpy as np
+    #: Whether NumPy is available in the current Python environment.
     HAS_NUMPY = True
 except ImportError:
     np = None  # type: ignore[assignment]
@@ -48,6 +49,7 @@ except ImportError:
 
 try:
     import matplotlib.pyplot as plt
+    #: Whether Matplotlib is available in the current Python environment.
     HAS_MATPLOTLIB = True
 except ImportError:
     plt = None  # type: ignore[assignment]
@@ -65,10 +67,12 @@ if HAS_MATPLOTLIB:
 
 
 def _mean(values: List[float]) -> float:
+    """Returns the arithmetic mean of values, or 0.0 when empty."""
     return (sum(values) / len(values)) if values else 0.0
 
 
 def _std_sample(values: List[float]) -> float:
+    """Returns the Bessel-corrected sample standard deviation of values."""
     n = len(values)
     if n <= 1:
         return 0.0
@@ -77,6 +81,7 @@ def _std_sample(values: List[float]) -> float:
 
 
 def _argmax(values: List[float]) -> int:
+    """Returns the index of the first maximum element in values."""
     best_idx = 0
     best_val = values[0]
     for idx in range(1, len(values)):
@@ -87,6 +92,7 @@ def _argmax(values: List[float]) -> int:
 
 
 def _sample_poisson(rng: random.Random, lam: float) -> int:
+    """Draws a Poisson-distributed integer count with mean lam using Knuth/Gaussian sampling."""
     if lam <= 0.0:
         return 0
     if lam < 30.0:
@@ -102,6 +108,7 @@ def _sample_poisson(rng: random.Random, lam: float) -> int:
 
 
 def _linspace(start: float, stop: float, num: int) -> List[float]:
+    """Generates num evenly spaced floats over the closed interval [start, stop]."""
     if num <= 1:
         return [start]
     step = (stop - start) / (num - 1)
@@ -109,77 +116,138 @@ def _linspace(start: float, stop: float, num: int) -> List[float]:
 
 
 class LifecycleState(Enum):
+    """Android app lifecycle states governing polling cadence and cover traffic liveness."""
+
+    #: Active chat screen in foreground (10s polling, cover traffic enabled).
     FOREGROUND_CHAT = "FOREGROUND_CHAT"   # 10s interval, process alive, cover traffic active
+    #: App active on a non-chat screen (60s polling, cover traffic enabled).
     APP_ACTIVE_OTHER = "APP_ACTIVE_OTHER" # 60s interval (1m), process alive, cover traffic active
+    #: App backgrounded while process remains alive (300s polling, cover traffic enabled).
     BACKGROUND_IDLE = "BACKGROUND_IDLE"   # 300s interval (5m), process alive, cover traffic active
+    #: Device in Android Doze sleep (900s maintenance polling, cover traffic suspended).
     DOZE_SLEEP = "DOZE_SLEEP"             # 900s interval (15m), process suspended, cover traffic OFF
 
 
 @dataclass
 class SimulationConfig:
+    """Global network, framing, and modem power parameters for traffic simulations."""
+
+    #: Number of communicating sender-receiver pairs (2 * N total clients).
     num_client_pairs: int = 25          # 50 clients (25 communicating pairs), baseline 1/N = 4.0%
+    #: Number of DHT nodes in the observed neighborhood.
     num_storage_nodes: int = 16         # DHT nodes in observed neighborhood
+    #: Simulated session duration in seconds.
     sim_duration_sec: float = 3600.0    # 1 hour simulation run
+    #: Mean real messages sent per communicating pair per hour.
     msg_rate_per_pair_hour: float = 20  # Average 20 messages per pair per hour
+    #: Default foreground chat polling interval in seconds.
     poll_interval_sec: float = 10.0     # Default active foreground chat poll interval (10s)
+    #: Fixed BEP 44 record value payload size in bytes.
     bep44_value_bytes: int = 900        # Exact BEP 44 value payload size (900 B raw, 904 B bencoded)
+    #: KRPC UDP/Bencode header overhead per PUT request in bytes.
     krpc_put_overhead_bytes: int = 70   # KRPC UDP/Bencode put header overhead (~974 B total UDP packet)
+    #: Combined KRPC UDP/Bencode overhead per GET query and response in bytes.
     krpc_get_overhead_bytes: int = 150  # KRPC UDP/Bencode get query+response (~150 B)
+    #: Cellular modem RRC inactivity tail timer in seconds.
     rrc_tail_time_sec: float = 8.0      # Cellular modem RRC inactivity timer (8s)
+    #: Modem power draw while active or in RRC tail state in milliwatts.
     power_active_mw: float = 1200.0     # Modem active/tail power draw (mW)
+    #: Modem deep-sleep idle power draw in milliwatts.
     power_idle_mw: float = 10.0         # Modem deep sleep idle power draw (mW)
+    #: Kademlia replication factor K for closest-node storage.
     dht_replication_k: int = 8          # BEP 44 / Kademlia closest-node replication factor
+    #: Maximum lookahead slot offset W (W + 1 slots polled per tick).
     lookahead_window_size: int = 4      # W = 5 slots (indices 0..4) as in RatchetChain.kt
 
 
 @dataclass
 class DefenseParameters:
+    """Defense posture and adversary capability knobs for a Monte Carlo configuration."""
+
+    #: Human-readable posture name displayed in tables and plots.
     name: str
+    #: Poisson cover traffic emission rate lambda in events per second.
     poisson_lambda: float = 0.0         # Events/sec (1/480 = once per 8 min)
+    #: Ratio of decoy GET queries emitted per real poll tick.
     cover_get_ratio: float = 0.0        # Ratio of decoy GETs per real GET (0.0 = none)
+    #: Uniform fractional jitter around the polling interval.
     polling_jitter_ratio: float = 0.0   # Jitter as fraction of poll interval (e.g. 0.3 = +-30%)
+    #: Maximum random hold delay in seconds before emitting a real PUT.
     put_delay_max_sec: float = 0.0      # Random hold delay for PUT emissions (0.0 = immediate)
+    #: Number of dummy PUT slots published alongside each real message.
     decoy_put_slots: int = 0            # Dummy PUT targets published per message
+    #: Lookahead polling window offset W (W + 1 total slots polled).
     lookahead_window_size: int = 4      # Default W = 5 slots (0..4)
+    #: Fraction of DHT nodes controlled by a Sybil adversary.
     sybil_fraction: float = 0.0         # Fraction of adversary-controlled nodes in DHT
+    #: Whether explicit Sybil sweep compromise probability 1 - (1 - f)^K applies.
     is_sybil_sweep: bool = False        # Flag indicating explicit Sybil sweep where 0% means 0% compromise
+    #: Whether the adversary cross-correlates pre-PUT lookahead GETs.
     adversary_uses_lookahead: bool = True # Whether adversary cross-correlates pre-PUT GETs
+    #: Whether a stateful adversary discards GET targets that received zero PUTs.
     filter_zero_put_decoys: bool = False # Adversary filters targets with 0 PUTs
+    #: Fraction of decoy GETs targeting populated or cover-backed DHT slots.
     decoy_target_populated_ratio: float = 0.6 # Fraction of decoys directed to populated/cover slots
+    #: Android lifecycle state modeled during the simulation run.
     lifecycle_state: LifecycleState = LifecycleState.FOREGROUND_CHAT
+    #: Whether Poisson cover traffic continues running during Android Doze sleep.
     cover_active_in_doze: bool = False  # Suspended during Android Doze mode
+    #: Whether the adversary directly operates a target-storing DHT node.
     is_storing_node_observer: bool = False # Target-storing node directly observing PUT and GET
+    #: Whether clients multiplex traffic through shared VPN/Tor exit gateways.
     vpn_enabled: bool = False           # Traffic tunneled via VPN/Tor exit nodes
 
 
 @dataclass
 class TrialResult:
+    """Metrics and ROC samples recorded from a single stochastic simulation trial."""
+
+    #: Fraction of messages whose true pair achieved the highest posterior weight.
     top1_accuracy: float
+    #: Cumulative Bayesian intersection accuracy indexed by observed message count M.
     multi_msg_accuracy: Dict[int, float]
+    #: Mean normalized Shannon entropy (degree of anonymity) across messages.
     anonymity_degree: float
+    #: Mean per-client UDP bandwidth consumption in KB/hour.
     bandwidth_kb_h: float
+    #: Mean per-client cellular modem energy consumption in mWh.
     battery_energy_mwh: float
+    #: Adversary top-1 accuracy gain above the 1/N uniform guessing baseline.
     adversary_advantage: float
+    #: Observed (t_GET - t_PUT) timing offsets collected during the trial.
     delta_ts: List[float]
+    #: Binned correlation success probability keyed by delta_t bin midpoint.
     corr_by_delta_t: Dict[float, float]
+    #: Ground-truth binary link labels (1 for true pair, 0 otherwise) for ROC evaluation.
     roc_y_true: List[int] = field(default_factory=list)
+    #: Posterior candidate scores aligned with roc_y_true.
     roc_y_scores: List[float] = field(default_factory=list)
+    #: Tie-aware ROC area under the curve for this trial.
     roc_auc: float = 0.5
 
 
 @dataclass
 class AggregatedMetrics:
+    """Mean, standard deviation, and 95% confidence bounds across Monte Carlo trials."""
+
+    #: Arithmetic mean across Monte Carlo trials.
     mean: float
+    #: Lower 95% confidence bound clamped at zero.
     ci95_lower: float
+    #: Upper 95% confidence bound.
     ci95_upper: float
+    #: Half-width of the 95% confidence interval.
     ci95_half: float
+    #: Sample standard deviation across trials.
     std: float
 
     def __str__(self):
+        """Formats the aggregated percentage metric as 'mean% +/- ci95_half%'."""
         return f"{self.mean*100:5.1f}% ± {self.ci95_half*100:4.1f}%"
 
 
 def compute_ci95(values: List[float]) -> AggregatedMetrics:
+    """Computes mean, sample std, and normal-approximation 95% confidence interval."""
     n = len(values)
     mean_val = _mean(values)
     std_val = _std_sample(values)
@@ -341,12 +409,18 @@ class EnhancedTrafficSimulator:
     """
 
     def __init__(self, cfg: SimulationConfig, defense: DefenseParameters, seed: int = 42):
+        """Initializes the stochastic simulator with network config, defense knobs, and RNG seed."""
+        #: Global simulation network and modem power configuration.
         self.cfg = cfg
+        #: Defense posture and adversary capability configuration.
         self.defense = defense
+        #: Deterministic seed used to initialize the trial PRNG.
         self.seed = seed
+        #: Seeded random number generator for stochastic trial sampling.
         self._rng = random.Random(seed)
 
     def run_single_trial(self) -> TrialResult:
+        """Simulates one session trial and returns traffic, power, and adversary metrics."""
         pairs = self.cfg.num_client_pairs
         total_time = self.cfg.sim_duration_sec
         W = self.defense.lookahead_window_size + 1 # windowSize=4 -> 5 slots: 0..4

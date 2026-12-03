@@ -61,6 +61,7 @@ def bdecode(data: bytes) -> Any:
 
 
 def _decode_stream(data: bytes, offset: int, length: int) -> Tuple[Any, int]:
+    """Recursively decodes a single Bencoded value starting at offset and returns (value, next_offset)."""
     if offset >= length:
         raise BencodeError("Unexpected EOF in bencoded stream")
 

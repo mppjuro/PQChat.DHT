@@ -11,11 +11,14 @@ import java.util.concurrent.ConcurrentLinkedDeque
  * Decoy GETs must target populated records (dummy PUTs, Cover-Traffic ACKs,
  * past/expiring contact slots) rather than unpopulated random 160-bit hashes,
  * ensuring they survive stateful adversary 0-PUT filtering.
+ * @property maxCapacity Maximum number of populated target hashes retained in memory.
+ * @property random Random source used to shuffle sampled decoy targets.
  */
 class DecoyTargetPool(
     private val maxCapacity: Int = 100,
     var random: java.util.Random = CryptoUtils.secureRandom
 ) {
+    /** Enables or disables decoy target sampling from this pool. */
     @Volatile
     var isEnabled: Boolean = true
 
@@ -79,16 +82,24 @@ class DecoyTargetPool(
         return targets
     }
 
+    /**
+     * Returns defensive copies of all currently registered populated target hashes.
+     *
+     * @return List of 20-byte DHT target hashes.
+     */
     fun getAllPopulatedTargets(): List<ByteArray> {
         return pool.map { it.copyOf() }
     }
 
+    /** Returns the number of populated target hashes currently stored in the pool. */
     fun size(): Int = pool.size
 
+    /** Removes all stored target hashes from the pool. */
     fun clear() {
         pool.clear()
     }
 
+    /** Companion holding the shared default [DecoyTargetPool] instance. */
     companion object {
         /** Global shared default pool instance for application lifecycle */
         val defaultInstance = DecoyTargetPool()

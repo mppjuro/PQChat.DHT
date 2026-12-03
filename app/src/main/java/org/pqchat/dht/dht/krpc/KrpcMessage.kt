@@ -5,15 +5,37 @@ import org.pqchat.dht.dht.bencode.Bencode
 import java.net.InetSocketAddress
 import java.nio.charset.StandardCharsets
 
+/**
+ * BitTorrent Mainline DHT KRPC protocol message (BEP-5 / BEP-43 / BEP-44).
+ *
+ * Represents inbound and outbound KRPC queries (`"q"`), responses (`"r"`),
+ * and errors (`"e"`), along with canonical Bencode serialization and parsing.
+ */
 sealed class KrpcMessage {
+    /** Opaque transaction identifier correlating KRPC responses and errors to requests. */
     abstract val transactionId: ByteArray
 
+    /**
+     * Outbound or inbound KRPC query (`y = "q"`).
+     *
+     * @property transactionId Opaque transaction identifier bytes.
+     * @property method KRPC query method name (such as `"ping"`, `"find_node"`, `"get"`, `"put"`).
+     * @property arguments Dictionary of query arguments keyed by parameter name.
+     * @property readOnly Whether the BEP-43 read-only leaf flag (`ro = 1`) is included.
+     */
     data class Query(
+        /** Opaque transaction identifier bytes. */
         override val transactionId: ByteArray,
+        /** KRPC query method name (such as `"ping"`, `"find_node"`, `"get"`, `"put"`). */
         val method: String,
+        /** Dictionary of query arguments keyed by parameter name. */
         val arguments: Map<String, Any>,
+        /** Whether the BEP-43 read-only leaf flag (`ro = 1`) is included. */
         val readOnly: Boolean = true
     ) : KrpcMessage() {
+        /**
+         * Encodes this KRPC query into canonical Bencode wire bytes.
+         */
         fun toBencoded(): ByteArray {
             val map = LinkedHashMap<String, Any>()
             map["t"] = transactionId
@@ -27,10 +49,21 @@ sealed class KrpcMessage {
         }
     }
 
+    /**
+     * KRPC success response (`y = "r"`).
+     *
+     * @property transactionId Opaque transaction identifier echoed from the corresponding query.
+     * @property responseData Dictionary of response payload fields under `"r"`.
+     */
     data class Response(
+        /** Opaque transaction identifier echoed from the corresponding query. */
         override val transactionId: ByteArray,
+        /** Dictionary of response payload fields under `"r"`. */
         val responseData: Map<String, Any>
     ) : KrpcMessage() {
+        /**
+         * Encodes this KRPC response into canonical Bencode wire bytes.
+         */
         fun toBencoded(): ByteArray {
             val map = LinkedHashMap<String, Any>()
             map["t"] = transactionId
@@ -40,11 +73,24 @@ sealed class KrpcMessage {
         }
     }
 
+    /**
+     * KRPC error message (`y = "e"`).
+     *
+     * @property transactionId Opaque transaction identifier echoed from the corresponding query.
+     * @property code Numeric KRPC error code (for example `201` Generic, `203` Protocol).
+     * @property message Human-readable error description returned by the remote node.
+     */
     data class Error(
+        /** Opaque transaction identifier echoed from the corresponding query. */
         override val transactionId: ByteArray,
+        /** Numeric KRPC error code (for example `201` Generic, `203` Protocol). */
         val code: Int,
+        /** Human-readable error description returned by the remote node. */
         val message: String
     ) : KrpcMessage() {
+        /**
+         * Encodes this KRPC error into canonical Bencode wire bytes.
+         */
         fun toBencoded(): ByteArray {
             val map = LinkedHashMap<String, Any>()
             map["t"] = transactionId
@@ -54,7 +100,15 @@ sealed class KrpcMessage {
         }
     }
 
+    /**
+     * Parser and factory helpers for constructing standard BEP-5 and BEP-44 KRPC messages.
+     */
     companion object {
+        /**
+         * Parses and validates a Bencoded KRPC packet into a [Query], [Response], or [Error].
+         *
+         * @throws IllegalArgumentException if the packet is malformed or violates KRPC structural rules.
+         */
         fun parse(bytes: ByteArray): KrpcMessage {
             val decoded = try {
                 Bencode.decode(bytes) as? Map<*, *>
@@ -154,15 +208,24 @@ sealed class KrpcMessage {
         // Helper factory methods
         // ==========================================
 
+        /**
+         * Creates a BEP-5 `ping` query carrying [myNodeId].
+         */
         fun createPingQuery(myNodeId: ByteArray, txId: ByteArray = CryptoUtils.secureRandomBytes(2)): Query {
             val args = mapOf("id" to myNodeId)
             return Query(txId, "ping", args)
         }
 
+        /**
+         * Creates a BEP-5 `ping` response echoing [txId] and advertising [myNodeId].
+         */
         fun createPingResponse(myNodeId: ByteArray, txId: ByteArray): Response {
             return Response(txId, mapOf("id" to myNodeId))
         }
 
+        /**
+         * Creates a BEP-5 `find_node` query searching for nodes closest to [targetId].
+         */
         fun createFindNodeQuery(
             myNodeId: ByteArray,
             targetId: ByteArray,
@@ -175,6 +238,9 @@ sealed class KrpcMessage {
             return Query(txId, "find_node", args)
         }
 
+        /**
+         * Creates a BEP-5 `get_peers` query for [infoHash] (used as a write-token fallback).
+         */
         fun createGetPeersQuery(
             myNodeId: ByteArray,
             infoHash: ByteArray,
@@ -186,6 +252,9 @@ sealed class KrpcMessage {
             return Query(txId, "get_peers", args)
         }
 
+        /**
+         * Creates a BEP-44 `get` query for mutable item [targetSha1], optionally filtering by sequence [seq].
+         */
         fun createBep44GetQuery(
             myNodeId: ByteArray,
             targetSha1: ByteArray,
@@ -201,6 +270,20 @@ sealed class KrpcMessage {
             return Query(txId, "get", args)
         }
 
+        /**
+         * Creates a BEP-44 `put` query to publish an Ed25519-signed mutable item [v].
+         *
+         * @param myNodeId Local 20-byte DHT node identifier.
+         * @param token Write token previously obtained from the target DHT node.
+         * @param v Mutable item payload bytes (up to 900 bytes in PQChat).
+         * @param k 32-byte Ed25519 public key.
+         * @param sig 64-byte Ed25519 signature over the Bencoded `(salt, seq, v)` payload.
+         * @param seq Monotonic BEP-44 sequence number.
+         * @param salt Optional salt bytes included in target derivation and signature.
+         * @param cas Optional compare-and-swap sequence number guard.
+         * @param readOnly Whether to set the BEP-43 `ro` flag (defaults to `false` for `put`).
+         * @param txId Opaque transaction identifier bytes.
+         */
         fun createBep44PutQuery(
             myNodeId: ByteArray,
             token: ByteArray,

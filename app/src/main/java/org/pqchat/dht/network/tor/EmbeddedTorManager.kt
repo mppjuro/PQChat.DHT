@@ -26,6 +26,7 @@ import javax.net.SocketFactory
  */
 class EmbeddedTorManager(
     private val context: Context? = null,
+    /** Directory storing persistent Tor state, consensus data, and generated `torrc` configuration. */
     val dataDir: File = context?.getDir("tor", Context.MODE_PRIVATE)
         ?: File(System.getProperty("java.io.tmpdir"), "pqchat_tor_${System.currentTimeMillis()}"),
     private val processRunner: TorProcessRunner = DefaultTorProcessRunner(context = context)
@@ -35,21 +36,27 @@ class EmbeddedTorManager(
     private var startJob: Job? = null
     private var controlMonitorJob: Job? = null
 
+    /** Optional listener invoked when a new Tor circuit is built or `SIGNAL NEWNYM` completes. */
     @Volatile
     var onCircuitChanged: ((circuitId: String?) -> Unit)? = null
 
     private val _state = MutableStateFlow<TorState>(TorState.Disconnected)
+    /** Observable lifecycle and bootstrap state flow for the embedded Tor engine. */
     val state: StateFlow<TorState> = _state.asStateFlow()
 
+    /** Whether the Tor daemon has finished bootstrapping and is ready to accept SOCKS5 connections. */
     val isConnected: Boolean
         get() = _state.value is TorState.Connected
 
+    /** Active local SOCKS5 port when connected, or null otherwise. */
     val socksPort: Int?
         get() = (_state.value as? TorState.Connected)?.socksPort
 
+    /** Active local Tor ControlPort when connected, or null otherwise. */
     val controlPort: Int?
         get() = (_state.value as? TorState.Connected)?.controlPort
 
+    /** [SocketFactory] that fails closed unless the embedded Tor SOCKS5 proxy is connected. */
     val socketFactory: SocketFactory = TorSocketFactory {
         socksPort?.let { InetSocketAddress("127.0.0.1", it) }
     }

@@ -23,6 +23,13 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+/**
+ * Ephemeral in-memory note entry displayed inside [DecoyNotesScreen] after Duress PIN activation.
+ *
+ * @property id Unique monotonic note identifier.
+ * @property text Plaintext note body stored solely in transient UI state.
+ * @property timestamp Creation epoch timestamp in milliseconds.
+ */
 data class DecoyNoteItem(
     val id: Long,
     val text: String,

@@ -16,11 +16,19 @@ import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
 import java.io.File
 import java.util.EnumMap
 
+/**
+ * Utilities for QR code generation/decoding, multipart animated QR framing (`PQQR`),
+ * Shamir recovery share QR rendering, and PNG8 steganographic handshake embedding/extraction.
+ */
 object QrCodeUtil {
 
+    /** 4-byte binary magic prefix (`PQQR`) identifying multipart handshake QR frames. */
     val MULTIPART_MAGIC = byteArrayOf('P'.code.toByte(), 'Q'.code.toByte(), 'Q'.code.toByte(), 'R'.code.toByte())
+
+    /** String representation of the multipart QR frame magic prefix (`PQQR`). */
     const val MULTIPART_MAGIC_STR = "PQQR"
 
+    /** Fixed byte length of a steganographic handshake invitation (`pk_A` 832 B + `Seed_init` 32 B). */
     const val STEG_HANDSHAKE_PAYLOAD_SIZE = 864 // pk_A (832B) + Seed_init (32B) per AGENTS.md §5.A
 
     /**
@@ -123,6 +131,12 @@ object QrCodeUtil {
         }
     }
 
+    /**
+     * Encodes binary bytes into a single-line Base64 string without line wrapping.
+     *
+     * @param data Raw bytes to encode.
+     * @return Base64-encoded string.
+     */
     fun base64Encode(data: ByteArray): String {
         return try {
             Base64.encodeToString(data, Base64.NO_WRAP)
@@ -131,6 +145,12 @@ object QrCodeUtil {
         }
     }
 
+    /**
+     * Decodes a trimmed Base64 string into raw bytes.
+     *
+     * @param data Base64-encoded input string.
+     * @return Decoded byte array.
+     */
     fun base64Decode(data: String): ByteArray {
         val clean = data.trim()
         return try {
@@ -245,12 +265,21 @@ object QrCodeUtil {
         return crc and 0xFFFF
     }
 
+    /**
+     * Single frame slice of an animated multipart QR handshake payload.
+     *
+     * @property frameIndex Zero-based index of this frame within the multipart sequence.
+     * @property totalFrames Total number of frames in the sequence (`2..64`).
+     * @property crc16 16-bit CCITT CRC computed over the complete reassembled payload.
+     * @property chunk Raw payload slice carried by this frame.
+     */
     data class MultipartFrame(
         val frameIndex: Int,
         val totalFrames: Int,
         val crc16: Int,
         val chunk: ByteArray
     ) {
+        /** Compares frames by index, total frame count, CRC16 checksum, and chunk bytes. */
         override fun equals(other: Any?): Boolean {
             if (this === other) return true
             if (other !is MultipartFrame) return false
@@ -260,6 +289,7 @@ object QrCodeUtil {
                     chunk.contentEquals(other.chunk)
         }
 
+        /** Computes content-based hash code matching [equals]. */
         override fun hashCode(): Int {
             var result = frameIndex
             result = 31 * result + totalFrames
@@ -303,11 +333,11 @@ object QrCodeUtil {
 
     /**
      * Serializes a multipart frame into binary:
-     * [0..3]: Magic "PQQR" (0x50, 0x51, 0x51, 0x52)
-     * [4]: frameIndex (UInt8)
-     * [5]: totalFrames (UInt8)
-     * [6..7]: crc16 (UInt16 Big-Endian)
-     * [8..end]: chunk bytes
+     * - `[0..3]`: Magic `"PQQR"` (0x50, 0x51, 0x51, 0x52)
+     * - `[4]`: `frameIndex` (UInt8)
+     * - `[5]`: `totalFrames` (UInt8)
+     * - `[6..7]`: `crc16` (UInt16 Big-Endian)
+     * - `[8..end]`: `chunk` bytes
      */
     fun encodeFrame(frame: MultipartFrame): ByteArray {
         val result = ByteArray(8 + frame.chunk.size)
@@ -409,15 +439,34 @@ object QrCodeUtil {
         private var expectedTotal: Int? = null
         private var expectedCrc: Int? = null
 
+        /** Outcome produced when feeding a scanned QR string into [MultipartQrAssembler]. */
         sealed class AssembleResult {
+            /** Indicates the scanned QR code is a standard single static payload rather than multipart. */
             object SingleStatic : AssembleResult()
+
+            /**
+             * Indicates a valid multipart frame was accepted while additional frames are still needed.
+             *
+             * @property scannedCount Number of distinct frames captured so far.
+             * @property totalCount Total number of frames expected for completion.
+             */
             data class Progress(val scannedCount: Int, val totalCount: Int) : AssembleResult()
+
+            /**
+             * Indicates all multipart frames were collected and passed CRC16 verification.
+             *
+             * @property payload Complete reassembled binary payload.
+             * @property rawBase64 Base64 encoding of [payload].
+             * @property scannedCount Number of distinct frames captured.
+             * @property totalCount Total number of frames in the sequence.
+             */
             data class Complete(
                 val payload: ByteArray,
                 val rawBase64: String,
                 val scannedCount: Int,
                 val totalCount: Int
             ) : AssembleResult() {
+                /** Compares complete results by counts, Base64 string, and payload bytes. */
                 override fun equals(other: Any?): Boolean {
                     if (this === other) return true
                     if (other !is Complete) return false
@@ -427,6 +476,7 @@ object QrCodeUtil {
                             payload.contentEquals(other.payload)
                 }
 
+                /** Computes content-based hash code matching [equals]. */
                 override fun hashCode(): Int {
                     var result = payload.contentHashCode()
                     result = 31 * result + rawBase64.hashCode()
@@ -435,9 +485,22 @@ object QrCodeUtil {
                     return result
                 }
             }
+
+            /**
+             * Indicates reassembly failed due to missing frame data or CRC16 verification mismatch.
+             *
+             * @property message Human-readable failure description.
+             */
             data class Error(val message: String) : AssembleResult()
         }
 
+        /**
+         * Processes a scanned QR string, updating multipart assembly state and returning
+         * [AssembleResult.SingleStatic], [AssembleResult.Progress], [AssembleResult.Complete], or [AssembleResult.Error].
+         *
+         * @param qrText Raw decoded QR text from the camera analyzer.
+         * @return Current [AssembleResult] state after incorporating [qrText].
+         */
         @Synchronized
         fun processScan(qrText: String): AssembleResult {
             val frame = parseMultipartFrame(qrText)
@@ -494,6 +557,7 @@ object QrCodeUtil {
             }
         }
 
+        /** Clears all buffered frames and resets expected multipart sequence metadata. */
         @Synchronized
         fun reset() {
             receivedFrames.clear()
@@ -501,7 +565,10 @@ object QrCodeUtil {
             expectedCrc = null
         }
 
+        /** Number of distinct multipart frames received in the current assembly session. */
         val scannedCount: Int get() = receivedFrames.size
+
+        /** Expected total frame count for the current multipart sequence, or `0` if none started. */
         val totalCount: Int get() = expectedTotal ?: 0
     }
 

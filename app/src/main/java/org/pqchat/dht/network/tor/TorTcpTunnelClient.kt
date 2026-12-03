@@ -17,6 +17,7 @@ import java.net.InetSocketAddress
  * Tor's SOCKS5 TCP-only stream architecture.
  */
 class TorTcpTunnelClient(
+    /** SOCKS5 proxy client used to open TCP streams to Tor-accessible relay endpoints. */
     val socks5Client: Socks5Client,
     private val defaultTimeoutMs: Long = 8000L
 ) {

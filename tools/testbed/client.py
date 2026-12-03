@@ -39,8 +39,10 @@ class RatchetChainModel:
     """
 
     def __init__(self, init_chain_key: bytes):
+        """Initializes the unidirectional ratchet chain with a 64-byte root chain key."""
         if len(init_chain_key) != 64:
             raise ValueError("Chain key must be 64 bytes")
+        #: Current 64-byte HKDF ratchet chain key.
         self.chain_key = init_chain_key
 
     def derive_slot(self, counter: int) -> Tuple[bytes, bytes, bytes, bytes]:
@@ -81,16 +83,21 @@ class DecoyTargetPoolModel:
     """Thread-safe pool of known populated/cover targets surviving 0-PUT filtering."""
 
     def __init__(self, max_capacity: int = 200):
+        """Initializes an empty decoy target pool bounded by max_capacity."""
+        #: Maximum number of populated target hashes retained in the pool.
         self.max_capacity = max_capacity
+        #: FIFO-bounded list of 20-byte populated DHT target hashes.
         self.pool: List[bytes] = []
 
     def register_populated_target(self, target: bytes):
+        """Records a target hash as populated at the front of the decoy pool."""
         if target not in self.pool:
             self.pool.insert(0, target)
             if len(self.pool) > self.max_capacity:
                 self.pool.pop()
 
     def get_decoy_targets(self, count: int, rng: random.Random) -> List[bytes]:
+        """Samples up to count distinct populated targets from the decoy pool."""
         if not self.pool or count <= 0:
             return []
         sample_size = min(count, len(self.pool))
@@ -113,19 +120,31 @@ class HeadlessPqClient:
         vpn_gateway_ip: Optional[str] = None,
         decoy_pool: Optional[DecoyTargetPoolModel] = None
     ):
+        """Initializes a headless testbed client bound to a local DHT cluster."""
+        #: Human-readable identifier for the simulated client.
         self.client_id = client_id
+        #: Client's local virtual IPv4 address.
         self.virtual_ip = virtual_ip
+        #: Optional shared VPN/Tor exit IPv4 address observed by DHT nodes.
         self.vpn_gateway_ip = vpn_gateway_ip  # If set, external packets appear from this IP
+        #: Target local DhtCluster instance handling KRPC packets.
         self.cluster = cluster
+        #: Deterministic pseudo-random generator used for cover traffic and jitter.
         self.rng = rng
+        #: Source UDP port assigned to this client.
         self.port = 40000 + (hash(client_id) % 10000)
 
+        #: Unidirectional HKDF ratchet model used to derive ephemeral DHT slots.
         self.ratchet = RatchetChainModel(init_chain_key)
+        #: Monotonic outbound message slot counter.
         self.counter_out = 0
+        #: Monotonic inbound polling slot counter.
         self.counter_in = 0
+        #: Shared or private pool of populated targets used for decoy GET queries.
         self.decoy_pool = decoy_pool if decoy_pool is not None else DecoyTargetPoolModel()
 
         # Cache of Target -> (pk, sk)
+        #: Cache mapping 20-byte DHT targets to (public_key, private_seed) pairs.
         self.slot_credentials: Dict[bytes, Tuple[bytes, bytes]] = {}
 
     @property

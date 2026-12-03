@@ -147,25 +147,249 @@ flowchart TB
 
 ## 🔒 Protocol Flow
 
+### Application Principle of Operation
+
+**PQChat.DHT** operates without central servers, user accounts, or push notification brokers by treating decentralized Kademlia storage as a short-lived, encrypted store-and-forward medium:
+
+1. **Out-of-Band Post-Quantum Pairing:** Initiator Alice generates an ephemeral Hybrid KEM keypair ($pk_A$ = 832 B: 800 B ML-KEM-512 + 32 B X25519) and a 32-byte public seed $Seed_{init}$, presenting the 864-byte bundle via QR code or `"PQST"` PNG-8 steganography. Both peers derive the deterministic rendezvous slot $\text{Target}_0 = \text{SHA-1}(\text{Ed25519}(\text{HKDF}(\text{null}, Seed_{init}, \text{"hs\_ed25519"}, 32)).pk)$.
+2. **Ephemeral Address-Hopping Ratchets:** After Bob encapsulates a hybrid shared secret in a 900-byte Type `0x01` frame and both peers confirm the anti-grinding 8-digit SAS, communication splits into two independent unidirectional chains (`AliceToBob` and `BobToAlice`) plus separate 64-byte resync roots (`resyncRootKeyOut`/`In`). Every frame derives a fresh 256-bit AES-GCM key, a one-time Ed25519 signing seed, and a pseudorandom 20-byte $\text{Target}_i = \text{SHA-1}(pk_i^{Ed})$.
+3. **Traffic Shaping, Dual-Stack Transport & Fail-Closed Tor:** All outbound 900-byte payloads (904 B in Bencode) pass through the 5-class `OutboundPoissonQueue` WFQ scheduler and `PoissonTrafficGenerator` ($\Delta t = -\ln(U)/\lambda$), while `AdaptivePollingManager` polls an invariant budget of $N_{\text{poll}} = 8$ targets per cycle padded with `DecoyTargetPool`. `DualStackDhtClient` routes packets across BitTorrent Mainline BEP-44 (`ro=1`) and `Libp2pKademliaTransport` (`/ipfs/kad/1.0.0`, `/pqchat/direct/1.0.0`, Circuit Relay v2, AutoNAT), with `EmbeddedTorManager` enforcing strict fail-closed SOCKS5/TCP tunneling whenever Tor is enabled.
+4. **Receipts, Slot Sanitization & Hardware-Bound Storage:** Consumed slots are acknowledged via 900-byte encrypted Cover ACKs (`"PQAC"` + optional 64-bit `"PQRR"` read-receipt bitmap) and overwritten at $\text{seq} + 1$ with 900 bytes of CSPRNG noise (safe tombstones). Locally, Room v21 encrypts all sensitive columns under `MAGIC_ROW_BOUND_V2` (`0x52`, $\text{AAD} = \text{table} \parallel \text{"+"} \parallel \text{id} \parallel \text{"+"} \text{column}$) backed by StrongBox/TEE Android Keystore and irreversible Duress PIN erasure.
+
+---
+
+### Basic Protocol Flow (1-on-1 Handshake & Core Messaging)
+
 ```mermaid
 sequenceDiagram
     autonumber
-    participant Alice as Alice (Client A)
-    participant OutOfBand as Out-of-Band QR / PNG8 Stego
-    participant DHT as BitTorrent DHT (BEP 44)
-    participant Bob as Bob (Client B)
+    participant Alice as Alice (Initiator)
+    participant OOB as Out-of-Band QR / PQST PNG-8
+    participant DHT as Dual-Stack DHT (BEP-44 / libp2p)
+    participant Bob as Bob (Responder)
 
-    Alice->>OutOfBand: Display Ed25519 PubKey + Hybrid KEM Public Key (864 B)
-    Bob->>OutOfBand: Scan / Extract Stego & Verify Identity
-    Bob->>Bob: Encapsulate shared secret via ML-KEM-512 + X25519
-    Bob->>DHT: Put BEP 44 mutable payload (Type 0x01 Handshake, 900 B)
-    Note over DHT: Replicated across K=8 closest Kademlia nodes
-    Alice->>DHT: Get BEP 44 query at Target_0 (Handshake Rendezvous)
-    DHT-->>Alice: Return 900 B encrypted payload
-    Alice->>Alice: ML-KEM Decapsulate & Derive Dual Chains via HKDF-SHA512
-    Alice->>Bob: Dual Unidirectional Ratchet Frames (AES-256-GCM) + Rekeying
-    Bob-->>Alice: Cover ACKs (WFQ Poisson-timed acknowledgements in noise)
+    Alice->>Alice: Generate Hybrid KEM (pk_A 832 B, sk_A 1664 B) + Seed_init (32 B)
+    Alice->>OOB: Display 864 B payload: pk_A || Seed_init
+    Bob->>OOB: Scan QR or extract PQST PNG-8 stego
+    Bob->>Bob: Encapsulate(pk_A) -> (SS_init, ct_B 800 B), salt (24 B), MasterKey, ConfirmTag, SAS
+    Bob->>DHT: PUT Type 0x01 (900 B AEAD) at Target_0 = SHA-1(Ed25519(HKDF(Seed_init)).pk)
+    Note over DHT: Replicated across K=8/16 nodes (Mainline BEP-44 or libp2p fallback)
+    Alice->>DHT: GET Target_0 (stratified polling)
+    DHT-->>Alice: Return 900 B Type 0x01 payload
+    Alice->>Alice: Decapsulate(sk_A, ct_B), verify ConfirmTag, wipe sk_A, derive dual chains + resync roots
+    Note over Alice,Bob: Both peers verify 8-digit Anti-Grinding SAS (XXXX-XXXX)
+    Alice->>DHT: PUT Type 0x02 (900 B) at Target_i = SHA-1(pk_i^Ed) via Poisson WFQ
+    Bob->>DHT: GET Target_i in N_poll=8 budget (lookahead W=5 + decoys)
+    DHT-->>Bob: Return 900 B Type 0x02 frame -> AES-256-GCM decrypt + 1024-bit bitmap check
+    Bob->>DHT: PUT 900 B Cover ACK (PQAC + PQRR) at Target_ACK + 900 B Tombstone (seq+1) at Target_i
 ```
+
+---
+
+### Full Protocol Flow (All Features, Receipts, Groups, Polls & Dual-Stack Fallback)
+
+```mermaid
+flowchart TB
+    subgraph Pairing_Identity ["1. Pairing, Identity & Offline Recovery"]
+        QR["QR / PQST PNG-8 (864 B)"]
+        KEM["Hybrid ML-KEM-512 + X25519"]
+        SAS["Anti-Grinding 8-digit SAS + Dual Chains + Resync Roots"]
+        SHAMIR["Shamir PQSS (GF256, 2-of-3) & Stego PQBK Backup"]
+        QR --> KEM --> SAS
+        SHAMIR -.-> SAS
+    end
+
+    subgraph App_Payloads ["2. 900-Byte Binary Frame Producers (0x01-0x0F)"]
+        MSG["Text & Micro-Reply (0x02 + 0x5250) + Ephemeral TTL (MAGIC_EPHEMERAL)"]
+        SKETCH["Single-Frame Vector Sketch (pqsketch:v1: in 0x02)"]
+        CHUNK["PNG-8 Media Chunks & RS Erasure Stripes 2/3, 3/4, 3/5 (0x05)"]
+        VOICE["LPC-10 Micro-Voice Notes (0x09, 1280 bps, 1-3 frames)"]
+        REACT_LOC["Emoji Reactions (0x07) & Location Pins (0x08)"]
+        GRP["Group Control (0x06), Sealed Invites (0x0D) & Group Polls (0x0A)"]
+        DOC_INTRO["Compressed Micro-Doc <=8 KB & Base-3329 Introducer (0x0C)"]
+        CTRL["PQC Rekey (0x03/0x04), Ratchet Resync (0x0E), Canary (0x0B), Key Revocation (0x0F)"]
+    end
+
+    subgraph Traffic_Shaping ["3. Poisson WFQ Shaping, Outbox & Stratified Polling"]
+        WFQ["OutboundPoissonQueue (URGENT_CONTROL strict + 8-slot WFQ cycle)"]
+        POISSON["PoissonTrafficGenerator (Exp(lambda) ticks + 0x0B Canary dummy substitution)"]
+        OUTBOX["Durable dht_outbox + RepublishPolicy (15m/1h/90m) + BlindRepublishPool"]
+        POLL["AdaptivePollingManager (4 States: 10s/1m/5m/15m, N_poll=8 + DecoyTargetPool)"]
+        WFQ --> POISSON --> OUTBOX
+    end
+
+    subgraph Transport_Stack ["4. Dual-Stack Transport & Fail-Closed Tor"]
+        DUAL["DualStackDhtClient (AUTO_FALLBACK, PRIORITY_ROUTED, DUAL_STACK_RACE)"]
+        MAINLINE["Mainline BEP-44 UDP KRPC (ro=1, /24 & /48 bucketing, Adaptive K=8/16)"]
+        LIBP2P["Libp2pKademliaTransport (/ipfs/kad/1.0.0, /pqchat/direct/1.0.0, Relay v2, AutoNAT)"]
+        TOR["EmbeddedTorManager (Fail-Closed SOCKS5 / TorTcpTunnelClient)"]
+        DUAL -->|"Primary / Fragmented Fallback"| MAINLINE
+        DUAL -->|"Circuit-Breaker Failover / Direct Media Priority"| LIBP2P
+        MAINLINE -.->|"When Tor Enabled"| TOR
+        LIBP2P -.->|"When Tor Enabled"| TOR
+    end
+
+    subgraph Receipt_Storage ["5. Delivery Receipts, Tombstones & Hardware-Bound Storage"]
+        ACK["CoverAckProtocol (900 B PQAC Delivery + PQRR 64-bit Read Bitmap)"]
+        TOMB["Safe Tombstone (900 B CSPRNG overwrite at seq+1)"]
+        ROOM["Room v21 MAGIC_ROW_BOUND_V2 (AES-256-GCM + StrongBox/TEE Keystore)"]
+        DURESS["Duress PIN Wipe (deleteMasterKey -> DecoyNotesScreen)"]
+        TELEM["Opt-In Local Research CSVs (9 Core Files) & Privacy-Preserving Export"]
+    end
+
+    SAS --> App_Payloads
+    App_Payloads --> WFQ
+    OUTBOX --> DUAL
+    DUAL --> POLL
+    POLL --> ACK
+    POLL --> TOMB
+    ACK --> WFQ
+    TOMB --> WFQ
+    POLL --> ROOM
+    ROOM --> DURESS
+    DUAL -.->|"Zero Plaintext / Zero Keys"| TELEM
+```
+
+---
+
+### Feature-by-Feature Informational Flows
+
+#### 1. Delivery Confirmations, Read Receipts (`PQAC`/`PQRR`) & Safe Tombstones
+```mermaid
+flowchart LR
+    RX["Receive & Decrypt Frame (seq_i)"] --> BITMAP["Mark seq_i in 1024-bit SlidingWindowBitmap"]
+    BITMAP --> ACKQ["Queue Cover ACK (PQAC) at Target_ACK"]
+    USER_READ["User Views Chat (Optional)"] --> RR["Pack Read Window (PQRR: baseSeq + 64-bit bitmap)"]
+    RR --> ACKQ
+    ACKQ --> TX_ACK["Emit 900 B Noise-Indistinguishable ACK via Poisson WFQ"]
+    TX_ACK --> TOMB["Sender / Receiver Overwrites Slot at seq+1 with 900 B CSPRNG Tombstone"]
+```
+*Every acknowledgement is AES-256-GCM encrypted at a symmetric $\text{Target}_{ACK}$ and padded to 900 bytes, piggybacking read receipts in unused padding and sanitizing consumed DHT slots at `seq + 1` with random noise.*
+
+#### 2. Dual-Stack Transport, Automatic libp2p Fallback & Fail-Closed Tor
+```mermaid
+flowchart LR
+    SEND["Outbound 900 B Frame + TransportPacketType"] --> MODE{"DualStackDhtClient Mode"}
+    MODE -->|"AUTO_FALLBACK / DHT Primary"| ML["Mainline BEP-44 UDP KRPC (ro=1)"]
+    ML -->|"Success"| OK["Delivered"]
+    ML -->|"3 Failures -> Circuit Breaker"| LP["libp2p Kademlia (/ipfs/kad/1.0.0) + Circuit Relay v2"]
+    MODE -->|"PRIORITY_ROUTED (Sketch / Voice)"| LP_DIR["Direct /pqchat/direct/1.0.0 Stream"]
+    LP_DIR -->|"Timeout / No Peers"| FRAG["Fragmented Mainline DHT Fallback"]
+    TOR_CHK{"Tor Enabled?"} -->|"Active"| TUN["EmbeddedTorManager SOCKS5 / TCP Tunnel"]
+    TOR_CHK -->|"Degraded / Blocked"| DROP["Fail-Closed Drop (Zero Clearnet Leak)"]
+    ML -.-> TOR_CHK
+    LP -.-> TOR_CHK
+```
+*`DualStackDhtClient` isolates failures per backend via circuit breakers, lets small control/text traffic prefer Mainline BEP-44 while routing direct vector sketches and voice streams over libp2p first, and blocks clearnet UDP completely if Tor fails.*
+
+#### 3. Decentralized Group Chat (`0x06`), Sealed Invites (`0x0D`) & Epoch Rekeying
+```mermaid
+flowchart LR
+    INV["Creator Sends 0x06 INVITE (over 1-on-1) or 0x0D Sealed Invite (Zero Member List)"] --> DERIVE["Derive Per-Recipient Slot: HKDF(myChainKeyOut, groupId || counter || memberId)"]
+    DERIVE --> AAD["Pack 900 B AEAD (AAD = Target || GroupID || SenderMemberID)"]
+    AAD --> FAN["OutboundPoissonQueue.enqueueInterleaved (Spaced with Dummy Cover)"]
+    FAN --> ROTATE{"Counter mod 50 == 0 or Member Leave?"}
+    ROTATE -->|"Yes"| REKEY["Rotate Sender Key (epoch+1), Exclude Departed Member, Broadcast 0x06 REKEY"]
+```
+*Each group recipient receives frames at a mathematically independent DHT address (`deriveGroupRecipientSlot`), preventing observers from correlating group co-members while automatically restoring forward and post-compromise secrecy every 50 messages or upon member departure.*
+
+#### 4. Single-Frame Cryptographic Group Polls (`0x0A`)
+```mermaid
+flowchart LR
+    CREATE["0x0A Subtype 0x01: Create Poll (pollId, expiration, flags, Q<=200B, 2..8 opts)"] --> FAN1["Per-Recipient Group Slots + Group AAD"]
+    FAN1 --> VOTE["0x0A Subtype 0x02: Cast Vote (pollId, 8-bit options bitmask, timestamp)"]
+    VOTE --> CLOSE["0x0A Subtype 0x03: Close Poll (Creator Epoch Sign-Off)"]
+    CLOSE --> DB["Persist Encrypted in Room polls & poll_votes (MAGIC_ROW_BOUND_V2)"]
+```
+*Poll creation, 1-byte bitmask votes (single- or multi-choice), and creator close frames each fit inside a single 900-byte Group-AAD-authenticated frame and are persisted encrypted at rest.*
+
+#### 5. Emoji Reactions (`0x07`), Micro-Replies (`0x5250`) & Ephemeral Self-Destruct (`MAGIC_EPHEMERAL`)
+```mermaid
+flowchart LR
+    REPLY["Reply Selected -> Prepend 8 B MAGIC_REPLY (0x5250 || epoch || seqNum) to 0x02 / 0x09"] --> TX["900 B AEAD Frame"]
+    REACT["Emoji Tap -> Pack 0x07 (targetSeqEpoch + authorBit, targetSeqNum, UTF-8<=64B)"] --> TX
+    EPH["TTL > 0 -> Append 12 B MAGIC_EPHEMERAL (0x5051435F4550484DL || ttlSec)"] --> TX
+    TX --> READ["Recipient Reads Message -> Start Encrypted expiresAtTimestamp Countdown"]
+    READ --> WIPE["TTL Expired -> Wipe Content in Room + Write 900 B Tombstone"]
+```
+*Micro-replies and ephemeral timers reuse unused frame space with zero extra round-trips, while reaction frames disambiguate sender-authored vs recipient-authored targets via the MSB author bit on `targetSeqEpoch`.*
+
+#### 6. Chunked PNG-8 Media, Reed–Solomon Erasure Coding (`0x05`) & Single-Frame Vector Sketches
+```mermaid
+flowchart LR
+    IMG["Selected Image"] --> PNG8["Png8Compressor (256-Color Median-Cut Quantization)"]
+    PNG8 --> RS{"AttachmentCoding Preset"}
+    RS -->|"OFF"| RAW_CH["Split into 800 B Chunks (Type 0x05, <=256)"]
+    RS -->|"2/3, 3/4, 3/5"| CODED["ErasureCodingEngine GF(256) Stripes + AttachmentBudget (256/att, 512/peer/24h)"]
+    RAW_CH --> RESUME["Resumable PendingChunkTransferEntity + CodedAttachmentReceiver"]
+    CODED --> RESUME
+    SK["Hand-Drawn Sketch"] --> RDP["VectorSketchCodec (RDP + Nibble-Delta + Deflate <=600 B)"]
+    RDP --> ONE["Single 900 B Type 0x02 Frame (pqsketch:v1:)"]
+```
+*Raster photos are quantized to indexed PNG-8 and optionally protected by systematic Cauchy Reed–Solomon coding over $\text{GF}(256)$, whereas hand-drawn illustrations compress into a single backwards-compatible `0x02` frame.*
+
+#### 7. Push-to-Talk LPC-10 Micro-Voice Notes (`0x09`)
+```mermaid
+flowchart LR
+    MIC["8 kHz Mono 16-bit PCM Audio"] --> VOC["VoiceCodec (7th-Order LPC-10, 4 B / 25 ms = 1280 bps)"]
+    VOC --> SEG["Slice into 1-3 Segments (<=840 B/frame, <=15.75 s total, optional MAGIC_REPLY)"]
+    SEG --> TX9["Type 0x09 Frames via Poisson WFQ / Direct libp2p Priority"]
+    TX9 --> ASM["VoiceSegmentAssembler -> Out-of-Order Reassembly & VoicePlayer Playback"]
+```
+*Pure-Kotlin parametric speech coding compresses 15.75 seconds of audio into at most three 900-byte BEP-44 frames with zero native JNI libraries.*
+
+#### 8. Periodic PQC Rekeying (`0x03`/`0x04`) & Ratchet Desync Recovery (`0x0E`)
+```mermaid
+flowchart LR
+    CNT{"Counter_out mod 50 == 0?"} -->|"Yes"| OFFER["Send 0x03 Offer (832 B Hybrid pk_new, epoch+1); Store Encrypted sk_new"]
+    OFFER --> RESP["Peer Encapsulates -> Injects SS_rekey into ChainKey_in + resyncRootKey; Sends 0x04"]
+    RESP --> HEAL["Initiator Decapsulates -> Injects SS_rekey into ChainKey_out + resyncRootKey; Wipes sk_new"]
+    DESYNC["Detected Gap / Lost State"] --> R0E["Send 0x0E Beacon at HKDF(resyncRootKey, PQChat.ResyncV2.Slot.Dir || epoch)"]
+    R0E --> FF["Peer Verifies Epoch & Fast-Forwards Chain (<=512 steps) + Optional Hybrid Rekey"]
+```
+*Every 50 outgoing messages refreshes both the symmetric ratchet chain and the independent resync root via fresh `ML-KEM-512 + X25519` randomness; if packets are lost beyond the lookahead window, Type `0x0E` beacons restore synchronization without re-scanning QR codes.*
+
+#### 9. Compressed Micro-Docs, Trusted Contact Introducer (`0x0C`) & Location Pins (`0x08`)
+```mermaid
+flowchart LR
+    DOC["Markdown / Code Note (<=8 KB)"] --> DEF["Deflate Bounded (Zip-Bomb Guard) -> 0x0C Subtype 0x01"]
+    FRIEND["Existing Contact QR (864 B)"] --> B3329["Base-3329 Radix Pack (512 Coeffs -> 749 B + 96 B Tail = 845 B)"]
+    B3329 --> INTRO["0x0C Subtype 0x02 (QR-less Friend Introducer + <=11 B Name)"]
+    GPS["Coordinates + Altitude + Accuracy + Note"] --> PIN["0x08 Location Pin (RFC 5870 geo: URI + Optional Ephemeral TTL)"]
+```
+*Subtype `0x0C/0x02` losslessly packs an 864-byte hybrid QR handshake into 845 bytes via radix-3329 polynomial compression so trusted peers can introduce two contacts in a single 900-byte encrypted frame.*
+
+#### 10. Covert Safety Canary / Dead Man's Switch (`0x0B`) & Decentralized Key Revocation (`0x0F`)
+```mermaid
+flowchart LR
+    TRIG{"Timeout / Duress / SOS"} --> SUB["Substitute Next Dummy Cover Slot in PoissonTrafficGenerator with 0x0B Canary"]
+    SUB --> ZERO["Zero Additional UDP Packets & Zero Timing Signature"]
+    COMP["Device Compromise / Key Loss"] --> OMK["Sign 0x0F Certificate with Offline Master Ed25519 Key (from Shamir Seed)"]
+    OMK --> QUAR["Peers Verify Transcript & Epoch -> Fail-Closed Quarantine / Group Eviction + Rekey"]
+```
+*Safety Canaries ride inside scheduled dummy-cover ticks without altering packet cadence, while Type `0x0F` revocations cryptographically isolate compromised devices until a fresh QR pairing completes.*
+
+#### 11. Duress PIN Hardware Wipe, Shamir (`PQSS`) & Steganographic (`PQBK`) Offline Backup
+```mermaid
+flowchart LR
+    SEED["32 B Master Identity Seed"] --> SSS["ShamirSecretSharing GF(256) -> 2-of-3 PQCHAT-SSS-V1 QR Shares"]
+    SEED --> STEGO["StegoIdentityBackup (PBKDF2-HMAC-SHA512 210k + AES-GCM + Deflate) -> PQBK PNG-8"]
+    DURESS_PIN["User Enters Duress PIN"] --> WIPE["KeystoreCrypto.deleteMasterKey() + Zero RAM Caches"]
+    WIPE --> DECOY["Launch DecoyNotesScreen (SQLite Ciphertexts Unrecoverable P < 2^-256)"]
+```
+*Offline backups remain completely detached from the DHT, while entering the Duress PIN destroys the hardware Keystore master key and seamlessly transitions to an innocuous decoy notes app.*
+
+#### 12. Adaptive 4-State Lifecycle, Doze Coalescing & Blind Cooperative Republishing
+```mermaid
+flowchart LR
+    LIFE["PollingLifecycleCoordinator (ProcessLifecycleOwner + ScreenStateReceiver)"] --> SM{"Deterministic State"}
+    SM -->|"Screen ON + Chat Open"| FG["FOREGROUND_CHAT (10 s +-30% + Poisson Keepalive)"]
+    SM -->|"Screen ON + App Open"| ACT["APP_ACTIVE_OTHER (60 s +-30%)"]
+    SM -->|"Screen ON + Background"| BG["BACKGROUND_IDLE (5 m + AlarmManager)"]
+    SM -->|"Screen OFF / Locked"| DOZE["DOZE_SLEEP (15 m AlarmManager + PollingWorker dataSync FGS + Coalesced Poisson)"]
+    OUT["Pending Unacked Messages"] --> REP["RepublishWorker (75 m +-15 m) & BlindRepublishPool (50-entry 2h LRU)"]
+```
+*A deterministic state machine balances latency and battery across Android 12+ Cached App Freezer and Android 15 `dataSync` FGS limits, while `BlindRepublishPool` lets peers cooperatively refresh third-party 900-byte records without knowing their contents or participants.*
 
 Detailed message layouts, frame headers, and serialization rules are specified in [`docs/PROTOCOL.md`](docs/PROTOCOL.md). The security assumptions and adversary capabilities are analyzed in [`docs/threat_model.md`](docs/threat_model.md).
 

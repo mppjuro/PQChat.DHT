@@ -41,37 +41,77 @@ class Bep44MutableStorage(
 ) {
     private val localWriteTokenSecret = CryptoUtils.secureRandomBytes(32)
 
+    /** Bounded in-memory BEP-44 mutable item store used in loopback and local testbed modes. */
     val localMutableStore = DhtLeafNode.LocalMutableStore(DhtLeafNode.MAX_LOCAL_STORE_ENTRIES)
+
+    /** Map from hex target ID to remote peers that acknowledged storing the item. */
     val remoteStoredPeers = ConcurrentHashMap<String, CopyOnWriteArrayList<InetSocketAddress>>()
 
     private val _totalGetCalls = AtomicLong(0L)
+
+    /** Cumulative count of BEP-44 `getMutable` invocations. */
     val totalGetCalls: Long get() = _totalGetCalls.get()
 
     private val _totalPutCalls = AtomicLong(0L)
+
+    /** Cumulative count of BEP-44 `putMutable` and `putMutablePreSigned` invocations. */
     val totalPutCalls: Long get() = _totalPutCalls.get()
 
+    /** Most recent KRPC or transport error description, or null if the last operation succeeded. */
     val lastDhtError = AtomicReference<String?>(null)
+
+    /** Operational metrics snapshot captured from the most recent BEP-44 operation. */
     val lastOperationMetrics = AtomicReference(DhtOpMetrics())
 
+    /**
+     * Telemetry event summarizing a completed BEP-44 `GET`, `PUT`, or `PUT_PRESIGNED` operation.
+     *
+     * @property operation Operation identifier (`"GET"`, `"PUT"`, or `"PUT_PRESIGNED"`).
+     * @property targetPrefix First 8 hex characters of the 20-byte BEP-44 target.
+     * @property payloadBytes Payload size in bytes (`0` on unsuccessful `GET`).
+     * @property rttMs Total operation wall-clock duration in milliseconds.
+     * @property nodesQueried Total remote peers queried.
+     * @property nodesResponded Number of peers that responded or verified the item.
+     * @property lookupHops Iterative Kademlia lookup hops executed.
+     * @property putNodesAttempted Number of replica nodes targeted during `PUT`.
+     * @property putNodesSucceeded Number of replica nodes acknowledging `PUT`.
+     * @property success Whether the operation succeeded.
+     * @property timestampEpochMs UTC epoch completion timestamp in milliseconds.
+     */
     data class StorageOperationTelemetry(
+        /** Operation identifier (`"GET"`, `"PUT"`, or `"PUT_PRESIGNED"`). */
         val operation: String,
+        /** First 8 hex characters of the 20-byte BEP-44 target. */
         val targetPrefix: String,
+        /** Payload size in bytes (`0` on unsuccessful `GET`). */
         val payloadBytes: Int,
+        /** Total operation wall-clock duration in milliseconds. */
         val rttMs: Long,
+        /** Total remote peers queried. */
         val nodesQueried: Int,
+        /** Number of peers that responded or verified the item. */
         val nodesResponded: Int,
+        /** Iterative Kademlia lookup hops executed. */
         val lookupHops: Int,
+        /** Number of replica nodes targeted during `PUT`. */
         val putNodesAttempted: Int,
+        /** Number of replica nodes acknowledging `PUT`. */
         val putNodesSucceeded: Int,
+        /** Whether the operation succeeded. */
         val success: Boolean,
+        /** UTC epoch completion timestamp in milliseconds. */
         val timestampEpochMs: Long = System.currentTimeMillis()
     )
 
+    /** Optional callback invoked whenever a [StorageOperationTelemetry] event is recorded. */
     @Volatile
     var onStorageOperation: ((StorageOperationTelemetry) -> Unit)? = null
 
     private val operationTelemetryRing = java.util.concurrent.ConcurrentLinkedQueue<StorageOperationTelemetry>()
 
+    /**
+     * Returns a snapshot list of recent [StorageOperationTelemetry] events from the bounded ring buffer.
+     */
     fun getRecentStorageTelemetry(): List<StorageOperationTelemetry> = operationTelemetryRing.toList()
 
     private fun recordStorageTelemetry(event: StorageOperationTelemetry) {
@@ -108,18 +148,30 @@ class Bep44MutableStorage(
         )
     }
 
+    /**
+     * Generates an 8-byte HMAC-SHA256 write token bound to [sender]'s address for local testbed BEP-44 queries.
+     */
     fun generateLocalWriteToken(sender: InetSocketAddress): ByteArray {
         val senderIpBytes = sender.address?.address ?: sender.hostString.toByteArray(StandardCharsets.UTF_8)
         return CryptoUtils.hmacSha256(localWriteTokenSecret, senderIpBytes).copyOf(8)
     }
 
+    /**
+     * Verifies in constant time whether [token] matches the expected local write token for [sender].
+     */
     fun verifyLocalWriteToken(sender: InetSocketAddress, token: ByteArray?): Boolean {
         if (!isValidDhtToken(token)) return false
         return CryptoUtils.constantTimeEquals(token!!, generateLocalWriteToken(sender))
     }
 
+    /**
+     * Validates that a BEP-44 write [token] is non-null and within the allowed 1..64-byte size bounds.
+     */
     fun isValidDhtToken(token: ByteArray?): Boolean = token != null && token.size in 1..64
 
+    /**
+     * Verifies a `get` response for [target] and atomically updates [highestNetworkSeq] if a newer valid sequence is observed.
+     */
     fun updateHighestVerifiedSeq(
         resp: KrpcMessage.Response,
         target: ByteArray,
@@ -133,6 +185,9 @@ class Bep44MutableStorage(
         }
     }
 
+    /**
+     * Handles an inbound KRPC query in loopback or local testbed mode (`ping`, `find_node`, `get`, `get_peers`, `put`).
+     */
     fun handleIncomingQuery(msg: KrpcMessage.Query, sender: InetSocketAddress) {
         if (!DhtLeafNode.isTestLoopbackMode &&
             (!DhtLeafNode.isLocalTestbedActive() || !DhtLeafNode.isLoopbackOrLocal(sender))
@@ -236,6 +291,11 @@ class Bep44MutableStorage(
         }
     }
 
+    /**
+     * Parses a BEP-44 `get` [resp] and verifies its salt, Ed25519 signature, and `SHA-1(k [+ salt])` target binding.
+     *
+     * @return Verified [DhtLeafNode.MutableItem] or null if any field is missing or cryptographic verification fails.
+     */
     fun parseAndVerifyGetResult(
         resp: KrpcMessage.Response,
         target: ByteArray,
@@ -272,6 +332,16 @@ class Bep44MutableStorage(
         return DhtLeafNode.MutableItem(v, seq, k, sig, salt, token, responderAddress)
     }
 
+    /**
+     * Executes an iterative BEP-44 mutable `get` lookup for [target], returning the highest-sequence verified item.
+     *
+     * @param target 20-byte SHA-1 target identifier (`SHA-1(k)` or `SHA-1(k + salt)`).
+     * @param salt Optional BEP-44 salt bytes.
+     * @param skipLocalStore Whether to bypass [localMutableStore] in loopback/testbed modes.
+     * @param timeoutMs Per-query timeout in milliseconds.
+     * @param probeAllReplicas When true, queries all closest replicas without early termination.
+     * @param minSeq Minimum sequence threshold; items with `seq <= minSeq` are treated as stale.
+     */
     suspend fun getMutable(
         target: ByteArray,
         salt: ByteArray? = null,
@@ -623,6 +693,9 @@ class Bep44MutableStorage(
         finalBestItem
     }
 
+    /**
+     * Publishes a pre-signed BEP-44 mutable item using caller-supplied Ed25519 [pk] and [sig].
+     */
     suspend fun putMutablePreSigned(
         target: ByteArray,
         v: ByteArray,
@@ -633,6 +706,9 @@ class Bep44MutableStorage(
         skipLocalStore: Boolean = false
     ): Boolean = putMutableInternal(target, v, seq, salt, pk, sig, skipLocalStore, sk = null)
 
+    /**
+     * Signs and publishes a BEP-44 mutable item [v] at [target] using Ed25519 seed [sk].
+     */
     suspend fun putMutable(
         target: ByteArray,
         v: ByteArray,
@@ -1122,6 +1198,11 @@ class Bep44MutableStorage(
         putSuccess
     }
 
+    /**
+     * Publishes a 900-byte CSPRNG cover-traffic dummy item to an ephemeral random target.
+     *
+     * @return The 20-byte target published on success, or null if skipped or failed.
+     */
     suspend fun sendCoverTrafficDummy(): ByteArray? {
         if (DhtLeafNode.isFastTestMode || transport.torTransportMode == TorTransportMode.BLOCKED_ERROR) {
             return null

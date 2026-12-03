@@ -13,12 +13,15 @@ import subprocess
 import sys
 from collections import defaultdict
 
+#: Base GitHub repository URL used to format commit hyperlinks in CHANGELOG.md.
 REPO_URL = "https://github.com/mppjuro/PQChat.DHT"
 
+#: Compiled regex matching Polish Unicode diacritics for changelog validation.
 POLISH_DIACRITICS_RE = re.compile(
     r"[\u0105\u0107\u0119\u0142\u0144\u00f3\u015b\u017a\u017c\u0104\u0106\u0118\u0141\u0143\u00d3\u015a\u0179\u017b]"
 )
 
+#: Ordered mapping of Conventional Commit prefix regexes to changelog section headings and keys.
 CATEGORY_MAPPING = [
     (r"^(feat|feature)(\(.*\))?!?:", "🚀 Features", "feat"),
     (r"^(fix)(\(.*\))?!?:", "🐛 Bug Fixes", "fix"),
@@ -32,6 +35,7 @@ CATEGORY_MAPPING = [
 
 
 def _configure_stdio():
+    """Reconfigures stdout and stderr streams to UTF-8 with replacement error handling."""
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             try:
@@ -91,6 +95,7 @@ def resolve_since_range(since_ref=None, since_last_tag=None, exclude_tag=None):
 
 
 def get_git_commits(rev_range=None):
+    """Fetches commit metadata dictionaries from git log for the optional revision range."""
     # Format: Hash (full) %x1f Hash (short) %x1f Author %x1f Date (YYYY-MM-DD) %x1f Subject %x1e
     cmd = ["git", "log"]
     if rev_range:
@@ -120,6 +125,7 @@ def get_git_commits(rev_range=None):
 
 
 def is_ignored_commit(subject):
+    """Returns True for merge commits, skip-ci commits, and automated changelog updates."""
     sub_lower = subject.lower()
     if "auto-update changelog.md" in sub_lower or "[skip ci]" in sub_lower:
         return True
@@ -133,6 +139,7 @@ def is_ignored_commit(subject):
 
 
 def categorize_commit(subject):
+    """Maps a commit subject to its changelog section heading or None if ignored."""
     if is_ignored_commit(subject):
         return None
 
@@ -158,6 +165,7 @@ def categorize_commit(subject):
     return "🛠️ Other Changes"
 
 
+#: Legacy short-hash overrides translating historical non-English commit subjects into English.
 COMMIT_HASH_TRANSLATIONS = {
     "b2e150e": "expand empirical telemetry module and research capabilities for master thesis",
     "01bcf5a": "add fullscreen image viewer with gallery save, single-line SAS, and contact name editing",
@@ -167,6 +175,7 @@ COMMIT_HASH_TRANSLATIONS = {
 }
 
 # Transliteration table using unicode code points to prevent raw characters in source
+#: str.maketrans lookup table replacing Polish diacritics with ASCII equivalents.
 DIACRITICS_MAP = str.maketrans(
     "\u0105\u0107\u0119\u0142\u0144\u00f3\u015b\u017a\u017c\u0104\u0106\u0118\u0141\u0143\u00d3\u015a\u0179\u017b",
     "acelnoszzACELNOSZZ"
@@ -174,6 +183,7 @@ DIACRITICS_MAP = str.maketrans(
 
 
 def format_subject(commit):
+    """Formats a commit dictionary into a clean, scope-highlighted English changelog line."""
     short_h = commit.get("short_hash", "")
     subject = commit.get("subject", "")
 
@@ -226,6 +236,7 @@ def deduplicate_commits(commits):
 
 
 def generate_changelog(commits, include_header=True):
+    """Renders categorized Markdown changelog text and returns (content, unique_count, duplicates_removed)."""
     unique_commits, duplicates_removed = deduplicate_commits(commits)
     categories = defaultdict(list)
     for c in unique_commits:
@@ -277,6 +288,7 @@ def generate_changelog(commits, include_header=True):
 
 
 def validate_changelog(generated_content, target_path, require_synced=False):
+    """Validates generated and existing changelog files for conflict markers, duplicates, diacritics, and sync."""
     errors = []
     if POLISH_DIACRITICS_RE.search(generated_content):
         errors.append("Generated changelog contains non-English diacritics.")
@@ -308,6 +320,7 @@ def validate_changelog(generated_content, target_path, require_synced=False):
 
 
 def parse_args(argv=None):
+    """Parses CLI options for changelog generation, validation, and delta ranges."""
     parser = argparse.ArgumentParser(
         description="Generate, deduplicate, and validate PQChat.DHT changelogs from git history."
     )
@@ -358,6 +371,7 @@ def parse_args(argv=None):
 
 
 def main(argv=None):
+    """CLI entry point generating, checking, or printing the repository changelog."""
     _configure_stdio()
     args = parse_args(argv)
 

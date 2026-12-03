@@ -20,7 +20,7 @@ import java.util.concurrent.atomic.AtomicReference
 /**
  * Composite Dual-Stack [DhtClient] coordinating BitTorrent Mainline BEP-44 ([primaryDht]) and
  * libp2p Kademlia `/ipfs/kad/1.0.0` + `/pqchat/direct/1.0.0` ([secondaryLibp2p]) seamlessly
- * underneath [ChatRepository] and [OutboundPoissonQueue].
+ * underneath [org.pqchat.dht.data.repository.ChatRepository] and [org.pqchat.dht.traffic.OutboundPoissonQueue].
  *
  * Preserves the rigid 900-byte frame format and Ed25519 signature authentication across all
  * operating strategies: [TransportMode.MAINLINE_BEP44_ONLY], [TransportMode.LIBP2P_ONLY],
@@ -28,53 +28,72 @@ import java.util.concurrent.atomic.AtomicReference
  * [TransportMode.PRIORITY_ROUTED] (per-[TransportPacketType] routing with transparent fallback).
  */
 class DualStackDhtClient(
+    /** Primary BitTorrent Mainline BEP-44 DHT client backend. */
     val primaryDht: DhtClient,
+    /** Secondary libp2p Kademlia and direct-stream client backend. */
     val secondaryLibp2p: DhtClient,
     initialMode: TransportMode = TransportMode.AUTO_FALLBACK,
     private val failoverThreshold: Int = DEFAULT_FAILOVER_THRESHOLD,
     private val primaryProbeIntervalMs: Long = DEFAULT_PRIMARY_PROBE_INTERVAL_MS,
+    /** Optional telemetry callback invoked after each transport read or write attempt. */
     var onTransportOperation: ((TransportOperationSample) -> Unit)? = null,
     private val clockProvider: () -> Long = { System.currentTimeMillis() },
     initialPriorityPolicy: TransportPriorityPolicy = TransportPriorityPolicy.DEFAULT
 ) : DhtClient {
 
+    /**
+     * Default circuit-breaker thresholds and recovery probe intervals for [DualStackDhtClient].
+     */
     companion object {
+        /** Number of consecutive backend failures before activating circuit-breaker failover. */
         const val DEFAULT_FAILOVER_THRESHOLD = 3
+
+        /** Minimum interval in milliseconds between recovery probes to a degraded backend. */
         const val DEFAULT_PRIMARY_PROBE_INTERVAL_MS = 60_000L
     }
 
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
     private val _transportMode = MutableStateFlow(initialMode)
+    /** Currently active dual-stack routing strategy. */
     val transportMode: StateFlow<TransportMode> = _transportMode.asStateFlow()
 
     private val _priorityPolicy = MutableStateFlow(initialPriorityPolicy)
+    /** Per-packet-type routing policy used when [transportMode] is [TransportMode.AUTO_FALLBACK] or [TransportMode.PRIORITY_ROUTED]. */
     val priorityPolicy: StateFlow<TransportPriorityPolicy> = _priorityPolicy.asStateFlow()
 
     private val _activeBackend = MutableStateFlow(
         if (initialMode == TransportMode.LIBP2P_ONLY) TransportBackend.LIBP2P_KADEMLIA else TransportBackend.MAINLINE_BEP44
     )
+    /** Backend currently preferred for new DHT operations. */
     val activeBackend: StateFlow<TransportBackend> = _activeBackend.asStateFlow()
 
     private val _failoverCount = MutableStateFlow(0)
+    /** Total number of times the primary Mainline BEP-44 backend tripped its circuit breaker. */
     val failoverCount: StateFlow<Int> = _failoverCount.asStateFlow()
 
     private val _recoveryCount = MutableStateFlow(0)
+    /** Total number of times the primary Mainline BEP-44 backend recovered from degraded state. */
     val recoveryCount: StateFlow<Int> = _recoveryCount.asStateFlow()
 
     private val _isPrimaryDegraded = MutableStateFlow(false)
+    /** Whether the primary Mainline BEP-44 backend is currently marked degraded by the circuit breaker. */
     val isPrimaryDegraded: StateFlow<Boolean> = _isPrimaryDegraded.asStateFlow()
 
     private val _isLibp2pDegraded = MutableStateFlow(false)
+    /** Whether the secondary libp2p direct-stream path is currently marked degraded by the circuit breaker. */
     val isLibp2pDegraded: StateFlow<Boolean> = _isLibp2pDegraded.asStateFlow()
 
     private val _libp2pFailoverCount = MutableStateFlow(0)
+    /** Total number of times the libp2p backend tripped its circuit breaker. */
     val libp2pFailoverCount: StateFlow<Int> = _libp2pFailoverCount.asStateFlow()
 
     private val _libp2pRecoveryCount = MutableStateFlow(0)
+    /** Total number of times the libp2p backend recovered from degraded state. */
     val libp2pRecoveryCount: StateFlow<Int> = _libp2pRecoveryCount.asStateFlow()
 
     private val _lastSendResult = MutableStateFlow<TransportSendResult?>(null)
+    /** Detailed outcome metadata from the most recent [putFramesForPacketType] invocation. */
     val lastSendResult: StateFlow<TransportSendResult?> = _lastSendResult.asStateFlow()
 
     private val consecutivePrimaryFailures = AtomicInteger(0)
@@ -86,6 +105,7 @@ class DualStackDhtClient(
     @Volatile
     private var torConfig: TorProxyConfig? = null
 
+    /** Backend that most recently completed a DHT read or write operation successfully. */
     @Volatile
     var lastSuccessfulBackend: TransportBackend = _activeBackend.value
         private set
@@ -120,6 +140,7 @@ class DualStackDhtClient(
         secondaryLibp2p.setAdaptiveK(isMobileOrCgnat)
     }
 
+    /** Updates the active [TransportMode] and aligns [activeBackend] with the new strategy. */
     fun setTransportMode(mode: TransportMode) {
         _transportMode.value = mode
         _activeBackend.value = when (mode) {
@@ -132,10 +153,12 @@ class DualStackDhtClient(
         }
     }
 
+    /** Replaces the entire per-packet-type [TransportPriorityPolicy]. */
     fun setPriorityPolicy(policy: TransportPriorityPolicy) {
         _priorityPolicy.value = policy
     }
 
+    /** Overrides the [TransportPathPreference] for a single [packetType]. */
     fun setPacketTypePreference(
         packetType: TransportPacketType,
         preference: TransportPathPreference
@@ -156,6 +179,7 @@ class DualStackDhtClient(
             TransportMode.PRIORITY_ROUTED -> _priorityPolicy.value.preferenceFor(packetType)
         }
 
+    /** Clears circuit-breaker failure counters and degraded flags for both transport backends. */
     fun resetCircuitBreaker() {
         consecutivePrimaryFailures.set(0)
         lastPrimaryProbeMs.set(0L)

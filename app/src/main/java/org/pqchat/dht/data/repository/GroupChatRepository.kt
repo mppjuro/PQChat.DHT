@@ -272,37 +272,51 @@ internal class GroupChatRepository(
         )
     }
 
+    /** Returns a cold `Flow` of all persisted groups, emitting an empty list on error. */
     fun getAllGroupsFlow(): Flow<List<GroupEntity>> =
         (ctx.groupDao?.getAllGroupsFlow() ?: flowOf(emptyList())).catch { emit(emptyList()) }
 
+    /** Returns a cold `Flow` of members belonging to `groupId`, emitting an empty list on error. */
     fun getGroupMembersFlow(groupId: String): Flow<List<GroupMemberEntity>> =
         (ctx.groupMemberDao?.getMembersForGroupFlow(groupId) ?: flowOf(emptyList())).catch { emit(emptyList()) }
 
+    /** Retrieves the group entity for `groupId`, or `null` if not found. */
     suspend fun getGroup(groupId: String): GroupEntity? = withContext(Dispatchers.IO) {
         ctx.groupDao?.getGroupById(groupId)
     }
 
+    /** Retrieves all member entities currently stored for `groupId`. */
     suspend fun getGroupMembers(groupId: String): List<GroupMemberEntity> = withContext(Dispatchers.IO) {
         ctx.groupMemberDao?.getMembersForGroup(groupId) ?: emptyList()
     }
 
+    /** Returns a cold `Flow` observing the poll identified by `pollId`. */
     fun getPollFlow(pollId: String): Flow<PollEntity?> =
         ctx.pollDao?.getPollFlow(pollId) ?: flowOf(null)
 
+    /** Returns a cold `Flow` observing all recorded votes for `pollId`. */
     fun getPollVotesFlow(pollId: String): Flow<List<PollVoteEntity>> =
         ctx.pollDao?.getVotesForPollFlow(pollId) ?: flowOf(emptyList())
 
+    /** Returns a cold `Flow` observing all polls belonging to `groupId`. */
     fun getPollsForGroupFlow(groupId: String): Flow<List<PollEntity>> =
         ctx.pollDao?.getPollsForGroupFlow(groupId) ?: flowOf(emptyList())
 
+    /** Retrieves the poll entity for `pollId`, or `null` if not found. */
     suspend fun getPoll(pollId: String): PollEntity? = withContext(Dispatchers.IO) {
         ctx.pollDao?.getPoll(pollId)
     }
 
+    /** Retrieves all vote entities recorded for `pollId`. */
     suspend fun getVotesForPoll(pollId: String): List<PollVoteEntity> = withContext(Dispatchers.IO) {
         ctx.pollDao?.getVotesForPoll(pollId) ?: emptyList()
     }
 
+    /**
+     * Creates a new sender-key group named `groupName`, derives deterministic per-member sender
+     * keys, persists the local group and member rows, and sends Type `0x06` invites to all
+     * contacts in `invitedContactIds`.
+     */
     suspend fun createGroup(
         groupName: String,
         invitedContactIds: List<String>
@@ -671,6 +685,11 @@ internal class GroupChatRepository(
         )
     }
 
+    /**
+     * Sends a single-frame zero-metadata Type `0x0D` (`TYPE_SEALED_GROUP_INVITE`) invitation for
+     * `groupId` to `contactId` with the sender's current group chain key sealed under the 1-on-1
+     * ratchet slot.
+     */
     suspend fun sendSealedGroupInvite(
         contactId: String,
         groupId: String,
@@ -780,6 +799,10 @@ internal class GroupChatRepository(
         }
     }
 
+    /**
+     * Unseals an incoming Type `0x0D` (`TYPE_SEALED_GROUP_INVITE`) payload from `contactId` using
+     * `ratchetMsgKey` and initializes or updates the local group and inviter member state.
+     */
     suspend fun processIncomingSealedGroupInvite(
         contactId: String,
         invite: BinaryFrameCodec.DecodedPayload.SealedGroupInvite,
@@ -1237,6 +1260,10 @@ internal class GroupChatRepository(
         return success
     }
 
+    /**
+     * Retransmits a pending Type `0x06` group invite for `groupId` to `memberContactId`, or
+     * constructs and sends a fresh invite if no pending record exists.
+     */
     suspend fun retransmitGroupInviteToOfflineMember(groupId: String, memberContactId: String): Boolean {
         val previousTasks = ctx.pendingGroupControls.values.filter {
             it.groupId == groupId && it.contactId == memberContactId && it.controlSubType == BinaryFrameCodec.GROUP_SUBTYPE_INVITE
@@ -1268,6 +1295,10 @@ internal class GroupChatRepository(
         )
     }
 
+    /**
+     * Retransmits a pending Type `0x06` group rekey frame for `groupId` to `memberContactId`, or
+     * dispatches a fresh rekey control message with the current sender key.
+     */
     suspend fun retransmitGroupRekeyToOfflineMember(groupId: String, memberContactId: String): Boolean {
         val previousTasks = ctx.pendingGroupControls.values.filter {
             it.groupId == groupId && it.contactId == memberContactId && it.controlSubType == BinaryFrameCodec.GROUP_SUBTYPE_REKEY
@@ -1292,6 +1323,10 @@ internal class GroupChatRepository(
         )
     }
 
+    /**
+     * Retransmits any pending Type `0x06` key-bundle control frame for `groupId` addressed to
+     * `memberContactId`.
+     */
     suspend fun retransmitGroupKeysBundleToOfflineMember(groupId: String, memberContactId: String): Boolean {
         val previousTasks = ctx.pendingGroupControls.values.filter {
             it.groupId == groupId && it.contactId == memberContactId && it.controlSubType == BinaryFrameCodec.GROUP_SUBTYPE_KEY_BUNDLE
@@ -1302,6 +1337,10 @@ internal class GroupChatRepository(
         return false
     }
 
+    /**
+     * Retransmits the first pending group control record (invite, rekey, or key bundle) for
+     * `groupId` and `memberContactId`.
+     */
     suspend fun retransmitGroupControlToOfflineMember(groupId: String, memberContactId: String): Boolean {
         val record = ctx.pendingGroupControls.values.firstOrNull {
             it.groupId == groupId && it.contactId == memberContactId
@@ -1314,6 +1353,10 @@ internal class GroupChatRepository(
         }
     }
 
+    /**
+     * Drains deferred group controls whose 1-on-1 PQC rekey completed and republishes
+     * unconfirmed pending group control frames due under `policy` at `currentTimeMs`.
+     */
     suspend fun retransmitUnconfirmedGroupControls(
         policy: RepublishPolicy = RepublishPolicy(),
         currentTimeMs: Long = System.currentTimeMillis()
@@ -1460,6 +1503,10 @@ internal class GroupChatRepository(
         }
     }
 
+    /**
+     * Relays known member sender keys for `groupId` via Type `0x06` key-bundle frames to direct
+     * contacts that have not yet received them, respecting cooldown limits unless `force` is `true`.
+     */
     suspend fun relayMissingGroupKeys(
         groupId: String,
         force: Boolean = false,
@@ -1575,6 +1622,11 @@ internal class GroupChatRepository(
         }
     }
 
+    /**
+     * Processes an incoming Type `0x06` `control` frame (invite, rekey, key bundle, or leave)
+     * received from `contactId`, updating group membership and sender keys or deferring
+     * cross-contact actions when `deferCrossContactActions` is `true`.
+     */
     suspend fun processIncomingGroupControl(
         contactId: String,
         control: BinaryFrameCodec.DecodedPayload.GroupControl,
@@ -2094,6 +2146,10 @@ internal class GroupChatRepository(
         nextChainKey.fill(0)
     }
 
+    /**
+     * Simplifies and encodes `sketch` into the wire-text budget and broadcasts it to `groupId`
+     * via `sendGroupMessage`, returning `false` if `sketch` has no strokes.
+     */
     suspend fun sendGroupVectorSketch(
         groupId: String,
         sketch: org.pqchat.dht.media.VectorSketchCodec.VectorSketch,
@@ -2112,6 +2168,11 @@ internal class GroupChatRepository(
         )
     }
 
+    /**
+     * Encrypts and fans out a group text message to all active non-revoked members of `groupId`,
+     * rotating the sender key every 50 messages and persisting outbox records when durable storage
+     * is available.
+     */
     suspend fun sendGroupMessage(
         groupId: String,
         text: String,
@@ -2394,12 +2455,20 @@ internal class GroupChatRepository(
         overallSuccess
     }
 
+    /**
+     * Updates the local reaction on `targetMessage` and broadcasts a Type `0x07` group reaction
+     * frame to `groupId`.
+     */
     suspend fun sendGroupReaction(
         groupId: String,
         targetMessage: MessageEntity,
         emoji: String
     ): Boolean = sendGroupReaction(groupId, targetMessage.seqEpoch, targetMessage.seqNum, emoji)
 
+    /**
+     * Updates the local reaction for the message at `targetSeqEpoch` and `targetSeqNum` in
+     * `groupId` and broadcasts a Type `0x07` group reaction frame to active members.
+     */
     suspend fun sendGroupReaction(
         groupId: String,
         targetSeqEpoch: Int,
@@ -2516,6 +2585,10 @@ internal class GroupChatRepository(
         }
     }
 
+    /**
+     * Encrypts and broadcasts a Type `0x08` location pin to all active non-revoked members of
+     * `groupId`.
+     */
     suspend fun sendGroupLocationPin(
         groupId: String,
         latitude: Double,
@@ -2672,6 +2745,10 @@ internal class GroupChatRepository(
         }
     }
 
+    /**
+     * Compresses and broadcasts a Type `0x0C` Markdown micro-document with `title` and
+     * `markdownBody` to all active non-revoked members of `groupId`.
+     */
     suspend fun sendGroupCompressedMicroDoc(
         groupId: String,
         title: String,
@@ -2812,6 +2889,10 @@ internal class GroupChatRepository(
         }
     }
 
+    /**
+     * Encodes `pcm16Samples` with the LPC-10 voice codec and broadcasts the resulting voice note
+     * to `groupId`.
+     */
     suspend fun sendGroupVoiceNote(
         groupId: String,
         pcm16Samples: ShortArray,
@@ -2824,6 +2905,10 @@ internal class GroupChatRepository(
         sendGroupVoiceNote(groupId, voiceBytes, durationMs, ephemeralTtlSeconds, replyToSeqEpoch, replyToSeqNum)
     }
 
+    /**
+     * Splits pre-encoded `voiceBytes` into 1-3 Type `0x09` voice segments and fans them out to
+     * active non-revoked members of `groupId`, rotating the sender key when due.
+     */
     suspend fun sendGroupVoiceNote(
         groupId: String,
         voiceBytes: ByteArray,
@@ -3055,6 +3140,10 @@ internal class GroupChatRepository(
         accepted
     }
 
+    /**
+     * Creates a new poll in `groupId` with `question`, `options`, `isMultiChoice`, and
+     * `durationHours` expiration, persists it locally, and broadcasts the Type `0x0A` create frame.
+     */
     suspend fun createGroupPoll(
         groupId: String,
         question: String,
@@ -3283,6 +3372,10 @@ internal class GroupChatRepository(
         }
     }
 
+    /**
+     * Records a local vote with `selectedBitmask` on `pollId` in `groupId` and broadcasts the
+     * Type `0x0A` poll-vote frame to active members.
+     */
     suspend fun voteGroupPoll(
         groupId: String,
         pollId: String,
@@ -3328,6 +3421,10 @@ internal class GroupChatRepository(
         }
     }
 
+    /**
+     * Closes `pollId` locally in `groupId` and broadcasts the Type `0x0A` poll-close frame to
+     * active members.
+     */
     suspend fun closeGroupPoll(
         groupId: String,
         pollId: String
@@ -3361,6 +3458,10 @@ internal class GroupChatRepository(
         }
     }
 
+    /**
+     * Rotates our sender key and epoch for `groupId` and broadcasts Type `0x06` rekey frames to
+     * all active non-revoked direct-contact members.
+     */
     suspend fun rotateGroupSenderKey(groupId: String): Boolean = withContext(Dispatchers.IO) {
         val pendingRekey = ctx.getGroupMutex(groupId).withLock {
             val group = ctx.groupDao?.getGroupById(groupId) ?: return@withLock null
@@ -3631,6 +3732,10 @@ internal class GroupChatRepository(
         }
     }
 
+    /**
+     * Deactivates local participation in `groupId` and broadcasts Type `0x06` leave notices to
+     * remaining active members so they rotate their sender keys.
+     */
     suspend fun leaveGroup(groupId: String): Boolean = withContext(Dispatchers.IO) {
         ctx.getGroupMutex(groupId).withLock {
             val group = ctx.groupDao?.getGroupById(groupId) ?: return@withLock false
@@ -3969,6 +4074,10 @@ internal class GroupChatRepository(
         return null
     }
 
+    /**
+     * Republishes recently sent outbound group frames for `groupId` that are still within their
+     * 3-minute freshness window and have not been tombstoned or sufficiently replicated.
+     */
     suspend fun republishRecentGroupMessages(
         groupId: String,
         force: Boolean = false,
@@ -4352,6 +4461,10 @@ internal class GroupChatRepository(
         }
     }
 
+    /**
+     * Polls direct contacts of `groupId` for pending group controls, relays any missing member
+     * keys, and polls each active member's incoming per-recipient group slots.
+     */
     suspend fun pollGroupIncoming(groupId: String): Boolean = withContext(Dispatchers.IO) {
         withTimeoutOrNull(if (ctx.isFastLocalTestbedMode) 25_000L else 50_000L) {
             val group = ctx.groupDao?.getGroupById(groupId) ?: return@withTimeoutOrNull false
@@ -4384,6 +4497,7 @@ internal class GroupChatRepository(
         } ?: false
     }
 
+    /** Concurrently polls incoming frames across all active groups. */
     suspend fun pollAllGroupsIncoming(): List<Boolean> = coroutineScope {
         val groups = ctx.groupDao?.getAllActiveGroups() ?: emptyList()
         groups.map { group ->
@@ -4393,6 +4507,10 @@ internal class GroupChatRepository(
         }.awaitAll()
     }
 
+    /**
+     * Broadcasts our current sender key and epoch for `groupId` to active members via Type `0x06`
+     * rekey frames unless an invite is already pending or the epoch was already broadcast.
+     */
     suspend fun broadcastMyGroupSenderKey(groupId: String) = withContext(Dispatchers.IO) {
         if (ctx.activeGroupCreations.contains(groupId)) return@withContext
         val group = ctx.groupDao?.getGroupById(groupId) ?: return@withContext

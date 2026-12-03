@@ -50,6 +50,11 @@ import zipfile
 from collections import defaultdict
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+#: Whether matplotlib is available for generating PDF and PNG plots.
+HAS_MATPLOTLIB: bool
+#: Optional matplotlib.pyplot module handle when matplotlib is installed.
+plt: Any
+
 try:
     import matplotlib
     matplotlib.use("Agg")
@@ -60,12 +65,14 @@ except ImportError:
     HAS_MATPLOTLIB = False
 
 
+#: Two-sided 95% Student-t critical values indexed by (degrees_of_freedom - 1) for df = 1..30.
 STUDENT_T_95_TABLE = [
     12.7062, 4.3027, 3.1824, 2.7764, 2.5706, 2.4469, 2.3646, 2.3060, 2.2622, 2.2281,
     2.2010, 2.1788, 2.1604, 2.1448, 2.1314, 2.1199, 2.1098, 2.1009, 2.0930, 2.0860,
     2.0796, 2.0739, 2.0687, 2.0639, 2.0595, 2.0555, 2.0518, 2.0484, 2.0452, 2.0423,
 ]
 
+#: Canonical offline retention evaluation horizons as (label, nominal_hours, min_hours, max_hours).
 CANONICAL_HORIZONS: List[Tuple[str, float, float, float]] = [
     ("15m", 0.25, 0.0, 0.625),
     ("1h", 1.0, 0.625, 3.5),
@@ -76,10 +83,13 @@ CANONICAL_HORIZONS: List[Tuple[str, float, float, float]] = [
     ("72h", 72.0, 60.0, float("inf")),
 ]
 
+#: Supported BEP 44 republishing modes compared in survival and churn analyses.
 REPUBLISH_MODES: List[str] = ["NO_REPUBLISH", "OWN_REPUBLISH", "CROWD_REPUBLISH"]
 
+#: Fixed padded payload size in bytes for every BEP 44 DHT frame.
 BEP44_FRAME_BYTES: int = 900
 
+#: Payload size tiers as (label, min_bytes, max_bytes) for chunked transfer analysis.
 PACKET_SIZE_TIERS: List[Tuple[str, int, int]] = [
     ("<=0.9 KB (1 chunk)", 0, 900),
     ("0.9-3.6 KB (2-4 chunks)", 901, 3600),
@@ -87,9 +97,12 @@ PACKET_SIZE_TIERS: List[Tuple[str, int, int]] = [
     (">14.4 KB (>16 chunks)", 14401, 10**9),
 ]
 
+#: Chunk counts evaluated in libp2p vs BEP 44 convergence latency tables.
 CONVERGENCE_CHUNK_COUNTS: List[int] = [1, 2, 4, 8, 16, 32]
 
+#: Opening marker comment delimiting auto-generated convergence tables in LaTeX outputs.
 REPUBLISH_TABLES_BEGIN = "% BEGIN AUTO-GENERATED LIBP2P & BEP44 CONVERGENCE TABLES (tools/research_analyzer.py)"
+#: Closing marker comment delimiting auto-generated convergence tables in LaTeX outputs.
 REPUBLISH_TABLES_END = "% END AUTO-GENERATED LIBP2P & BEP44 CONVERGENCE TABLES (tools/research_analyzer.py)"
 
 
@@ -382,6 +395,7 @@ def compute_session_bootstrap_ci95(
 
 
 def _median_sorted(sorted_vals: List[float]) -> float:
+    """Returns the median of a pre-sorted list of values (0.0 if empty)."""
     n = len(sorted_vals)
     if n == 0:
         return 0.0
@@ -1136,6 +1150,7 @@ class FirebaseResearchFetcher:
     Firebase Firestore Emulator endpoint.
     """
 
+    #: OAuth2 scope required for Cloud Firestore REST API access.
     FIRESTORE_SCOPE = "https://www.googleapis.com/auth/datastore"
 
     def __init__(
@@ -1146,13 +1161,20 @@ class FirebaseResearchFetcher:
         collection: str = "research_sessions",
         emulator_host: Optional[str] = None,
     ):
+        """Initializes the Firestore fetcher with project, credentials, and endpoint settings."""
+        #: Path to a Google service-account JSON key file.
         self.credentials_path = credentials_path or os.environ.get("GOOGLE_APPLICATION_CREDENTIALS")
+        #: Explicit OAuth2 bearer access token, if provided.
         self.access_token = access_token or os.environ.get("FIREBASE_ACCESS_TOKEN")
+        #: Target Firestore collection name containing exported research sessions.
         self.collection = collection
+        #: Optional host:port override pointing to a local Firestore Emulator.
         self.emulator_host = emulator_host or os.environ.get("FIRESTORE_EMULATOR_HOST")
+        #: Resolved Firebase / GCP project identifier.
         self.project_id = self._resolve_project_id(project_id)
 
     def _resolve_project_id(self, explicit_project: Optional[str]) -> str:
+        """Resolves the Firebase project ID from arguments, environment, credentials, or google-services.json."""
         if explicit_project:
             return explicit_project.strip()
         env_proj = os.environ.get("FIREBASE_PROJECT_ID", "").strip()
@@ -1181,6 +1203,7 @@ class FirebaseResearchFetcher:
         )
 
     def _obtain_access_token(self) -> str:
+        """Obtains a Firestore bearer token via emulator bypass, explicit token, or service-account JWT exchange."""
         if self.emulator_host:
             return "owner"
         if self.access_token:
@@ -1339,7 +1362,9 @@ class DatasetIntegrityError(ValueError):
     """Raised when manifest consistency or SHA-256 checksum verification fails."""
 
 
+#: Canonical telemetry observation layers for traffic-shaping analysis.
 OBSERVATION_TYPES = ("SCHEDULED_TICK", "PUT_EMISSION", "KRPC_DATAGRAM")
+#: Packet roles classified under the PUT_EMISSION observation layer.
 PUT_EMISSION_ROLES = {
     "FIRST_SEND",
     "GROUP_FAN_OUT",
@@ -1349,6 +1374,7 @@ PUT_EMISSION_ROLES = {
     "COVER_ACK_SENT",
     "COVER_DUMMY_SENT",
 }
+#: Packet roles classified under the KRPC_DATAGRAM observation layer.
 KRPC_DATAGRAM_ROLES = {
     "KRPC_DATAGRAM",
     "KRPC_FIND_NODE",
@@ -1358,6 +1384,7 @@ KRPC_DATAGRAM_ROLES = {
     "POLL_BATCH_DECOY",
     "DECOY_GET",
 }
+#: Packet roles classified under the SCHEDULED_TICK observation layer.
 SCHEDULED_TICK_ROLES = {
     "SCHEDULED_TICK",
     "POISSON_TICK",
@@ -1406,31 +1433,58 @@ class ResearchDataset:
     """In-memory repository of parsed research telemetry tables, manifests, and Firebase bundles."""
 
     def __init__(self, password_provider: Optional[Callable[[str], bytes]] = None):
+        """Initializes empty telemetry tables, integrity trackers, and optional archive password callback."""
+        #: Optional callback returning the password bytes for an encrypted ZIP path.
         self.password_provider = password_provider
+        #: Parsed packet event telemetry rows.
         self.packet_events: List[Dict[str, Any]] = []
+        #: Parsed DHT TTL survival probe sample rows.
         self.ttl_samples: List[Dict[str, Any]] = []
+        #: Parsed group messaging event telemetry rows.
         self.group_events: List[Dict[str, Any]] = []
+        #: Parsed republish analysis summary rows.
         self.republish_summaries: List[Dict[str, Any]] = []
+        #: Parsed device battery, CPU, and memory resource profile samples.
         self.resource_samples: List[Dict[str, Any]] = []
+        #: Parsed Poisson traffic inter-packet interval rows.
         self.traffic_intervals: List[Dict[str, Any]] = []
+        #: Parsed Kademlia lookup convergence telemetry rows.
         self.kademlia_convergence: List[Dict[str, Any]] = []
+        #: Parsed adversarial defense and anomaly telemetry event rows.
         self.adversarial_events: List[Dict[str, Any]] = []
+        #: Parsed DHT loopback benchmark measurement rows.
         self.loopback_rows: List[Dict[str, Any]] = []
+        #: Parsed testbed correlation evaluation rows.
         self.testbed_correlation_rows: List[Dict[str, Any]] = []
+        #: Parsed adversarial simulation result rows.
         self.adversarial_sim_rows: List[Dict[str, Any]] = []
+        #: Parsed transport comparison and dual-stack benchmark rows.
         self.transport_benchmarks: List[Dict[str, Any]] = []
+        #: Parsed libp2p correlation log entries.
         self.libp2p_correlation_logs: List[Dict[str, Any]] = []
+        #: Parsed transport republish calibration rows.
         self.transport_republish_calibrations: List[Dict[str, Any]] = []
+        #: Parsed offline republish observation rows.
         self.republish_observations: List[Dict[str, Any]] = []
+        #: Parsed JSON reports containing dhtRetentionAndConvergence statistics.
         self.dht_retention_stats_reports: List[Dict[str, Any]] = []
+        #: Most recently loaded session manifest JSON object, if any.
         self.manifest: Optional[Dict[str, Any]] = None
+        #: All loaded session manifest JSON objects.
         self.manifests: List[Dict[str, Any]] = []
+        #: All loaded chunk manifest JSON objects from bundle archives.
         self.chunk_manifests: List[Dict[str, Any]] = []
+        #: First or primary Firestore session metrics dictionary, if loaded.
         self.firebase_metrics: Optional[Dict[str, Any]] = None
+        #: All decoded Cloud Firestore research session documents.
         self.firebase_sessions: List[Dict[str, Any]] = []
+        #: Recorded SHA-256 verification failure descriptions.
         self.checksum_failures: List[str] = []
+        #: Recorded manifest consistency and archive integrity error messages.
         self.integrity_errors: List[str] = []
+        #: Per-table deduplication key sets tracking already ingested rows.
         self._seen_keys: Dict[str, set] = defaultdict(set)
+        #: Map of ingested file basenames to their lowercase SHA-256 hex digests.
         self._raw_file_hashes: Dict[str, str] = {}
 
     def load_from_directory_or_zip(self, path: str):
@@ -1530,6 +1584,7 @@ class ResearchDataset:
         }
 
     def _load_from_zip(self, zip_path: str):
+        """Opens a plain or AES-encrypted ZIP archive and ingests its telemetry entries."""
         with zipfile.ZipFile(zip_path, "r") as z:
             if not any(entry.flag_bits & 1 for entry in z.infolist()):
                 self._ingest_zipfile(z)
@@ -1548,10 +1603,12 @@ class ResearchDataset:
             raise LocalArchiveError(f"Could not open encrypted archive {zip_path}. Check its password and integrity.") from error
 
     def _load_from_zip_bytes(self, zip_bytes: bytes):
+        """Loads and ingests telemetry entries from an in-memory ZIP byte buffer."""
         with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as z:
             self._ingest_zipfile(z)
 
     def _ingest_zipfile(self, z: zipfile.ZipFile):
+        """Verifies manifest checksums inside an open ZIP archive and parses its contained files."""
         names = z.namelist()
         raw_map: Dict[str, bytes] = {}
         for name in names:
@@ -1643,6 +1700,7 @@ class ResearchDataset:
         return handled
 
     def _load_from_json_file(self, json_path: str):
+        """Loads telemetry, Firestore documents, or a session manifest from a local JSON file."""
         with open(json_path, "r", encoding="utf-8", errors="replace") as f:
             content = f.read()
         try:
@@ -1668,6 +1726,7 @@ class ResearchDataset:
             print(f"Warning: could not parse json file {json_path}: {e}", file=sys.stderr)
 
     def _load_from_dir(self, dir_path: str):
+        """Recursively walks dir_path and ingests all .zip, .json, and .csv telemetry files."""
         for root, _, files in os.walk(dir_path):
             for file in sorted(files):
                 file_path = os.path.join(root, file)
@@ -1687,6 +1746,7 @@ class ResearchDataset:
                     print(f"Warning: could not read {file_path}: {e}", file=sys.stderr)
 
     def _append_unique(self, table_name: str, target_list: List[Dict[str, Any]], row: Dict[str, Any], key_fields: Tuple[str, ...]):
+        """Appends row to target_list if its derived deduplication key has not been seen for table_name."""
         key_parts = []
         for k in key_fields:
             v = row.get(k)
@@ -1761,6 +1821,7 @@ class ResearchDataset:
             raise DatasetIntegrityError("; ".join(errors))
 
     def _parse_file_content(self, filename: str, content: str):
+        """Dispatches decoded JSON or CSV file content into the corresponding dataset table."""
         if filename == "session_manifest.json":
             try:
                 m = json.loads(content)
@@ -1900,7 +1961,10 @@ class ResearchAnalyzer:
     """Computes Master's Thesis empirical metrics, 95% CIs, booktabs LaTeX tables, and PDF/PNG plots."""
 
     def __init__(self, dataset: ResearchDataset, output_dir: str):
+        """Initializes the analyzer with a loaded dataset and ensures output_dir exists."""
+        #: Loaded telemetry dataset to analyze.
         self.dataset = dataset
+        #: Output directory path for generated metrics JSON, LaTeX tables, and figures.
         self.output_dir = output_dir
         os.makedirs(output_dir, exist_ok=True)
 

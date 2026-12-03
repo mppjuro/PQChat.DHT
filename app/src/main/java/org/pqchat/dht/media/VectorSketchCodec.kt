@@ -23,11 +23,19 @@ import kotlin.math.roundToInt
  */
 object VectorSketchCodec {
 
+    /** Default quantization canvas width in pixels (`256`). */
     const val DEFAULT_CANVAS_WIDTH = 256
+
+    /** Default quantization canvas height in pixels (`192`). */
     const val DEFAULT_CANVAS_HEIGHT = 192
 
+    /** Text envelope prefix identifying a Base64URL-encoded vector sketch inside `TYPE_TEXT_MESSAGE` (`0x02`). */
     const val WIRE_PREFIX = "[Vector Sketch]\npqsketch:v1:"
+
+    /** Maximum compressed binary budget in bytes (`600 B`) ensuring the wire text fits in one 900-byte DHT frame. */
     const val MAX_BINARY_BUDGET_BYTES = 600
+
+    /** Maximum UTF-8 wire text length in bytes (`828 B`) fitting inside a single `TYPE_TEXT_MESSAGE` inner payload. */
     const val MAX_WIRE_TEXT_BYTES = 828
 
     private const val MAGIC_0: Byte = 'S'.code.toByte()
@@ -51,38 +59,97 @@ object VectorSketchCodec {
     /** 4 discrete normalized stroke widths (indexed 0..3). */
     val STROKE_WIDTHS_PX: FloatArray = floatArrayOf(2.0f, 3.8f, 6.5f, 10.5f)
 
+    /**
+     * Normalized 2D vertex within a vector stroke (`0f..1f` along canvas width and height).
+     *
+     * @property x Normalized horizontal coordinate in `[0f, 1f]`.
+     * @property y Normalized vertical coordinate in `[0f, 1f]`.
+     */
     data class SketchPoint(
+        /** Normalized horizontal coordinate in `0f..1f`. */
         val x: Float,
+        /** Normalized vertical coordinate in `0f..1f`. */
         val y: Float
     )
 
+    /**
+     * Single continuous polyline stroke with palette color and width indices.
+     *
+     * @property colorIndex Index into [PALETTE_ARGB] (`0..7`).
+     * @property widthIndex Index into [STROKE_WIDTHS_PX] (`0..3`).
+     * @property points Ordered polyline vertices.
+     */
     data class SketchStroke(
+        /** Index into [PALETTE_ARGB] (`0..7`). */
         val colorIndex: Int = 0,
+        /** Index into [STROKE_WIDTHS_PX] (`0..3`). */
         val widthIndex: Int = 1,
+        /** Ordered polyline vertices. */
         val points: List<SketchPoint>
     )
 
+    /**
+     * Complete vector drawing composed of normalized [strokes] over a reference canvas aspect ratio.
+     *
+     * @property canvasWidth Reference quantization canvas width in pixels.
+     * @property canvasHeight Reference quantization canvas height in pixels.
+     * @property strokes Ordered list of [SketchStroke] polylines.
+     */
     data class VectorSketch(
+        /** Reference quantization canvas width in pixels. */
         val canvasWidth: Int = DEFAULT_CANVAS_WIDTH,
+        /** Reference quantization canvas height in pixels. */
         val canvasHeight: Int = DEFAULT_CANVAS_HEIGHT,
+        /** Ordered list of [SketchStroke] polylines. */
         val strokes: List<SketchStroke>
     )
 
+    /**
+     * Output of [simplifyAndEncodeToBudget] including wire text, binary bytes, preview, and telemetry metrics.
+     *
+     * @property wireText Backwards-compatible text envelope ready for `TYPE_TEXT_MESSAGE` transmission.
+     * @property binaryBytes Compact binary representation (`<= MAX_BINARY_BUDGET_BYTES`).
+     * @property decodedPreview Round-trip decoded [VectorSketch] reflecting quantization and simplification.
+     * @property binarySizeBytes Encoded binary payload size in bytes.
+     * @property remainingBinaryBytes Unused bytes remaining under [MAX_BINARY_BUDGET_BYTES].
+     * @property wireTextBytes UTF-8 byte length of [wireText].
+     * @property remainingWireBytes Unused bytes remaining under [MAX_WIRE_TEXT_BYTES].
+     * @property qualityScorePercent Estimated geometric and stroke fidelity score (`0..100`).
+     * @property originalPointCount Total vertex count in the raw input sketch.
+     * @property encodedPointCount Total vertex count retained in [decodedPreview].
+     * @property encodedStrokeCount Number of strokes retained in [decodedPreview].
+     * @property wasCompressedDeflate Whether raw Deflate compression reduced the binary body size.
+     * @property simplificationEpsilon Ramer-Douglas-Peucker epsilon applied to meet the byte budget.
+     */
     data class EncodedSketchResult(
+        /** Backwards-compatible text envelope ready for `TYPE_TEXT_MESSAGE` transmission. */
         val wireText: String,
+        /** Compact binary representation (`<= MAX_BINARY_BUDGET_BYTES`). */
         val binaryBytes: ByteArray,
+        /** Round-trip decoded [VectorSketch] reflecting quantization and simplification. */
         val decodedPreview: VectorSketch,
+        /** Encoded binary payload size in bytes. */
         val binarySizeBytes: Int,
+        /** Unused bytes remaining under [MAX_BINARY_BUDGET_BYTES]. */
         val remainingBinaryBytes: Int,
+        /** UTF-8 byte length of [wireText]. */
         val wireTextBytes: Int,
+        /** Unused bytes remaining under [MAX_WIRE_TEXT_BYTES]. */
         val remainingWireBytes: Int,
+        /** Estimated geometric and stroke fidelity score (`0..100`). */
         val qualityScorePercent: Int,
+        /** Total vertex count in the raw input sketch. */
         val originalPointCount: Int,
+        /** Total vertex count retained in [decodedPreview]. */
         val encodedPointCount: Int,
+        /** Number of strokes retained in [decodedPreview]. */
         val encodedStrokeCount: Int,
+        /** Whether raw Deflate compression reduced the binary body size. */
         val wasCompressedDeflate: Boolean,
+        /** Ramer-Douglas-Peucker epsilon applied to meet the byte budget. */
         val simplificationEpsilon: Float
     ) {
+        /** Compares wire text, binary bytes, decoded preview, and quality score for equality. */
         override fun equals(other: Any?): Boolean {
             if (this === other) return true
             if (other !is EncodedSketchResult) return false
@@ -92,6 +159,7 @@ object VectorSketchCodec {
                 qualityScorePercent == other.qualityScorePercent
         }
 
+        /** Computes hash code using content hash for [binaryBytes]. */
         override fun hashCode(): Int {
             var result = wireText.hashCode()
             result = 31 * result + binaryBytes.contentHashCode()
@@ -101,18 +169,41 @@ object VectorSketchCodec {
         }
     }
 
+    /**
+     * Cost benchmark comparing a single-frame vector sketch against multi-chunk PNG-8 raster transmission.
+     *
+     * @property vectorBinaryBytes Compact vector binary size in bytes.
+     * @property vectorWireBytes UTF-8 wire text length in bytes.
+     * @property vectorDhtRecords Number of BEP-44 DHT records required (`1`).
+     * @property vectorDhtPayloadBytes Total padded BEP-44 DHT bytes transmitted for the vector sketch (`900`).
+     * @property pngBytes Size in bytes of the equivalent quantized PNG-8 raster image.
+     * @property pngDhtRecords Number of chunked BEP-44 DHT records required for the PNG-8 image.
+     * @property pngDhtPayloadBytes Total padded BEP-44 DHT bytes required for the PNG-8 image.
+     * @property dhtRecordSavingsFactor Ratio of PNG DHT payload bytes to vector DHT payload bytes.
+     * @property byteSavingsPercent Percentage reduction from [pngBytes] to [vectorWireBytes].
+     */
     data class SketchVsPngCostComparison(
+        /** Compact vector binary size in bytes. */
         val vectorBinaryBytes: Int,
+        /** UTF-8 wire text length in bytes. */
         val vectorWireBytes: Int,
+        /** Number of BEP-44 DHT records required (`1`). */
         val vectorDhtRecords: Int,
+        /** Total padded BEP-44 DHT bytes transmitted for the vector sketch (`900`). */
         val vectorDhtPayloadBytes: Int,
+        /** Size in bytes of the equivalent quantized PNG-8 raster image. */
         val pngBytes: Int,
+        /** Number of chunked BEP-44 DHT records required for the PNG-8 image. */
         val pngDhtRecords: Int,
+        /** Total padded BEP-44 DHT bytes required for the PNG-8 image. */
         val pngDhtPayloadBytes: Int,
+        /** Ratio of PNG DHT payload bytes to vector DHT payload bytes. */
         val dhtRecordSavingsFactor: Double,
+        /** Percentage reduction from [pngBytes] to [vectorWireBytes]. */
         val byteSavingsPercent: Double
     )
 
+    /** Returns `true` if [text] begins with [WIRE_PREFIX]. */
     fun isVectorSketchWireText(text: String?): Boolean =
         text != null && text.startsWith(WIRE_PREFIX)
 
@@ -278,11 +369,15 @@ object VectorSketchCodec {
         )
     }
 
+    /** Encodes [binaryBytes] into a Base64URL-armored wire string prefixed with [WIRE_PREFIX]. */
     fun buildWireText(binaryBytes: ByteArray): String {
         val b64 = Base64.getUrlEncoder().withoutPadding().encodeToString(binaryBytes)
         return WIRE_PREFIX + b64
     }
 
+    /**
+     * Parses and decodes a [WIRE_PREFIX] string into a [VectorSketch], or returns `null` if invalid.
+     */
     fun parseWireText(
         text: String?,
         canvasWidth: Int = DEFAULT_CANVAS_WIDTH,
@@ -381,6 +476,10 @@ object VectorSketchCodec {
         return out.toByteArray()
     }
 
+    /**
+     * Decodes compact binary vector sketch [bytes] into normalized coordinates for [canvasWidth] by [canvasHeight],
+     * returning `null` on invalid magic, unsupported version, or truncated stream.
+     */
     fun decodeBinary(
         bytes: ByteArray,
         canvasWidth: Int = DEFAULT_CANVAS_WIDTH,

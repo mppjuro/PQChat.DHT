@@ -24,6 +24,10 @@ class ChatHeadService : Service() {
     internal var wakeLock: PowerManager.WakeLock? = null
     private var lockStartTime: Long = 0L
 
+    /**
+     * Initializes the foreground notification channel, promotes the service to foreground
+     * `DATA_SYNC` mode, and allocates a partial wake lock for polling iterations.
+     */
     override fun onCreate() {
         super.onCreate()
         val notification = NotificationHelper.createForegroundNotification(this)
@@ -45,6 +49,15 @@ class ChatHeadService : Service() {
         }
     }
 
+    /**
+     * Ensures the continuous DHT polling coroutine loop is active and returns `START_STICKY`
+     * so the system restarts the service if killed under memory pressure.
+     *
+     * @param intent Optional intent supplied to start the service.
+     * @param flags Additional delivery flags for this start request.
+     * @param startId Unique integer representing this start request.
+     * @return [START_STICKY] to keep the background polling service alive.
+     */
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (pollingJob?.isActive != true) {
             startContinuousLoop()
@@ -142,6 +155,10 @@ class ChatHeadService : Service() {
         stopSelf()
     }
 
+    /**
+     * Cancels active polling coroutines, releases the wake lock, and removes the
+     * persistent foreground notification when the service is destroyed.
+     */
     override fun onDestroy() {
         super.onDestroy()
         pollingJob?.cancel()
@@ -155,8 +172,16 @@ class ChatHeadService : Service() {
         }
     }
 
+    /**
+     * Returns `null` because [ChatHeadService] is a started foreground service and
+     * does not support client binding.
+     *
+     * @param intent The binding intent.
+     * @return Always `null`.
+     */
     override fun onBind(intent: Intent?): IBinder? = null
 
+    /** Companion constants for [ChatHeadService]. */
     companion object {
         private const val TAG = "ChatHeadService"
         private const val WAKELOCK_TAG = "pqchat:chat_head_service"

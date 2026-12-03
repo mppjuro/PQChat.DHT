@@ -53,7 +53,7 @@ if hasattr(sys.stdout, "reconfigure"):
         pass
 
 
-# Emulator console speed preset and one-way latency in milliseconds.
+#: Emulator console speed preset and one-way latency in milliseconds.
 NETWORK_PROFILES = {"3g": ("umts", "150"), "edge": ("edge", "350"),
                     "wifi": ("full", "0"), "roaming": ("umts", "250")}
 
@@ -65,6 +65,7 @@ def tc(*args: str) -> str:
 
 
 def shape_cluster_replies(cleanup: ExitStack, cluster, loss: int):
+    """Apply netem packet loss to UDP replies from the local DHT cluster on loopback."""
     # Add (never replace) a root. Unmatched traffic, including ADB, stays in band 1.
     tc("qdisc", "add", "dev", "lo", "root", "handle", "7711:", "prio",
        "bands", "3", "priomap", *(["0"] * 16))
@@ -78,6 +79,7 @@ def shape_cluster_replies(cleanup: ExitStack, cluster, loss: int):
 
 
 def dropped_replies() -> int:
+    """Return the cumulative count of dropped packets from the netem loopback qdisc."""
     stats = tc("-s", "qdisc", "show", "dev", "lo")
     match = re.search(r"qdisc netem 7712:[^\n]*\n\s*Sent .*?\(dropped (\d+)", stats)
     if not match:
@@ -89,15 +91,24 @@ class LocalDhtClusterManager:
     """Manages an in-process or background isolated DHT cluster for real UDP routing."""
 
     def __init__(self, base_port: int = 30000, num_nodes: int = 20, output_dir: Optional[Path] = None, dry_run: bool = False, enabled: bool = True):
+        """Initialize a local DHT cluster manager with port, node count, and logging settings."""
+        #: Base UDP port for the local DHT cluster nodes.
         self.base_port = base_port
+        #: Number of simulated DHT nodes to spawn in the cluster.
         self.num_nodes = num_nodes
+        #: Directory where cluster logs and artifacts are written.
         self.output_dir = output_dir or Path("build")
+        #: Whether to simulate cluster lifecycle without spawning processes.
         self.dry_run = dry_run
+        #: Whether the local DHT cluster is enabled instead of the real DHT network.
         self.enabled = enabled
+        #: Subprocess handle for the running local DHT cluster server.
         self.process: Optional[subprocess.Popen] = None
+        #: Open file handle capturing cluster stdout and stderr logs.
         self.log_file = None
 
     def is_healthy(self) -> bool:
+        """Check whether the local DHT cluster responds to a KRPC ping query."""
         if not self.enabled:
             return True
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -112,6 +123,7 @@ class LocalDhtClusterManager:
             sock.close()
 
     def start(self):
+        """Launch the local DHT cluster subprocess and wait until it answers KRPC pings."""
         if not self.enabled:
             print("[DHT Cluster] Local cluster disabled (using real DHT network).", flush=True)
             return
@@ -155,6 +167,7 @@ class LocalDhtClusterManager:
             print(f"[DHT Cluster] Failed to launch background cluster: {e}", flush=True)
 
     def stop(self):
+        """Terminate the local DHT cluster subprocess and close its log file."""
         if self.process:
             print("[DHT Cluster] Terminating local cluster...", flush=True)
             self.process.terminate()
@@ -175,24 +188,41 @@ class AdbDevice:
     """Controls an Android emulator instance via physical ADB commands."""
 
     def __init__(self, serial: str, name: str, output_dir: Path, dry_run: bool = False, real_dht: bool = False, fast_mode: bool = True, skip_debloat: bool = False, nodes_count: int = 2):
+        """Initialize an ADB device controller and detect screen geometry."""
+        #: ADB device serial identifier (for example, emulator-5554).
         self.serial = serial
+        #: Human-readable persona name assigned to this device.
         self.name = name
+        #: Directory for saving device screenshots and logcat dumps.
         self.output_dir = output_dir
+        #: Whether ADB commands are logged only without executing.
         self.dry_run = dry_run
+        #: Whether the app targets the live BitTorrent Mainline DHT.
         self.real_dht = real_dht
+        #: Whether deterministic fast traffic and polling mode is enabled.
         self.fast_mode = fast_mode
+        #: Whether emulator debloating and optimization steps are skipped.
         self.skip_debloat = skip_debloat
+        #: Total number of active emulator nodes in the orchestration.
         self.nodes_count = nodes_count
+        #: Detected device screen width in pixels.
         self.screen_width = 1080
+        #: Detected device screen height in pixels.
         self.screen_height = 2400
+        #: Detected device screen density in DPI.
         self.screen_density = 420
+        #: Cached root XML element from the latest UIAutomator dump.
         self._cached_ui: Optional[ET.Element] = None
+        #: Unix timestamp of the most recent UI hierarchy dump.
         self._last_dump_time: float = 0.0
+        #: Whether single-shot emulator debloating has already run.
         self._is_debloated: bool = False
+        #: Whether saving artifact screenshots is currently permitted.
         self.allow_artifact_screenshots: bool = True
         self._detect_screen_size()
 
     def get_app_start_flags(self) -> str:
+        """Build intent extra flags for launching the app in testbed or real-DHT mode."""
         flags = ["--ez e2e_qr_image_capture true"]
         if self.real_dht:
             flags.append("--ez use_real_dht true --ez is_local_testbed false")
@@ -203,13 +233,16 @@ class AdbDevice:
         return " ".join(flags)
 
     def invalidate_ui_cache(self):
+        """Clear the cached UIAutomator XML hierarchy."""
         self._cached_ui = None
 
     def sleep(self, seconds: float):
+        """Pause execution for the given duration unless running in dry-run mode."""
         if not self.dry_run:
             time.sleep(seconds)
 
     def run_cmd(self, args: List[str], timeout: int = 30) -> Tuple[int, str, str]:
+        """Execute an ADB subcommand against this device and return (code, stdout, stderr)."""
         cmd = ["adb", "-s", self.serial] + args
         if self.dry_run:
             print(f"[{self.name} DRY-RUN] {' '.join(cmd)}", flush=True)
@@ -232,15 +265,18 @@ class AdbDevice:
             return -1, "", str(e)
 
     def shell(self, cmd: str, timeout: int = 30) -> Tuple[int, str, str]:
+        """Execute a shell command on the device via ADB."""
         return self.run_cmd(["shell", cmd], timeout=timeout)
 
     def checked(self, *args: str) -> str:
+        """Run an ADB command and raise RuntimeError on non-zero exit or KO output."""
         code, out, err = self.run_cmd(list(args))
         if code or any(line.startswith("KO") for line in (out + err).splitlines()):
             raise RuntimeError(f"{self.name}: ADB {args[0]} failed (exit code {code})")
         return out
 
     def apply_network_profile(self, profile: str, cleanup: ExitStack):
+        """Configure emulator radio speed, latency, Wi-Fi, and roaming settings with cleanup."""
         speed, delay = NETWORK_PROFILES[profile]
         wifi = self.checked("shell", "settings get global wifi_on").strip()
         cleanup.callback(self.checked, "shell", "svc wifi " + ("enable" if wifi == "1" else "disable"))
@@ -258,6 +294,7 @@ class AdbDevice:
             cleanup.callback(self.checked, "emu", *command, default)
 
     def _detect_screen_size(self):
+        """Query the device display resolution and density via wm commands."""
         if self.dry_run:
             return
         code, out, _ = self.shell("wm size")
@@ -395,18 +432,21 @@ logcat -c
         return False
 
     def tap(self, x: int, y: int):
+        """Perform a physical screen tap at pixel coordinates (x, y)."""
         self.wait_for_surface_window_ready()
         print(f"[{self.name}] Physical TAP at ({x}, {y})", flush=True)
         self.shell(f"input tap {x} {y}")
         self.invalidate_ui_cache()
 
     def swipe(self, x1: int, y1: int, x2: int, y2: int, duration_ms: int = 300):
+        """Perform a physical swipe gesture between two pixel coordinates."""
         self.wait_for_surface_window_ready()
         print(f"[{self.name}] Physical SWIPE from ({x1}, {y1}) to ({x2}, {y2})", flush=True)
         self.shell(f"input swipe {x1} {y1} {x2} {y2} {duration_ms}")
         self.invalidate_ui_cache()
 
     def scroll_down(self, duration_ms: int = 300):
+        """Scroll the current screen downward via a vertical swipe gesture."""
         self.close_keyboard()
         cx = self.screen_width // 2
         y1 = int(self.screen_height * 0.65)
@@ -415,6 +455,7 @@ logcat -c
         self.sleep(0.5)
 
     def scroll_up(self, duration_ms: int = 300):
+        """Scroll the current screen upward via a vertical swipe gesture."""
         cx = self.screen_width // 2
         y1 = int(self.screen_height * 0.25)
         y2 = int(self.screen_height * 0.75)
@@ -432,6 +473,7 @@ logcat -c
         self.swipe(x, y, x, y, duration_ms=max(400, duration_ms))
 
     def tap_ratio(self, rx: float, ry: float):
+        """Tap the screen at normalized display coordinate ratios (rx, ry)."""
         x, y = self.compute_display_point(rx, ry)
         self.tap(x, y)
 
@@ -445,6 +487,7 @@ logcat -c
         self.sleep(0.1)
 
     def type_text(self, text: str, clear_first: bool = True):
+        """Enter text into the focused input field and dismiss the soft keyboard."""
         if clear_first:
             self.clear_focused_text()
         escaped = text.replace(" ", "%s").replace("&", "\\&").replace("'", "\\'")
@@ -456,14 +499,17 @@ logcat -c
         self.invalidate_ui_cache()
 
     def keyevent(self, keycode: int):
+        """Send an Android keyevent code to the device and invalidate the UI cache."""
         print(f"[{self.name}] Keyevent: {keycode}", flush=True)
         self.shell(f"input keyevent {keycode}")
         self.invalidate_ui_cache()
 
     def back(self):
+        """Send KEYCODE_BACK (4) to navigate back."""
         self.keyevent(4)
 
     def is_keyboard_open(self) -> bool:
+        """Check whether the Android soft input keyboard is currently visible."""
         code, out, _ = self.shell("dumpsys input_method")
         return "mInputShown=true" in out or "mIsInputViewShown=true" in out
 
@@ -480,7 +526,9 @@ logcat -c
             self.shell("input keyevent 4")
         self.invalidate_ui_cache()
 
+    #: Standard 8-byte PNG file signature header.
     PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+    #: Base64-encoded 1x1 placeholder PNG used during dry runs.
     DRY_RUN_PNG_B64 = (
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
     )
@@ -534,6 +582,7 @@ logcat -c
         return None
 
     def screencap(self, filename: str) -> Optional[Path]:
+        """Capture and save a metadata-stripped PNG screenshot to the output directory."""
         if not self.allow_artifact_screenshots:
             return None
         filepath = self.output_dir / f"{filename}.png"
@@ -619,6 +668,7 @@ logcat -c
         return True
 
     def dump_logcat(self, filename: str) -> Optional[Path]:
+        """Dump the device logcat buffer to a text file in the output directory."""
         log_path = self.output_dir / f"{filename}.txt"
         print(f"[{self.name}] Dumping logcat -> {log_path.name}", flush=True)
         if self.dry_run:
@@ -646,6 +696,7 @@ logcat -c
         self.sleep(0.3)
 
     def dump_ui(self) -> Optional[ET.Element]:
+        """Dump and parse the current UIAutomator XML hierarchy, using a short-lived cache."""
         if self.dry_run:
             return None
 
@@ -718,6 +769,7 @@ logcat -c
 
     @staticmethod
     def parse_bounds(bounds_str: str) -> Optional[Tuple[int, int, int, int]]:
+        """Parse an Android UIAutomator bounds string '[x1,y1][x2,y2]' into a 4-tuple."""
         m = re.match(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", bounds_str)
         if m:
             return int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))
@@ -843,6 +895,7 @@ logcat -c
         test_tag_prefix: Optional[str] = None,
         test_tag_suffix: Optional[str] = None
     ) -> bool:
+        """Locate a UI element by tag, text, or description and tap its center."""
         desc = (
             f"{test_tag_prefix or ''}*{test_tag_suffix or ''}" if (test_tag_prefix or test_tag_suffix)
             else (test_tag or text or content_desc or resource_id or "element")
@@ -936,6 +989,7 @@ logcat -c
         test_tag_prefix: Optional[str] = None,
         test_tag_suffix: Optional[str] = None
     ) -> bool:
+        """Poll the UI hierarchy until a matching element appears or timeout expires."""
         scale = 1.6 if getattr(self, "nodes_count", 2) >= 4 else (1.3 if getattr(self, "nodes_count", 2) == 3 else 1.0)
         effective_timeout = int(timeout * scale)
         desc = (
@@ -1096,9 +1150,11 @@ logcat -c
         return False
 
     def is_on_chat_screen(self) -> bool:
+        """Return True if the device is currently displaying the chat conversation screen."""
         return bool(self.find_node(test_tag="chat_message_input") or self.find_node(test_tag="chat_back_button"))
 
     def is_on_handshake_screen(self) -> bool:
+        """Return True if the device is currently displaying the handshake pairing screen."""
         return bool(
             self.find_node(test_tag="handshake_back_button")
             or self.find_node(test_tag="handshake_alice_tab")
@@ -1108,6 +1164,7 @@ logcat -c
         )
 
     def is_on_diagnostics_screen(self) -> bool:
+        """Return True if the device is currently displaying the diagnostics screen."""
         return bool(self.find_node(test_tag="diagnostics_back_button"))
 
     def navigate_to_contact_list(self, max_attempts: int = 3) -> bool:
@@ -1201,10 +1258,12 @@ logcat -c
         return is_on_cl
 
     def push_file(self, local_path: Path, remote_path: str):
+        """Push a local file onto the Android device at the specified remote path."""
         print(f"[{self.name}] Pushing {local_path.name} -> {remote_path}", flush=True)
         self.checked("push", str(local_path), remote_path)
 
     def broadcast_media_scan(self, file_path: str):
+        """Trigger Android MediaStore indexing for a pushed media file path."""
         print(f"[{self.name}] Indexing and broadcasting media scan for {file_path}", flush=True)
         self.shell(f"content call --uri content://media --method scan_file --arg {file_path}")
         self.shell(f"am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d file://{file_path}")
@@ -1340,6 +1399,7 @@ logcat -c
             self.broadcast_media_scan(remote_path)
 
     def clear_data(self, package: str = "org.pqchat.dht"):
+        """Clear all application data and preferences for the specified Android package."""
         print(f"[{self.name}] Clearing data for {package}", flush=True)
         self.shell(f"pm clear {package}")
 
@@ -1358,6 +1418,7 @@ logcat -c
         self.shell(f"appops set {package} POST_NOTIFICATION allow")
 
     def start_app(self, package: str = "org.pqchat.dht", activity: str = ".ui.MainActivity"):
+        """Launch the Android application activity with E2E intent flags and clear the UI cache."""
         dht_desc = "real BitTorrent DHT" if self.real_dht else "local DHT cluster 10.0.2.2:30000"
         flags = self.get_app_start_flags()
         print(f"[{self.name}] Starting {package}/{activity} with {dht_desc} (flags: {flags})", flush=True)
@@ -1374,25 +1435,38 @@ class MultiEmulatorOrchestrator:
     """Orchestrates multi-party PQC Handshake and Group Conversations across 2, 3, or 4 nodes."""
 
     def __init__(self, args: argparse.Namespace):
+        """Initialize emulator device controllers, DHT cluster manager, and report state."""
+        #: Parsed CLI arguments controlling the orchestration run.
         self.args = args
+        #: Root output directory for reports, logs, and screenshots.
         self.output_dir = Path(args.output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
+        #: File path for the generated Markdown E2E test report.
         self.report_path = self.output_dir / "report.md"
+        #: Pairing audit tracker ensuring no pairing secrets leak into artifacts.
         self.pairing_audit = PairingAudit()
+        #: Marker file created when the pairing audit passes.
         self.audit_marker = self.output_dir / AUDIT_MARKER
         self.audit_marker.unlink(missing_ok=True)
+        #: Number of participating emulator nodes (2, 3, or 4).
         self.nodes_count = args.nodes
+        #: Whether the orchestrator runs in simulated dry-run mode.
         self.dry_run = getattr(args, "dry_run", False)
 
         real_dht = getattr(args, "real_dht", False)
         fast_mode = getattr(args, "e2e_fast_mode", True)
         skip_debloat = getattr(args, "skip_debloat", False)
 
+        #: Primary initiator emulator device controller (Alice).
         self.alice = AdbDevice(args.alice, "Alice", self.output_dir, args.dry_run, real_dht=real_dht, fast_mode=fast_mode, skip_debloat=skip_debloat, nodes_count=self.nodes_count)
+        #: Second participant emulator device controller (Bob).
         self.bob = AdbDevice(args.bob, "Bob", self.output_dir, args.dry_run, real_dht=real_dht, fast_mode=fast_mode, skip_debloat=skip_debloat, nodes_count=self.nodes_count)
+        #: Optional third participant emulator device controller (Charlie).
         self.charlie = AdbDevice(args.charlie, "Charlie", self.output_dir, args.dry_run, real_dht=real_dht, fast_mode=fast_mode, skip_debloat=skip_debloat, nodes_count=self.nodes_count) if self.nodes_count >= 3 else None
+        #: Optional fourth participant emulator device controller (Dave).
         self.dave = AdbDevice(args.dave, "Dave", self.output_dir, args.dry_run, real_dht=real_dht, fast_mode=fast_mode, skip_debloat=skip_debloat, nodes_count=self.nodes_count) if self.nodes_count >= 4 else None
 
+        #: Ordered list of active AdbDevice instances in this run.
         self.active_devices = [self.alice, self.bob]
         if self.charlie:
             self.active_devices.append(self.charlie)
@@ -1402,6 +1476,7 @@ class MultiEmulatorOrchestrator:
         for dev in self.active_devices:
             dev.nodes_count = self.nodes_count
 
+        #: Manager for the local simulated UDP DHT cluster.
         self.dht_cluster = LocalDhtClusterManager(
             base_port=30000,
             num_nodes=20,
@@ -1409,11 +1484,15 @@ class MultiEmulatorOrchestrator:
             dry_run=args.dry_run,
             enabled=not real_dht
         )
+        #: Chronological list of recorded test step result dictionaries.
         self.report_entries: List[Dict[str, str]] = []
+        #: Directory storing redacted thesis UI screenshots.
         self.thesis_screenshots_dir = self.output_dir / "thesis_screenshots"
+        #: Mapping of thesis screenshot filenames to relative paths.
         self.thesis_screenshots: Dict[str, str] = {}
 
     def should_capture_thesis_screenshots(self) -> bool:
+        """Return True if thesis UI screenshots should be captured for this run."""
         return bool(getattr(self.args, "capture_thesis_screenshots", True)) and not getattr(self.args, "network_profile", None)
 
     def record_thesis_screenshot(
@@ -1422,6 +1501,7 @@ class MultiEmulatorOrchestrator:
         filename: str,
         redact_test_tag: Optional[str] = None,
     ) -> Optional[Path]:
+        """Capture and register a thesis screenshot if enabled for the current run."""
         if not self.should_capture_thesis_screenshots():
             return None
         path = device.capture_thesis_screenshot(
@@ -1434,10 +1514,12 @@ class MultiEmulatorOrchestrator:
         return path
 
     def sleep(self, seconds: float):
+        """Pause orchestration for the given duration unless running in dry-run mode."""
         if not self.args.dry_run:
             time.sleep(seconds)
 
     def log_step(self, step_name: str, status: str, details: str, screenshot: Optional[Path] = None):
+        """Record a test step outcome, capturing failure screenshots if needed."""
         if status == "FAIL" and not screenshot:
             try:
                 for dev in self.active_devices:
@@ -1459,6 +1541,7 @@ class MultiEmulatorOrchestrator:
         print(f"\n{symbol} [{entry['time']}] {step_name}: {status} - {details}\n", flush=True)
 
     def assert_true(self, condition: bool, step_name: str, details: str, device: Optional[AdbDevice] = None) -> bool:
+        """Record PASS or FAIL for a boolean assertion and capture a failure screenshot on error."""
         if not condition:
             sc = None
             if device:
@@ -1554,6 +1637,7 @@ class MultiEmulatorOrchestrator:
         return junit_path
 
     def generate_report(self):
+        """Write JUnit XML, anonymized screenshots, and the Markdown E2E test report."""
         _, missing_required = self.evaluate_required_assertions()
         self.write_junit_xml(missing_required)
         exported = self.export_anonymized_screenshots()
@@ -1620,6 +1704,7 @@ class MultiEmulatorOrchestrator:
             return False
 
     def run(self) -> bool:
+        """Execute the full orchestration lifecycle including cluster setup, phases, reporting, and audit."""
         print("=" * 70, flush=True)
         print(f"STARTING MULTI-EMULATOR E2E TEST ORCHESTRATION ({self.nodes_count} NODES)", flush=True)
         print("=" * 70, flush=True)
@@ -1679,6 +1764,7 @@ class MultiEmulatorOrchestrator:
         return required and all(entry["status"] in ("PASS", "WARN") for entry in self.report_entries)
 
     def run_network_chaos(self) -> bool:
+        """Run the two-emulator mobile network chaos probe with emulated packet loss and latency."""
         profile = self.args.network_profile
         loss = self.args.packet_loss
         row = dict(profile=profile, configured_loss_pct=loss, handshake_ok=False,
@@ -1737,6 +1823,7 @@ class MultiEmulatorOrchestrator:
             self.log_step("Network chaos", "PASS" if row["passed"] else "FAIL", str(row))
 
     def _enable_strict_poisson_for_probe(self):
+        """Enable Strict Poisson traffic shaping in Settings on Alice for the chaos probe."""
         if not self.alice.click_element(test_tag="contact_list_settings_button", auto_scroll=False):
             raise RuntimeError("Missing Settings button for the scheduled-send probe")
         for _ in range(12):
@@ -1751,6 +1838,7 @@ class MultiEmulatorOrchestrator:
             raise RuntimeError("Strict Poisson shaping did not activate")
 
     def _phase_0_init_and_health_check(self):
+        """Prepare devices, optionally install APKs, clear app data, grant permissions, and verify launch."""
         print("\n--- PHASE 0: INIT & HEALTH CHECK ---", flush=True)
         for dev in self.active_devices:
             dev.wake_and_unlock()
@@ -1792,6 +1880,7 @@ class MultiEmulatorOrchestrator:
                 self.log_step(f"Init {dev.name}", "WARN", f"{dev.name} launch timed out waiting for ContactListScreen{peer_info}", sc)
 
     def _perform_pair_handshake(self, initiator: AdbDevice, responder: AdbDevice, pair_label: str, is_retryable: bool = False) -> bool:
+        """Execute a full pairwise PQC handshake and 8-digit SAS verification between two devices."""
         print(f"\n--- PAIR HANDSHAKE: {initiator.name} & {responder.name} ({pair_label}) ---", flush=True)
         fail_status = "WARN" if is_retryable else "FAIL"
         retry_note = " (will retry)" if is_retryable else ""
@@ -1977,6 +2066,7 @@ class MultiEmulatorOrchestrator:
             return False
 
     def _transfer_pairing_image(self, initiator: AdbDevice, responder: AdbDevice) -> bool:
+        """Capture the initiator's pairing QR image, audit its payload, and scan it on the responder."""
         if self.dry_run:
             return True
         with tempfile.TemporaryDirectory(prefix="pqchat-pairing-") as temporary_dir:
@@ -1990,6 +2080,7 @@ class MultiEmulatorOrchestrator:
             return responder.scan_pairing_image(image_path)
 
     def _phase_1_handshakes(self) -> bool:
+        """Run pairwise PQC handshakes from Alice to every active participant with one retry each."""
         print("\n--- PHASE 1: PAIRWISE HANDSHAKES ---", flush=True)
         for dev in self.active_devices:
             dev.allow_artifact_screenshots = False
@@ -2039,6 +2130,7 @@ class MultiEmulatorOrchestrator:
         return True
 
     def _phase_2_direct_messaging_and_rekey(self):
+        """Verify bidirectional direct messaging, Cover-ACK state, and ML-KEM-512 rekey between Alice and Bob."""
         print("\n--- PHASE 2: ALICE <-> BOB DIRECT MESSAGING & ML-KEM-512 REKEY ---", flush=True)
 
         self.alice.ensure_app_foreground()
@@ -2195,6 +2287,7 @@ class MultiEmulatorOrchestrator:
         self.sleep(2.0 if not self.args.real_dht else 4.0)
 
     def _phase_3_create_group(self, group_name: str = "PQ_MultiNode_Group"):
+        """Create a decentralized group conversation on Alice and dispatch invites to all participants."""
         print(f"\n--- PHASE 3: CREATE GROUP CONVERSATION '{group_name}' ---", flush=True)
 
         self.alice.ensure_app_foreground()
@@ -2279,6 +2372,7 @@ class MultiEmulatorOrchestrator:
             self.log_step("Alice Entered Group Chat", "FAIL", f"Alice failed to enter group chat '{group_name}'", sc_alice_chat)
 
     def _phase_4_join_group_on_participants(self, group_name: str = "PQ_MultiNode_Group"):
+        """Wait for participants to receive the group invite and synchronize sender keys across all nodes."""
         print(f"\n--- PHASE 4: PARTICIPANTS JOIN GROUP '{group_name}' ---", flush=True)
 
         participants = [self.bob]
@@ -2411,6 +2505,7 @@ class MultiEmulatorOrchestrator:
             self.log_step("Group Key Exchange Sync", "WARN", f"Member sender keys sync loop completed after {sync_timeout}s without full logcat confirmation; proceeding to message turns", sc_sync)
 
     def _phase_5_group_multi_turn_messaging(self, group_name: str = "PQ_MultiNode_Group"):
+        """Verify multi-turn encrypted group message delivery across all active participants."""
         print(f"\n--- PHASE 5: GROUP MULTI-TURN MESSAGING IN '{group_name}' ---", flush=True)
 
         all_devices = [self.alice, self.bob]
@@ -3210,6 +3305,7 @@ class MultiEmulatorOrchestrator:
                     self.log_step("Post-Doze Delivery", "FAIL", f"Bob missed '{doze_msg}' after exiting Doze", sc)
 
     def _phase_optional_diagnostics(self):
+        """Open DiagnosticsScreen on Alice, capture diagnostic screenshots, and navigate back."""
         print("\n--- PHASE: DIAGNOSTICS & TELEMETRY ---", flush=True)
         try:
             self.alice.ensure_app_foreground()
@@ -3310,6 +3406,7 @@ class MultiEmulatorOrchestrator:
 
 
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
+    """Parse and validate CLI arguments for the multi-emulator E2E orchestrator."""
     parser = argparse.ArgumentParser(description="PQChat.DHT E2E Multi-Emulator Orchestrator")
     parser.add_argument("--alice", default="emulator-5554", help="ADB serial for Alice emulator")
     parser.add_argument("--bob", default="emulator-5556", help="ADB serial for Bob emulator")

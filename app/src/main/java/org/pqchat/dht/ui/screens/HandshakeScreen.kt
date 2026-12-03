@@ -52,6 +52,16 @@ import org.pqchat.dht.ui.viewmodel.BobHandshakeStatus
 
 import org.pqchat.dht.ui.util.SecureScreenEffect
 
+/**
+ * Two-tab ML-KEM-512 + X25519 out-of-band handshake screen protected by [SecureScreenEffect].
+ * Supports Alice QR/animated-QR/steganographic PNG generation and Bob camera scanning,
+ * gallery/file stego extraction, and SAS verification confirmation.
+ *
+ * @param viewModel Shared [ChatViewModel] orchestrating handshake state and DHT polling.
+ * @param initialTabIsBob `true` to open directly on Bob's scanner/responder tab.
+ * @param onBack Callback invoked when navigating back to the contact list.
+ * @param onSuccess Callback invoked with the newly paired `contactId` upon handshake completion.
+ */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun HandshakeScreen(

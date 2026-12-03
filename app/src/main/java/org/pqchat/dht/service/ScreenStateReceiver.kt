@@ -52,6 +52,13 @@ class ScreenStateReceiver(
         isAppForegroundProvider = isAppForegroundProvider
     )
 
+    /**
+     * Dispatches `ACTION_SCREEN_OFF` and `ACTION_SCREEN_ON` events to the registered
+     * polling callbacks, querying foreground visibility when the screen turns on.
+     *
+     * @param context The context in which the receiver is running.
+     * @param intent The screen state broadcast intent.
+     */
     override fun onReceive(context: Context, intent: Intent?) {
         val action = intent?.action ?: return
         SecureLog.d(TAG, "Screen state broadcast received: $action")
@@ -67,9 +74,15 @@ class ScreenStateReceiver(
         }
     }
 
+    /** Companion helpers for creating intent filters and querying screen interactive state. */
     companion object {
         private const val TAG = "ScreenStateReceiver"
 
+        /**
+         * Creates an [IntentFilter] matching `ACTION_SCREEN_OFF` and `ACTION_SCREEN_ON`.
+         *
+         * @return Configured [IntentFilter] for dynamic receiver registration.
+         */
         fun createIntentFilter(): IntentFilter {
             return IntentFilter().apply {
                 addAction(Intent.ACTION_SCREEN_OFF)
@@ -77,6 +90,12 @@ class ScreenStateReceiver(
             }
         }
 
+        /**
+         * Queries [PowerManager.isInteractive] to determine whether the device screen is currently on.
+         *
+         * @param context Context used to retrieve the system [PowerManager].
+         * @return `true` if the screen is interactive or if the power service is unavailable.
+         */
         fun isScreenInteractive(context: Context): Boolean {
             val powerManager = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
             return powerManager?.isInteractive ?: true

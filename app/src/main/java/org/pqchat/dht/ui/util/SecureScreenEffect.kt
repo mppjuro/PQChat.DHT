@@ -8,7 +8,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.ui.platform.LocalContext
 
+/** Runtime toggle controlling whether [SecureScreenEffect] applies `FLAG_SECURE`. */
 object SecureScreenConfig {
+    /** Enables or disables `FLAG_SECURE` window protection (defaults to enabled in release builds). */
     @Volatile
     var isEnabled: Boolean = !org.pqchat.dht.BuildConfig.DEBUG || java.lang.Boolean.getBoolean("pqchat.secure_screen")
 }

@@ -18,20 +18,44 @@ import java.security.SecureRandom
  * - Shared Secret (SS): 32 bytes
  */
 object MLKemEngine {
+    /**
+     * ML-KEM-512 encapsulation (public) key size in bytes (`800` bytes).
+     */
     const val PUBLIC_KEY_SIZE = 800
+    /**
+     * ML-KEM-512 ciphertext size in bytes (`768` bytes).
+     */
     const val CIPHERTEXT_SIZE = 768
+    /**
+     * ML-KEM-512 shared secret size in bytes (`32` bytes).
+     */
     const val SHARED_SECRET_SIZE = 32
 
+    /**
+     * ML-KEM-512 encapsulation and decapsulation key pair.
+     */
     data class KeyPair(
+        /**
+         * 800-byte ML-KEM-512 public encapsulation key.
+         */
         val publicKey: ByteArray,
+        /**
+         * Encoded ML-KEM-512 private decapsulation key.
+         */
         val privateKey: ByteArray
     ) {
+        /**
+         * Compares two [KeyPair] instances by byte-array content equality of [publicKey] and [privateKey].
+         */
         override fun equals(other: Any?): Boolean {
             if (this === other) return true
             if (other !is KeyPair) return false
             return publicKey.contentEquals(other.publicKey) && privateKey.contentEquals(other.privateKey)
         }
 
+        /**
+         * Computes a content-based hash code from [publicKey] and [privateKey].
+         */
         override fun hashCode(): Int {
             var result = publicKey.contentHashCode()
             result = 31 * result + privateKey.contentHashCode()
@@ -39,16 +63,31 @@ object MLKemEngine {
         }
     }
 
+    /**
+     * Output of ML-KEM-512 encapsulation containing the derived shared secret and ciphertext.
+     */
     data class EncapsulationResult(
+        /**
+         * 32-byte derived shared secret.
+         */
         val sharedSecret: ByteArray, // 32 bytes
+        /**
+         * 768-byte ML-KEM-512 ciphertext sent to the key holder.
+         */
         val ciphertext: ByteArray    // 768 bytes
     ) {
+        /**
+         * Compares two [EncapsulationResult] instances by byte-array content equality.
+         */
         override fun equals(other: Any?): Boolean {
             if (this === other) return true
             if (other !is EncapsulationResult) return false
             return sharedSecret.contentEquals(other.sharedSecret) && ciphertext.contentEquals(other.ciphertext)
         }
 
+        /**
+         * Computes a content-based hash code from [sharedSecret] and [ciphertext].
+         */
         override fun hashCode(): Int {
             var result = sharedSecret.contentHashCode()
             result = 31 * result + ciphertext.contentHashCode()

@@ -35,21 +35,49 @@ import kotlin.math.sqrt
  */
 object StegoIdentityBackup {
 
+    /** 4-byte ASCII magic (`"PQBK"`) used for PNG-8 steganography framing of offline backups. */
     val BACKUP_STEGO_MAGIC: ByteArray = Png8Compressor.STEG_BACKUP_MAGIC
+
+    /** 32-bit big-endian magic (`"PQBK"`) at the start of the encrypted backup container header. */
     const val BACKUP_FORMAT_MAGIC: Int = 0x5051424B // "PQBK"
+
+    /** 32-bit big-endian magic (`"PQBD"`) at the start of the decrypted inner backup payload. */
     const val INNER_PAYLOAD_MAGIC: Int = 0x50514244 // "PQBD"
+
+    /** Current binary container format version (`0x01`). */
     const val FORMAT_VERSION: Byte = 0x01
+
+    /** KDF algorithm identifier for PBKDF2 with HMAC-SHA512 (`0x01`). */
     const val KDF_ID_PBKDF2_HMAC_SHA512: Byte = 0x01
+
+    /** Default PBKDF2-HMAC-SHA512 iteration count (`210,000`). */
     const val DEFAULT_KDF_ITERATIONS: Int = 210_000
+
+    /** Minimum accepted PBKDF2 iteration count (`10,000`). */
     const val MIN_KDF_ITERATIONS: Int = 10_000
+
+    /** Maximum accepted PBKDF2 iteration count (`2,000,000`). */
     const val MAX_KDF_ITERATIONS: Int = 2_000_000
 
+    /** Length in bytes of the CSPRNG PBKDF2 salt (`32` bytes). */
     const val SALT_SIZE: Int = 32
+
+    /** Length in bytes of the AES-256-GCM initialization vector (`12` bytes). */
     const val NONCE_SIZE: Int = 12
+
+    /** Length in bytes of the AES-256-GCM authentication tag (`16` bytes). */
     const val GCM_TAG_SIZE: Int = 16
+
+    /** Fixed byte length of the authenticated container header (`54` bytes). */
     const val CONTAINER_HEADER_SIZE: Int = 54 // 4 magic + 1 ver + 1 kdfId + 4 iter + 32 salt + 12 iv
+
+    /** Maximum allowed decompressed inner payload size in bytes (`64 KiB`, Zip-Bomb defense). */
     const val MAX_DECOMPRESSED_BYTES: Int = 65_536
+
+    /** Maximum allowed encrypted container size in bytes (`60,000` bytes). */
     const val MAX_ENCRYPTED_PAYLOAD_BYTES: Int = 60_000
+
+    /** Minimum required backup passphrase length in characters (`6`). */
     const val MIN_PASSPHRASE_LENGTH: Int = 6
 
     private const val MAX_CONTACT_FIELD_BYTES = 1024
@@ -57,38 +85,85 @@ object StegoIdentityBackup {
 
     private val secureRandom = SecureRandom()
 
-    enum class CoverArtStyle(val displayName: String) {
+    /**
+     * Procedural PNG-8 cover artwork styles generated to carry steganographic backups.
+     */
+    enum class CoverArtStyle(
+        /** Human-readable artwork style name shown in the backup export UI. */
+        val displayName: String
+    ) {
+        /** Dusk sky, mountain ridge, and lake reflection gradient art. */
         FRACTAL_LANDSCAPE("Fractal Landscape"),
+        /** Beveled triangular mosaic pattern with randomized per-tile shading. */
         GEOMETRIC_MOSAIC("Geometric Mosaic")
     }
 
+    /**
+     * Serializable snapshot of a verified contact's double-ratchet state and metadata for offline backup.
+     *
+     * @property id Unique contact identifier string.
+     * @property name Display nickname for the contact.
+     * @property chainKeyOut Current outbound symmetric ratchet chain key bytes.
+     * @property chainKeyIn Current inbound symmetric ratchet chain key bytes.
+     * @property counterOut Next outbound message sequence counter.
+     * @property counterIn Highest processed inbound message sequence counter.
+     * @property rekeyEpoch Active post-quantum rekey epoch number.
+     * @property receivedBitmapBase Base sequence index of [receivedBitmap].
+     * @property receivedBitmap Sliding-window deduplication bitmap bytes.
+     * @property lastActive UTC epoch timestamp in milliseconds of the last interaction.
+     * @property isInitiator Whether the local user initiated the initial handshake.
+     * @property sas Short Authentication String shown during contact verification.
+     * @property fingerprint Cryptographic identity fingerprint string.
+     * @property isVerified Whether the user explicitly verified the contact's SAS.
+     */
     data class ContactBackupRecord(
+        /** Unique contact identifier string. */
         val id: String,
+        /** Display nickname for the contact. */
         val name: String,
+        /** Current outbound symmetric ratchet chain key bytes. */
         val chainKeyOut: ByteArray,
+        /** Current inbound symmetric ratchet chain key bytes. */
         val chainKeyIn: ByteArray,
+        /** Next outbound message sequence counter. */
         val counterOut: Int,
+        /** Highest processed inbound message sequence counter. */
         val counterIn: Int,
+        /** Active post-quantum rekey epoch number. */
         val rekeyEpoch: Long,
+        /** Base sequence index of [receivedBitmap]. */
         val receivedBitmapBase: Int,
+        /** Sliding-window deduplication bitmap bytes. */
         val receivedBitmap: ByteArray,
+        /** UTC epoch timestamp in milliseconds of the last interaction. */
         val lastActive: Long,
+        /** Whether the local user initiated the initial handshake. */
         val isInitiator: Boolean,
+        /** Short Authentication String shown during contact verification. */
         val sas: String,
+        /** Cryptographic identity fingerprint string. */
         val fingerprint: String,
+        /** Whether the user explicitly verified the contact's SAS. */
         val isVerified: Boolean
     ) {
+        /**
+         * Securely zeroes outbound and inbound ratchet chain key buffers in memory.
+         */
         fun zero() {
             chainKeyOut.fill(0)
             chainKeyIn.fill(0)
         }
 
+        /**
+         * Returns an independent copy of this record with cloned key and bitmap byte arrays.
+         */
         fun deepCopy(): ContactBackupRecord = copy(
             chainKeyOut = chainKeyOut.copyOf(),
             chainKeyIn = chainKeyIn.copyOf(),
             receivedBitmap = receivedBitmap.copyOf()
         )
 
+        /** Compares all scalar fields and byte-array contents for structural equality. */
         override fun equals(other: Any?): Boolean {
             if (this === other) return true
             if (other !is ContactBackupRecord) return false
@@ -108,6 +183,7 @@ object StegoIdentityBackup {
                 isVerified == other.isVerified
         }
 
+        /** Computes hash code using content hashes for byte-array fields. */
         override fun hashCode(): Int {
             var result = id.hashCode()
             result = 31 * result + name.hashCode()
@@ -127,29 +203,67 @@ object StegoIdentityBackup {
         }
     }
 
+    /**
+     * Snapshot of user preferences and adaptive polling intervals included in an identity backup.
+     *
+     * @property themeModeName Selected UI theme mode enum name.
+     * @property transportModeName Selected network transport mode enum name.
+     * @property isTorEnabled Whether fail-closed Tor routing is enabled.
+     * @property isStrictPoissonShapingEnabled Whether strict memoryless Poisson cover traffic shaping is active.
+     * @property isReadReceiptsEnabled Whether read receipts are transmitted to peers.
+     * @property intervalForegroundChatMs Polling interval in milliseconds for `FOREGROUND_CHAT` state.
+     * @property intervalAppActiveMs Polling interval in milliseconds for `APP_ACTIVE_OTHER` state.
+     * @property intervalBackgroundIdleMs Polling interval in milliseconds for `BACKGROUND_IDLE` state.
+     * @property intervalDozeSleepMs Polling interval in milliseconds for `DOZE_SLEEP` state.
+     */
     data class LocalConfigSnapshot(
+        /** Selected UI theme mode enum name. */
         val themeModeName: String,
+        /** Selected network transport mode enum name. */
         val transportModeName: String,
+        /** Whether fail-closed Tor routing is enabled. */
         val isTorEnabled: Boolean,
+        /** Whether strict memoryless Poisson cover traffic shaping is active. */
         val isStrictPoissonShapingEnabled: Boolean,
+        /** Whether read receipts are transmitted to peers. */
         val isReadReceiptsEnabled: Boolean,
+        /** Polling interval in milliseconds for `FOREGROUND_CHAT` state. */
         val intervalForegroundChatMs: Long,
+        /** Polling interval in milliseconds for `APP_ACTIVE_OTHER` state. */
         val intervalAppActiveMs: Long,
+        /** Polling interval in milliseconds for `BACKGROUND_IDLE` state. */
         val intervalBackgroundIdleMs: Long,
+        /** Polling interval in milliseconds for `DOZE_SLEEP` state. */
         val intervalDozeSleepMs: Long
     )
 
+    /**
+     * Top-level decrypted backup bundle containing master identity material, contacts, and settings.
+     *
+     * @property exportedAtEpochMs UTC epoch timestamp in milliseconds when the backup was created.
+     * @property masterIdentitySeed Optional 32-byte offline master identity seed.
+     * @property contacts List of backed-up [ContactBackupRecord] entries.
+     * @property localConfig Optional [LocalConfigSnapshot] of user preferences.
+     */
     data class BackupPayload(
+        /** UTC epoch timestamp in milliseconds when the backup was created. */
         val exportedAtEpochMs: Long = System.currentTimeMillis(),
+        /** Optional 32-byte offline master identity seed. */
         val masterIdentitySeed: ByteArray? = null,
+        /** List of backed-up [ContactBackupRecord] entries. */
         val contacts: List<ContactBackupRecord> = emptyList(),
+        /** Optional [LocalConfigSnapshot] of user preferences. */
         val localConfig: LocalConfigSnapshot? = null
     ) {
+        /**
+         * Securely zeroes [masterIdentitySeed] and all contact ratchet keys in memory.
+         */
         fun zero() {
             masterIdentitySeed?.fill(0)
             contacts.forEach { it.zero() }
         }
 
+        /** Compares timestamp, seed bytes, contact records, and configuration snapshot. */
         override fun equals(other: Any?): Boolean {
             if (this === other) return true
             if (other !is BackupPayload) return false
@@ -165,6 +279,7 @@ object StegoIdentityBackup {
                 localConfig == other.localConfig
         }
 
+        /** Computes hash code using content hashing for [masterIdentitySeed]. */
         override fun hashCode(): Int {
             var result = exportedAtEpochMs.hashCode()
             result = 31 * result + (masterIdentitySeed?.contentHashCode() ?: 0)
@@ -174,11 +289,25 @@ object StegoIdentityBackup {
         }
     }
 
+    /**
+     * Unauthenticated header inspection outcome returned by [validateStegoBackupPng].
+     *
+     * @property isValidContainer Whether the PNG-8 contains a well-formed `"PQBK"` backup container header.
+     * @property formatVersion Parsed container format version byte, or `0` if invalid.
+     * @property kdfIterations Parsed PBKDF2-HMAC-SHA512 iteration count, or `0` if invalid.
+     * @property encryptedPayloadBytes Size in bytes of the encrypted ciphertext excluding header and GCM tag.
+     * @property errorMessage Diagnostic error description when [isValidContainer] is `false`.
+     */
     data class BackupInspectionResult(
+        /** Whether the PNG-8 contains a well-formed `"PQBK"` backup container header. */
         val isValidContainer: Boolean,
+        /** Parsed container format version byte, or `0` if invalid. */
         val formatVersion: Int = 0,
+        /** Parsed PBKDF2-HMAC-SHA512 iteration count, or `0` if invalid. */
         val kdfIterations: Int = 0,
+        /** Size in bytes of the encrypted ciphertext excluding header and GCM tag. */
         val encryptedPayloadBytes: Int = 0,
+        /** Diagnostic error description when [isValidContainer] is `false`. */
         val errorMessage: String? = null
     )
 

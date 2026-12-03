@@ -8,6 +8,10 @@ import androidx.room.TypeConverters
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 
+/**
+ * Room database for `PQChat.DHT` storing contacts, encrypted messages, attachment chunks,
+ * group state, DHT outbox records, node cache, and restored pairing prompts.
+ */
 @Database(
     entities = [
         ContactEntity::class,
@@ -30,23 +34,48 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 )
 @TypeConverters(KeystoreConverters::class)
 abstract class AppDatabase : RoomDatabase() {
+    /** Returns the DAO for 1-on-1 contacts and ratchet state. */
     abstract fun contactDao(): ContactDao
+
+    /** Returns the DAO for direct and group messages. */
     abstract fun messageDao(): MessageDao
+
+    /** Returns the DAO for multi-chunk attachment storage and resumption state. */
     abstract fun chunkDao(): ChunkDao
+
+    /** Returns the DAO for the cached Mainline DHT bootstrap/routing nodes. */
     abstract fun dhtNodeCacheDao(): DhtNodeCacheDao
+
+    /** Returns the DAO for in-flight post-quantum rekey offers. */
     abstract fun pendingRekeyOfferDao(): PendingRekeyOfferDao
+
+    /** Returns the DAO for skipped out-of-order ratchet message keys. */
     abstract fun skippedKeyDao(): SkippedKeyDao
+
+    /** Returns the DAO for group chat metadata and outbound sender chains. */
     abstract fun groupDao(): GroupDao
+
+    /** Returns the DAO for group membership and per-member inbound chains. */
     abstract fun groupMemberDao(): GroupMemberDao
+
+    /** Returns the DAO for group polls and votes. */
     abstract fun pollDao(): PollDao
+
+    /** Returns the DAO for scheduled outbound BEP-44 DHT records. */
     abstract fun dhtOutboxDao(): DhtOutboxDao
+
+    /** Returns the DAO for per-contact attachment upload/download budget reservations. */
     abstract fun attachmentBudgetDao(): AttachmentBudgetDao
+
+    /** Returns the DAO for restored pairing prompts pending reconnection. */
     abstract fun restoredPeerDao(): RestoredPeerDao
 
+    /** Database singleton factory and schema migration definitions. */
     companion object {
         @Volatile
         private var INSTANCE: AppDatabase? = null
 
+        /** Adds `status`, `retryCount`, and `lastAttemptTimestamp` columns to `messages`. */
         val MIGRATION_1_2 = object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE messages ADD COLUMN status TEXT NOT NULL DEFAULT 'CONFIRMED_DHT'")
@@ -55,6 +84,7 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        /** Adds `rekeyEpoch` to `contacts` and creates the `pending_rekey_offers` table. */
         val MIGRATION_2_3 = object : Migration(2, 3) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE contacts ADD COLUMN rekeyEpoch INTEGER NOT NULL DEFAULT 0")
@@ -71,6 +101,7 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        /** Adds sliding-window replay bitmap columns, `seqEpoch` indexing, and the `skipped_keys` table. */
         val MIGRATION_3_4 = object : Migration(3, 4) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE contacts ADD COLUMN receivedBitmapBase INTEGER NOT NULL DEFAULT 0")
@@ -93,6 +124,7 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        /** Adds `isInitiator`, `sas`, and `fingerprint` columns to `contacts`. */
         val MIGRATION_4_5 = object : Migration(4, 5) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE contacts ADD COLUMN isInitiator INTEGER NOT NULL DEFAULT 1")
@@ -101,6 +133,7 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        /** Adds ACK and slot metadata columns (`ackTarget`, `ackRatchetKey`, `slotTarget`, `slotEdSeed`) to `messages`. */
         val MIGRATION_5_6 = object : Migration(5, 6) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE messages ADD COLUMN ackTarget BLOB")
@@ -110,6 +143,7 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        /** Encrypts existing `skipped_keys`, `pending_rekey_offers`, and `chunks` sensitive columns at rest with Keystore. */
         val MIGRATION_6_7 = object : Migration(6, 7) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 // 1. Encrypt existing plain data in skipped_keys (msgKey, edPrivateKeySeed)
@@ -165,12 +199,14 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        /** Adds the `isVerified` SAS verification flag to `contacts`. */
         val MIGRATION_7_8 = object : Migration(7, 8) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE contacts ADD COLUMN isVerified INTEGER NOT NULL DEFAULT 0")
             }
         }
 
+        /** Creates the `pending_chunk_transfers` table and its indices for resumable multi-chunk transfers. */
         val MIGRATION_8_9 = object : Migration(8, 9) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("""
@@ -195,6 +231,7 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        /** Creates `groups` and `group_members` tables and adds sender identity columns to `messages`. */
         val MIGRATION_9_10 = object : Migration(9, 10) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("""
@@ -232,6 +269,7 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        /** Upgrades sensitive columns across all tables to `MAGIC_ROW_BOUND_V2` row- and column-bound Keystore AAD. */
         val MIGRATION_10_11 = object : Migration(10, 11) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 // 1. Re-encrypt contacts:
@@ -473,6 +511,7 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        /** Adds `ephemeralTtlSeconds`, `expiresAtTimestamp`, and its index to `messages`. */
         val MIGRATION_11_12 = object : Migration(11, 12) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE messages ADD COLUMN ephemeralTtlSeconds INTEGER NOT NULL DEFAULT 0")
@@ -481,12 +520,14 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        /** Adds the `reaction` column to `messages`. */
         val MIGRATION_12_13 = object : Migration(12, 13) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE messages ADD COLUMN reaction TEXT")
             }
         }
 
+        /** Encrypts message expiration/reaction fields, `pending_chunk_transfers.missingIndices`, and column-bound chunk data. */
         val MIGRATION_13_14 = object : Migration(13, 14) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 // 1. Recreate messages table with TEXT columns for ephemeralTtlSeconds, expiresAtTimestamp, reaction
@@ -645,6 +686,7 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        /** Adds `voiceBytes` and `voiceDurationMs` columns to `messages` for LPC-10 voice notes. */
         val MIGRATION_14_15 = object : Migration(14, 15) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE messages ADD COLUMN voiceBytes BLOB")
@@ -652,6 +694,7 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        /** Adds `pollId` to `messages` and creates the `polls` and `poll_votes` tables. */
         val MIGRATION_15_16 = object : Migration(15, 16) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE messages ADD COLUMN pollId TEXT")
@@ -684,6 +727,7 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        /** Re-encrypts `polls` and recreates `poll_votes` with `MAGIC_ROW_BOUND_V2` encrypted vote fields. */
         val MIGRATION_16_17 = object : Migration(16, 17) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 val converters = KeystoreConverters()
@@ -766,6 +810,7 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        /** Adds ratchet resynchronization root keys to `contacts` and reply-reference columns to `messages`. */
         val MIGRATION_17_18 = object : Migration(17, 18) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE contacts ADD COLUMN resyncRootKeyOut BLOB")
@@ -775,6 +820,7 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        /** Creates the `dht_outbox` and `attachment_budgets` tables and their indices. */
         val MIGRATION_18_19 = object : Migration(18, 19) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("""
@@ -797,12 +843,16 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        /** Creates the `restored_peers` table for storing restored pairing prompts. */
         val MIGRATION_20_21 = object : Migration(20, 21) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("CREATE TABLE restored_peers (backupContactId TEXT NOT NULL PRIMARY KEY, name TEXT NOT NULL)")
             }
         }
 
+        /**
+         * Returns the singleton `AppDatabase` instance configured with all schema migrations (`1..21`).
+         */
         fun getInstance(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
                 val instance = Room.databaseBuilder(

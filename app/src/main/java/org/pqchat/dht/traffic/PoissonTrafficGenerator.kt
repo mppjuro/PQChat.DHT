@@ -20,6 +20,18 @@ import kotlin.math.ln
  *
  * Masks transmission patterns so external observers cannot distinguish
  * between real conversations and background noise.
+ * @property lambda Poisson arrival rate in events per second (default: 1 event per 480s).
+ * @property pendingAckQueue Queue of cover-traffic acknowledgments awaiting emission.
+ * @property outboundPoissonQueue WFQ-scheduled queue of real outbound 900-byte frames.
+ * @property decoyTargetPool Pool of populated DHT targets used for decoy GET padding.
+ * @property blindRepublishPool Cache of third-party BEP 44 records eligible for blind republishing.
+ * @property isCrowdsourcedRepublishEnabled Static fallback flag enabling blind crowdsourced republishing.
+ * @property crowdsourcedRepublishEnabledProvider Optional dynamic provider overriding [isCrowdsourcedRepublishEnabled].
+ * @property isReadReceiptsEnabled Static fallback flag enabling read-receipt bitmaps inside cover ACKs.
+ * @property readReceiptsEnabledProvider Optional dynamic provider overriding [isReadReceiptsEnabled].
+ * @property safetyCanaryProvider Optional suspending provider injecting covert `0x0B` Safety Canary frames into dummy slots.
+ * @property researchTelemetryProvider Optional provider returning the active [org.pqchat.dht.research.ResearchTelemetryManager].
+ * @property random Random source used for exponential inter-arrival sampling and decoy generation.
  */
 class PoissonTrafficGenerator(
     private val dhtLeafNode: DhtClient,
@@ -44,6 +56,17 @@ class PoissonTrafficGenerator(
     private val strictShapingEnabled: () -> Boolean = { true },
     private val recordCodingProvider: () -> AttachmentCoding = { AttachmentCoding.OFF }
 ) : java.io.Closeable {
+    /**
+     * Telemetry event emitted whenever a cover or real outbound packet tick completes.
+     *
+     * @property timestamp Epoch timestamp in milliseconds when the event was emitted.
+     * @property targetHex Hex-encoded 20-byte DHT target address written.
+     * @property intervalSeconds Exponential inter-arrival delay preceding this tick, in seconds.
+     * @property isAck `true` if this tick emitted a cover-traffic ACK.
+     * @property isBlindRepublish `true` if this tick republished a cached third-party BEP 44 entry.
+     * @property isFirstSend `true` if this tick transmitted an actual queued user/control frame.
+     * @property payloadSize Size in bytes of the emitted frame (900 bytes for standard frames, 0 if skipped).
+     */
     data class CoverEvent(
         val timestamp: Long,
         val targetHex: String,
@@ -54,16 +77,21 @@ class PoissonTrafficGenerator(
         val payloadSize: Int = 900
     )
 
+    /** Returns whether blind crowdsourced republishing is currently enabled. */
     fun isCrowdsourcedEnabled(): Boolean =
         crowdsourcedRepublishEnabledProvider?.invoke() ?: isCrowdsourcedRepublishEnabled
 
+    /** Returns whether read-receipt bitmaps are currently enabled for cover ACKs. */
     fun areReadReceiptsEnabled(): Boolean =
         readReceiptsEnabledProvider?.invoke() ?: isReadReceiptsEnabled
 
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val _eventFlow = MutableSharedFlow<CoverEvent>(replay = 50)
+
+    /** Shared flow emitting [CoverEvent] records for diagnostics and network visualization. */
     val eventFlow: SharedFlow<CoverEvent> = _eventFlow.asSharedFlow()
 
+    /** Accelerates inter-arrival intervals and disables dummy noise when enabled for tests. */
     @Volatile
     var isFastMode: Boolean = false
 
@@ -430,6 +458,7 @@ class PoissonTrafficGenerator(
         )
     }
 
+    /** Starts the background Poisson tick loop if not already running. */
     fun start() {
         if (isRunning) return
         isRunning = true
@@ -467,11 +496,13 @@ class PoissonTrafficGenerator(
         }
     }
 
+    /** Stops the Poisson tick loop and cancels the internal coroutine scope. */
     fun stop() {
         isRunning = false
         scope.cancel()
     }
 
+    /** Closes this traffic generator by stopping its background loop. */
     override fun close() {
         stop()
     }

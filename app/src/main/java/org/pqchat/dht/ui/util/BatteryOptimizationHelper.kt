@@ -18,6 +18,16 @@ object BatteryOptimizationHelper {
 
     private const val TAG = "BatteryOptimization"
 
+    /**
+     * Snapshot of system battery and Doze constraints guiding background worker behavior.
+     *
+     * @property isIgnoringBatteryOptimizations `true` if PQChat is exempt from Doze restrictions.
+     * @property isPowerSaveMode `true` if Android Battery Saver is currently active.
+     * @property isDeviceIdleMode `true` if the device is currently in deep Doze idle mode.
+     * @property allowForegroundDataSyncPromotion `true` if promoting a worker to `dataSync` FGS is safe.
+     * @property coalescePoissonTicks `true` if Poisson ticks should be coalesced to conserve radio power.
+     * @property recommendedPollIntervalMinutes Recommended periodic polling interval in minutes.
+     */
     data class PowerProfile(
         val isIgnoringBatteryOptimizations: Boolean,
         val isPowerSaveMode: Boolean,

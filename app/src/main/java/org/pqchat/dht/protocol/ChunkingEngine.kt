@@ -11,23 +11,47 @@ import java.nio.ByteOrder
  */
 object ChunkingEngine {
 
+    /** Maximum raw payload bytes carried in each legacy chunk or erasure stripe segment. */
     const val CHUNK_SIZE = 800 // bytes per segment
+
+    /** Maximum number of chunks supported by legacy uncoded attachment transfers. */
     const val MAX_LEGACY_CHUNKS = 256
+
+    /** Maximum total payload size in bytes for legacy uncoded attachment transfers. */
     const val MAX_LEGACY_ATTACHMENT_BYTES = MAX_LEGACY_CHUNKS * CHUNK_SIZE
     private const val CODING_HEADER_BYTES = 6
     private const val TARGET_BUCKET_SHIFT = 5
+    /** Standard 4-byte PNG file signature (`0x89 P N G`). */
     val PNG_MAGIC = byteArrayOf(0x89.toByte(), 0x50.toByte(), 0x4E.toByte(), 0x47.toByte())
 
-    data class CodedShard(val plan: AttachmentCodingPlan, val bytes: ByteArray)
+    /**
+     * Validated erasure-coded shard extracted from a Type `0x05` chunk frame.
+     */
+    data class CodedShard(
+        /** Authenticated coding plan reconstructed from the shard header. */
+        val plan: AttachmentCodingPlan,
+        /** Raw Reed-Solomon shard payload bytes. */
+        val bytes: ByteArray
+    )
 
+    /**
+     * Encrypted Type `0x05` chunk frame bound to a deterministic DHT slot and ephemeral signing seed.
+     */
     data class ChunkItem(
+        /** 16-byte random identifier grouping all chunks or shards of one transfer. */
         val transferId: ByteArray,
+        /** Zero-based chunk or shard index within the transfer. */
         val chunkIndex: Int,
+        /** Total number of chunks or shards in the transfer. */
         val totalChunks: Int,
+        /** 20-byte BEP-44 SHA-1 target address for this chunk. */
         val target: ByteArray,
+        /** 32-byte ephemeral Ed25519 signing seed for publishing this chunk. */
         val edPrivateKeySeed: ByteArray,
+        /** Encrypted 900-byte Type `0x05` AEAD frame payload. */
         val frame: ByteArray
     ) {
+        /** Deprecated alias for [frame]. */
         @Deprecated("Use frame instead", ReplaceWith("frame"))
         val frame1000: ByteArray get() = frame
     }
@@ -175,6 +199,7 @@ object ChunkingEngine {
         }
     }
 
+    /** Parses and validates the coding header and shard payload from a decoded Type `0x05` [chunk]. */
     fun decodeCodedShard(chunk: BinaryFrameCodec.DecodedPayload.ChunkData): CodedShard? {
         if (chunk.data.size < CODING_HEADER_BYTES || chunk.ephemeralTtlSeconds != 0L) return null
         val bytes = ByteBuffer.wrap(chunk.data)
@@ -187,6 +212,7 @@ object ChunkingEngine {
         return CodedShard(plan, chunk.data.copyOfRange(CODING_HEADER_BYTES, chunk.data.size))
     }
 
+    /** Reconstructs the original attachment payload from indexed Reed-Solomon [shards] matching [plan]. */
     fun recoverCoded(plan: AttachmentCodingPlan, shards: Map<Int, ByteArray>): ByteArray? {
         if (shards.size < plan.dataShards * plan.stripeCount ||
             shards.any { (index, bytes) -> index !in 0 until plan.initialRecords || bytes.size != plan.shardBytes(index) }
@@ -210,12 +236,14 @@ object ChunkingEngine {
         return output
     }
 
+    /** Derives the 20-byte DHT target address for an erasure-coded attachment shard at [index]. */
     fun deriveCodedTarget(baseSeed: ByteArray, slotTarget: ByteArray, index: Int): ByteArray {
         val (seed, target) = deriveCodedAddress(baseSeed, slotTarget, index)
         seed.fill(0)
         return target
     }
 
+    /** Derives the 32-byte AES-256-GCM encryption key for an erasure-coded attachment shard at [index]. */
     fun deriveCodedKey(baseKey: ByteArray, index: Int): ByteArray =
         HkdfSha512.expand(baseKey, shardInfo("pqchat attachment shard key v1", index), 32)
 
@@ -249,6 +277,7 @@ object ChunkingEngine {
                 data[3] == PNG_MAGIC[3]
     }
 
+    /** Derives the 32-byte Ed25519 signing seed for legacy chunk [chunkIndex] from [baseEdSeed]. */
     fun deriveChunkEdSeed(baseEdSeed: ByteArray, chunkIndex: Int): ByteArray {
         val buffer = ByteBuffer.allocate(10 + 4).order(ByteOrder.BIG_ENDIAN)
         buffer.put("chunk_seed".toByteArray(Charsets.UTF_8))
@@ -258,11 +287,13 @@ object ChunkingEngine {
         return hmac64.copyOfRange(0, 32)
     }
 
+    /** Deprecated overload ignoring [transferId] and delegating to [deriveChunkEdSeed]. */
     @Deprecated("Use deriveChunkEdSeed without transferId", ReplaceWith("deriveChunkEdSeed(baseEdSeed, chunkIndex)"))
     fun deriveChunkEdSeed(baseEdSeed: ByteArray, transferId: ByteArray, chunkIndex: Int): ByteArray {
         return deriveChunkEdSeed(baseEdSeed, chunkIndex)
     }
 
+    /** Derives the 32-byte AES-256-GCM encryption key for legacy chunk [chunkIndex] from [baseMsgKey]. */
     fun deriveChunkMsgKey(baseMsgKey: ByteArray, chunkIndex: Int): ByteArray {
         val buffer = ByteBuffer.allocate(9 + 4).order(ByteOrder.BIG_ENDIAN)
         buffer.put("chunk_key".toByteArray(Charsets.UTF_8))
@@ -271,6 +302,7 @@ object ChunkingEngine {
         return HkdfSha512.expand(baseMsgKey, buffer.array(), 32)
     }
 
+    /** Derives the 20-byte BEP-44 SHA-1 target address for legacy chunk [chunkIndex] from [baseEdSeed]. */
     fun deriveChunkTarget(baseEdSeed: ByteArray, chunkIndex: Int): ByteArray {
         val subEdSeed = deriveChunkEdSeed(baseEdSeed, chunkIndex)
         val subKeyPair = Ed25519Engine.generateKeyPairFromSeed(subEdSeed)

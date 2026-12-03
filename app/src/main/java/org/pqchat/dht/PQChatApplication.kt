@@ -16,41 +16,93 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import java.security.Security
 
+/**
+ * Android [Application] entry point for PQChat.DHT.
+ *
+ * Bootstraps the Bouncy Castle security provider, Room database, Kademlia DHT leaf node,
+ * libp2p and dual-stack transports, embedded Tor daemon, Poisson cover-traffic generator,
+ * adaptive polling scheduler, lifecycle coordinator, and research telemetry components.
+ */
 class PQChatApplication : Application() {
 
+    /**
+     * Global singleton accessor initialized during [onCreate].
+     */
     companion object {
+        /**
+         * Active application instance for components that require global context or singletons.
+         */
         lateinit var instance: PQChatApplication
             private set
     }
 
+    /**
+     * Encrypted Room database storing identities, contacts, sessions, messages, and DHT caches.
+     */
     lateinit var database: AppDatabase
         private set
+    /**
+     * Leaf-only BitTorrent Mainline Kademlia DHT client (`BEP-44` mutable storage).
+     */
     lateinit var dhtLeafNode: DhtLeafNode
         private set
+    /**
+     * Secondary libp2p Kademlia transport used in dual-stack or libp2p-only transport modes.
+     */
     lateinit var libp2pTransport: org.pqchat.dht.network.transport.Libp2pKademliaTransport
         private set
+    /**
+     * Unified DHT transport multiplexer coordinating Mainline DHT and libp2p backends.
+     */
     lateinit var dualStackClient: org.pqchat.dht.network.transport.DualStackDhtClient
         private set
+    /**
+     * Central messaging repository managing handshakes, ratchets, groups, and DHT storage.
+     */
     lateinit var repository: ChatRepository
         private set
+    /**
+     * Memoryless Poisson cover-traffic scheduler and weighted fair outbound queue dispatcher.
+     */
     lateinit var trafficGenerator: PoissonTrafficGenerator
         private set
+    /**
+     * Reactive user preferences manager for transport, Tor, cover-traffic, and OPSEC settings.
+     */
     lateinit var settingsManager: AppSettingsManager
         private set
+    /**
+     * Adaptive DHT polling scheduler driving 4-state foreground/background/Doze retrieval cycles.
+     */
     lateinit var pollingScheduler: PollingScheduler
         private set
+    /**
+     * Embedded Tor daemon manager enforcing fail-closed SOCKS5/TCP-tunnel DHT routing.
+     */
     lateinit var embeddedTorManager: org.pqchat.dht.network.tor.EmbeddedTorManager
         private set
+    /**
+     * Process and screen-state lifecycle observer coordinating adaptive polling transitions.
+     */
     lateinit var lifecycleCoordinator: org.pqchat.dht.service.PollingLifecycleCoordinator
         private set
+    /**
+     * Empirical device CPU, memory, battery, and network profiler for diagnostic telemetry.
+     */
     lateinit var resourceProfiler: org.pqchat.dht.debug.AndroidResourceProfiler
         private set
+    /**
+     * Opt-in research telemetry coordinator for empirical transport and performance experiments.
+     */
     lateinit var researchTelemetryManager: org.pqchat.dht.research.ResearchTelemetryManager
         private set
 
     private var networkCallback: android.net.ConnectivityManager.NetworkCallback? = null
     private val appScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
+    /**
+     * Initializes security providers, persistence, transports, Tor observers, and background schedulers.
+     */
     override fun onCreate() {
         super.onCreate()
         instance = this
@@ -271,6 +323,9 @@ class PQChatApplication : Application() {
         pollingScheduler.updateNetworkAdaptiveK()
     }
 
+    /**
+     * Cancels application coroutines, unregisters network callbacks, and stops background services.
+     */
     override fun onTerminate() {
         super.onTerminate()
         appScope.cancel()

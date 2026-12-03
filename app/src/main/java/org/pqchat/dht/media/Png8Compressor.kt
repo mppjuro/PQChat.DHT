@@ -18,15 +18,25 @@ import java.util.zip.Inflater
  */
 object Png8Compressor {
 
+    /** Standard 8-byte PNG file signature header. */
     val PNG_MAGIC = byteArrayOf(
         0x89.toByte(), 0x50.toByte(), 0x4E.toByte(), 0x47.toByte(),
         0x0D.toByte(), 0x0A.toByte(), 0x1A.toByte(), 0x0A.toByte()
     )
 
+    /** 4-byte ASCII magic (`"PQST"`) identifying handshake steganography envelopes. */
     val STEG_MAGIC = byteArrayOf(0x50.toByte(), 0x51.toByte(), 0x53.toByte(), 0x54.toByte()) // "PQST"
+
+    /** 4-byte ASCII magic (`"PQBK"`) identifying offline identity backup steganography envelopes. */
     val STEG_BACKUP_MAGIC = byteArrayOf(0x50.toByte(), 0x51.toByte(), 0x42.toByte(), 0x4B.toByte()) // "PQBK"
+
+    /** Fixed byte overhead of a steganographic envelope: 4-byte magic + 2-byte length + 4-byte CRC32. */
     const val STEG_HEADER_OVERHEAD = 10 // 4B magic ("PQST" / "PQBK") + 2B length UInt16 + 4B CRC32
+
+    /** Maximum permitted carrier PNG width or height in pixels when decoding steganography. */
     const val MAX_STEGO_PNG_DIMENSION = 4096
+
+    /** Maximum permitted uncompressed PNG scanline buffer size in bytes (16 MiB). */
     const val MAX_STEGO_SCANLINES_BYTES = 16 * 1024 * 1024L
 
     private val CHUNK_IHDR = "IHDR".toByteArray(Charsets.US_ASCII)
@@ -37,10 +47,10 @@ object Png8Compressor {
 
     /**
      * Packs an arbitrary binary payload into a self-authenticating steganographic envelope:
-     * [0..3]: Magic (4 bytes, defaults to "PQST")
-     * [4..5]: Payload length (2 bytes UInt16 Big-Endian)
-     * [6..5+len]: Payload (len bytes)
-     * [6+len..9+len]: CRC32 checksum over (Magic + Length + Payload) (4 bytes Big-Endian)
+     * - Bytes `0..3`: Magic (4 bytes, defaults to `"PQST"`).
+     * - Bytes `4..5`: Payload length (2 bytes UInt16 Big-Endian).
+     * - Bytes `6..5+len`: Payload (`len` bytes).
+     * - Bytes `6+len..9+len`: CRC32 checksum over `(Magic + Length + Payload)` (4 bytes Big-Endian).
      */
     fun packStegoEnvelope(payload: ByteArray, magic: ByteArray = STEG_MAGIC): ByteArray {
         require(magic.size == 4) { "Steganography magic must be 4 bytes" }

@@ -45,24 +45,37 @@ class ResearchTelemetryManager(
     private val context: Context? = null,
     private val settingsManager: AppSettingsManager? = null,
     private val dhtClient: DhtClient? = null,
+    /** Remote research synchronization backend used when explicit upload consent is enabled. */
     val firebaseSync: ResearchSync = OptionalResearchSyncFactory.create(context),
+    /** Optional resource profiler providing battery, memory, and radio telemetry snapshots. */
     val resourceProfiler: org.pqchat.dht.debug.AndroidResourceProfiler? = null,
+    /** Optional override base directory for storing local telemetry CSV and export files. */
     val baseDir: File? = null,
     customTtlSampler: HistoricalTtlSampler? = null,
     private val maxCsvFileBytes: Long = DEFAULT_MAX_CSV_FILE_BYTES,
     private val maxChunkZipBytes: Long = DEFAULT_MAX_CHUNK_ZIP_BYTES,
     private val clockProvider: () -> Long = { System.currentTimeMillis() }
 ) {
+    /** Export constants, CSV file manifests, and statistical helpers for [ResearchTelemetryManager]. */
     companion object {
+        /** Default maximum file size in bytes before an active telemetry CSV file rotates. */
         const val DEFAULT_MAX_CSV_FILE_BYTES = 1_500_000L
+        /** Default maximum compressed size in bytes for each chunked Firestore upload ZIP part. */
         const val DEFAULT_MAX_CHUNK_ZIP_BYTES = 550_000L
+        /** Output archive file name for encrypted offline blinded experiment bundles. */
         const val BLINDED_EXPERIMENT_ZIP_FILENAME = "blinded_private_dht_experiment.zip"
+        /** JSON entry name for empirical DHT retention statistics inside experiment bundles. */
         const val DHT_RETENTION_STATS_FILENAME = "dht_retention_stats.json"
+        /** JSON entry name for Mainline vs libp2p correlation logs inside experiment bundles. */
         const val LIBP2P_CORRELATION_LOGS_FILENAME = "libp2p_correlation_logs.json"
+        /** JSON entry name for the SHA-256 session integrity manifest inside experiment bundles. */
         const val SESSION_MANIFEST_FILENAME = "session_manifest.json"
+        /** Minimum required passphrase length in non-whitespace characters for encrypted exports. */
         const val MIN_EXPORT_PASSPHRASE_LENGTH = 12
+        /** Maximum number of recent libp2p correlation log entries buffered in memory. */
         const val MAX_LIBP2P_CORRELATION_LOG_ENTRIES = 2_000
 
+        /** Ordered list of core telemetry CSV file names managed by [ResearchTelemetryManager]. */
         val CORE_RESEARCH_CSV_FILENAMES: List<String> = listOf(
             "research_telemetry_master.csv",
             "research_packet_events.csv",
@@ -100,6 +113,7 @@ class ResearchTelemetryManager(
             2.0796, 2.0739, 2.0687, 2.0639, 2.0595, 2.0555, 2.0518, 2.0484, 2.0452, 2.0423
         )
 
+        /** Returns the two-sided 95% Student-t critical value for [degreesOfFreedom], defaulting to normal `1.959964` above 30. */
         fun studentTCritical95(degreesOfFreedom: Int): Double {
             if (degreesOfFreedom <= 0) return 1.959964
             if (degreesOfFreedom <= STUDENT_T_95_TABLE.size) return STUDENT_T_95_TABLE[degreesOfFreedom - 1]
@@ -107,50 +121,65 @@ class ResearchTelemetryManager(
         }
     }
 
+    /** Ephemeral 12-character anonymous identifier generated for the current telemetry session. */
     val sessionId: String = UUID.randomUUID().toString().take(12)
 
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
     private val _eventsCount = MutableStateFlow(0)
+    /** Observable total count of packet telemetry events recorded in this session. */
     val eventsCount: StateFlow<Int> = _eventsCount.asStateFlow()
 
     private val _firstSendCount = MutableStateFlow(0)
+    /** Observable count of initial outbound send events (`FIRST_SEND`) in this session. */
     val firstSendCount: StateFlow<Int> = _firstSendCount.asStateFlow()
 
     private val _ownRepublishCount = MutableStateFlow(0)
+    /** Observable count of own-message republish events (`OWN_REPUBLISH`) in this session. */
     val ownRepublishCount: StateFlow<Int> = _ownRepublishCount.asStateFlow()
 
     private val _crowdRepublishCount = MutableStateFlow(0)
+    /** Observable count of cooperative crowd republish events (`CROWD_REPUBLISH`) in this session. */
     val crowdRepublishCount: StateFlow<Int> = _crowdRepublishCount.asStateFlow()
 
     private val _packetsReceivedCount = MutableStateFlow(0)
+    /** Observable count of inbound packets received from the DHT (`PACKET_RECEIVED`) in this session. */
     val packetsReceivedCount: StateFlow<Int> = _packetsReceivedCount.asStateFlow()
 
     private val _ttlSamplesCount = MutableStateFlow(0)
+    /** Observable count of historical DHT retention samples recorded in this session. */
     val ttlSamplesCount: StateFlow<Int> = _ttlSamplesCount.asStateFlow()
 
     // Live per-transport comparative metrics for Mainline BEP-44 vs libp2p Kademlia UI/thesis summary
     private val _mainlineOpsCount = MutableStateFlow(0)
+    /** Observable count of operations executed over BitTorrent Mainline BEP-44. */
     val mainlineOpsCount: StateFlow<Int> = _mainlineOpsCount.asStateFlow()
 
     private val _libp2pOpsCount = MutableStateFlow(0)
+    /** Observable count of operations executed over libp2p Kademlia. */
     val libp2pOpsCount: StateFlow<Int> = _libp2pOpsCount.asStateFlow()
 
     private val _mainlineSuccessRatePct = MutableStateFlow(0.0)
+    /** Observable operation success percentage (0 to 100) for BitTorrent Mainline BEP-44. */
     val mainlineSuccessRatePct: StateFlow<Double> = _mainlineSuccessRatePct.asStateFlow()
 
     private val _libp2pSuccessRatePct = MutableStateFlow(0.0)
+    /** Observable operation success percentage (0 to 100) for libp2p Kademlia. */
     val libp2pSuccessRatePct: StateFlow<Double> = _libp2pSuccessRatePct.asStateFlow()
 
     private val _mainlineAvgRttMs = MutableStateFlow(0.0)
+    /** Observable mean round-trip latency in milliseconds for BitTorrent Mainline BEP-44 operations. */
     val mainlineAvgRttMs: StateFlow<Double> = _mainlineAvgRttMs.asStateFlow()
 
     private val _libp2pAvgRttMs = MutableStateFlow(0.0)
+    /** Observable mean round-trip latency in milliseconds for libp2p Kademlia operations. */
     val libp2pAvgRttMs: StateFlow<Double> = _libp2pAvgRttMs.asStateFlow()
 
     private val _transportFailoverCount = MutableStateFlow(0)
+    /** Observable count of failover events from Mainline BEP-44 to libp2p Kademlia. */
     val transportFailoverCount: StateFlow<Int> = _transportFailoverCount.asStateFlow()
 
+    /** Observable status string describing the remote telemetry synchronization state. */
     val syncStatus: StateFlow<String> = firebaseSync.syncStatus
 
     // In-flight message tracking for republish end-to-end analysis
@@ -307,21 +336,33 @@ class ResearchTelemetryManager(
         dir
     }
 
+    /** Unified master telemetry CSV file aggregating packet, TTL, group, and transport events. */
     val masterCsvFile: File by lazy { File(telemetryDir, "research_telemetry_master.csv") }
+    /** CSV file recording per-packet outbound and inbound telemetry events. */
     val packetEventsCsvFile: File by lazy { File(telemetryDir, "research_packet_events.csv") }
+    /** CSV file recording historical DHT TTL retention probe samples. */
     val ttlSamplesCsvFile: File by lazy { File(telemetryDir, "research_ttl_samples.csv") }
+    /** CSV file recording message republish and delivery lifecycle summaries. */
     val republishSummaryCsvFile: File by lazy { File(telemetryDir, "research_republish_analysis.csv") }
+    /** CSV file recording periodic device battery, RAM, and DHT bandwidth samples. */
     val resourceProfileCsvFile: File by lazy { File(telemetryDir, "research_resource_profile.csv") }
+    /** CSV file recording group chat broadcast, skew, and key rotation telemetry. */
     val groupEventsCsvFile: File by lazy { File(telemetryDir, "research_group_events.csv") }
+    /** CSV file recording Poisson inter-packet scheduling delays and wake-up jitter. */
     val trafficIntervalsCsvFile: File by lazy { File(telemetryDir, "research_traffic_intervals.csv") }
+    /** CSV file recording Kademlia lookup convergence and `/24` subnet diversity metrics. */
     val kademliaConvergenceCsvFile: File by lazy { File(telemetryDir, "research_kademlia_convergence.csv") }
+    /** CSV file recording mitigated adversarial and protocol anomaly events. */
     val adversarialEventsCsvFile: File by lazy { File(telemetryDir, "research_adversarial_events.csv") }
+    /** CSV file recording per-operation Mainline BEP-44 vs libp2p Kademlia benchmark events. */
     val transportComparisonCsvFile: File by lazy { File(telemetryDir, "research_transport_comparison.csv") }
+    /** CSV file recording per-transport republish calibration and delivery outcomes. */
     val transportRepublishCalibrationCsvFile: File by lazy { File(telemetryDir, "research_transport_republish_calibration.csv") }
 
     private val csvLock = Any()
     private val csvRotationSequence = AtomicInteger(0)
 
+    /** Periodic DHT retention sampler monitoring target expiration across republish modes, or null when no [DhtClient] is provided. */
     val ttlSampler: HistoricalTtlSampler? = customTtlSampler ?: if (dhtClient != null) {
         HistoricalTtlSampler(
             dhtClient = dhtClient,
@@ -519,8 +560,10 @@ class ResearchTelemetryManager(
     private val localStore by lazy {
         LocalEncryptedResearchStore(File(baseDir ?: requireNotNull(context).noBackupFilesDir, "local_research"))
     }
+    /** Observable flag indicating whether a local encrypted-store CSV write failed. */
     val localWriteFailed get() = localStore.writeFailed
 
+    /** Creates an Android `ACTION_SEND` intent sharing an AES-256 encrypted ZIP snapshot of [localStore] traces. */
     suspend fun encryptedShareIntent(context: Context, password: CharArray): Intent = withContext(Dispatchers.IO) {
         val archive = localStore.export(context.cacheDir, password)
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", archive)
@@ -532,6 +575,7 @@ class ResearchTelemetryManager(
         }
     }
 
+    /** Detects the active network transport category (`TOR_SOCKS5`, `WIFI`, `LTE_CELLULAR`, `VPN`, `ETHERNET`, or `UNKNOWN`). */
     fun detectCurrentNetworkType(): String {
         if (dhtClient?.isTorRoutingActive == true) {
             return "TOR_SOCKS5"
@@ -965,6 +1009,7 @@ class ResearchTelemetryManager(
         return true
     }
 
+    /** Enriches and records a historical DHT [TtlSampleEvent] to local storage, in-memory curves, and CSV logs. */
     fun recordTtlSample(sample: TtlSampleEvent) {
         if (localEnabled) localStore.record(sample)
         if (!isEnabled) return
@@ -1193,6 +1238,7 @@ class ResearchTelemetryManager(
         recordTransportDeliveryMetricsInternal(cal)
     }
 
+    /** Increments the counter tracking recoveries back to the primary Mainline BEP-44 transport after failover. */
     fun recordTransportFailoverRecovery() {
         if (!isEnabled) return
         transportRecoveryCount.incrementAndGet()
@@ -1465,6 +1511,7 @@ class ResearchTelemetryManager(
         }
     }
 
+    /** Returns the list of active core research CSV [File] handles managed by this instance. */
     fun getCoreResearchCsvFiles(): List<File> {
         return listOf(
             masterCsvFile,
@@ -1479,12 +1526,14 @@ class ResearchTelemetryManager(
         )
     }
 
+    /** Returns all rotated historical CSV segment files sorted lexicographically by file name. */
     fun getRotatedCsvFiles(): List<File> {
         return telemetryDir.listFiles { f ->
             f.isFile && f.name.contains(".rot_") && f.name.endsWith(".csv")
         }?.sortedBy { it.name }.orEmpty()
     }
 
+    /** Returns all existing non-empty active core, transport comparison, and rotated CSV files. */
     fun getAllTelemetryCsvFiles(): List<File> {
         val active = getCoreResearchCsvFiles() + listOf(
             transportComparisonCsvFile,
@@ -1614,6 +1663,7 @@ class ResearchTelemetryManager(
         return Triple(mean, mean - half, mean + half)
     }
 
+    /** Computes empirical Poisson traffic-shaping, goodness-of-fit, and target entropy statistics. */
     fun computeTrafficShapingStats(): TrafficShapingStats {
         val intervals = outboundIntervalsMs.toList().ifEmpty { actualTrafficDelaysMs.toList() }
         val count = intervals.size
@@ -1790,6 +1840,7 @@ class ResearchTelemetryManager(
         )
     }
 
+    /** Computes DHT PUT/GET latency percentiles, convergence averages, and retention curve statistics. */
     fun computeDhtConvergenceStats(): DhtRetentionAndConvergenceStats {
         val puts = putLatencySamples.toList().sorted()
         val gets = getLatencySamples.toList().sorted()
@@ -1863,6 +1914,7 @@ class ResearchTelemetryManager(
         )
     }
 
+    /** Computes end-to-end delivery latency averages and PQC/group rekey duration metrics. */
     fun computeE2eDeliveryStats(): EndToEndDeliveryAndRekeyStats {
         val deliveryByLifecycle = mutableMapOf<String, Double>()
         for ((state, samples) in deliveryLatencyByLifecycleMap) {
@@ -1905,6 +1957,7 @@ class ResearchTelemetryManager(
         )
     }
 
+    /** Computes aggregate counters of mitigated adversarial and protocol anomaly events. */
     fun computeAdversarialStats(): AdversarialAnomalyStats {
         val badSig = badEd25519SigCount.get()
         val badTag = badAeadTagCount.get()
@@ -1924,6 +1977,7 @@ class ResearchTelemetryManager(
         )
     }
 
+    /** Computes battery drain, energy-per-message overhead, RAM PSS, and UDP byte rate statistics. */
     fun computeHardwareStats(): HardwareBatteryStats {
         val profiler = resourceProfiler
         val samples = profiler?.samples ?: emptyList()
@@ -2011,6 +2065,7 @@ class ResearchTelemetryManager(
         )
     }
 
+    /** Queries the current process proportional set size (PSS) memory usage in kilobytes, falling back to JVM heap usage. */
     fun queryRamPssKb(): Long {
         return try {
             android.os.Debug.getPss()
@@ -2020,6 +2075,7 @@ class ResearchTelemetryManager(
         }
     }
 
+    /** Computes min, average, and percentile RTT statistics partitioned by physical or tunnel network type. */
     fun computeNetworkRttStats(): List<NetworkTypeRttStats> {
         val result = mutableListOf<NetworkTypeRttStats>()
         for ((netType, queue) in networkRttMap) {
@@ -2048,6 +2104,7 @@ class ResearchTelemetryManager(
         return result
     }
 
+    /** Computes multi-chunk transfer resumption counts and success percentage. */
     fun computeChunkResumptionStats(): ChunkResumptionStats {
         val total = chunkTransfersTotal.get()
         val resumed = chunkTransfersResumed.get()
@@ -2061,6 +2118,7 @@ class ResearchTelemetryManager(
         )
     }
 
+    /** Computes group broadcast latency, fan-out skew, key rotation convergence, and recipient masking statistics. */
     fun computeGroupChatStats(): GroupChatResearchStats {
         val latencyMap = mutableMapOf<String, Double>()
         for ((size, latencies) in groupLatencyBySize) {
@@ -2128,6 +2186,7 @@ class ResearchTelemetryManager(
         return if (denom > 1e-12) (num / denom).coerceIn(-1.0, 1.0) else 0.0
     }
 
+    /** Computes empirical DHT retention survival points across standard time horizons with and without republishing. */
     fun computeRetentionCurveStats(): List<RetentionSurvivalPoint> {
         val samples = ttlSamplesHistory.toList()
         val horizons = listOf(
@@ -2218,6 +2277,7 @@ class ResearchTelemetryManager(
         return result
     }
 
+    /** Computes a summary map of queried DHT nodes versus valid Ed25519 mutable responses. */
     fun computeEd25519SignatureStats(): Map<String, Any> {
         val queries = totalEd25519Queries.get()
         val nodesQueried = totalEd25519NodesQueried.get()
@@ -2231,6 +2291,7 @@ class ResearchTelemetryManager(
         )
     }
 
+    /** Computes summary RTT statistics (`count`, `minMs`, `maxMs`, `avgMs`, `p50Ms`, `p90Ms`, `p99Ms`) across recorded packet events. */
     fun computeRttStats(): Map<String, Any> {
         val rtts = rttSamples.toList().sorted()
         if (rtts.isEmpty()) {
@@ -2262,6 +2323,7 @@ class ResearchTelemetryManager(
         )
     }
 
+    /** Computes aggregate counts and overall survival percentage across recorded historical TTL probe samples. */
     fun computeTtlStats(): Map<String, Any> {
         val alive = aliveTtlCount.get()
         val expired = expiredTtlCount.get()
@@ -2275,6 +2337,7 @@ class ResearchTelemetryManager(
         )
     }
 
+    /** Computes message delivery confirmation rates, average delivery latency, and republish counts. */
     fun computeRepublishStats(): Map<String, Any> {
         val delivered = deliveredAckCount.get()
         val firstSends = firstSendCount.value
@@ -2290,6 +2353,7 @@ class ResearchTelemetryManager(
         )
     }
 
+    /** Computes summary battery, wakelock, and DHT byte statistics from [resourceProfiler], or an empty map if unavailable. */
     fun computeResourceStats(): Map<String, Any> {
         val profiler = resourceProfiler ?: return emptyMap()
         val samples = profiler.samples
@@ -3320,6 +3384,7 @@ class ResearchTelemetryManager(
         }
     }
 
+    /** Cancels background telemetry coroutines and stops the TTL sampler and remote sync receiver. */
     fun stop() {
         scope.cancel()
         ttlSampler?.stop()

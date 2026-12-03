@@ -14,16 +14,37 @@ class VoiceSegmentAssembler(
     private val clipExpirationMs: Long = 15 * 60 * 1000L // 15 minutes
 ) {
 
+    /**
+     * Completed voice note reassembled from 1 to 3 incoming BEP-44 `TYPE_VOICE_NOTE` (`0x09`) segments.
+     *
+     * @property voiceClipId Unique 64-bit clip identifier shared across all segments of the note.
+     * @property totalSegments Total number of segments comprising the voice note (`1..3`).
+     * @property totalDurationMs Combined playback duration across all segments in milliseconds.
+     * @property codecMode Speech codec mode identifier byte (such as [VoiceCodec.CODEC_MODE_LPC_8K_1280]).
+     * @property ephemeralTtlSeconds Disappearing-message TTL in seconds (`0` for non-ephemeral).
+     * @property voiceBytes Concatenated compressed vocoder payload bytes ordered by segment index.
+     * @property replyToSeqEpoch Optional target message rekey epoch when sent as a reply.
+     * @property replyToSeqNum Optional target message sequence number when sent as a reply.
+     */
     data class AssembledVoiceNote(
+        /** Unique 64-bit clip identifier shared across all segments of the note. */
         val voiceClipId: Long,
+        /** Total number of segments comprising the voice note (`1..3`). */
         val totalSegments: Int,
+        /** Combined playback duration across all segments in milliseconds. */
         val totalDurationMs: Int,
+        /** Speech codec mode identifier byte (such as [VoiceCodec.CODEC_MODE_LPC_8K_1280]). */
         val codecMode: Byte,
+        /** Disappearing-message TTL in seconds (`0` for non-ephemeral). */
         val ephemeralTtlSeconds: Long,
+        /** Concatenated compressed vocoder payload bytes ordered by segment index. */
         val voiceBytes: ByteArray,
+        /** Optional target message rekey epoch when sent as a reply. */
         val replyToSeqEpoch: Int? = null,
+        /** Optional target message sequence number when sent as a reply. */
         val replyToSeqNum: Int? = null
     ) {
+        /** Compares all voice metadata fields and [voiceBytes] contents for equality. */
         override fun equals(other: Any?): Boolean {
             if (this === other) return true
             if (other !is AssembledVoiceNote) return false
@@ -37,6 +58,7 @@ class VoiceSegmentAssembler(
                     replyToSeqNum == other.replyToSeqNum
         }
 
+        /** Computes hash code using content hashing for [voiceBytes]. */
         override fun hashCode(): Int {
             var result = voiceClipId.hashCode()
             result = 31 * result + totalSegments
@@ -142,6 +164,7 @@ class VoiceSegmentAssembler(
         return null
     }
 
+    /** Clears all buffered partial voice note segments. */
     fun clear() {
         clipBuffers.clear()
     }

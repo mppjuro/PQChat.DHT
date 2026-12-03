@@ -89,6 +89,16 @@ import org.pqchat.dht.protocol.ContactIntroducerData
 import org.pqchat.dht.protocol.LocationPinData
 import org.pqchat.dht.ui.util.SecureScreenEffect
 
+/**
+ * Active 1-on-1 or group conversation screen protected by [SecureScreenEffect], supporting
+ * text, PNG8 images, LPC-10 voice notes, vector sketches, location pins, group polls,
+ * micro-documents, contact introducers, replies, reactions, and manual PQC rekeying.
+ *
+ * @param viewModel Shared [ChatViewModel] managing conversation state and message actions.
+ * @param contactId Contact or group identifier whose conversation is displayed.
+ * @param onBack Callback invoked when navigating back to the contact list.
+ * @param onForceQrRehandshake Callback invoked when a revoked contact requires a fresh QR handshake.
+ */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ChatScreen(
@@ -1696,6 +1706,24 @@ fun ChatScreen(
     }
 }
 
+/**
+ * Renders a single incoming or outgoing chat message bubble across all supported payload
+ * formats (text, PNG8 image, voice note, vector sketch, location pin, micro-doc,
+ * contact introducer, group poll, and reaction chips).
+ *
+ * @param message Message entity to display.
+ * @param viewModel Optional [ChatViewModel] used for interactive poll cards and member lookups.
+ * @param isGroup `true` when rendered inside a group chat conversation.
+ * @param onImageClick Callback invoked with decoded PNG bytes when an image thumbnail is tapped.
+ * @param onResend Callback invoked to retry sending a failed or pending outgoing message.
+ * @param onReactionClick Callback invoked with the selected emoji string when reacting.
+ * @param onPlayVoice Callback invoked to toggle playback of a voice note message.
+ * @param isPlayingVoice `true` when this message's voice note is actively playing.
+ * @param voiceProgress Normalized playback progress in `[0f, 1f]`.
+ * @param repliedToMessage Optional quoted parent message referenced by this message.
+ * @param onReply Callback invoked to start replying to [message].
+ * @param onVectorSketchClick Callback invoked with decoded vector sketch data when tapped.
+ */
 @Composable
 fun MessageBubble(
     message: MessageEntity,
@@ -2478,6 +2506,13 @@ fun MessageBubble(
     }
 }
 
+/**
+ * Full-screen pinch-to-zoom and pan modal image viewer with a save-to-gallery action.
+ *
+ * @param imageBytes Decoded image bytes rendered in the viewer.
+ * @param onDismiss Callback invoked when the viewer is closed.
+ * @param onSave Callback invoked when the user taps the save-to-gallery button.
+ */
 @Composable
 fun FullscreenImageViewer(
     imageBytes: ByteArray,
@@ -2603,6 +2638,12 @@ fun FullscreenImageViewer(
     }
 }
 
+/**
+ * Modal dialog for composing and sending an encrypted offline coordinate pin message.
+ *
+ * @param onDismiss Callback invoked when the dialog is cancelled.
+ * @param onSend Callback invoked with `(latitude, longitude, altitude, accuracy, note)`.
+ */
 @Composable
 fun LocationPinDialog(
     onDismiss: () -> Unit,
@@ -2776,6 +2817,14 @@ fun LocationPinDialog(
     )
 }
 
+/**
+ * Interactive card displaying a cryptographic group poll, live vote tallies, and voting buttons.
+ *
+ * @param pollId Unique poll identifier tracked in Room.
+ * @param viewModel [ChatViewModel] supplying poll flows and vote submission.
+ * @param isGroup `true` when voting is permitted inside the group conversation.
+ * @param modifier Layout modifier applied to the card container.
+ */
 @Composable
 fun GroupPollCard(
     pollId: String,
@@ -3039,6 +3088,13 @@ fun GroupPollCard(
     }
 }
 
+/**
+ * Modal dialog for authoring and publishing a new cryptographic group poll.
+ *
+ * @param groupId Target group identifier for the new poll.
+ * @param onDismiss Callback invoked when the dialog is cancelled.
+ * @param onCreate Callback invoked with `(question, options, isMultiChoice, durationHours)`.
+ */
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
 fun CreatePollDialog(
@@ -3206,6 +3262,15 @@ fun CreatePollDialog(
     )
 }
 
+/**
+ * Modal dialog for composing compressed Markdown micro-documents or introducing another
+ * contact out-of-band via their Base64 QR payload.
+ *
+ * @param allowIntroducer Whether the contact introducer tab is enabled.
+ * @param onDismiss Callback invoked when the dialog is cancelled.
+ * @param onSendMicroDoc Callback invoked with `(title, markdownBody)`.
+ * @param onSendIntroducer Callback invoked with `(introducedName, qrBase64)`.
+ */
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
 fun MicroDocAndIntroducerDialog(

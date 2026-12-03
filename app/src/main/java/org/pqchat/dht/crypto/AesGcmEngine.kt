@@ -4,11 +4,23 @@ import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
+/**
+ * Stateless AES-256-GCM authenticated encryption engine for wire frames and wrapped secrets.
+ */
 object AesGcmEngine {
     private const val ALGORITHM = "AES/GCM/NoPadding"
     private const val TAG_LENGTH_BITS = 128 // 16 bytes
+    /**
+     * Symmetric key length in bytes (`32` bytes / `256` bits).
+     */
     const val KEY_SIZE_BYTES = 32
+    /**
+     * Initialization vector (nonce) length in bytes (`12` bytes / `96` bits).
+     */
     const val IV_SIZE_BYTES = 12
+    /**
+     * GCM authentication tag length in bytes (`16` bytes / `128` bits).
+     */
     const val TAG_SIZE_BYTES = 16
 
     /**

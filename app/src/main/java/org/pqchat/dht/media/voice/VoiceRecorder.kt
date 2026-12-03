@@ -19,6 +19,9 @@ import kotlin.math.sqrt
 class VoiceRecorder(
     private val scope: CoroutineScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 ) {
+    /**
+     * Global test-mode controls for [VoiceRecorder].
+     */
     companion object {
         /**
          * Enables deterministic 8 kHz synthetic PCM-16 capture for headless CI emulators
@@ -34,12 +37,25 @@ class VoiceRecorder(
     private val sampleBuffer = mutableListOf<Short>()
     private val bufferLock = Any()
 
+    /**
+     * Captured 8 kHz mono 16-bit PCM voice recording and its estimated DHT framing metrics.
+     *
+     * @property pcm16Samples Captured 16-bit signed PCM audio samples at 8000 Hz.
+     * @property durationMs Total recorded duration in milliseconds.
+     * @property estimatedCompressedBytes Estimated encoded byte count at 1280 bps (`VoiceCodec.BYTES_PER_FRAME` per 25 ms).
+     * @property framesCount Number of 900-byte BEP-44 DHT frames required (`1..3`).
+     */
     data class RecordingResult(
+        /** Captured 16-bit signed PCM audio samples at 8000 Hz. */
         val pcm16Samples: ShortArray,
+        /** Total recorded duration in milliseconds. */
         val durationMs: Int,
+        /** Estimated encoded byte count at 1280 bps (`VoiceCodec.BYTES_PER_FRAME` per 25 ms). */
         val estimatedCompressedBytes: Int,
+        /** Number of 900-byte BEP-44 DHT frames required (`1..3`). */
         val framesCount: Int
     ) {
+        /** Compares duration, compressed byte estimates, frame counts, and PCM sample contents. */
         override fun equals(other: Any?): Boolean {
             if (this === other) return true
             if (other !is RecordingResult) return false
@@ -49,6 +65,7 @@ class VoiceRecorder(
                     pcm16Samples.contentEquals(other.pcm16Samples)
         }
 
+        /** Computes hash code using content hashing for [pcm16Samples]. */
         override fun hashCode(): Int {
             var result = pcm16Samples.contentHashCode()
             result = 31 * result + durationMs
@@ -58,6 +75,7 @@ class VoiceRecorder(
         }
     }
 
+    /** Returns `true` if audio capture is currently active. */
     fun isRecordingNow(): Boolean = isRecording.get()
 
     /**

@@ -34,13 +34,19 @@ import org.pqchat.dht.traffic.PacketClass
 internal class HandshakeRepository(
     private val ctx: ChatRepositoryContext
 ) {
+    /** Returns a cold `Flow` emitting the list of all persisted contacts, falling back to an empty list on error. */
     fun getAllContactsFlow(): Flow<List<ContactEntity>> =
         ctx.contactDao.getAllContactsFlow().catch { emit(emptyList()) }
 
+    /** Inserts or updates `contact` in the local contact database. */
     suspend fun addContact(contact: ContactEntity) = withContext(Dispatchers.IO) {
         ctx.contactDao.insertOrUpdate(contact)
     }
 
+    /**
+     * Ensures the local loopback "My Notes" self-contact exists with a valid 64-byte symmetric
+     * ratchet seed, or normalizes existing self-note message statuses if already initialized.
+     */
     suspend fun ensureSelfNotesContactExists() = withContext(Dispatchers.IO) {
         val existing = try {
             ctx.contactDao.getContactById(ChatRepository.SELF_CONTACT_ID)
@@ -68,18 +74,22 @@ internal class HandshakeRepository(
         }
     }
 
+    /** Retrieves the contact entity for `contactId`, or `null` if not found. */
     suspend fun getContact(contactId: String): ContactEntity? = withContext(Dispatchers.IO) {
         ctx.contactDao.getContactById(contactId)
     }
 
+    /** Updates the SAS verification status of `contactId` to `isVerified`. */
     suspend fun setContactVerified(contactId: String, isVerified: Boolean) = withContext(Dispatchers.IO) {
         ctx.contactDao.updateVerifiedStatus(contactId, isVerified)
     }
 
+    /** Updates the display name of `contactId` to `newName`. */
     suspend fun updateContactName(contactId: String, newName: String) = withContext(Dispatchers.IO) {
         ctx.contactDao.updateContactName(contactId, newName)
     }
 
+    /** Emits `true` while a post-quantum ratchet rekey offer is pending for `contactId`. */
     fun isRekeyPendingFlow(contactId: String): Flow<Boolean> {
         val dbFlow = ctx.pendingRekeyOfferDao?.isRekeyPendingFlow(contactId) ?: flowOf(false)
         return combine(dbFlow, ctx.rekeyInProgressContacts) { inDb, inMem ->
@@ -87,6 +97,10 @@ internal class HandshakeRepository(
         }
     }
 
+    /**
+     * Acquires the per-contact lock for `contactId` and initiates a Type `0x03` hybrid KEM rekey
+     * offer if no offer is already pending.
+     */
     suspend fun initiateRekey(contactId: String): Boolean = withContext(Dispatchers.IO) {
         ctx.getContactMutex(contactId).withLock {
             val contact = ctx.contactDao.getContactById(contactId) ?: return@withLock false
@@ -97,6 +111,11 @@ internal class HandshakeRepository(
         }
     }
 
+    /**
+     * Generates and publishes a Type `0x03` (`TYPE_REKEY_OFFER`) frame for `contact`, persisting
+     * the pending ML-KEM-512 + X25519 keypair and advancing the outgoing ratchet counter.
+     * Caller must hold `ctx.getContactMutex(contact.id)`.
+     */
     suspend fun sendRekeyOfferInternal(contact: ContactEntity): Boolean {
         ctx.rekeyInProgressContactsFlow.value = ctx.rekeyInProgressContactsFlow.value + contact.id
         val nextTarget = RatchetChain.getNextExpectedTarget(contact.chainKeyOut, contact.counterOut)
@@ -230,6 +249,10 @@ internal class HandshakeRepository(
         return success
     }
 
+    /**
+     * Processes an incoming Type `0x03` (`TYPE_REKEY_OFFER`) frame, encapsulates the hybrid shared
+     * secret, transmits a Type `0x04` response, and updates the incoming ratchet chain and epoch.
+     */
     suspend fun handleIncomingRekeyOffer(
         contactId: String,
         contact: ContactEntity,
@@ -356,6 +379,10 @@ internal class HandshakeRepository(
         return putOk
     }
 
+    /**
+     * Processes an incoming Type `0x04` (`TYPE_REKEY_RESPONSE`) frame, decapsulates the hybrid
+     * shared secret against the pending offer, and advances the outgoing ratchet epoch and resync root.
+     */
     suspend fun handleIncomingRekeyResponse(
         contactId: String,
         contact: ContactEntity,
@@ -411,6 +438,10 @@ internal class HandshakeRepository(
         return true
     }
 
+    /**
+     * Polls `contactId` and retries any cached pending rekey offer so an in-flight rekey can
+     * complete before sending a group control frame; returns `true` when no rekey offer remains.
+     */
     suspend fun resolvePendingRekeyBeforeControlSendInternal(contactId: String): Boolean {
         if (ctx.pendingRekeyOfferDao?.getPendingOffer(contactId) == null) return true
         val attempts = if (ctx.isFastTestMode) 4 else 1

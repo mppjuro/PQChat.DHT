@@ -32,10 +32,23 @@ class PollingWorker(
     workerParams: WorkerParameters
 ) : CoroutineWorker(appContext, workerParams) {
 
+    /**
+     * Provides the `DATA_SYNC` [ForegroundInfo] required by WorkManager when promoting
+     * this worker to a foreground service.
+     *
+     * @return Configured [ForegroundInfo] for the polling notification.
+     */
     override suspend fun getForegroundInfo(): ForegroundInfo {
         return createForegroundInfo(applicationContext)
     }
 
+    /**
+     * Executes a bounded Doze/background DHT poll, processes pending ACKs, runs a coalesced
+     * Poisson tick if Tor is available, retransmits unconfirmed group controls, and expires
+     * outdated offline messages before rescheduling the next Doze alarm.
+     *
+     * @return `Result.success()` on completion, `Result.failure()` if uninitialized, or `Result.retry()` on transient error.
+     */
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         val app = applicationContext as? PQChatApplication
         val repository = app?.repository
@@ -104,6 +117,21 @@ class PollingWorker(
         }
     }
 
+    /**
+     * Metadata and signed payload state for an unacknowledged outbound DHT message
+     * tracked for periodic republishing until acknowledged or expired.
+     *
+     * @property messageId Room database message ID (negative values denote group control frames).
+     * @property contactId Recipient contact or group identifier.
+     * @property target 20-byte BEP 44 DHT target hash.
+     * @property payload 900-byte encrypted wire frame bytes.
+     * @property seq Monotonic BEP 44 sequence number.
+     * @property initialSentTimestamp Epoch timestamp in milliseconds of the original send attempt.
+     * @property lastRepublishedTimestamp Epoch timestamp in milliseconds of the most recent republish.
+     * @property intervalMs Configured base republish interval in milliseconds.
+     * @property maxRetries Maximum number of republish attempts before giving up.
+     * @property currentAttempts Number of republish attempts executed so far.
+     */
     class RepublishTask(
         val messageId: Long,
         val contactId: String,
@@ -117,22 +145,34 @@ class PollingWorker(
         val maxRetries: Int = 40,
         var currentAttempts: Int = 0
     ) {
+        /** Defensive copy of the 32-byte Ed25519 private key seed used to re-sign the BEP 44 item. */
         val edPrivateKeySeed: ByteArray = edPrivateKeySeed.copyOf()
 
+        /** Compares tasks by [messageId] and [contactId]. */
         override fun equals(other: Any?): Boolean {
             if (this === other) return true
             if (other !is RepublishTask) return false
             return messageId == other.messageId && contactId == other.contactId
         }
 
+        /** Computes hash code from [messageId]. */
         override fun hashCode(): Int = messageId.hashCode()
     }
 
+    /** WorkManager scheduling helpers and shared in-memory republish task registry. */
     companion object {
         private const val TAG = "PollingWorker"
+
+        /** Unique WorkManager name for periodic background polling. */
         const val WORK_NAME = "PQChatPollingWorker"
+
+        /** Unique WorkManager name reserved for republish work. */
         const val REPUBLISH_WORK_NAME = "PQChatRepublishWorker"
+
+        /** WorkManager tag applied to republish work requests. */
         const val TAG_REPUBLISH = "republish_work"
+
+        /** Maximum execution duration in milliseconds (3 minutes) per worker run to protect the 6-hour Android 15 `dataSync` budget. */
         const val MAX_DATASYNC_WORKER_DURATION_MS = 180_000L
 
         private val republishTasks = java.util.concurrent.ConcurrentHashMap<Long, RepublishTask>()
@@ -182,6 +222,12 @@ class PollingWorker(
             return emitted
         }
 
+        /**
+         * Registers a [RepublishTask] in the active pool, replacing any older task targeting
+         * the exact same `(contactId, target)` DHT slot to prevent self-clobbering.
+         *
+         * @param task Republish task to register.
+         */
         fun registerRepublishTask(task: RepublishTask) {
             // Remove any older republish task for the same contact targeting the exact same DHT slot to prevent self-clobbering
             val iterator = republishTasks.entries.iterator()
@@ -194,22 +240,50 @@ class PollingWorker(
             republishTasks[task.messageId] = task
         }
 
+        /**
+         * Removes and returns the registered republish task for [messageId], if present.
+         *
+         * @param messageId Room message identifier to unregister.
+         * @return The removed [RepublishTask], or `null` if not found.
+         */
         fun unregisterRepublishTask(messageId: Long): RepublishTask? {
             return republishTasks.remove(messageId)
         }
 
+        /**
+         * Returns `true` if a republish task is currently registered for [messageId].
+         *
+         * @param messageId Room message identifier to check.
+         * @return `true` when registered.
+         */
         fun isRepublishTaskRegistered(messageId: Long): Boolean {
             return republishTasks.containsKey(messageId)
         }
 
+        /**
+         * Returns a snapshot list of all currently registered [RepublishTask] entries.
+         *
+         * @return List of registered republish tasks.
+         */
         fun getRegisteredRepublishTasks(): List<RepublishTask> {
             return republishTasks.values.toList()
         }
 
+        /** Clears all registered republish tasks from the in-memory pool. */
         fun clearRepublishTasks() {
             republishTasks.clear()
         }
 
+        /**
+         * Evaluates all registered positive-ID republish tasks against [policy], expires tasks
+         * past TTL, and republishes due BEP 44 records via [dhtClient].
+         *
+         * @param dhtClient DHT client used to perform mutable `put` operations.
+         * @param policy Exponential-backoff and TTL policy governing republish intervals.
+         * @param currentTimeMs Current epoch timestamp in milliseconds.
+         * @param onMessageExpired Optional callback invoked when a task exceeds [RepublishPolicy.maxTtlMs].
+         * @return Number of records successfully republished in this pass.
+         */
         suspend fun executeRepublishPass(
             dhtClient: DhtClient,
             policy: RepublishPolicy = RepublishPolicy(),
@@ -276,6 +350,13 @@ class PollingWorker(
             return count
         }
 
+        /**
+         * Builds a connected-network [PeriodicWorkRequest] for [PollingWorker] with the
+         * given [intervalMinutes] (clamped to WorkManager's 15-minute minimum).
+         *
+         * @param intervalMinutes Requested repeat interval in minutes.
+         * @return Configured [PeriodicWorkRequest].
+         */
         fun buildPeriodicWorkRequest(intervalMinutes: Long): PeriodicWorkRequest {
             val constraints = Constraints.Builder()
                 .setRequiredNetworkType(NetworkType.CONNECTED)
@@ -290,14 +371,33 @@ class PollingWorker(
                 .build()
         }
 
+        /**
+         * Schedules periodic republish work via [RepublishWorker.scheduleRepublishWork].
+         *
+         * @param context Android application context.
+         * @param intervalMinutes Requested repeat interval in minutes.
+         */
         fun scheduleRepublishWork(context: Context, intervalMinutes: Long) {
             RepublishWorker.scheduleRepublishWork(context, intervalMinutes)
         }
 
+        /**
+         * Cancels periodic republish work via [RepublishWorker.cancelRepublishWork].
+         *
+         * @param context Android application context.
+         */
         fun cancelRepublishWork(context: Context) {
             RepublishWorker.cancelRepublishWork(context)
         }
 
+        /**
+         * Builds a battery- and Doze-aware [PeriodicWorkRequest] using
+         * [BatteryOptimizationHelper.evaluatePowerProfile].
+         *
+         * @param context Android application context.
+         * @param baseIntervalMinutes Desired base interval in minutes before power adjustment.
+         * @return Configured [PeriodicWorkRequest].
+         */
         fun buildDozeAwarePeriodicWorkRequest(
             context: Context,
             baseIntervalMinutes: Long = 15L
@@ -316,6 +416,12 @@ class PollingWorker(
                 .build()
         }
 
+        /**
+         * Enqueues unique periodic background polling work (`KEEP` policy) if not already scheduled.
+         *
+         * @param context Android application context.
+         * @param intervalMinutes Base repeat interval in minutes.
+         */
         fun enqueuePeriodicWork(context: Context, intervalMinutes: Long = 15L) {
             try {
                 val periodicWork = buildDozeAwarePeriodicWorkRequest(context, intervalMinutes)
@@ -330,6 +436,11 @@ class PollingWorker(
             }
         }
 
+        /**
+         * Cancels the unique periodic background polling work identified by [WORK_NAME].
+         *
+         * @param context Android application context.
+         */
         fun cancelPeriodicWork(context: Context) {
             try {
                 WorkManager.getInstance(context).cancelUniqueWork(WORK_NAME)
@@ -338,6 +449,11 @@ class PollingWorker(
             }
         }
 
+        /**
+         * Enqueues an expedited one-shot [PollingWorker] execution when network connectivity is available.
+         *
+         * @param context Android application context.
+         */
         fun enqueueImmediateOneShot(context: Context) {
             try {
                 val constraints = Constraints.Builder()

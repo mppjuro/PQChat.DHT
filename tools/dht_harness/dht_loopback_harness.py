@@ -30,23 +30,36 @@ matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 
 
-# Payload size strictly matches BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES (900 bytes)
+#: Maximum binary frame payload size in bytes matching ``BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES``.
 MAX_FRAME_PAYLOAD_BYTES = 900
+
+#: Maximum Bencode value payload size in bytes permitted by BEP 44.
 BEP44_MAX_BENCODE_VALUE_BYTES = 1000
 
 
 @dataclass
 class NetworkProfile:
+    """Network delay, loss, and NAT/RRC characteristics for a simulation profile."""
+
+    #: Short uppercase identifier for the network environment profile.
     name: str
+    #: Human-readable profile name used in reports and charts.
     display_name: str
+    #: Baseline round-trip latency in milliseconds.
     base_rtt_ms: float
+    #: Symmetric uniform RTT jitter range in milliseconds.
     jitter_ms: float
+    #: Probability of per-hop UDP packet loss.
     packet_loss_rate: float
+    #: UDP NAT binding timeout in seconds.
     nat_timeout_sec: int
+    #: Probability of KRPC retransmission on a hop.
     retransmit_prob: float
+    #: Probability of LTE RRC tail-state promotion penalty.
     rrc_tail_promotion_prob: float
 
 
+#: Preconfigured network environment profiles keyed by environment identifier.
 PROFILES = {
     "WIFI": NetworkProfile(
         name="WIFI",
@@ -83,20 +96,37 @@ PROFILES = {
 
 @dataclass
 class TelemetryRecord:
+    """Single loopback or retention measurement record exported to CSV."""
+
+    #: Monotonic numeric identifier for the measurement trial.
     measurement_id: int
+    #: Unix epoch timestamp of the trial in milliseconds.
     timestamp_epoch_ms: int
+    #: Provenance tag (``"MEASURED"`` or ``"SIMULATED"``).
     data_source: str  # "MEASURED" or "SIMULATED"
+    #: Network profile name (e.g., ``"WIFI"``, ``"LTE"``, ``"RESTRICTIVE_NAT"``).
     network_environment: str
+    #: Operation identifier (``"LOOPBACK_PUT_GET"`` or ``"RETENTION_PROBE"``).
     operation: str
+    #: Measured or simulated PUT RTT in milliseconds.
     rtt_put_ms: float
+    #: Measured or simulated GET RTT in milliseconds.
     rtt_get_ms: float
+    #: Combined PUT and GET round-trip latency in milliseconds.
     rtt_total_ms: float
+    #: Whether the end-to-end delivery or retention probe succeeded.
     delivery_success: bool
+    #: Total number of KRPC retransmissions incurred during the trial.
     retransmissions: int
+    #: Elapsed time in hours between initial PUT and retention probe.
     retention_hours: float
+    #: Whether periodic DHT republishing was active for the record.
     republish_enabled: bool
+    #: Number of DHT nodes queried during the operation.
     nodes_queried: int
+    #: Number of DHT nodes that returned a valid response.
     nodes_responded: int
+    #: Error reason code, or ``"NONE"`` on success.
     error_code: str
 
 
@@ -323,6 +353,7 @@ def load_measured_records(
 
 
 def compute_env_stats(records_env: List[TelemetryRecord], profile: NetworkProfile, data_source: str) -> Dict:
+    """Compute delivery success rate, RTT percentiles, and retransmission averages for one profile."""
     successful = [r for r in records_env if r.delivery_success]
     success_rate = (len(successful) / len(records_env)) * 100.0 if records_env else 0.0
 
@@ -355,6 +386,7 @@ def run_full_harness(
     retention_csv_path: Optional[str] = None,
     output_dir: Optional[str] = None,
 ) -> None:
+    """Run loopback and retention simulations, compare against measured CSVs, and render charts."""
     print("=" * 86)
     print("PQChat.DHT - Automated Loopback & Retention Telemetry: MEASURED vs SIMULATED")
     print("=" * 86)

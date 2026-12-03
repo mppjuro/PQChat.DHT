@@ -17,13 +17,37 @@ import java.util.zip.CRC32
  */
 object ShamirSecretSharing {
 
+    /**
+     * Expected byte length of the Master Identity Seed (`32` bytes).
+     */
     const val MASTER_IDENTITY_SEED_SIZE = 32
+    /**
+     * Default Shamir reconstruction threshold `k` (`2` shares).
+     */
     const val DEFAULT_THRESHOLD = 2
+    /**
+     * Default total number of generated shares `n` (`3` shares).
+     */
     const val DEFAULT_TOTAL_SHARES = 3
+    /**
+     * Maximum secret payload size supported by binary share framing (`1024` bytes).
+     */
     const val MAX_SECRET_SIZE = 1024
+    /**
+     * Fixed binary share header size in bytes (`14` bytes: magic + version + k + n + index + secretId + length).
+     */
     const val SHARE_HEADER_SIZE = 14 // MAGIC(4) + VER(1) + k(1) + n(1) + idx(1) + secretId(4) + len(2)
+    /**
+     * Fixed binary share trailer size in bytes (`4`-byte CRC32 checksum).
+     */
     const val SHARE_TRAILER_SIZE = 4 // CRC32(4)
+    /**
+     * URI-like prefix used when encoding Shamir shares into recovery QR strings.
+     */
     const val QR_PREFIX = "PQCHAT-SSS-V1:"
+    /**
+     * Binary share framing protocol version (`0x01`).
+     */
     const val SHARE_VERSION: Byte = 0x01
 
     private val SHARE_MAGIC = byteArrayOf(0x50, 0x51, 0x53, 0x53) // "PQSS"
@@ -32,16 +56,37 @@ object ShamirSecretSharing {
      * Single threshold share bound to a secret commitment ([secretId]).
      */
     data class Share(
+        /**
+         * 1-based evaluation x-coordinate (`1..totalShares`) for this share.
+         */
         val index: Int,
+        /**
+         * Minimum number of distinct shares `k` required to reconstruct the secret.
+         */
         val threshold: Int,
+        /**
+         * Total number of shares `n` generated in this split set.
+         */
         val totalShares: Int,
+        /**
+         * 4-byte truncated SHA-256 commitment identifying the shared secret.
+         */
         val secretId: ByteArray,
+        /**
+         * Share y-coordinate bytes matching the length of the original secret.
+         */
         val data: ByteArray
     ) {
+        /**
+         * Zeroes the sensitive share payload [data] in memory.
+         */
         fun zero() {
             data.fill(0)
         }
 
+        /**
+         * Serializes this share into its CRC32-authenticated binary wire/backup format.
+         */
         fun encodeBinary(): ByteArray {
             require(threshold in 2..255) { "Threshold must be in 2..255" }
             require(totalShares in threshold..255) { "Total shares must be in threshold..255" }
@@ -66,11 +111,17 @@ object ShamirSecretSharing {
             return bb.array()
         }
 
+        /**
+         * Encodes this share as a URL-safe Base64 string prefixed with [QR_PREFIX] for QR/paper backup.
+         */
         fun encodeQrString(): String {
             val encoded = Base64.getUrlEncoder().withoutPadding().encodeToString(encodeBinary())
             return QR_PREFIX + encoded
         }
 
+        /**
+         * Compares two [Share] instances by metadata fields and byte-array content equality.
+         */
         override fun equals(other: Any?): Boolean {
             if (this === other) return true
             if (other !is Share) return false
@@ -81,6 +132,9 @@ object ShamirSecretSharing {
                 data.contentEquals(other.data)
         }
 
+        /**
+         * Computes a content-based hash code across all share parameters and byte arrays.
+         */
         override fun hashCode(): Int {
             var result = index
             result = 31 * result + threshold
@@ -134,6 +188,9 @@ object ShamirSecretSharing {
 
     // ==================== Secret Splitting & Reconstruction ====================
 
+    /**
+     * Derives a 16-character uppercase hexadecimal identity fingerprint from a 32-byte [masterSeed].
+     */
     fun deriveIdentityFingerprint(masterSeed: ByteArray): String {
         require(masterSeed.size == MASTER_IDENTITY_SEED_SIZE) {
             "Master identity seed must be $MASTER_IDENTITY_SEED_SIZE bytes"
@@ -150,6 +207,9 @@ object ShamirSecretSharing {
         }
     }
 
+    /**
+     * Splits a 32-byte Master Identity Seed into [totalShares] Shamir shares requiring [threshold] to recover.
+     */
     fun splitMasterIdentitySeed(
         masterSeed: ByteArray,
         threshold: Int = DEFAULT_THRESHOLD,
@@ -162,6 +222,9 @@ object ShamirSecretSharing {
         return split(masterSeed, threshold, totalShares, random)
     }
 
+    /**
+     * Splits an arbitrary [secret] (`1..1024` bytes) into [totalShares] shares with threshold [threshold] over GF(256).
+     */
     fun split(
         secret: ByteArray,
         threshold: Int = DEFAULT_THRESHOLD,
@@ -211,6 +274,9 @@ object ShamirSecretSharing {
         }
     }
 
+    /**
+     * Reconstructs and verifies a 32-byte Master Identity Seed from at least `k` compatible [shares].
+     */
     fun combineMasterIdentitySeed(shares: List<Share>): ByteArray {
         val secret = combine(shares)
         if (secret.size != MASTER_IDENTITY_SEED_SIZE) {
@@ -222,6 +288,9 @@ object ShamirSecretSharing {
         return secret
     }
 
+    /**
+     * Reconstructs a secret from [shares] via Lagrange interpolation at zero, cross-checking redundant shares and `secretId`.
+     */
     fun combine(shares: List<Share>): ByteArray {
         require(shares.size >= 2) { "At least 2 shares are required to reconstruct a secret" }
 
@@ -309,6 +378,9 @@ object ShamirSecretSharing {
 
     // ==================== Binary & QR Serialization ====================
 
+    /**
+     * Parses and CRC32-verifies a binary-encoded [Share] from [raw] bytes.
+     */
     fun decodeBinary(raw: ByteArray): Share {
         require(raw.size >= SHARE_HEADER_SIZE + 1 + SHARE_TRAILER_SIZE) {
             "Share binary too short (${raw.size} bytes)"
@@ -347,6 +419,9 @@ object ShamirSecretSharing {
         )
     }
 
+    /**
+     * Decodes a [QR_PREFIX]-prefixed Base64 QR recovery string into a verified [Share].
+     */
     fun decodeQrString(text: String): Share {
         val trimmed = text.trim()
         require(trimmed.startsWith(QR_PREFIX)) { "Missing $QR_PREFIX header in recovery QR string" }

@@ -13,8 +13,19 @@ import java.util.concurrent.CopyOnWriteArrayList
  * raw buffer dumps, and pairing QR payloads can never reach Android logcat or stdout.
  */
 abstract class LogTree {
+    /**
+     * Returns whether a log record at [priority] with [tag] should be sanitized and emitted.
+     */
     open fun isLoggable(priority: Int, tag: String): Boolean = true
 
+    /**
+     * Sanitizes [message] and [throwable] via [SecureLog] and delegates emission to [emit] if loggable.
+     *
+     * @param priority Android [Log] priority level.
+     * @param tag Log tag identifying the source subsystem.
+     * @param message Raw log message to redact before output.
+     * @param throwable Optional exception whose message will be redacted before output.
+     */
     fun log(priority: Int, tag: String, message: String, throwable: Throwable? = null) {
         if (!isLoggable(priority, tag)) return
         val sanitizedMessage = SecureLog.redactAndHash(message)
@@ -104,6 +115,9 @@ object SecureLog {
     open class OpsecSha256RedactingTree(
         private val sink: (Int, String, String, Throwable?) -> Unit = defaultAndroidSink
     ) : LogTree() {
+        /**
+         * Enables emission for all log levels in debug builds and `INFO` or higher in release builds.
+         */
         override fun isLoggable(priority: Int, tag: String): Boolean {
             return BuildConfig.DEBUG || priority >= Log.INFO
         }
@@ -131,39 +145,66 @@ object SecureLog {
         trees.add(OpsecSha256RedactingTree())
     }
 
+    /**
+     * Registers [tree] as an active log sink if not already planted.
+     */
     fun plant(tree: LogTree) {
         trees.addIfAbsent(tree)
     }
 
+    /**
+     * Removes a previously planted [tree] from the active log sinks.
+     */
     fun uproot(tree: LogTree) {
         trees.remove(tree)
     }
 
+    /**
+     * Removes all currently planted [LogTree] instances.
+     */
     fun uprootAll() {
         trees.clear()
     }
 
+    /**
+     * Replaces all planted trees with a fresh [OpsecSha256RedactingTree] instance.
+     */
     fun resetToDefaultTree() {
         trees.clear()
         trees.add(OpsecSha256RedactingTree())
     }
 
+    /**
+     * Dispatches a `VERBOSE` log message through all planted [LogTree] sinks after OPSEC redaction.
+     */
     fun v(tag: String, message: String, throwable: Throwable? = null) {
         dispatch(Log.VERBOSE, tag, message, throwable)
     }
 
+    /**
+     * Dispatches a `DEBUG` log message through all planted [LogTree] sinks after OPSEC redaction.
+     */
     fun d(tag: String, message: String, throwable: Throwable? = null) {
         dispatch(Log.DEBUG, tag, message, throwable)
     }
 
+    /**
+     * Dispatches an `INFO` log message through all planted [LogTree] sinks after OPSEC redaction.
+     */
     fun i(tag: String, message: String, throwable: Throwable? = null) {
         dispatch(Log.INFO, tag, message, throwable)
     }
 
+    /**
+     * Dispatches a `WARN` log message through all planted [LogTree] sinks after OPSEC redaction.
+     */
     fun w(tag: String, message: String, throwable: Throwable? = null) {
         dispatch(Log.WARN, tag, message, throwable)
     }
 
+    /**
+     * Dispatches an `ERROR` log message through all planted [LogTree] sinks after OPSEC redaction.
+     */
     fun e(tag: String, message: String, throwable: Throwable? = null) {
         dispatch(Log.ERROR, tag, message, throwable)
     }

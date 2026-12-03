@@ -35,18 +35,37 @@ import kotlin.math.sqrt
  */
 object VoiceCodec {
 
+    /** Audio sample rate in Hz (`8000` Hz mono). */
     const val SAMPLE_RATE = 8000
+
+    /** PCM samples per 25 ms analysis/synthesis frame (`200` samples). */
     const val FRAME_SAMPLES = 200 // 25 ms at 8 kHz
+
+    /** Compressed byte length per 25 ms speech frame (`4` bytes = 32 bits). */
     const val BYTES_PER_FRAME = 4
+
+    /** Compressed throughput in bytes per second (`160` bytes/s). */
     const val BYTES_PER_SECOND = 160 // 40 frames/sec * 4 bytes
+
+    /** Compressed speech bitrate in bits per second (`1280` bps). */
     const val BITS_PER_SECOND = 1280
 
+    /** Maximum compressed voice bytes carried in a single 900-byte BEP-44 frame (`840` B). */
     const val MAX_FRAME_VOICE_BYTES = 840 // Fits in 1 BEP 44 frame (859 B inner - 19 B header)
+
+    /** Maximum number of BEP-44 frames permitted per push-to-talk voice note (`3`). */
     const val MAX_VOICE_NOTE_SEGMENTS = 3
+
+    /** Maximum total compressed voice note payload across all segments (`2520` B, ~15.75s). */
     const val MAX_TOTAL_VOICE_BYTES = MAX_FRAME_VOICE_BYTES * MAX_VOICE_NOTE_SEGMENTS // 2520 B (~15.75s)
 
+    /** Codec mode identifier byte for 8 kHz 1280 bps LPC-10 speech encoding (`0x01`). */
     const val CODEC_MODE_LPC_8K_1280: Byte = 0x01
+
+    /** Backwards-compatible alias for [CODEC_MODE_LPC_8K_1280]. */
     const val CODEC_MODE_LPC10_COMPACT: Byte = CODEC_MODE_LPC_8K_1280
+
+    /** Alias for [FRAME_SAMPLES] specifying PCM samples per frame (`200`). */
     const val FRAME_SIZE = FRAME_SAMPLES
 
     private const val PREEMPH_COEFF = 0.9375

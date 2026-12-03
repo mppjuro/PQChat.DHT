@@ -8,10 +8,15 @@ import java.net.URLEncoder
  * and offline emergency/safety status messages embedded within BEP 44 micro-payloads.
  */
 data class LocationPinData(
+    /** WGS84 latitude in decimal degrees. */
     val latitude: Double,
+    /** WGS84 longitude in decimal degrees. */
     val longitude: Double,
+    /** Altitude in meters above sea level, defaulting to `0.0`. */
     val altitude: Double = 0.0,
+    /** Horizontal accuracy radius in meters, defaulting to `0.0f`. */
     val accuracy: Float = 0.0f,
+    /** Optional human-readable label or emergency status note attached to the pin. */
     val note: String = ""
 ) {
     /**
@@ -34,7 +39,11 @@ data class LocationPinData(
         return "geo:$latitude,$longitude?alt=$altitude&acc=$accuracy&note=$encodedNote"
     }
 
+    /**
+     * Parsing helpers for `geo:` location pin payloads.
+     */
     companion object {
+        /** Parses a `geo:` payload string into a [LocationPinData] instance, or returns null if malformed. */
         fun parse(text: String?): LocationPinData? {
             if (text == null || !text.startsWith("geo:")) return null
             return try {
@@ -79,5 +88,6 @@ data class LocationPinData(
     }
 }
 
+/** Backward-compatible type alias for [LocationPinData]. */
 typealias LocationPinHelper = LocationPinData
 

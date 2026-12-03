@@ -5,12 +5,22 @@ import java.security.SecureRandom
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
+/**
+ * Shared cryptographic primitives including CSPRNG generation, SHA/HMAC digests,
+ * constant-time byte-array comparison, and hexadecimal encoding utilities.
+ */
 object CryptoUtils {
     private val threadLocalSecureRandom = ThreadLocal.withInitial { SecureRandom() }
 
+    /**
+     * Thread-local [SecureRandom] instance for thread-safe cryptographic randomness without contention.
+     */
     val secureRandom: SecureRandom
         get() = threadLocalSecureRandom.get() ?: SecureRandom()
 
+    /**
+     * Generates [length] cryptographically secure random bytes using [secureRandom].
+     */
     fun secureRandomBytes(length: Int): ByteArray {
         val bytes = ByteArray(length)
         secureRandom.nextBytes(bytes)
@@ -73,6 +83,9 @@ object CryptoUtils {
         return result == 0
     }
 
+    /**
+     * Encodes [bytes] into a lowercase hexadecimal string.
+     */
     fun toHex(bytes: ByteArray): String {
         val sb = StringBuilder(bytes.size * 2)
         for (b in bytes) {
@@ -81,6 +94,9 @@ object CryptoUtils {
         return sb.toString()
     }
 
+    /**
+     * Decodes a hexadecimal string [hex] into its raw byte-array representation.
+     */
     fun fromHex(hex: String): ByteArray {
         val len = hex.length
         val data = ByteArray(len / 2)

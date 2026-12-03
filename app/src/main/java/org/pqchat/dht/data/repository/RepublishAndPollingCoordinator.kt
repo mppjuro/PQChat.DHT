@@ -46,12 +46,17 @@ internal class RepublishAndPollingCoordinator(
 ) {
     private val poissonFlushMutex = Mutex()
 
+    /** Marks `messageId` as `EXPIRED_OFFLINE` and unregisters any active republish task for it. */
     suspend fun markMessageExpiredOffline(messageId: Long) = withContext(Dispatchers.IO) {
         ctx.messageDao.updateStatus(messageId, "EXPIRED_OFFLINE")
         PollingWorker.unregisterRepublishTask(messageId)
         ctx.onRepublishTaskUpdated?.invoke()
     }
 
+    /**
+     * Marks all pending-delivery messages older than `maxTtlMs` relative to `currentTimeMs` as
+     * `EXPIRED_OFFLINE`, returning the list of expired message IDs.
+     */
     suspend fun expireOutdatedPendingMessages(
         maxTtlMs: Long,
         currentTimeMs: Long = System.currentTimeMillis()
@@ -133,6 +138,10 @@ internal class RepublishAndPollingCoordinator(
         return targets
     }
 
+    /**
+     * Executes decoy DHT `get` operations drawn from the decoy target pool (optionally scoped to
+     * `contactId`) to obscure real polling patterns, harvesting any valid signed items encountered.
+     */
     suspend fun executeDecoyGets(contactId: String? = null): Int = withContext(Dispatchers.IO) {
         if (ctx.isFastTestMode || !ctx.enableDecoyGets) return@withContext 0
         val count = computeDecoyGetCount(ctx.decoyGetRatio)
@@ -155,6 +164,10 @@ internal class RepublishAndPollingCoordinator(
         queried
     }
 
+    /**
+     * Verifies the Ed25519 signature of an undecryptable DHT mutable `item` at `target` and
+     * adds it to `BlindRepublishPool` if valid.
+     */
     fun harvestUndecryptableItem(target: ByteArray, item: DhtLeafNode.MutableItem) {
         if (item.k.size != 32 || item.sig.size != 64) return
         ctx.blindRepublishPool.verifyAndAdd(
@@ -193,15 +206,22 @@ internal class RepublishAndPollingCoordinator(
         return false
     }
 
+    /** Returns a snapshot of all unacknowledged pending group control records. */
     fun getPendingGroupControls(): List<ChatRepository.PendingGroupControlRecord> =
         ctx.pendingGroupControls.values.toList()
 
+    /** Returns the number of unacknowledged pending group control records. */
     fun getPendingGroupControlCount(): Int = ctx.pendingGroupControls.size
 
+    /** Clears all tracked pending group control records from memory. */
     fun clearPendingGroupControls() {
         ctx.pendingGroupControls.clear()
     }
 
+    /**
+     * Polls DHT ACK targets for pending group control records (filtered by `contactId` when
+     * provided), removing confirmed records and writing 900-byte tombstones to their original slots.
+     */
     suspend fun checkPendingGroupControlAcks(contactId: String? = null): Int = withContext(Dispatchers.IO) {
         val targets = if (contactId != null) {
             ctx.pendingGroupControls.values.filter { it.contactId == contactId }
@@ -253,6 +273,10 @@ internal class RepublishAndPollingCoordinator(
         acksFound
     }
 
+    /**
+     * Polls DHT cover-ACK targets for pending outgoing messages and read-receipt updates
+     * (optionally filtered to `contactId`), updating message statuses and writing tombstones.
+     */
     suspend fun checkPendingAcks(contactId: String? = null): Int = withContext(Dispatchers.IO) {
         val candidates = if (contactId != null) {
             ctx.messageDao.getAwaitingAckOrReadMessagesForContact(contactId)
@@ -353,6 +377,10 @@ internal class RepublishAndPollingCoordinator(
         return changed
     }
 
+    /**
+     * Marks pending outgoing messages for `contactId` with sequence numbers strictly below
+     * `lastReceivedSeq` as `DELIVERED` and overwrites their DHT slots with tombstones.
+     */
     suspend fun processPiggybackedAck(contactId: String, lastReceivedSeq: Int) = withContext(Dispatchers.IO) {
         if (lastReceivedSeq <= 0) return@withContext
         val pending = ctx.messageDao.getPendingDeliveryMessagesForContact(contactId)
@@ -389,6 +417,10 @@ internal class RepublishAndPollingCoordinator(
         }
     }
 
+    /**
+     * Registers `task` and launches a coroutine loop that periodically republishes its payload
+     * according to `policy` until acknowledged, expired, or maximum retries are reached.
+     */
     fun startRepublishLoopForMessage(
         task: PollingWorker.RepublishTask,
         policy: RepublishPolicy? = null
@@ -438,6 +470,10 @@ internal class RepublishAndPollingCoordinator(
         }
     }
 
+    /**
+     * Executes a single republishing pass over all registered unacknowledged messages using `policy`
+     * and `currentTimeMs`, returning the count of republished items.
+     */
     suspend fun republishUnacknowledgedMessages(
         policy: RepublishPolicy = RepublishPolicy(),
         currentTimeMs: Long = System.currentTimeMillis()
@@ -462,6 +498,10 @@ internal class RepublishAndPollingCoordinator(
         )
     }
 
+    /**
+     * Enqueues a 20-byte DHT `target` into the bounded FIFO pre-warm queue, deduplicating any
+     * identical target already present.
+     */
     fun enqueuePreWarmTarget(target: ByteArray) {
         if (target.size != 20) return
         val copy = target.copyOf()
@@ -472,6 +512,10 @@ internal class RepublishAndPollingCoordinator(
         }
     }
 
+    /**
+     * Pre-warms up to `budget` DHT routing-table lookup paths, prioritizing `focusContactId`,
+     * queued pre-warm targets, remaining contacts, and decoy addresses with intra-batch jitter.
+     */
     suspend fun executePreWarmBatch(
         focusContactId: String? = null,
         budget: Int = ctx.pollBatchSize
@@ -536,14 +580,20 @@ internal class RepublishAndPollingCoordinator(
         shuffled.size
     }
 
+    /** Pre-warms the next expected incoming targets across all contacts within the default batch budget. */
     suspend fun preWarmAllContactsNextTargets() {
         executePreWarmBatch(focusContactId = null, budget = ctx.pollBatchSize)
     }
 
+    /** Pre-warms the next expected incoming target prioritizing `contactId`. */
     suspend fun preWarmContactNextTarget(contactId: String) {
         executePreWarmBatch(focusContactId = contactId, budget = ctx.pollBatchSize)
     }
 
+    /**
+     * Drains real frames from `OutboundPoissonQueue` directly onto the DHT when strict Poisson
+     * shaping is disabled and Tor transport is not blocked, discarding dummy cover frames.
+     */
     suspend fun flushOutboundPoissonQueue(): Int = withContext(Dispatchers.IO) {
         poissonFlushMutex.withLock {
             var count = 0
@@ -1465,6 +1515,10 @@ internal class RepublishAndPollingCoordinator(
         }
     }
 
+    /**
+     * Executes a single constant-size (`batchSize`) stratified polling cycle across 1-on-1 contacts,
+     * group member slots, pending ACK targets, coded attachment probes, and decoy targets.
+     */
     suspend fun pollConstantBatch(
         focusContactId: String? = null,
         batchSize: Int = ctx.pollBatchSize,
@@ -1768,6 +1822,10 @@ internal class RepublishAndPollingCoordinator(
         }
     }
 
+    /**
+     * Checks pending ACKs and polls incoming DHT slots concurrently for all persisted contacts,
+     * falling back to decoy GETs when no contacts exist.
+     */
     suspend fun pollAllContactsIncoming(): List<Boolean> = coroutineScope {
         checkPendingAcks(null)
         val contacts = ctx.contactDao.getAllContactsFlow().firstOrNull() ?: emptyList()
@@ -1782,6 +1840,9 @@ internal class RepublishAndPollingCoordinator(
         }.awaitAll()
     }
 
+    /**
+     * Checks pending ACKs and polls incoming DHT slots concurrently for the specified `contactIds`.
+     */
     suspend fun pollContactsIncoming(contactIds: List<String>): List<Boolean> = coroutineScope {
         contactIds.forEach { checkPendingAcks(it) }
         contactIds.map { contactId ->

@@ -16,9 +16,10 @@ import subprocess
 import sys
 
 # Polish diacritics in unicode escape form so that this script contains no raw characters
+#: Compiled regex matching Polish Unicode diacritic characters.
 POLISH_CHARS_REGEX = re.compile(r'[\u0105\u0107\u0119\u0142\u0144\u00f3\u015b\u017a\u017c\u0104\u0106\u0118\u0141\u0143\u00d3\u015a\u0179\u017b]')
 
-# Common diacritic-free Polish technical and UI terms
+#: Compiled regex matching common diacritic-free Polish technical and UI terms.
 POLISH_ASCII_WORDS_REGEX = re.compile(
     r'\b('
     r'sekund|sekunda|sekundy|minuta|minuty|minut|godzina|godziny|godzin|'
@@ -30,6 +31,7 @@ POLISH_ASCII_WORDS_REGEX = re.compile(
     re.IGNORECASE
 )
 
+#: Binary and archive file extensions skipped during text scanning.
 IGNORED_EXTENSIONS = {
     '.png', '.jpg', '.jpeg', '.gif', '.ico', '.webp',
     '.pdf', '.apk', '.bin', '.keystore', '.jks',
@@ -37,11 +39,13 @@ IGNORED_EXTENSIONS = {
     '.zip', '.tar', '.gz', '.7z'
 }
 
+#: Directory names excluded from repository language unification scans.
 IGNORED_PATHS = {
     '.git', '.gradle', 'build', '.idea', '.venv', 'venv', 'node_modules'
 }
 
 def is_ignored_path(path: str) -> bool:
+    """Returns True if the file path is inside an ignored directory or uses a binary extension."""
     normalized = path.replace('\\', '/')
     parts = normalized.split('/')
     for ignored in IGNORED_PATHS:
@@ -53,6 +57,7 @@ def is_ignored_path(path: str) -> bool:
     return False
 
 def get_tracked_files():
+    """Returns all git-tracked file paths in the repository, falling back to os.walk."""
     try:
         output = subprocess.check_output(['git', 'ls-files'], text=True, encoding='utf-8')
         files = [line.strip() for line in output.splitlines() if line.strip()]
@@ -68,6 +73,7 @@ def get_tracked_files():
         return all_files
 
 def is_exempt_line(file_path: str, line: str) -> bool:
+    """Returns True for explicitly exempted lines such as linter regexes and README BibTeX fields."""
     norm_path = file_path.replace('\\', '/')
     # Exempt this linter's own Polish ASCII keyword pattern definition
     if norm_path == 'scripts/check_language_unification.py':
@@ -85,12 +91,14 @@ def is_exempt_line(file_path: str, line: str) -> bool:
 
 
 def find_violations_in_line(line: str) -> list:
+    """Finds all Polish diacritics and disallowed Polish ASCII words in a single line."""
     matches = POLISH_CHARS_REGEX.findall(line)
     matches.extend(POLISH_ASCII_WORDS_REGEX.findall(line))
     return matches
 
 
 def check_files():
+    """Scans all tracked repository files for non-English text and returns an exit code."""
     files = get_tracked_files()
     violations = {}
     total_violation_count = 0

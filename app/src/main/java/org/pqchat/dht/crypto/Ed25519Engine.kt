@@ -4,21 +4,48 @@ import org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters
 import org.bouncycastle.crypto.params.Ed25519PublicKeyParameters
 import org.bouncycastle.crypto.signers.Ed25519Signer
 
+/**
+ * Ed25519 digital signature and ephemeral DHT slot key-derivation engine.
+ */
 object Ed25519Engine {
+    /**
+     * Ed25519 private seed size in bytes (`32` bytes).
+     */
     const val SEED_SIZE = 32
+    /**
+     * Ed25519 public key size in bytes (`32` bytes).
+     */
     const val PUBLIC_KEY_SIZE = 32
+    /**
+     * Ed25519 detached signature size in bytes (`64` bytes).
+     */
     const val SIGNATURE_SIZE = 64
 
+    /**
+     * Ed25519 key pair backed by its 32-byte private seed and 32-byte public key.
+     */
     data class KeyPair(
+        /**
+         * 32-byte Ed25519 private key seed.
+         */
         val seed: ByteArray,
+        /**
+         * 32-byte encoded Ed25519 public key.
+         */
         val publicKey: ByteArray
     ) {
+        /**
+         * Compares two [KeyPair] instances by byte-array content equality of [seed] and [publicKey].
+         */
         override fun equals(other: Any?): Boolean {
             if (this === other) return true
             if (other !is KeyPair) return false
             return seed.contentEquals(other.seed) && publicKey.contentEquals(other.publicKey)
         }
 
+        /**
+         * Computes a content-based hash code from [seed] and [publicKey].
+         */
         override fun hashCode(): Int {
             var result = seed.contentHashCode()
             result = 31 * result + publicKey.contentHashCode()

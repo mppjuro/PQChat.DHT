@@ -40,6 +40,7 @@ import java.util.concurrent.atomic.AtomicReference
 class Libp2pKademliaTransport(
     identitySeed: ByteArray = CryptoUtils.secureRandomBytes(32),
     private val listenPort: Int = -1,
+    /** Whether [rebootstrap] requires at least one known peer when auto-bootstrapping is enabled. */
     val autoBootstrap: Boolean = false,
     private val enableRelayHopService: Boolean = false,
     private val connectTimeoutMs: Int = 2500,
@@ -47,10 +48,20 @@ class Libp2pKademliaTransport(
     private val clockProvider: () -> Long = { System.currentTimeMillis() }
 ) : DhtClient {
 
+    /**
+     * Storage bounds and default public bootstrap endpoints for [Libp2pKademliaTransport].
+     */
     companion object {
+        /** Maximum number of BEP-44 records retained in the local LRU store. */
         const val MAX_LOCAL_RECORDS = 256
+
+        /** Maximum number of direct-stream frames cached in the local inbox LRU map. */
         const val MAX_DIRECT_INBOX_RECORDS = 512
+
+        /** Maximum number of peers tracked in the Kademlia routing table. */
         const val MAX_ROUTING_PEERS = 256
+
+        /** Default public libp2p bootstrap host and port pairs. */
         val DEFAULT_LIBP2P_BOOTSTRAP_PEERS: List<Pair<String, Int>> = listOf(
             "bootstrap.libp2p.io" to 4001,
             "ipfs.io" to 4001
@@ -63,14 +74,24 @@ class Libp2pKademliaTransport(
     )
     override val myNodeId: ByteArray = Ed25519Engine.computeTarget(myKeyPair.publicKey)
 
+    /**
+     * Routing and reachability descriptor for a remote libp2p peer.
+     */
     data class Libp2pPeer(
+        /** 20-byte Kademlia node identifier (`SHA-1(pk)`). */
         val nodeId: ByteArray,
+        /** Direct TCP hostname or IP address of the peer. */
         val host: String,
+        /** Direct TCP listen port of the peer. */
         val port: Int,
+        /** Optional Circuit Relay v2 hop hostname if the peer is behind NAT. */
         val relayHost: String? = null,
+        /** Optional Circuit Relay v2 hop TCP port if the peer is behind NAT. */
         val relayPort: Int? = null,
+        /** Epoch timestamp in milliseconds when this peer was last observed. */
         var lastSeenMs: Long = System.currentTimeMillis()
     ) {
+        /** Canonical deduplication key combining endpoint host/port, relay endpoint, and hex node ID. */
         val endpointKey: String
             get() = "${host}:${port}:${relayHost ?: ""}:${relayPort ?: 0}:${CryptoUtils.toHex(nodeId)}"
     }
@@ -89,6 +110,7 @@ class Libp2pKademliaTransport(
     private var acceptJob: Job? = null
     private var boundListenPort: Int = if (listenPort > 0) listenPort else -1
 
+    /** Bound local TCP listen port when the server socket is active, or the configured port fallback. */
     val localPort: Int
         get() = serverSocket?.localPort ?: boundListenPort
 
@@ -123,24 +145,30 @@ class Libp2pKademliaTransport(
     @Volatile
     private var _replicationK: Int = DhtLeafNode.DEFAULT_K
 
+    /** Controls whether direct `/pqchat/direct/1.0.0` frame pushing is permitted. */
     @Volatile
     var directStreamEnabled: Boolean = true
 
+    /** True if the most recent outbound operation traversed a Circuit Relay v2 hop. */
     @Volatile
     var lastOperationUsedRelay: Boolean = false
         private set
 
+    /** True if the most recent GET or PUT completed via the `/pqchat/direct/1.0.0` direct stream. */
     @Volatile
     var lastOperationUsedDirectStream: Boolean = false
         private set
 
+    /** Error message from the most recent failed direct-stream attempt, or null if none. */
     @Volatile
     var lastDirectStreamError: String? = null
         private set
 
+    /** Optional callback invoked immediately when a verified frame arrives over `/pqchat/direct/1.0.0`. */
     var onDirectFrameReceived: ((target: ByteArray, item: DhtLeafNode.MutableItem, packetType: TransportPacketType) -> Unit)? = null
 
     private val _autoNatStatus = MutableStateFlow(AutoNatStatus.UNKNOWN)
+    /** Observable NAT reachability status determined via AutoNAT probes or relay reservations. */
     val autoNatStatus: StateFlow<AutoNatStatus> = _autoNatStatus.asStateFlow()
 
     private val _lastOperationMetrics = AtomicReference(DhtOpMetrics())
@@ -151,8 +179,10 @@ class Libp2pKademliaTransport(
     private val _totalDirectStreamPushes = AtomicLong(0L)
     private val _totalDirectStreamHits = AtomicLong(0L)
 
+    /** Total number of successful direct-stream frame batch pushes. */
     val totalDirectStreamPushes: Long
         get() = _totalDirectStreamPushes.get()
+    /** Total number of `getMutable` lookups satisfied directly from the local direct-stream inbox. */
     val totalDirectStreamHits: Long
         get() = _totalDirectStreamHits.get()
 
@@ -242,6 +272,7 @@ class Libp2pKademliaTransport(
         scope.cancel()
     }
 
+    /** Inserts or refreshes a [Libp2pPeer] in the bounded Kademlia routing table. */
     fun addPeer(peer: Libp2pPeer) {
         val key = CryptoUtils.toHex(peer.nodeId)
         if (routingPeers.size >= MAX_ROUTING_PEERS && !routingPeers.containsKey(key)) {
@@ -251,6 +282,7 @@ class Libp2pKademliaTransport(
         routingPeers[key] = peer
     }
 
+    /** Registers a peer in the Kademlia routing table from raw socket and optional relay addresses. */
     fun addPeer(nodeId: ByteArray, address: InetSocketAddress, relayAddress: InetSocketAddress? = null) {
         val host = if (address.isUnresolved) address.hostName else (address.address?.hostAddress ?: address.hostString)
         val relayHost = relayAddress?.let {
@@ -259,6 +291,7 @@ class Libp2pKademliaTransport(
         addPeer(Libp2pPeer(nodeId = nodeId.copyOf(), host = host, port = address.port, relayHost = relayHost, relayPort = relayAddress?.port))
     }
 
+    /** Registers a Circuit Relay v2 hop peer and sets it as the active fallback relay. */
     fun addRelayPeer(relayNodeId: ByteArray, host: String, port: Int): Libp2pPeer {
         val relay = Libp2pPeer(nodeId = relayNodeId.copyOf(), host = host, port = port)
         addPeer(relay)
@@ -266,16 +299,20 @@ class Libp2pKademliaTransport(
         return relay
     }
 
+    /** Returns a snapshot of all peers currently in the Kademlia routing table. */
     fun getPeers(): List<Libp2pPeer> = routingPeers.values.toList()
 
+    /** Registers a peer eligible for direct `/pqchat/direct/1.0.0` frame delivery. */
     fun registerDirectPeer(peer: Libp2pPeer) {
         directPeers[CryptoUtils.toHex(peer.nodeId)] = peer
     }
 
+    /** Removes a previously registered direct peer identified by [nodeId]. */
     fun unregisterDirectPeer(nodeId: ByteArray) {
         directPeers.remove(CryptoUtils.toHex(nodeId))
     }
 
+    /** Returns a snapshot of all registered direct-stream peers. */
     fun getDirectPeers(): List<Libp2pPeer> = directPeers.values.toList()
 
     /**
@@ -300,6 +337,7 @@ class Libp2pKademliaTransport(
         return routingPeers.size + extraDirect
     }
 
+    /** Signs and stores a mutable record directly in the local store for test scenarios. */
     fun storeLocalRecordForTest(
         target: ByteArray,
         v: ByteArray,
@@ -404,6 +442,10 @@ class Libp2pKademliaTransport(
         return openRelayedStream(rHost, rPort, peer.nodeId, connectTimeoutOverrideMs, readTimeoutOverrideMs) to true
     }
 
+    /**
+     * Opens a Circuit Relay v2 stream through [relayHost]:[relayPort] to [targetNodeId]
+     * using `/libp2p/circuit/relay/0.2.0/hop`.
+     */
     @Throws(IOException::class)
     fun openRelayedStream(
         relayHost: String,
@@ -443,6 +485,9 @@ class Libp2pKademliaTransport(
 
     // ==================== AutoNAT & Circuit Relay v2 ====================
 
+    /**
+     * Sends a `/libp2p/autonat/1.0.0` dial-back probe to [peer] and updates [autoNatStatus].
+     */
     suspend fun probeAutoNat(
         peer: Libp2pPeer,
         advertisedHost: String = "127.0.0.1",

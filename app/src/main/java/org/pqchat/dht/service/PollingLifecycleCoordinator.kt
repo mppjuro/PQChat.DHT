@@ -33,9 +33,11 @@ class PollingLifecycleCoordinator(
         private set
     private var isRegistered = false
 
+    /** Current adaptive polling state exposed by the underlying polling manager. */
     val currentState: org.pqchat.dht.traffic.AdaptivePollingManager.PollingState
         get() = pollingScheduler.pollingManager.currentState.value
 
+    /** Companion constants for [PollingLifecycleCoordinator]. */
     companion object {
         private const val TAG = "PollingLifecycleCoordinator"
     }
@@ -121,6 +123,12 @@ class PollingLifecycleCoordinator(
         screenStateReceiver = null
     }
 
+    /**
+     * Lifecycle callback invoked when the application process enters the foreground;
+     * updates the polling manager with the current screen interactive state and foreground flag.
+     *
+     * @param owner The lifecycle owner transitioning to `STARTED`.
+     */
     override fun onStart(owner: LifecycleOwner) {
         SecureLog.d(TAG, "Process entered foreground (onStart)")
         val isScreenOn = isScreenInteractive(context)
@@ -130,6 +138,12 @@ class PollingLifecycleCoordinator(
         )
     }
 
+    /**
+     * Lifecycle callback invoked when the application process moves to the background;
+     * updates the polling manager with the current screen interactive state and cleared foreground flag.
+     *
+     * @param owner The lifecycle owner transitioning out of `STARTED`.
+     */
     override fun onStop(owner: LifecycleOwner) {
         SecureLog.d(TAG, "Process entered background (onStop)")
         val isScreenOn = isScreenInteractive(context)

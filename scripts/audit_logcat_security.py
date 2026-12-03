@@ -30,6 +30,7 @@ if hasattr(sys.stdout, "reconfigure"):
     except Exception:
         pass
 
+#: Default synthetic E2E plaintext probe strings that must never appear in application logs.
 DEFAULT_FORBIDDEN_PLAINTEXTS: Tuple[str, ...] = (
     "Hello_Bob_PQ_Direct_Message",
     "Hello_Alice_Direct_ACK_PQC",
@@ -45,16 +46,22 @@ DEFAULT_FORBIDDEN_PLAINTEXTS: Tuple[str, ...] = (
     "Post_Doze_Wake_Verified",
 )
 
+#: Compiled regex matching PEM-encoded private key headers in log lines.
 PEM_PRIVATE_KEY_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
+#: Compiled regex matching labeled hex or base64 cryptographic secret assignments.
 LABELED_SECRET_RE = re.compile(
     r"\b(?:privateKey|secretKey|masterKey|chainKey|msgKey|edSeed|seedInit|"
     r"sharedSecret|mlKemSecret|x25519Private|senderKey)\b\s*[:=]\s*"
     r"(?:[0-9a-fA-F]{32,}|[A-Za-z0-9+/=_-]{44,})",
     re.IGNORECASE,
 )
+#: Compiled regex matching logged 40-hex-character TARGET0 rendezvous digests.
 TARGET0_HEX_RE = re.compile(r"\bTARGET0\s*[:=]\s*[0-9a-fA-F]{40}\b", re.IGNORECASE)
+#: Compiled regex matching candidate Base64-encoded 864-byte pairing QR payloads.
 PAIRING_BASE64_RE = re.compile(r"(?<![A-Za-z0-9+/=])([A-Za-z0-9+/]{1150,1156}={0,2})(?![A-Za-z0-9+/=])")
+#: Compiled regex matching Java/Android AEADBadTagException authentication failures.
 AEAD_EXCEPTION_RE = re.compile(r"\b(?:javax\.crypto\.)?AEADBadTagException\b")
+#: Compiled regex matching Android StrictMode policy violation log entries.
 STRICT_MODE_RE = re.compile(
     r"(?:StrictMode policy violation|android\.os\.StrictMode\$[A-Za-z]*Violation\b)"
 )
@@ -63,6 +70,7 @@ STRICT_MODE_RE = re.compile(
 # Rendered chat bubbles legitimately expose message text to Accessibility/UI Automator, so these
 # test-harness-only lines are excluded from plaintext-leak matching while still being scanned for
 # private keys, seeds, TARGET0 digests, pairing QR payloads, AEAD errors, and StrictMode violations.
+#: Compiled regex matching UI Automator AccessibilityNodeInfoDumper invisible-child lines exempt from plaintext checks.
 UI_AUTOMATOR_DUMPER_SKIP_RE = re.compile(
     r"^(?:(?:\d{4}-)?\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d{3}\s+\d+\s+\d+\s+[VDIWEF]\s+|"
     r"(?:(?:\d{4}-)?\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d{3}\s+)?[VDIWEF]/)"
@@ -75,13 +83,18 @@ UI_AUTOMATOR_DUMPER_SKIP_RE = re.compile(
 class AuditFinding:
     """Single security finding discovered in a scanned log file (never holds secret text)."""
 
+    #: Normalized file path where the finding occurred.
     file_path: str
+    #: 1-based line number of the violating log entry.
     line_number: int
+    #: High-level violation category (for example, PRIVATE_KEY_OR_SEED_LEAK).
     category: str
+    #: Specific detection rule identifier triggered on the line.
     rule_id: str
 
 
 def _is_log_file_in_dir(path: Path) -> bool:
+    """Returns True if the given file path looks like a log or logcat dump file."""
     name_lower = path.name.lower()
     if name_lower.endswith(".log"):
         return True
@@ -125,6 +138,7 @@ def collect_target_files(inputs: Sequence[str]) -> List[Path]:
 
 
 def _contains_864_byte_pairing_b64(line: str) -> bool:
+    """Checks whether a log line contains a valid Base64 encoding of an 864-byte pairing QR payload."""
     for match in PAIRING_BASE64_RE.finditer(line):
         token = match.group(1)
         try:
@@ -230,6 +244,7 @@ def render_markdown_report(
 
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
+    """Parses command-line arguments for the logcat security leak auditor."""
     parser = argparse.ArgumentParser(description="Security leak auditor for Android logcat and emulator logs")
     parser.add_argument(
         "--input",
@@ -268,6 +283,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    """Executes the logcat audit workflow and exits non-zero on leaks or missing inputs."""
     args = parse_args(argv)
     inputs = args.inputs or ["/tmp/emu_*.log"]
     files = collect_target_files(inputs)

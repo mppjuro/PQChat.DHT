@@ -11,7 +11,10 @@ package org.pqchat.dht.research
  * - Traffic masking primitives (Cover ACK, CSPRNG Noise Dummy, Tombstone)
  * - Periodic empirical TTL retention probes
  */
-enum class PacketRole(val displayName: String) {
+enum class PacketRole(
+    /** Human-readable label describing this packet role for telemetry and CSV exports. */
+    val displayName: String
+) {
     /**
      * Initial outbound packet sent by user (original text, handshake, or media chunk).
      */

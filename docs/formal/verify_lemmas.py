@@ -18,6 +18,7 @@ import sys
 from typing import Any, Dict, List, Optional, Tuple
 
 
+#: Traceability metadata mapping each ProVerif model filename to its Kotlin functions, JVM tests, and scope.
 MODEL_TRACEABILITY: Dict[str, Dict[str, Any]] = {
     "pqchat_protocol.pv": {
         "title": "Unified Protocol (Hybrid KEM, SAS, CoverAckProtocol, Introducer 0x0C, Resync 0x0E)",
@@ -146,6 +147,7 @@ MODEL_TRACEABILITY: Dict[str, Dict[str, Any]] = {
     },
 }
 
+#: Required passing query substrings per ProVerif model to prevent silent lemma omissions.
 REQUIRED_LEMMA_PATTERNS: Dict[str, List[str]] = {
     "pqchat_protocol.pv": [
         "secret_read_bitmap",
@@ -162,8 +164,11 @@ REQUIRED_LEMMA_PATTERNS: Dict[str, List[str]] = {
     ],
 }
 
+#: Compiled regex matching ProVerif RESULT lines and extracting the query expression and verdict.
 RESULT_LINE_RE = re.compile(r"^RESULT\s+(.+?)\s+is\s+(true|false|cannot be proved)\.$")
+#: Compiled regex matching explicit model section delimiter headers in ProVerif output logs.
 MODEL_HEADER_RE = re.compile(r"===\s*MODEL:\s*([A-Za-z0-9_.\-]+\.pv)\s*===")
+#: Legacy header token to canonical .pv filename mapping for older verification log formats.
 LEGACY_SECTION_MAP = [
     ("pqchat_protocol.pv", "pqchat_protocol.pv"),
     ("pqchat_secrecy.pv", "pqchat_secrecy.pv"),
@@ -325,6 +330,7 @@ def render_markdown_summary(evaluation: Dict[str, Any]) -> str:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    """CLI entry point that parses ProVerif results, renders summaries, and returns an exit code."""
     parser = argparse.ArgumentParser(description="Verify ProVerif output dynamically and generate traceability summary")
     parser.add_argument("report_file", nargs="?", default="docs/formal/report.txt", help="Path to ProVerif report.txt")
     parser.add_argument("--summary-md", default=None, help="Optional path to write dynamic Markdown summary")

@@ -11,6 +11,12 @@ import java.nio.charset.StandardCharsets
  */
 open class BencodeException(message: String, cause: Throwable? = null) : IllegalArgumentException(message, cause)
 
+/**
+ * Canonical BEP-3 / BEP-44 Bencode encoder and bounded security-hardened decoder.
+ *
+ * Enforces strict depth, container-size, input-length, integer canonicity,
+ * and lexicographical dictionary key ordering checks during decoding.
+ */
 object Bencode {
 
     /** Default maximum allowable input byte array length (64 KB for UDP datagrams). */

@@ -18,20 +18,40 @@ import java.nio.ByteOrder
  */
 object RatchetChain {
 
+    /** Byte length of a unidirectional ratchet chain key (`64` bytes). */
     const val CHAIN_KEY_SIZE = 64
+
+    /** Byte length of a per-message AES-256-GCM key (`32` bytes). */
     const val MSG_KEY_SIZE = 32
+
+    /** Byte length of a per-slot Ed25519 private signing seed (`32` bytes). */
     const val ED_SEED_SIZE = 32
+
+    /** Total HKDF-Expand output bytes derived per ratchet step (`128` bytes). */
     const val TOTAL_ENTROPY_SIZE = 128
+
+    /** Maximum number of ratchet steps permitted in a single [fastForwardChain] invocation. */
     const val MAX_RESYNC_FAST_FORWARD_STEPS = 512
+
+    /** Byte length of an independent Type `0x0E` resync rendezvous root (`64` bytes). */
     const val RESYNC_ROOT_SIZE = 64
 
+    /**
+     * Derived keys and DHT rendezvous target for a Type `0x0E` ratchet resynchronization slot.
+     */
     data class ResyncSlotParameters(
+        /** Rekey epoch bound into this resync rendezvous slot. */
         val rekeyEpoch: Long,
+        /** 32-byte AES-256-GCM key protecting the Type `0x0E` resync frame. */
         val msgKey: ByteArray,
+        /** 32-byte Ed25519 signing seed for publishing at [target]. */
         val edPrivateKeySeed: ByteArray,
+        /** 32-byte Ed25519 public key corresponding to [edPrivateKeySeed]. */
         val edPublicKey: ByteArray,
+        /** 20-byte BEP-44 SHA-1 target (`SHA-1(edPublicKey)`). */
         val target: ByteArray
     ) {
+        /** Compares two [ResyncSlotParameters] instances by [rekeyEpoch] and byte-array contents. */
         override fun equals(other: Any?): Boolean {
             if (this === other) return true
             if (other !is ResyncSlotParameters) return false
@@ -42,6 +62,7 @@ object RatchetChain {
                 target.contentEquals(other.target)
         }
 
+        /** Computes a content-based hash code across [rekeyEpoch] and all key/target byte arrays. */
         override fun hashCode(): Int {
             var result = rekeyEpoch.hashCode()
             result = 31 * result + msgKey.contentHashCode()
@@ -52,14 +73,24 @@ object RatchetChain {
         }
     }
 
+    /**
+     * Derived encryption key, ephemeral Ed25519 identity, DHT target, and next chain key for step [counter].
+     */
     data class SlotParameters(
+        /** Monotonic step counter for which this slot was derived. */
         val counter: Int,
+        /** 32-byte AES-256-GCM key for encrypting or decrypting the frame at [target]. */
         val msgKey: ByteArray,
+        /** 32-byte ephemeral Ed25519 private signing seed for publishing at [target]. */
         val edPrivateKeySeed: ByteArray,
+        /** 32-byte ephemeral Ed25519 public key corresponding to [edPrivateKeySeed]. */
         val edPublicKey: ByteArray,
+        /** 20-byte BEP-44 SHA-1 target (`SHA-1(edPublicKey)`). */
         val target: ByteArray,
+        /** 64-byte advanced chain key for step `counter + 1`. */
         val nextChainKey: ByteArray
     ) {
+        /** Compares two [SlotParameters] instances by [counter] and byte-array contents. */
         override fun equals(other: Any?): Boolean {
             if (this === other) return true
             if (other !is SlotParameters) return false
@@ -71,6 +102,7 @@ object RatchetChain {
                     nextChainKey.contentEquals(other.nextChainKey)
         }
 
+        /** Computes a content-based hash code across [counter] and all derived byte arrays. */
         override fun hashCode(): Int {
             var result = counter
             result = 31 * result + msgKey.contentHashCode()
@@ -249,18 +281,22 @@ object RatchetChain {
         }
     }
 
+    /** Derives [SlotParameters] for step [counter] from an [org.pqchat.dht.data.db.EncryptedBlob]-wrapped [chainKey]. */
     fun deriveSlot(chainKey: org.pqchat.dht.data.db.EncryptedBlob, counter: Int): SlotParameters =
         deriveSlot(chainKey.raw, counter)
 
+    /** Computes lookahead [SlotParameters] from an [org.pqchat.dht.data.db.EncryptedBlob]-wrapped [startChainKey]. */
     fun computeLookaheadSlots(
         startChainKey: org.pqchat.dht.data.db.EncryptedBlob,
         startCounter: Int,
         windowSize: Int = 4
     ): List<SlotParameters> = computeLookaheadSlots(startChainKey.raw, startCounter, windowSize)
 
+    /** Mixes post-quantum [ssRekey] into an [org.pqchat.dht.data.db.EncryptedBlob]-wrapped [currentChainKey] via HKDF-Extract. */
     fun injectRekeySecret(currentChainKey: org.pqchat.dht.data.db.EncryptedBlob, ssRekey: ByteArray): ByteArray =
         injectRekeySecret(currentChainKey.raw, ssRekey)
 
+    /** Computes the next expected incoming 20-byte DHT target from an [org.pqchat.dht.data.db.EncryptedBlob]-wrapped [chainKeyIn]. */
     fun getNextExpectedTarget(chainKeyIn: org.pqchat.dht.data.db.EncryptedBlob, counterIn: Int): ByteArray =
         getNextExpectedTarget(chainKeyIn.raw, counterIn)
 
@@ -290,6 +326,7 @@ object RatchetChain {
         return buffer.array()
     }
 
+    /** String-ID overload converting [groupId] and [memberId] via [uuidStringToBytes] before building group target info. */
     fun buildGroupTargetInfo(
         groupId: String,
         counter: Int,
@@ -363,6 +400,7 @@ object RatchetChain {
         }
     }
 
+    /** Backward-compatible overload accepting [senderMemberId] and delegating to [deriveGroupRecipientSlot]. */
     fun deriveGroupRecipientSlot(
         chainKey: ByteArray,
         counter: Int,
@@ -371,6 +409,7 @@ object RatchetChain {
         recipientMemberId: ByteArray
     ): SlotParameters = deriveGroupRecipientSlot(chainKey, counter, groupId, recipientMemberId)
 
+    /** Overload accepting an [org.pqchat.dht.data.db.EncryptedBlob]-wrapped [chainKey] and binary [groupId]/[memberId]. */
     fun deriveGroupRecipientSlot(
         chainKey: org.pqchat.dht.data.db.EncryptedBlob,
         counter: Int,
@@ -378,6 +417,7 @@ object RatchetChain {
         memberId: ByteArray
     ): SlotParameters = deriveGroupRecipientSlot(chainKey.raw, counter, groupId, memberId)
 
+    /** Backward-compatible overload accepting an [org.pqchat.dht.data.db.EncryptedBlob]-wrapped [chainKey] and [senderMemberId]. */
     fun deriveGroupRecipientSlot(
         chainKey: org.pqchat.dht.data.db.EncryptedBlob,
         counter: Int,
@@ -386,6 +426,7 @@ object RatchetChain {
         recipientMemberId: ByteArray
     ): SlotParameters = deriveGroupRecipientSlot(chainKey.raw, counter, groupId, recipientMemberId)
 
+    /** Converts a UUID string [idStr] into 16 big-endian bytes, falling back to truncated SHA-256 for non-UUID strings. */
     fun uuidStringToBytes(idStr: String): ByteArray {
         return try {
             val u = java.util.UUID.fromString(idStr)
@@ -398,6 +439,7 @@ object RatchetChain {
         }
     }
 
+    /** String-ID overload converting [groupId] and [memberId] to 16-byte identifiers before slot derivation. */
     fun deriveGroupRecipientSlot(
         chainKey: ByteArray,
         counter: Int,
@@ -410,6 +452,7 @@ object RatchetChain {
         uuidStringToBytes(memberId)
     )
 
+    /** Backward-compatible string-ID overload accepting [senderMemberId] and delegating to [deriveGroupRecipientSlot]. */
     fun deriveGroupRecipientSlot(
         chainKey: ByteArray,
         counter: Int,
@@ -423,6 +466,7 @@ object RatchetChain {
         uuidStringToBytes(recipientMemberId)
     )
 
+    /** Overload accepting an [org.pqchat.dht.data.db.EncryptedBlob]-wrapped [chainKey] and string [groupId]/[memberId]. */
     fun deriveGroupRecipientSlot(
         chainKey: org.pqchat.dht.data.db.EncryptedBlob,
         counter: Int,
@@ -435,6 +479,7 @@ object RatchetChain {
         uuidStringToBytes(memberId)
     )
 
+    /** Backward-compatible overload accepting an [org.pqchat.dht.data.db.EncryptedBlob]-wrapped [chainKey] and string [senderMemberId]. */
     fun deriveGroupRecipientSlot(
         chainKey: org.pqchat.dht.data.db.EncryptedBlob,
         counter: Int,
@@ -448,6 +493,7 @@ object RatchetChain {
         uuidStringToBytes(recipientMemberId)
     )
 
+    /** Derives the 32-byte HKDF entropy used as group target context material for [memberId] at [counter]. */
     fun deriveGroupMemberTargetEntropy(
         chainKey: ByteArray,
         counter: Int,
@@ -458,6 +504,7 @@ object RatchetChain {
         return HkdfSha512.expand(chainKey, recipientInfo, 32)
     }
 
+    /** Derives only the 20-byte BEP-44 DHT target for group member [memberId] at [counter], zeroing key material. */
     fun deriveGroupMemberTarget(
         chainKey: ByteArray,
         counter: Int,
@@ -474,6 +521,7 @@ object RatchetChain {
         }
     }
 
+    /** String-ID overload returning the 20-byte BEP-44 DHT target for group member [memberId] at [counter]. */
     fun deriveGroupMemberTarget(
         chainKey: ByteArray,
         counter: Int,
@@ -503,6 +551,7 @@ object RatchetChain {
         return HkdfSha512.expand(groupSeed, info, CHAIN_KEY_SIZE)
     }
 
+    /** String-ID overload deriving a per-member 64-byte Sender ChainKey from [groupSeed]. */
     fun deriveGroupMemberSenderKey(
         groupSeed: ByteArray,
         groupId: String,
@@ -538,6 +587,7 @@ object RatchetChain {
         return slots
     }
 
+    /** Backward-compatible overload accepting [senderMemberId] and delegating to [computeGroupLookaheadSlots]. */
     fun computeGroupLookaheadSlots(
         startChainKey: ByteArray,
         startCounter: Int,
@@ -553,6 +603,7 @@ object RatchetChain {
         windowSize = windowSize
     )
 
+    /** Overload computing group lookahead slots from an [org.pqchat.dht.data.db.EncryptedBlob]-wrapped [startChainKey]. */
     fun computeGroupLookaheadSlots(
         startChainKey: org.pqchat.dht.data.db.EncryptedBlob,
         startCounter: Int,
@@ -561,6 +612,7 @@ object RatchetChain {
         windowSize: Int = 4
     ): List<SlotParameters> = computeGroupLookaheadSlots(startChainKey.raw, startCounter, groupId, recipientMemberId, windowSize)
 
+    /** Backward-compatible overload accepting an [org.pqchat.dht.data.db.EncryptedBlob]-wrapped [startChainKey] and [senderMemberId]. */
     fun computeGroupLookaheadSlots(
         startChainKey: org.pqchat.dht.data.db.EncryptedBlob,
         startCounter: Int,

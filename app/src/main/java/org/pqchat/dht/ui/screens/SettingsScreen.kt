@@ -53,6 +53,17 @@ import kotlinx.coroutines.launch
 import org.pqchat.dht.media.StegoIdentityBackup
 import org.pqchat.dht.ui.viewmodel.ChatViewModel
 
+/**
+ * Comprehensive settings screen covering theme selection, adaptive polling and republish
+ * intervals, PNG8/FEC attachment coding, embedded Tor routing, dual-stack transport mode,
+ * biometric/PIN/Duress lock configuration, Dead Man's Switch safety canary, Shamir &
+ * steganographic backups, battery optimization, and research telemetry controls.
+ *
+ * @param viewModel Shared [ChatViewModel] backing all preference flows and actions.
+ * @param onBack Callback invoked when navigating back to the contact list.
+ * @param onOpenSelfNotes Callback invoked to open the encrypted Self-Notes loopback chat.
+ * @param onOpenExportResearchData Callback invoked to open [ExportResearchDataScreen].
+ */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(
@@ -2921,6 +2932,13 @@ fun SettingsScreen(
     }
 }
 
+/**
+ * Compact metric summary card displaying a numeric research telemetry counter and label.
+ *
+ * @param title Descriptive metric label.
+ * @param count Integer counter value displayed prominently.
+ * @param modifier Layout modifier applied to the card surface.
+ */
 @Composable
 fun ResearchMetricCard(
     title: String,
@@ -2951,6 +2969,12 @@ fun ResearchMetricCard(
     }
 }
 
+/**
+ * Section title row with a leading icon used to separate groups on [SettingsScreen].
+ *
+ * @param title Section heading text.
+ * @param icon Vector icon displayed alongside [title].
+ */
 @Composable
 fun SettingsSectionHeader(title: String, icon: ImageVector) {
     val appColors = LocalAppColors.current
@@ -2974,6 +2998,16 @@ fun SettingsSectionHeader(title: String, icon: ImageVector) {
     }
 }
 
+/**
+ * Selectable option card for choosing between System, Dark, and Light UI themes.
+ *
+ * @param label Primary theme option title.
+ * @param subtitle Short secondary description beneath [label].
+ * @param icon Vector icon representing the theme mode.
+ * @param isSelected `true` if this theme option is currently active.
+ * @param onClick Callback invoked when the card is tapped.
+ * @param modifier Layout modifier applied to the card surface.
+ */
 @Composable
 fun ThemeOptionCard(
     label: String,
@@ -3023,6 +3057,16 @@ fun ThemeOptionCard(
     }
 }
 
+/**
+ * Settings row presenting an exposed dropdown menu to select a polling or republish interval.
+ *
+ * @param title Primary setting title.
+ * @param subtitle Explanatory description shown below [title].
+ * @param currentMillis Currently selected interval in milliseconds.
+ * @param defaultMillis Default interval in milliseconds highlighted in the menu.
+ * @param options Available interval options displayed in the dropdown.
+ * @param onSelect Callback invoked with the chosen interval in milliseconds.
+ */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun IntervalDropdownRow(
@@ -3127,6 +3171,12 @@ fun IntervalDropdownRow(
     }
 }
 
+/**
+ * Status card displaying whether embedded Tor routing is enabled and its live bootstrap/circuit state.
+ *
+ * @param isTorEnabled `true` if Tor tunneling is enabled in settings.
+ * @param torState Current [TorState] reported by the embedded Tor manager.
+ */
 @Composable
 fun TorStatusCard(
     isTorEnabled: Boolean,

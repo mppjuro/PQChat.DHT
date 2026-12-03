@@ -17,6 +17,10 @@ import org.pqchat.dht.traffic.PacketClass
 import org.pqchat.dht.traffic.putScheduledFrame
 import java.util.concurrent.ConcurrentHashMap
 
+/**
+ * Claims due records from the persistent DHT outbox and dispatches them either into the strict
+ * Poisson cover-traffic queue or concurrently via bounded direct DHT puts.
+ */
 internal class DhtOutboxPublisher(private val ctx: ChatRepositoryContext) {
     private val lock = Mutex()
     private val directSendSemaphore = Semaphore(DIRECT_SEND_CONCURRENCY)
@@ -76,6 +80,11 @@ internal class DhtOutboxPublisher(private val ctx: ChatRepositoryContext) {
         )
     }
 
+    /**
+     * Purges expired outbox records and publishes due records either by enqueueing them into
+     * `OutboundPoissonQueue` (when strict Poisson shaping is active) or by executing bounded
+     * concurrent DHT puts in direct mode.
+     */
     suspend fun pushDue() {
         val dao = ctx.database?.dhtOutboxDao() ?: return
         if (ctx.isStrictPoissonShaping()) {
@@ -146,6 +155,7 @@ internal class DhtOutboxPublisher(private val ctx: ChatRepositoryContext) {
         }
     }
 
+    /** Batching, concurrency, retry backoff, and refresh interval constants for outbox publishing. */
     companion object {
         private const val MAX_PER_PASS = 128
         private const val DIRECT_BATCH_SIZE = 24

@@ -19,6 +19,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
+/** Convenience alias for [DhtLeafNode.DhtPeer] used across routing and storage helpers. */
 typealias PeerContact = DhtLeafNode.DhtPeer
 
 /**
@@ -26,26 +27,55 @@ typealias PeerContact = DhtLeafNode.DhtPeer
  *
  * Coordinates [KrpcUdpTransport], [KademliaRoutingTable], and [Bep44MutableStorage]
  * with ephemeral Node ID rotation while enforcing strict leaf-only behavior.
+ *
+ * @property autoBootstrap Whether the node automatically resolves and queries bootstrap routers on startup.
  */
 open class DhtLeafNode(
     myNodeId: ByteArray = CryptoUtils.secureRandomBytes(20),
     port: Int = 0,
     nodeCacheDao: org.pqchat.dht.data.db.DhtNodeCacheDao? = null,
+    /** Whether the node automatically resolves and queries bootstrap routers on startup. */
     val autoBootstrap: Boolean = true,
     private val nodeIdRotationIntervalMs: Long = DEFAULT_NODE_ID_ROTATION_INTERVAL_MS
 ) : DhtClient {
+    /**
+     * Protocol constants, test-mode switches, shared peer caches, and Kademlia distance utilities.
+     */
     companion object {
+        /** Log tag used for DHT diagnostics via `SecureLog`. */
         const val TAG = "PQChat"
+
+        /** Default UDP port used by local testbed DHT nodes. */
         const val DEFAULT_DHT_PORT = 49160
+
+        /** Maximum number of fastest-responding peers persisted in the local Room cache. */
         const val MAX_CACHED_NODES = 40
+
+        /** Maximum number of BEP-44 mutable items retained in [LocalMutableStore]. */
         const val MAX_LOCAL_STORE_ENTRIES = 256
+
+        /** Minimum routing table size considered healthy before triggering re-bootstrap. */
         const val MIN_HEALTHY_ROUTING_TABLE_SIZE = 16
+
+        /** Default Kademlia replication factor (`K = 8`) on stable Wi-Fi networks. */
         const val DEFAULT_K = 8
+
+        /** Adaptive Kademlia replication factor (`K = 16`) for mobile LTE and restrictive CGNAT. */
         const val CGNAT_LTE_K = 16
+
+        /** Alias for [DEFAULT_K] specifying default closest-node lookup count. */
         const val K = DEFAULT_K
+
+        /** Standard KRPC query timeout in milliseconds. */
         const val TIMEOUT_MS = 3000L
+
+        /** Fast BEP-44 `get` query timeout in milliseconds for local or pre-warmed lookups. */
         const val FAST_GET_TIMEOUT_MS = 600L
+
+        /** Minimum per-query timeout in milliseconds on the live public DHT. */
         const val LIVE_GET_TIMEOUT_MS = 2000L
+
+        /** Timeout in milliseconds for initial bootstrap router `find_node` queries. */
         const val BOOTSTRAP_TIMEOUT_MS = 2500L
 
         internal fun resolveEffectiveGetQueryTimeoutMs(requestedTimeoutMs: Long, isLiveNetwork: Boolean): Long =
@@ -54,23 +84,34 @@ open class DhtLeafNode(
         internal fun resolveFastTerminationEmptyQuorum(isLiveNetwork: Boolean): Int =
             if (isLiveNetwork) 8 else 3
 
+        /** Default periodic ephemeral Node ID rotation interval (15 minutes). */
         const val DEFAULT_NODE_ID_ROTATION_INTERVAL_MS = 15 * 60 * 1000L
 
+        /** Synchronization monitor protecting [sharedLivePeerCache]. */
         val sharedCacheLock = Any()
+
+        /** Process-wide in-memory cache of recently responsive live DHT peers shared across node instances. */
         val sharedLivePeerCache = CopyOnWriteArrayList<DhtPeer>()
 
+        /** Enables pure in-memory loopback storage without opening network sockets (unit tests). */
         @Volatile
         var isTestLoopbackMode: Boolean = false
 
+        /** Enables fast-mode test shortcuts that skip background cover traffic and pre-warming delays. */
         @Volatile
         var isFastTestMode: Boolean = false
 
+        /** Forces local testbed routing mode restricting peer discovery to loopback and private addresses. */
         @Volatile
         var isLocalTestbedMode: Boolean = false
 
+        /** Optional list of `(host, port)` bootstrap endpoints overriding [BOOTSTRAP_HOSTS]. */
         @Volatile
         var customBootstrapEndpoints: List<Pair<String, Int>> = emptyList()
 
+        /**
+         * Returns `true` when running inside an Android emulator rather than Robolectric or physical hardware.
+         */
         fun isEmulator(): Boolean {
             if (android.os.Build.FINGERPRINT == "robolectric") return false
             return (android.os.Build.FINGERPRINT.startsWith("generic")
@@ -83,6 +124,9 @@ open class DhtLeafNode(
                 || android.os.Build.HARDWARE.contains("ranchu"))
         }
 
+        /**
+         * Returns `true` if [isLocalTestbedMode] is enabled or all [customBootstrapEndpoints] target private/loopback hosts.
+         */
         fun isLocalTestbedActive(): Boolean {
             if (isLocalTestbedMode) return true
             if (customBootstrapEndpoints.isNotEmpty()) {
@@ -94,6 +138,7 @@ open class DhtLeafNode(
             return false
         }
 
+        /** Public BitTorrent Mainline DHT bootstrap routers used when no custom local endpoints are configured. */
         val BOOTSTRAP_HOSTS = listOf(
             Pair("router.bittorrent.com", 6881),
             Pair("dht.transmissionbt.com", 6881),
@@ -102,6 +147,9 @@ open class DhtLeafNode(
             Pair("dht.libtorrent.org", 25401)
         )
 
+        /**
+         * Returns the `/24` IPv4 (or `/48` IPv6) subnet prefix string for [address] used for Sybil diversity filtering.
+         */
         fun getSubnet24Prefix(address: InetSocketAddress): String {
             val inet = address.address
             if (inet != null) {
@@ -130,6 +178,9 @@ open class DhtLeafNode(
             }
         }
 
+        /**
+         * Returns `true` if [address] points to a loopback or RFC-1918 site-local address.
+         */
         fun isLoopbackOrLocal(address: InetSocketAddress): Boolean {
             val inet = address.address
             if (inet != null) {
@@ -139,6 +190,9 @@ open class DhtLeafNode(
             return host == "127.0.0.1" || host == "localhost" || host.startsWith("192.168.") || host.startsWith("10.")
         }
 
+        /**
+         * Selects up to [count] peers from [candidates] while capping peers per `/24` subnet at [maxPerSubnet].
+         */
         fun diversifyCandidatesBySubnet(
             candidates: List<DhtPeer>,
             count: Int,
@@ -162,6 +216,9 @@ open class DhtLeafNode(
             return selected
         }
 
+        /**
+         * Computes the 20-byte Kademlia XOR distance metric between 160-bit identifiers [a] and [b].
+         */
         fun xorDistance(a: ByteArray, b: ByteArray): ByteArray {
             val result = ByteArray(20)
             for (i in 0 until 20) {
@@ -170,6 +227,9 @@ open class DhtLeafNode(
             return result
         }
 
+        /**
+         * Compares two byte arrays lexicographically as big-endian unsigned integers.
+         */
         fun compareBytes(a: ByteArray, b: ByteArray): Int {
             for (i in a.indices) {
                 val diff = (a[i].toInt() and 0xFF) - (b[i].toInt() and 0xFF)
@@ -179,6 +239,9 @@ open class DhtLeafNode(
         }
     }
 
+    /**
+     * Thread-safe bounded LRU cache mapping 20-byte BEP-44 target hashes to their closest known [PeerContact] list.
+     */
     class TargetRouteCache(private val maxCapacity: Int = 64) : MutableMap<ByteArray, List<PeerContact>> {
         private val lock = Any()
         private val storage = object : LinkedHashMap<String, Pair<ByteArray, List<PeerContact>>>(16, 0.75f, true) {
@@ -187,20 +250,29 @@ open class DhtLeafNode(
             }
         }
 
+        /** Number of cached target routes currently stored. */
         override val size: Int get() = synchronized(lock) { storage.size }
+
+        /** Returns `true` if no target routes are cached. */
         override fun isEmpty(): Boolean = synchronized(lock) { storage.isEmpty() }
+
+        /** Returns `true` if a route list is cached for the given 20-byte [key]. */
         override fun containsKey(key: ByteArray): Boolean =
             synchronized(lock) { storage.containsKey(CryptoUtils.toHex(key)) }
 
+        /** Returns `true` if any cached target maps to [value]. */
         override fun containsValue(value: List<PeerContact>): Boolean =
             synchronized(lock) { storage.values.any { it.second == value } }
 
+        /** Returns the cached closest peers for [key], or null if absent. */
         override fun get(key: ByteArray): List<PeerContact>? = synchronized(lock) {
             storage[CryptoUtils.toHex(key)]?.second
         }
 
+        /** Convenience alias for [get] returning cached peers for [target]. */
         fun getRoute(target: ByteArray): List<PeerContact>? = get(target)
 
+        /** Caches up to 8 distinct closest peers for [key] and returns any previous route list. */
         override fun put(key: ByteArray, value: List<PeerContact>): List<PeerContact>? = synchronized(lock) {
             val hex = CryptoUtils.toHex(key)
             val closest8 = value.distinctBy { it.address }.take(8)
@@ -208,26 +280,33 @@ open class DhtLeafNode(
             prev?.second
         }
 
+        /** Convenience alias for [put] storing [value] under [target]. */
         fun putRoute(target: ByteArray, value: List<PeerContact>) {
             put(target, value)
         }
 
+        /** Removes the cached route for [key] and returns it if present. */
         override fun remove(key: ByteArray): List<PeerContact>? = synchronized(lock) {
             storage.remove(CryptoUtils.toHex(key))?.second
         }
 
+        /** Inserts all target-to-peer mappings from [from]. */
         override fun putAll(from: Map<out ByteArray, List<PeerContact>>) {
             from.forEach { (k, v) -> put(k, v) }
         }
 
+        /** Removes all cached target routes. */
         override fun clear() = synchronized(lock) { storage.clear() }
 
+        /** Snapshot set of defensive copies of all cached target keys. */
         override val keys: MutableSet<ByteArray>
             get() = synchronized(lock) { storage.values.map { it.first.copyOf() }.toMutableSet() }
 
+        /** Snapshot collection of all cached peer route lists. */
         override val values: MutableCollection<List<PeerContact>>
             get() = synchronized(lock) { storage.values.map { it.second }.toMutableList() }
 
+        /** Snapshot set of mutable entries backed by [TargetRouteCache]. */
         override val entries: MutableSet<MutableMap.MutableEntry<ByteArray, List<PeerContact>>>
             get() = synchronized(lock) {
                 storage.values.map { pair ->
@@ -243,42 +322,119 @@ open class DhtLeafNode(
             }
     }
 
+    /**
+     * Representation of a remote Kademlia DHT peer node.
+     *
+     * @property nodeId 20-byte Kademlia node identifier.
+     * @property address IPv4 socket endpoint of the peer.
+     * @property lastSeen UTC epoch timestamp in milliseconds of the last observed interaction.
+     * @property rttMs Smoothed round-trip time in milliseconds (`Long.MAX_VALUE` if unmeasured).
+     */
     data class DhtPeer(
+        /** 20-byte Kademlia node identifier. */
         val nodeId: ByteArray,
+        /** IPv4 socket endpoint of the peer. */
         val address: InetSocketAddress,
+        /** UTC epoch timestamp in milliseconds of the last observed interaction. */
         var lastSeen: Long = System.currentTimeMillis(),
+        /** Smoothed round-trip time in milliseconds (`Long.MAX_VALUE` if unmeasured). */
         var rttMs: Long = Long.MAX_VALUE
     ) {
+        /** Compares peers by socket [address] or matching 20-byte [nodeId]. */
         override fun equals(other: Any?): Boolean {
             if (this === other) return true
             if (other !is DhtPeer) return false
             return address == other.address || (nodeId.size == 20 && other.nodeId.size == 20 && nodeId.contentEquals(other.nodeId))
         }
 
+        /** Computes hash code consistent with socket [address]. */
         override fun hashCode(): Int = address.hashCode()
     }
 
+    /**
+     * Verified BEP-44 mutable DHT item along with retrieval metadata.
+     *
+     * @property v Raw mutable payload bytes (900-byte PQChat frame).
+     * @property seq Monotonic BEP-44 sequence number.
+     * @property k 32-byte Ed25519 public key.
+     * @property sig 64-byte Ed25519 signature over `(salt, seq, v)`.
+     * @property salt Optional BEP-44 salt bytes.
+     * @property token Optional write token returned by the responding peer.
+     * @property responder Socket address of the peer that returned the winning item.
+     * @property nodesQueried Number of DHT nodes queried during retrieval.
+     * @property nodesResponded Number of nodes that returned a verified response.
+     * @property lookupHops Iterative Kademlia lookup hops executed.
+     */
     data class MutableItem(
+        /** Raw mutable payload bytes (900-byte PQChat frame). */
         val v: ByteArray,
+        /** Monotonic BEP-44 sequence number. */
         val seq: Long,
+        /** 32-byte Ed25519 public key. */
         val k: ByteArray,
+        /** 64-byte Ed25519 signature over `(salt, seq, v)`. */
         val sig: ByteArray,
+        /** Optional BEP-44 salt bytes. */
         val salt: ByteArray?,
+        /** Optional write token returned by the responding peer. */
         val token: ByteArray?,
+        /** Socket address of the peer that returned the winning item. */
         val responder: InetSocketAddress? = null,
+        /** Number of DHT nodes queried during retrieval. */
         val nodesQueried: Int = 0,
+        /** Number of nodes that returned a verified response. */
         val nodesResponded: Int = 0,
+        /** Iterative Kademlia lookup hops executed. */
         val lookupHops: Int = 0
     )
 
-    class KrpcErrorException(val code: Int, override val message: String) : Exception("[$code] $message")
+    /**
+     * Exception thrown internally when a remote peer returns a KRPC error frame.
+     *
+     * @property code Numeric KRPC error code.
+     * @property message Human-readable error message from the remote node.
+     */
+    class KrpcErrorException(
+        /** Numeric KRPC error code. */
+        val code: Int,
+        /** Human-readable error message from the remote node. */
+        override val message: String
+    ) : Exception("[$code] $message")
 
+    /**
+     * Outcome of a single KRPC query attempt over UDP or Tor SOCKS5.
+     */
     sealed class QueryResult {
-        data class Success(val response: KrpcMessage.Response) : QueryResult()
-        data class Error(val code: Int, val message: String) : QueryResult()
-        data class Failure(val reason: String) : QueryResult()
+        /**
+         * Remote peer replied with a valid KRPC [response].
+         */
+        data class Success(
+            /** Parsed KRPC response dictionary. */
+            val response: KrpcMessage.Response
+        ) : QueryResult()
+
+        /**
+         * Remote peer replied with a KRPC error frame.
+         */
+        data class Error(
+            /** Numeric KRPC error code. */
+            val code: Int,
+            /** Human-readable KRPC error description. */
+            val message: String
+        ) : QueryResult()
+
+        /**
+         * Transport-level failure or timeout prevented receiving a KRPC reply.
+         */
+        data class Failure(
+            /** Diagnostic failure reason string. */
+            val reason: String
+        ) : QueryResult()
     }
 
+    /**
+     * Thread-safe bounded LRU in-memory BEP-44 item store active only in loopback or local testbed modes.
+     */
     class LocalMutableStore(private val maxCapacity: Int = MAX_LOCAL_STORE_ENTRIES) : MutableMap<String, MutableItem> {
         private val lock = Any()
         private val storage = object : LinkedHashMap<String, MutableItem>(16, 0.75f, true) {
@@ -287,32 +443,48 @@ open class DhtLeafNode(
             }
         }
 
+        /** Number of BEP-44 items currently stored locally. */
         override val size: Int get() = synchronized(lock) { storage.size }
+
+        /** Returns `true` if no local BEP-44 items are stored. */
         override fun isEmpty(): Boolean = synchronized(lock) { storage.isEmpty() }
+
+        /** Returns `true` if an item exists for hex target [key]. */
         override fun containsKey(key: String): Boolean = synchronized(lock) { storage.containsKey(key) }
+
+        /** Returns `true` if [value] is present in the local store. */
         override fun containsValue(value: MutableItem): Boolean = synchronized(lock) { storage.containsValue(value) }
+
+        /** Returns the [MutableItem] stored under hex target [key], or null if absent. */
         override fun get(key: String): MutableItem? = synchronized(lock) { storage[key] }
 
+        /** Stores [value] under hex target [key] when in loopback/testbed mode and payload is 900 bytes. */
         override fun put(key: String, value: MutableItem): MutableItem? {
             if (!isTestLoopbackMode && !isLocalTestbedActive()) return null
             if (value.v.size != BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES) return null
             return synchronized(lock) { storage.put(key, value) }
         }
 
+        /** Removes and returns the stored item for hex target [key], or null if absent. */
         override fun remove(key: String): MutableItem? = synchronized(lock) { storage.remove(key) }
 
+        /** Inserts all entries from [from] obeying local mode and frame size invariants. */
         override fun putAll(from: Map<out String, MutableItem>) {
             from.forEach { (k, v) -> put(k, v) }
         }
 
+        /** Clears all locally stored mutable items. */
         override fun clear() = synchronized(lock) { storage.clear() }
 
+        /** Snapshot set of hex target keys currently stored. */
         override val keys: MutableSet<String>
             get() = synchronized(lock) { storage.keys.toMutableSet() }
 
+        /** Snapshot collection of all stored [MutableItem] values. */
         override val values: MutableCollection<MutableItem>
             get() = synchronized(lock) { storage.values.toMutableList() }
 
+        /** Snapshot set of all stored key-value entries. */
         override val entries: MutableSet<MutableMap.MutableEntry<String, MutableItem>>
             get() = synchronized(lock) { storage.entries.toMutableSet() }
     }
@@ -330,11 +502,19 @@ open class DhtLeafNode(
     private val lastTorCircuitSignature = AtomicReference<String?>(null)
     private var nodeIdRotationJob: Job? = null
 
+    /** Optional callback invoked whenever the ephemeral 20-byte Node ID rotates. */
     @Volatile
     var onNodeIdRotated: ((newNodeId: ByteArray, reason: String) -> Unit)? = null
 
+    /** Returns the cumulative count of ephemeral Node ID rotations performed by this node. */
     fun getNodeIdRotationCount(): Long = _nodeIdRotationCount.get()
 
+    /**
+     * Immediately rotates the ephemeral 20-byte Kademlia Node ID and invokes [onNodeIdRotated].
+     *
+     * @param reason Diagnostic rotation cause label (such as `"manual"`, `"periodic_15m"`, or `"tor_circuit"`).
+     * @return Defensive copy of the newly generated 20-byte Node ID.
+     */
     fun rotateNodeId(reason: String = "manual"): ByteArray {
         val nextId = synchronized(nodeIdRotationLock) {
             val prev = currentNodeId.get()
@@ -351,6 +531,9 @@ open class DhtLeafNode(
         return nextId
     }
 
+    /**
+     * Rotates the ephemeral Node ID if at least `nodeIdRotationIntervalMs` milliseconds have elapsed since the last rotation.
+     */
     fun maybeRotatePeriodicNodeId(nowMs: Long = System.currentTimeMillis()): Boolean {
         val interval = nodeIdRotationIntervalMs
         if (interval <= 0L) return false
@@ -370,6 +553,9 @@ open class DhtLeafNode(
         }
     }
 
+    /**
+     * Rotates the Node ID when the active network interface signature changes to prevent cross-network correlation.
+     */
     fun onNetworkInterfaceChanged(interfaceSignature: String? = null): Boolean {
         val shouldRotate = if (interfaceSignature == null) {
             lastNetworkSignature.set(null)
@@ -384,10 +570,16 @@ open class DhtLeafNode(
         return shouldRotate
     }
 
+    /**
+     * Marks the active network interface as lost so the next restored interface triggers a Node ID rotation.
+     */
     fun onNetworkInterfaceLost() {
         lastNetworkSignature.set("__LOST__")
     }
 
+    /**
+     * Rotates the Node ID when the underlying Tor circuit or proxy endpoint changes.
+     */
     fun onTorCircuitChanged(circuitSignature: String? = null): Boolean {
         val shouldRotate = if (circuitSignature == null) {
             lastTorCircuitSignature.set(null)
@@ -417,6 +609,7 @@ open class DhtLeafNode(
         replicationK = if (isMobileOrCgnat) CGNAT_LTE_K else DEFAULT_K
     }
 
+    /** Underlying KRPC UDP and fail-closed Tor SOCKS5 transport layer. */
     val transport: KrpcUdpTransport = KrpcUdpTransport(
         port = port,
         scope = scope,
@@ -433,6 +626,7 @@ open class DhtLeafNode(
         onIncomingKrpcMessage = { msg, sender -> handleDispatchedKrpcMessage(msg, sender) }
     )
 
+    /** Kademlia routing table, peer discovery, and target pre-warming coordinator. */
     val routing: KademliaRoutingTable = KademliaRoutingTable(
         nodeCacheDao = nodeCacheDao,
         autoBootstrap = autoBootstrap,
@@ -445,6 +639,7 @@ open class DhtLeafNode(
         logInfo = { tag, msg -> logInfo(tag, msg) }
     )
 
+    /** BEP-44 mutable item storage, Ed25519 verification, and replica quorum engine. */
     val bep44Storage: Bep44MutableStorage = Bep44MutableStorage(
         autoBootstrap = autoBootstrap,
         scope = scope,
@@ -487,6 +682,7 @@ open class DhtLeafNode(
         }
     }
 
+    /** Bound local UDP port exposed by [transport]. */
     val localPort: Int get() = transport.localPort
     override val totalGetCalls: Long get() = bep44Storage.totalGetCalls
     override val totalPutCalls: Long get() = bep44Storage.totalPutCalls
@@ -497,10 +693,19 @@ open class DhtLeafNode(
     override val torDiagnosticMessage: String? get() = transport.torDiagnosticMessage
     override val isTorRoutingActive: Boolean get() = transport.isTorRoutingActive
 
+    /** In-memory BEP-44 store backing loopback and local testbed operations. */
     val localMutableStore: LocalMutableStore get() = bep44Storage.localMutableStore
+
+    /** Mutable map view of [localMutableStore] for backwards compatibility. */
     val storage: MutableMap<String, MutableItem> get() = bep44Storage.localMutableStore
+
+    /** Map from hex target ID to remote peers confirmed to hold the stored item. */
     val remoteStoredPeers: ConcurrentHashMap<String, CopyOnWriteArrayList<InetSocketAddress>> get() = bep44Storage.remoteStoredPeers
+
+    /** LRU route cache mapping 20-byte target hashes to their closest known DHT peers. */
     val targetRouteCache: TargetRouteCache get() = routing.targetRouteCache
+
+    /** Set of resolved IPv4 addresses belonging to known public bootstrap routers. */
     val bootstrapRouterIps: MutableSet<String> get() = routing.bootstrapRouterIps
 
     internal fun generateLocalWriteToken(sender: InetSocketAddress): ByteArray =
@@ -509,10 +714,12 @@ open class DhtLeafNode(
     internal fun verifyLocalWriteToken(sender: InetSocketAddress, token: ByteArray?): Boolean =
         bep44Storage.verifyLocalWriteToken(sender, token)
 
+    /** Returns `true` if [address] corresponds to a known public DHT bootstrap router. */
     fun isBootstrapRouter(address: InetSocketAddress): Boolean = routing.isBootstrapRouter(address)
 
     override fun setTorProxy(config: TorProxyConfig?) = transport.setTorProxy(config)
 
+    /** Initializes and binds the underlying UDP socket via [transport]. */
     fun initSocket(): DatagramSocket = transport.initSocket()
 
     override fun start() {
@@ -553,10 +760,13 @@ open class DhtLeafNode(
 
     override fun getActivePeerCount(): Int = routing.getActivePeerCount()
 
+    /** Returns cached responsive DHT peers ordered by lowest observed RTT. */
     fun getCachedFastestNodes(): List<DhtPeer> = routing.getCachedFastestNodes()
 
+    /** Loads persisted fastest DHT nodes from the Room cache into the in-memory routing table. */
     suspend fun loadCachedNodesFromDb() = routing.loadCachedNodesFromDb()
 
+    /** Records a successful KRPC response from [address], updating RTT metrics and persistent cache. */
     fun recordNodeSuccess(
         address: InetSocketAddress,
         rttMs: Long,
@@ -571,29 +781,38 @@ open class DhtLeafNode(
 
     internal fun isValidDhtToken(token: ByteArray?): Boolean = bep44Storage.isValidDhtToken(token)
 
+    /** Validates and adds a discovered Kademlia peer to the routing table subject to `/24` subnet caps. */
     fun addPeer(nodeId: ByteArray, address: InetSocketAddress) = routing.addPeer(nodeId, address)
 
+    /** Parses BEP-5 compact 26-byte `(nodeId, IPv4, port)` node entries and returns valid discovered peers. */
     fun parseCompactNodesList(bytes: ByteArray): List<DhtPeer> = routing.parseCompactNodesList(bytes)
 
+    /** Serializes a list of [DhtPeer] entries into BEP-5 compact 26-byte node format. */
     fun serializeCompactNodes(nodes: List<DhtPeer>): ByteArray = routing.serializeCompactNodes(nodes)
 
+    /** Returns loopback or local testbed peer endpoints for offline/emulator testing. */
     fun getLocalPeers(): List<DhtPeer> = routing.getLocalPeers()
 
+    /** Resolves bootstrap [hosts] into socket addresses while keeping hostnames unresolved when Tor is enabled. */
     suspend fun resolveBootstrapNodes(hosts: List<Pair<String, Int>> = BOOTSTRAP_HOSTS): List<InetSocketAddress> =
         routing.resolveBootstrapNodes(hosts)
 
+    /** Configures custom local or testbed bootstrap [endpoints], clears caches, and triggers bootstrap retries. */
     fun reconfigureCustomBootstrap(endpoints: List<Pair<String, Int>>) = routing.reconfigureCustomBootstrap(endpoints)
 
     override suspend fun rebootstrap(force: Boolean): Boolean = routing.rebootstrap(force)
 
+    /** Bootstraps the routing table from cached peers, local testbed peers, and public DHT routers. */
     suspend fun bootstrap() = routing.bootstrap()
 
+    /** Sends a KRPC [query] to [targetAddress] and returns the detailed [QueryResult] outcome. */
     suspend fun sendQueryWithResult(
         targetAddress: InetSocketAddress,
         query: KrpcMessage.Query,
         timeoutMs: Long = TIMEOUT_MS
     ): QueryResult = transport.sendQueryWithResult(targetAddress, query, timeoutMs)
 
+    /** Sends a KRPC [query] to [targetAddress] and returns the [KrpcMessage.Response] on success or `null`. */
     open suspend fun sendQuery(
         targetAddress: InetSocketAddress,
         query: KrpcMessage.Query,
@@ -603,6 +822,7 @@ open class DhtLeafNode(
         return (res as? QueryResult.Success)?.response
     }
 
+    /** Returns up to [count] peers from the routing table sorted by Kademlia XOR distance to [target]. */
     fun findClosestNodes(target: ByteArray, count: Int = K): List<DhtPeer> = routing.findClosestNodes(target, count)
 
     internal suspend fun iterativeFindClosestNodes(target: ByteArray, k: Int = replicationK): List<DhtPeer> =

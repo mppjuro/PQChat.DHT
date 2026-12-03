@@ -64,6 +64,8 @@ import kotlin.math.sin
 
 /**
  * Perspective mode for the debug-only Cover Traffic Topology Visualizer.
+ *
+ * @property label Display label shown on the perspective selector toggle.
  */
 enum class VisualizerPerspective(val label: String) {
     SPLIT("Split View"),
@@ -73,6 +75,16 @@ enum class VisualizerPerspective(val label: String) {
 
 /**
  * Aggregated traffic breakdown metrics computed from [MessageDebugLogger.trafficEvents].
+ *
+ * @property totalPackets Total number of captured traffic timeline events.
+ * @property realCount Count of authentic user message packets.
+ * @property coverCount Count of empty cover traffic packets.
+ * @property poissonNoiseCount Count of synthetic Poisson noise packets.
+ * @property coverAckCount Count of cover-traffic acknowledgment packets.
+ * @property republishCount Count of blind third-party republish packets.
+ * @property controlCount Count of protocol control frames (rekey/handshake).
+ * @property coverRatioPercent Percentage of total packets consisting of masking traffic.
+ * @property allFramesUniform900B `true` if every observed frame is exactly 900 bytes.
  */
 data class TrafficBreakdown(
     val totalPackets: Int,
@@ -89,6 +101,11 @@ data class TrafficBreakdown(
 /**
  * Normalized timeline bar projection separating developer ground-truth categories
  * from the adversary's uniform 900-byte observation.
+ *
+ * @property normalizedX Horizontal timeline coordinate normalized to `[0f, 1f]`.
+ * @property category Ground-truth [TrafficPacketCategory] for the developer lane.
+ * @property frameSizeBytes Actual wire frame size in bytes.
+ * @property adversaryUniformBytes Constant padded size (900 bytes) visible to an external observer.
  */
 data class TimelineMarker(
     val normalizedX: Float,

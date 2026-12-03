@@ -9,10 +9,13 @@ package org.pqchat.dht.protocol
  * - As contiguous sequence numbers starting from [windowBase] are received, the window slides forward.
  */
 class SlidingWindowBitmap(
+    /** Lowest contiguous unreceived sequence number forming the base of the tracking window. */
     var windowBase: Int = 0,
+    /** Total number of sequence slots tracked ahead of [windowBase] (must be a multiple of 8). */
     val windowSizeBits: Int = 1024,
     byteArray: ByteArray? = null
 ) {
+    /** Raw little-endian bitmask storing received flags for offsets `0 until windowSizeBits`. */
     val bitmap: ByteArray = if (byteArray != null && byteArray.size == windowSizeBits / 8) {
         byteArray.copyOf()
     } else {
@@ -73,5 +76,6 @@ class SlidingWindowBitmap(
         }
     }
 
+    /** Returns a defensive copy of [bitmap] suitable for persistence. */
     fun toByteArray(): ByteArray = bitmap.copyOf()
 }

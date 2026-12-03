@@ -24,6 +24,9 @@ import java.util.concurrent.ConcurrentHashMap
  */
 class KeyRevocationManager {
 
+    /**
+     * Key-derivation utilities and domain constants for [KeyRevocationManager].
+     */
     companion object {
         private val REVOCATION_DOMAIN = "PQCHAT_KEY_REVOCATION_V1".toByteArray(Charsets.UTF_8)
         private val OFFLINE_MASTER_SALT = "PQCHAT_OFFLINE_MASTER_KEY_SALT_V1".toByteArray(Charsets.UTF_8)
@@ -52,64 +55,135 @@ class KeyRevocationManager {
         }
     }
 
+    /**
+     * Immutable trust anchor binding a contact's first SAS-verified QR public key to their Ed25519 recovery key.
+     */
     data class FirstVerifiedQrBinding(
+        /** Unique local identifier of the verified contact. */
         val contactId: String,
+        /** SHA-256 digest of the contact's initial 832-byte hybrid QR public key. */
         val initialHybridPkHash: ByteArray, // SHA-256 of first verified 832B QR hybrid public key
+        /** 32-byte Ed25519 recovery public key pinned at first SAS verification. */
         val recoveryPublicKey: ByteArray,   // 32B Ed25519 recovery public key bound to first QR
+        /** Whether the initial QR handshake was SAS-verified before binding. */
         val sasVerified: Boolean
     )
 
+    /**
+     * Signed certificate rotating a contact from [revokedEpoch] to [newEpoch] with [newHybridPublicKey].
+     */
     data class KeyRevocationCertificate(
+        /** Identifier of the contact whose key epoch is being rotated. */
         val contactId: String,
+        /** Key epoch being revoked. */
         val revokedEpoch: Long,
+        /** Strictly higher replacement key epoch. */
         val newEpoch: Long,
+        /** Replacement 832-byte hybrid (`ML-KEM-512 + X25519`) public key. */
         val newHybridPublicKey: ByteArray,
+        /** 32-byte Ed25519 recovery public key used to sign this certificate. */
         val recoveryPublicKey: ByteArray,
+        /** 64-byte Ed25519 signature over the domain-separated revocation transcript. */
         val signature: ByteArray
     )
 
+    /**
+     * Current verified epoch state and revocation history tracked for a single contact.
+     */
     data class PeerEpochState(
+        /** Immutable trust binding created at first SAS-verified QR exchange. */
         val binding: FirstVerifiedQrBinding,
+        /** Currently active monotonic key epoch for this contact. */
         val currentEpoch: Long,
+        /** Currently active 832-byte hybrid public key for this contact. */
         val activeHybridPublicKey: ByteArray,
+        /** Ordered list of verified revocation certificates applied to reach [currentEpoch]. */
         val appliedRevocations: List<KeyRevocationCertificate> = emptyList()
     )
 
+    /**
+     * Outcome of validating and applying a [KeyRevocationCertificate].
+     */
     sealed class RevocationResult {
-        data class AcceptedNewEpoch(val newEpoch: Long, val activeHybridPk: ByteArray) : RevocationResult()
-        data class Rejected(val reason: String) : RevocationResult()
+        /** Certificate verified successfully and advanced the peer to [newEpoch]. */
+        data class AcceptedNewEpoch(
+            /** Newly activated epoch number. */
+            val newEpoch: Long,
+            /** Newly activated 832-byte hybrid public key. */
+            val activeHybridPk: ByteArray
+        ) : RevocationResult()
+
+        /** Certificate failed verification and was rejected with [reason]. */
+        data class Rejected(
+            /** Machine-readable rejection code explaining why the certificate was discarded. */
+            val reason: String
+        ) : RevocationResult()
     }
 
+    /**
+     * Summary returned after reconciling pending revocation certificates for an offline returning member.
+     */
     data class OfflineReconciliationResult(
+        /** True if all pending certificates verified cleanly or were already superseded validly. */
         val synced: Boolean,
+        /** Contact epoch prior to reconciliation. */
         val previousEpoch: Long,
+        /** Contact epoch after reconciliation completed or halted. */
         val reconciledEpoch: Long,
+        /** Number of new revocation certificates applied during reconciliation. */
         val appliedCertificates: Int,
+        /** Failure code if reconciliation aborted due to an invalid certificate, or null on success. */
         val rejectedReason: String? = null
     )
 
+    /**
+     * Verified alert metadata extracted from an inbound Type `0x0F` key-revocation frame.
+     */
     data class VerifiedRevocationAlert(
+        /** Canonical identifier of the revoked peer or identity. */
         val revokedIdentifier: String,
+        /** Local contact identifier associated with the alert, if known. */
         val associatedContactId: String?,
+        /** Resolved group UUID or hex identifier if the revocation is group-scoped, or null. */
         val groupId: String?,
+        /** Monotonic epoch number marked as revoked. */
         val revokedEpoch: Long,
+        /** Protocol reason byte carried inside the revocation frame. */
         val reasonCode: Byte,
+        /** UTC timestamp in milliseconds when the revocation was signed. */
         val revokedAtTimestampUtc: Long,
+        /** Hexadecimal encoding of the signer's 32-byte Offline Master Ed25519 public key. */
         val offlineMasterPublicKeyHex: String,
+        /** Hexadecimal encoding of the 32-byte SHA-256 hash of the compromised identity. */
         val compromisedIdentityHashHex: String,
+        /** Optional human-readable revocation note from the frame. */
         val note: String,
+        /** Whether peers must complete a fresh QR re-handshake before resuming communication. */
         val requiresQrRehandshake: Boolean = true
     )
 
+    /**
+     * Outcome of verifying an inbound Type `0x0F` key-revocation frame.
+     */
     sealed class FrameRevocationVerification {
-        data class Verified(val alert: VerifiedRevocationAlert) : FrameRevocationVerification()
-        data class Rejected(val reason: String) : FrameRevocationVerification()
+        /** Frame signature, pinned key, and monotonic epoch checks succeeded. */
+        data class Verified(
+            /** Verified revocation details produced from the frame payload. */
+            val alert: VerifiedRevocationAlert
+        ) : FrameRevocationVerification()
+
+        /** Frame failed validation and was rejected with [reason]. */
+        data class Rejected(
+            /** Machine-readable rejection code describing the failed check. */
+            val reason: String
+        ) : FrameRevocationVerification()
     }
 
     private val peerStates = ConcurrentHashMap<String, PeerEpochState>()
     private val pinnedOfflineMasterKeys = ConcurrentHashMap<String, ByteArray>()
     private val verifiedRevokedEpochs = ConcurrentHashMap<String, Long>()
 
+    /** Pins a 32-byte Ed25519 Offline Master public key for [identifier] to enforce key continuity on Type `0x0F` revocations. */
     fun registerPinnedOfflineMasterKey(identifier: String, offlineMasterPublicKey: ByteArray) {
         require(identifier.isNotBlank()) { "Identifier must not be blank" }
         require(offlineMasterPublicKey.size == Ed25519Engine.PUBLIC_KEY_SIZE) {
@@ -118,13 +192,16 @@ class KeyRevocationManager {
         pinnedOfflineMasterKeys[identifier] = offlineMasterPublicKey.copyOf()
     }
 
+    /** Returns a defensive copy of the pinned Offline Master public key for [identifier], or null if unpinned. */
     fun getPinnedOfflineMasterKey(identifier: String): ByteArray? =
         pinnedOfflineMasterKeys[identifier]?.copyOf()
 
+    /** Removes any pinned Offline Master public key associated with [identifier]. */
     fun clearPinnedOfflineMasterKey(identifier: String) {
         pinnedOfflineMasterKeys.remove(identifier)
     }
 
+    /** Clears the last recorded revoked epoch watermark for [identifier]. */
     fun clearVerifiedRevokedEpoch(identifier: String) {
         verifiedRevokedEpochs.remove(identifier)
     }
@@ -132,7 +209,7 @@ class KeyRevocationManager {
     /**
      * Verifies a Type `0x0F` [BinaryFrameCodec.DecodedPayload.KeyRevocation] frame against:
      * 1. Frame version & cryptographic field dimensions
-     * 2. Pinned Offline Master Public Key (when bound for [payload.revokedIdentifier] or [contactId])
+     * 2. Pinned Offline Master Public Key (when bound for `payload.revokedIdentifier` or [contactId])
      * 3. Ed25519 signature over the domain-separated revocation transcript
      * 4. Monotonic revocation epoch against previously verified revocations
      */
@@ -235,6 +312,7 @@ class KeyRevocationManager {
         return binding
     }
 
+    /** Returns the current [PeerEpochState] for [contactId], or null if no first QR binding exists. */
     fun getPeerState(contactId: String): PeerEpochState? = peerStates[contactId]
 
     /**

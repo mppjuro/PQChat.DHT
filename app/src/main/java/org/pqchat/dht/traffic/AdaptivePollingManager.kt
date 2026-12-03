@@ -17,16 +17,36 @@ class AdaptivePollingManager(
     private val onPollRequested: suspend (contactId: String?) -> Unit
 ) {
     private var onIdlePreWarm: (suspend (contactId: String?) -> Unit)? = null
+
+    /** Optional Poisson cover traffic generator invoked during cover ticks. */
     var trafficGenerator: PoissonTrafficGenerator? = null
+
+    /** Pool of third-party BEP 44 packets eligible for blind cooperative republishing. */
     var blindRepublishPool: BlindRepublishPool = BlindRepublishPool.defaultInstance
+
+    /** Whether blind crowdsourced republishing is permitted during cover ticks. */
     @Volatile var isCrowdsourcedRepublishEnabled: Boolean = true
+
+    /** Optional callback executed on cover traffic ticks when [trafficGenerator] is unset. */
     var onCoverTrafficTick: (suspend () -> Unit)? = null
+
+    /** Optional callback invoked on a Poisson cadence to send NAT keepalive pings. */
     var onKeepalivePingRequested: (suspend () -> Unit)? = null
     private var keepaliveJob: Job? = null
+
+    /** Mean interval in milliseconds for the exponential NAT keepalive timer. */
     @Volatile var keepaliveMeanIntervalMs: Long = DEFAULT_KEEPALIVE_MEAN_INTERVAL_MS
+
+    /** `true` when the background NAT keepalive coroutine loop is currently active. */
     val isKeepaliveRunning: Boolean get() = keepaliveJob?.isActive == true
+
+    /** Number of DHT targets queried in each constant-batch poll cycle. */
     @Volatile var pollBatchSize: Int = N_POLL_TARGETS
+
+    /** Disables cover traffic, idle pre-warming, and keepalive pings for accelerated testing. */
     @Volatile var isFastMode: Boolean = false
+
+    /** Random source used for polling jitter and exponential keepalive delays. */
     var random: java.util.Random = org.pqchat.dht.crypto.CryptoUtils.secureRandom
 
     constructor(
@@ -105,6 +125,11 @@ class AdaptivePollingManager(
             }
         }
     }
+    /**
+     * Discrete lifecycle states governing the DHT polling cadence.
+     *
+     * @property label Human-readable name displayed in UI diagnostics.
+     */
     enum class PollingState(val label: String) {
         FOREGROUND_CHAT("Foreground Chat"),
         APP_ACTIVE_OTHER("App Active"),
@@ -112,9 +137,16 @@ class AdaptivePollingManager(
         DOZE_SLEEP("Deep Sleep / Doze")
     }
 
+    /** Base polling interval in milliseconds when an active chat is open in the foreground. */
     @Volatile var intervalForegroundChatMs: Long = 10_000L
+
+    /** Base polling interval in milliseconds when the app is foregrounded outside a chat. */
     @Volatile var intervalAppActiveMs: Long = 60_000L
+
+    /** Base polling interval in milliseconds when the app is minimized while the screen is on. */
     @Volatile var intervalBackgroundIdleMs: Long = 300_000L
+
+    /** Base polling interval in milliseconds when the device screen is off (Doze sleep). */
     @Volatile var intervalDozeSleepMs: Long = 900_000L
 
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
@@ -122,19 +154,26 @@ class AdaptivePollingManager(
     private var immediateSignal: CompletableDeferred<Unit>? = null
 
     private val _currentState = MutableStateFlow(PollingState.APP_ACTIVE_OTHER)
+
+    /** Observable state flow emitting the active [PollingState]. */
     val currentState: StateFlow<PollingState> = _currentState.asStateFlow()
 
     /** Milliseconds remaining until the next DHT poll. Updated every 250 ms. */
     private val _nextPollInMs = MutableStateFlow(0L)
+
+    /** Observable countdown in milliseconds until the next scheduled DHT poll, or `-1` in Doze. */
     val nextPollInMs: StateFlow<Long> = _nextPollInMs.asStateFlow()
 
     /** Indicates whether a DHT poll is currently running. */
     private val _isSyncing = MutableStateFlow(true)
+
+    /** Observable flag indicating whether a DHT poll cycle is actively executing. */
     val isSyncing: StateFlow<Boolean> = _isSyncing.asStateFlow()
 
     @Volatile
     private var forceImmediatePoll = false
 
+    /** Maximum duration in milliseconds allowed for a one-shot immediate poll request. */
     @Volatile
     var immediatePollTimeoutMs: Long = 35_000L
 
@@ -185,8 +224,8 @@ class AdaptivePollingManager(
     private var currentCycleIntervalMs: Long = 0L
 
     /**
-     * Computes jittered interval: interval * (1 + Uniform(-jitterRatio, +jitterRatio)).
-     * E.g. for 0.30, resulting interval is within [0.70 * base, 1.30 * base].
+     * Computes jittered interval: `interval * (1 + Uniform(-jitterRatio, +jitterRatio))`.
+     * E.g. for 0.30, resulting interval is within `[0.70 * base, 1.30 * base]`.
      */
     fun computeJitteredInterval(baseIntervalMs: Long, customJitterRatio: Double = jitterRatio): Long {
         if (customJitterRatio <= 0.0) return baseIntervalMs
@@ -194,23 +233,36 @@ class AdaptivePollingManager(
         return (baseIntervalMs * factor).toLong().coerceAtLeast(100L)
     }
 
+    /** Identifier of the currently open chat contact or group, or `null` if none is open. */
     @Volatile
     var activeChatContactId: String? = null
         private set
 
+    /** Current hardware screen interactive state (`true` if the display is on). */
     @Volatile
     var isScreenInteractive: Boolean = true
         private set
 
+    /** Whether the application process is currently in the foreground. */
     @Volatile
     var isAppForeground: Boolean = true
         private set
 
+    /** Default constants and pure state-resolution helpers for [AdaptivePollingManager]. */
     companion object {
+        /** Constant number of DHT targets queried per poll batch to mask active contact count. */
         const val N_POLL_TARGETS = 8
+
+        /** Default poll batch size matching [N_POLL_TARGETS]. */
         const val DEFAULT_POLL_BATCH_SIZE = N_POLL_TARGETS
+
+        /** Default mean interval in milliseconds for Poisson NAT keepalive pings. */
         const val DEFAULT_KEEPALIVE_MEAN_INTERVAL_MS = 20_000L
+
+        /** Minimum lower bound in milliseconds for scheduled NAT keepalive delays. */
         const val MIN_KEEPALIVE_DELAY_MS = 1_000L
+
+        /** Maximum upper bound in milliseconds for NAT keepalive delays below CGNAT timeouts. */
         const val MAX_KEEPALIVE_DELAY_MS = 28_000L
 
         /**
@@ -237,6 +289,14 @@ class AdaptivePollingManager(
         }
     }
 
+    /**
+     * Updates the four polling state intervals and wakes the countdown loop if idle and changed.
+     *
+     * @param foreground Base interval in ms for [PollingState.FOREGROUND_CHAT].
+     * @param appActive Base interval in ms for [PollingState.APP_ACTIVE_OTHER].
+     * @param bgIdle Base interval in ms for [PollingState.BACKGROUND_IDLE].
+     * @param doze Base interval in ms for [PollingState.DOZE_SLEEP].
+     */
     fun updateIntervals(
         foreground: Long,
         appActive: Long,
@@ -258,6 +318,11 @@ class AdaptivePollingManager(
         }
     }
 
+    /**
+     * Returns the unjittered base polling interval in milliseconds for the current state.
+     *
+     * @return Base interval in milliseconds.
+     */
     fun getCurrentIntervalMs(): Long {
         return when (_currentState.value) {
             PollingState.FOREGROUND_CHAT -> intervalForegroundChatMs
@@ -267,6 +332,11 @@ class AdaptivePollingManager(
         }
     }
 
+    /**
+     * Evaluates the current lifecycle inputs and transitions the state machine if needed.
+     *
+     * @return The resolved [PollingState] after evaluation.
+     */
     @Synchronized
     fun evaluateState(): PollingState {
         val target = resolvePollingState(isScreenInteractive, isAppForeground, activeChatContactId)
@@ -274,46 +344,74 @@ class AdaptivePollingManager(
         return target
     }
 
+    /**
+     * Records that the user opened a conversation screen and re-evaluates polling state.
+     *
+     * @param contactId Identifier of the active chat contact or group.
+     */
     fun onChatOpened(contactId: String) {
         activeChatContactId = contactId
         evaluateState()
     }
 
+    /** Clears the active chat selection and re-evaluates polling state. */
     fun onChatClosed() {
         activeChatContactId = null
         evaluateState()
     }
 
+    /** Marks the app as foregrounded and re-evaluates polling state. */
     fun onAppForegrounded() {
         isAppForeground = true
         evaluateState()
     }
 
+    /** Marks the app as minimized in the background and re-evaluates polling state. */
     fun onAppMinimized() {
         isAppForeground = false
         evaluateState()
     }
 
+    /** Marks the device screen as non-interactive (off) and re-evaluates polling state. */
     fun onDeviceScreenOff() {
         isScreenInteractive = false
         evaluateState()
     }
 
+    /** Marks the device screen as interactive (on) and re-evaluates polling state. */
     fun onDeviceScreenOn() {
         isScreenInteractive = true
         evaluateState()
     }
 
+    /**
+     * Sets the screen interactive state explicitly and re-evaluates polling state.
+     *
+     * @param interactive `true` if the screen is on and interactive.
+     */
     fun setScreenInteractive(interactive: Boolean) {
         isScreenInteractive = interactive
         evaluateState()
     }
 
+    /**
+     * Sets the application foreground flag explicitly and re-evaluates polling state.
+     *
+     * @param foreground `true` if the application is visible in the foreground.
+     */
     fun setAppForeground(foreground: Boolean) {
         isAppForeground = foreground
         evaluateState()
     }
 
+    /**
+     * Atomically updates one or more lifecycle inputs and re-evaluates the polling state.
+     *
+     * @param isScreenInteractive Updated screen interactive flag.
+     * @param isAppForeground Updated application foreground flag.
+     * @param activeChatContactId Updated active chat identifier, or `null` if none.
+     * @return The newly resolved [PollingState].
+     */
     fun updateInputs(
         isScreenInteractive: Boolean = this.isScreenInteractive,
         isAppForeground: Boolean = this.isAppForeground,
@@ -328,6 +426,12 @@ class AdaptivePollingManager(
     @Volatile
     private var lastPollFinishedTimestamp: Long = 0L
 
+    /**
+     * Transitions the state machine to [newState], starting or stopping the polling and
+     * NAT keepalive loops and adjusting the active countdown when the interval changes.
+     *
+     * @param newState Target [PollingState] to enter.
+     */
     @Synchronized
     fun transitionTo(newState: PollingState) {
         val stateChanged = _currentState.value != newState
@@ -483,6 +587,7 @@ class AdaptivePollingManager(
         keepaliveJob = null
     }
 
+    /** Stops the polling loop, cancels NAT keepalives, and shuts down the internal scope. */
     fun stop() {
         stopKeepaliveLoop()
         val job = pollingJob

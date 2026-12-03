@@ -19,18 +19,31 @@ import java.nio.ByteOrder
  * indistinguishable from Poisson dummy cover traffic to outside observers.
  */
 object CoverAckProtocol {
+    /** Magic header `"PQAC"` identifying a decrypted Cover-Traffic ACK plaintext. */
     val ACK_MAGIC = byteArrayOf(0x50.toByte(), 0x51.toByte(), 0x41.toByte(), 0x43.toByte()) // "PQAC"
+
+    /** Magic header `"PQRR"` marking an embedded 64-bit read-receipt window inside ACK padding. */
     val READ_RECEIPT_MAGIC = byteArrayOf(0x50.toByte(), 0x51.toByte(), 0x52.toByte(), 0x52.toByte()) // "PQRR"
     private const val READ_RECEIPT_BLOCK_SIZE = 16 // 4B magic + 4B baseSeq + 8B 64-bit bitmap
 
+    /**
+     * Decrypted and authenticated Cover-Traffic ACK payload with optional embedded read receipts.
+     */
     data class ParsedAck(
+        /** Sequence number of the acknowledged message. */
         val seqNum: Int,
+        /** Obfuscated UTC timestamp carried inside the ACK frame. */
         val timestampUTC: Long,
+        /** Identifier of the acknowledged message. */
         val messageId: String,
+        /** True if a valid non-zero read-receipt bitmap was embedded in the ACK padding. */
         val hasReadReceipt: Boolean = false,
+        /** Starting sequence number corresponding to bit 0 of [readSeqBitmap]. */
         val readBaseSeq: Int = 0,
+        /** 64-bit bitmap where bit `i` indicates sequence `readBaseSeq + i` has been read. */
         val readSeqBitmap: Long = 0L
     ) {
+        /** Returns true if [targetSeqNum] is marked as read in the embedded receipt bitmap. */
         fun isSeqRead(targetSeqNum: Int): Boolean {
             if (!hasReadReceipt) return false
             val delta = targetSeqNum - readBaseSeq
@@ -38,6 +51,7 @@ object CoverAckProtocol {
             return ((readSeqBitmap ushr delta) and 1L) != 0L
         }
 
+        /** Expands [readSeqBitmap] relative to [readBaseSeq] into a sorted list of read sequence numbers. */
         fun extractReadSequenceNumbers(): List<Int> {
             if (!hasReadReceipt || readSeqBitmap == 0L) return emptyList()
             val result = ArrayList<Int>(16)

@@ -12,8 +12,11 @@ import xml.etree.ElementTree as ET
 from zipfile import ZipFile
 
 
+#: Android application ID expected on release APKs.
 PACKAGE = "org.pqchat.dht"
+#: Exported launcher activity component name exercised during upgrade checks.
 ACTIVITY = f"{PACKAGE}/.ui.MainActivity"
+#: Debug/E2E test launch hook markers that must be stripped from release DEX bytecode.
 TEST_HOOKS = (
     "use_real_dht",
     "is_local_testbed",

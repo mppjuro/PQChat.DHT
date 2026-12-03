@@ -25,6 +25,7 @@ if hasattr(sys.stderr, 'reconfigure'):
         pass
 
 def find_test_xml_files():
+    """Discovers JUnit XML result files produced by Android instrumented tests."""
     search_patterns = [
         os.path.join("app", "build", "outputs", "androidTest-results", "**", "*.xml"),
         os.path.join("app", "build", "reports", "androidTests", "**", "*.xml"),
@@ -37,6 +38,7 @@ def find_test_xml_files():
     return xml_files
 
 def parse_junit_xml(file_path):
+    """Parses a single JUnit XML file into a list of testcase status dictionaries."""
     results = []
     try:
         tree = ET.parse(file_path)
@@ -81,6 +83,7 @@ def parse_junit_xml(file_path):
     return results
 
 def write_step_summary(markdown_text):
+    """Appends a Markdown summary block to $GITHUB_STEP_SUMMARY when running in GitHub Actions."""
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary_path:
         try:
@@ -90,6 +93,7 @@ def write_step_summary(markdown_text):
             sys.stderr.write(f"Warning: Failed to write to GITHUB_STEP_SUMMARY: {e}\n")
 
 def main():
+    """Collects instrumented JUnit XML reports, prints failures to stdout, and writes the step summary."""
     xml_files = find_test_xml_files()
     if not xml_files:
         msg = "No JUnit XML test result files discovered under app/build/."

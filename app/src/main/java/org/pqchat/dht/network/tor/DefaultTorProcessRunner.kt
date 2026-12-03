@@ -35,7 +35,9 @@ import java.util.concurrent.atomic.AtomicBoolean
 class DefaultTorProcessRunner(
     private val context: Context? = null,
     private val customBinary: File? = null,
+    /** Forces the embedded local SOCKS5 simulator instead of probing or launching a native Tor binary (non-Android tests only). */
     val forceSimulation: Boolean = false,
+    /** Optional test override specifying whether the caller is running inside an Android runtime. */
     val isAndroidRuntimeOverride: Boolean? = null
 ) : TorProcessRunner {
 
@@ -49,8 +51,14 @@ class DefaultTorProcessRunner(
     private var simUdpSocket: DatagramSocket? = null
     private val activeSimSockets = ConcurrentHashMap.newKeySet<Socket>()
 
+    /**
+     * Default SOCKS5 ports and runtime environment detection helpers for [DefaultTorProcessRunner].
+     */
     companion object {
+        /** Default SOCKS5 listen port used by standalone Tor daemons. */
         const val DEFAULT_TOR_SOCKS_PORT = 9050
+
+        /** Default SOCKS5 listen port used by Orbot on Android. */
         const val ORBOT_SOCKS_PORT = 9150
 
         /**

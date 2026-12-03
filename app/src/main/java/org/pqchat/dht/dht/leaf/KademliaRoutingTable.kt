@@ -39,24 +39,34 @@ class KademliaRoutingTable(
     private val preWarmTargetProvider: suspend (ByteArray) -> List<PeerContact>,
     private val logInfo: (String, String) -> Unit
 ) {
+    /** Active list of validated Kademlia DHT peers in the leaf routing table. */
     val routingTable = CopyOnWriteArrayList<DhtLeafNode.DhtPeer>()
+
+    /** Map of peer socket addresses to their smoothed RTT and last-seen metadata. */
     val fastestNodesMap = ConcurrentHashMap<InetSocketAddress, DhtLeafNode.DhtPeer>()
+
+    /** LRU cache mapping 20-byte target hashes to pre-warmed closest peers. */
     val targetRouteCache = DhtLeafNode.TargetRouteCache()
+
+    /** Set of resolved IPv4 addresses belonging to known public bootstrap routers. */
     val bootstrapRouterIps: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
     private var bootstrapJob: Job? = null
     private val isBootstrapping = AtomicBoolean(false)
     private val lastBootstrapTime = AtomicLong(0L)
 
+    /** Returns the number of active peers in [routingTable], floored at 8 in loopback test mode. */
     fun getActivePeerCount(): Int =
         if (DhtLeafNode.isTestLoopbackMode) routingTable.size.coerceAtLeast(8) else routingTable.size
 
+    /** Returns `true` if [address] matches a configured public bootstrap router hostname or resolved IP. */
     fun isBootstrapRouter(address: InetSocketAddress): Boolean {
         if (DhtLeafNode.BOOTSTRAP_HOSTS.any { it.first.equals(address.hostString, ignoreCase = true) }) return true
         val ip = address.address?.hostAddress ?: return false
         return bootstrapRouterIps.contains(ip)
     }
 
+    /** Returns up to [DhtLeafNode.MAX_CACHED_NODES] responsive peers sorted by ascending RTT. */
     fun getCachedFastestNodes(): List<DhtLeafNode.DhtPeer> {
         val list = fastestNodesMap.values.sortedBy { it.rttMs }.take(DhtLeafNode.MAX_CACHED_NODES)
         return if (DhtLeafNode.isLocalTestbedActive()) {
@@ -66,6 +76,7 @@ class KademliaRoutingTable(
         }
     }
 
+    /** Hydrates [fastestNodesMap] and [routingTable] from the Room `nodeCacheDao` on startup. */
     suspend fun loadCachedNodesFromDb() = withContext(Dispatchers.IO) {
         if (DhtLeafNode.isLocalTestbedActive()) return@withContext
         val dao = nodeCacheDao ?: return@withContext
@@ -96,6 +107,7 @@ class KademliaRoutingTable(
         }
     }
 
+    /** Records a successful KRPC reply from [address] with [rttMs], updating RTT caches and Room persistence. */
     fun recordNodeSuccess(
         address: InetSocketAddress,
         rttMs: Long,
@@ -166,6 +178,7 @@ class KademliaRoutingTable(
         }
     }
 
+    /** Validates that a discovered peer's [nodeId] and IPv4 [address] are well-formed, non-self, and routable. */
     fun isValidDiscoveredPeer(
         nodeId: ByteArray,
         address: InetSocketAddress,
@@ -182,6 +195,7 @@ class KademliaRoutingTable(
         return true
     }
 
+    /** Parses BEP-5 compact [nodesBytes] and inserts valid, non-bootstrap peers into [candidatePool]. */
     fun ingestDiscoveredNodes(
         nodesBytes: ByteArray,
         candidatePool: MutableMap<InetSocketAddress, DhtLeafNode.DhtPeer>,
@@ -198,6 +212,7 @@ class KademliaRoutingTable(
         }
     }
 
+    /** Adds a validated peer to [routingTable] while enforcing per-subnet (`/24`) and capacity limits. */
     fun addPeer(nodeId: ByteArray, address: InetSocketAddress) {
         if (!isValidDiscoveredPeer(nodeId, address)) {
             return
@@ -219,6 +234,7 @@ class KademliaRoutingTable(
         }
     }
 
+    /** Parses BEP-5 compact 26-byte node entries, applies Sybil `/24` diversity caps, and populates [routingTable]. */
     fun parseCompactNodesList(bytes: ByteArray): List<DhtLeafNode.DhtPeer> {
         val count = bytes.size / 26
         val list = ArrayList<DhtLeafNode.DhtPeer>(count)
@@ -248,10 +264,12 @@ class KademliaRoutingTable(
         return list
     }
 
+    /** Parses BEP-5 compact [bytes] and ingests discovered peers into [routingTable]. */
     fun parseCompactNodes(bytes: ByteArray) {
         parseCompactNodesList(bytes)
     }
 
+    /** Serializes [nodes] into BEP-5 compact 26-byte `(nodeId, IPv4, port)` wire format. */
     fun serializeCompactNodes(nodes: List<DhtLeafNode.DhtPeer>): ByteArray {
         val baos = java.io.ByteArrayOutputStream(nodes.size * 26)
         for (node in nodes) {
@@ -267,6 +285,7 @@ class KademliaRoutingTable(
         return baos.toByteArray()
     }
 
+    /** Returns local loopback or testbed endpoints configured via [DhtLeafNode.customBootstrapEndpoints] or defaults. */
     fun getLocalPeers(): List<DhtLeafNode.DhtPeer> {
         val baseEndpoints = if (DhtLeafNode.isLocalTestbedActive()) {
             listOf(
@@ -298,6 +317,9 @@ class KademliaRoutingTable(
         }
     }
 
+    /**
+     * Resolves bootstrap [hosts] into [InetSocketAddress] entries, deferring DNS resolution to Tor when Tor is active.
+     */
     suspend fun resolveBootstrapNodes(hosts: List<Pair<String, Int>> = DhtLeafNode.BOOTSTRAP_HOSTS): List<InetSocketAddress> =
         withContext(Dispatchers.IO) {
             val list = mutableListOf<InetSocketAddress>()
@@ -335,6 +357,9 @@ class KademliaRoutingTable(
             list
         }
 
+    /**
+     * Replaces bootstrap endpoints with [endpoints], resets routing caches, and starts background bootstrap retries.
+     */
     fun reconfigureCustomBootstrap(endpoints: List<Pair<String, Int>>) {
         DhtLeafNode.customBootstrapEndpoints = endpoints
         val isLocal = endpoints.isNotEmpty() && endpoints.all { (h, _) ->
@@ -350,6 +375,9 @@ class KademliaRoutingTable(
         startBootstrapWithRetry()
     }
 
+    /**
+     * Re-bootstraps the routing table when starved or when [force] is `true`, returning whether the table is healthy.
+     */
     suspend fun rebootstrap(force: Boolean = false): Boolean = withContext(Dispatchers.IO) {
         val isLocalMode = DhtLeafNode.isLocalTestbedActive()
         if (DhtLeafNode.isTestLoopbackMode || (isLocalMode && !force)) return@withContext true
@@ -372,6 +400,9 @@ class KademliaRoutingTable(
         }
     }
 
+    /**
+     * Launches an asynchronous bootstrap loop that retries up to 8 times until [routingTable] reaches healthy size.
+     */
     fun startBootstrapWithRetry() {
         bootstrapJob?.cancel()
         bootstrapJob = scope.launch {
@@ -383,6 +414,9 @@ class KademliaRoutingTable(
         }
     }
 
+    /**
+     * Queries cached fastest nodes, local peers, and public bootstrap routers with `find_node` to populate [routingTable].
+     */
     suspend fun bootstrap() = withContext(Dispatchers.IO) {
         if (DhtLeafNode.isTestLoopbackMode) return@withContext
         val isLocal = DhtLeafNode.isLocalTestbedActive()
@@ -466,6 +500,9 @@ class KademliaRoutingTable(
         }
     }
 
+    /**
+     * Returns up to [count] peers from [routingTable] ordered by ascending XOR distance to [target].
+     */
     fun findClosestNodes(target: ByteArray, count: Int = DhtLeafNode.K): List<DhtLeafNode.DhtPeer> {
         return routingTable.sortedWith { a, b ->
             val distA = DhtLeafNode.xorDistance(a.nodeId, target)
@@ -474,6 +511,9 @@ class KademliaRoutingTable(
         }.take(count)
     }
 
+    /**
+     * Runs an iterative Kademlia `find_node` traversal for [target] and caches the [k] closest subnet-diversified peers.
+     */
     suspend fun iterativeFindClosestNodes(target: ByteArray, k: Int = replicationKProvider()): List<DhtLeafNode.DhtPeer> =
         withContext(Dispatchers.IO) {
             if (!transport.hasActiveTransport) {
@@ -608,6 +648,9 @@ class KademliaRoutingTable(
             closest
         }
 
+    /**
+     * Pre-warms [targetRouteCache] for [target] using [iterativeFindClosestNodes] if not already cached.
+     */
     suspend fun preWarmTarget(target: ByteArray): List<PeerContact> = withContext(Dispatchers.IO) {
         if (DhtLeafNode.isFastTestMode || DhtLeafNode.isTestLoopbackMode) return@withContext emptyList()
         val existing = targetRouteCache[target]
@@ -619,6 +662,9 @@ class KademliaRoutingTable(
         closest
     }
 
+    /**
+     * Launches a non-blocking background job to pre-warm [target] via `preWarmTargetProvider`.
+     */
     fun preWarmTargetAsync(target: ByteArray): Job {
         if (DhtLeafNode.isFastTestMode) return CompletableDeferred<Unit>().apply { complete(Unit) }
         return scope.launch {
@@ -629,6 +675,9 @@ class KademliaRoutingTable(
         }
     }
 
+    /**
+     * Sends a lightweight KRPC `ping` query to a responsive peer to keep carrier NAT mappings alive.
+     */
     suspend fun sendKeepalivePing(): Boolean = withContext(Dispatchers.IO) {
         if (DhtLeafNode.isTestLoopbackMode) return@withContext true
         val fallbackPeer = if (!DhtLeafNode.isLocalTestbedActive()) {
@@ -649,6 +698,9 @@ class KademliaRoutingTable(
         }
     }
 
+    /**
+     * Cancels active bootstrap jobs and clears [routingTable] and [fastestNodesMap].
+     */
     fun clear() {
         bootstrapJob?.cancel()
         bootstrapJob = null

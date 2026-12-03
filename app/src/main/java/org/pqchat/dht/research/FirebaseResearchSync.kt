@@ -44,6 +44,7 @@ class FirebaseResearchSync(
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
     private val _syncStatus = MutableStateFlow("Local storage active")
+    /** Observable status message describing Firebase authentication and sync progress. */
     override val syncStatus: StateFlow<String> = _syncStatus.asStateFlow()
 
     private val isAuthenticating = AtomicBoolean(false)
@@ -99,10 +100,13 @@ class FirebaseResearchSync(
         }
     }
 
+    /** Returns the epoch timestamp in milliseconds of the most recent successful Firestore sync, or `0L` if none. */
     fun getLastAutoSyncTimestamp(): Long = synchronized(stateLock) { lastAutoSyncTimestamp }
 
+    /** Returns a snapshot set of research session IDs already uploaded to Firestore. */
     fun getSyncedSessionIds(): Set<String> = synchronized(stateLock) { syncedSessionIds.toSet() }
 
+    /** Returns true if [sessionId] has already been synchronized to Firestore. */
     fun hasSessionSynced(sessionId: String): Boolean = synchronized(stateLock) { syncedSessionIds.contains(sessionId) }
 
     private fun tryInitializeFirebase(): Boolean {
@@ -135,8 +139,10 @@ class FirebaseResearchSync(
         return false
     }
 
+    /** Returns true if Firebase or custom test hooks are configured for synchronization. */
     override fun isConfigured(): Boolean = isFirebaseConfigured()
 
+    /** Checks whether FirebaseApp or injected test providers are initialized and ready for Firestore writes. */
     fun isFirebaseConfigured(): Boolean {
         if (firestoreProvider != null || authProvider != null || customDocumentWriter != null) {
             return true
@@ -163,6 +169,7 @@ class FirebaseResearchSync(
         } else null
     }
 
+    /** Ensures an anonymous Firebase Auth session is active before writing to Firestore. */
     override suspend fun ensureAuthenticated(): Boolean = withContext(Dispatchers.IO) {
         if (isAuthenticated) return@withContext true
         val checker = customAuthChecker
@@ -203,6 +210,7 @@ class FirebaseResearchSync(
         return@withContext false
     }
 
+    /** Returns true when the device currently has an active Wi-Fi network transport or test override. */
     fun isWifiConnected(): Boolean {
         wifiChecker?.let { return it.invoke() }
         val ctx = context ?: return false
@@ -212,17 +220,29 @@ class FirebaseResearchSync(
         return capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
     }
 
+    /** Constants and Firestore schema validation helpers for [FirebaseResearchSync]. */
     companion object {
+        /** Default minimum interval between automatic background Firestore sync attempts (30 minutes). */
         const val DEFAULT_BATCH_SYNC_INTERVAL_MS = 30 * 60 * 1000L // 30 minutes
+        /** Randomization jitter window subtracted or added around the automatic sync interval (5 minutes). */
         const val JITTER_WINDOW_MS = 5 * 60 * 1000L                // +/- 5 minutes
+        /** SharedPreferences file name used to persist sync timestamps and uploaded session IDs. */
         const val PREFS_NAME = "pqchat_firebase_research_sync"
+        /** SharedPreferences key storing the last automatic sync epoch timestamp in milliseconds. */
         const val KEY_LAST_AUTO_SYNC_MS = "last_auto_sync_ms"
+        /** SharedPreferences key storing the bounded set of previously uploaded session IDs. */
         const val KEY_SYNCED_SESSION_IDS = "synced_session_ids"
+        /** Maximum number of uploaded session IDs retained in SharedPreferences. */
         const val MAX_STORED_SESSION_IDS = 200
+        /** Expected research payload schema version enforced by Firestore security rules. */
         const val EXPECTED_SCHEMA_VERSION = 2
+        /** Minimum accepted epoch timestamp in milliseconds required by Firestore schema validation. */
         const val MIN_VALID_TIMESTAMP_MS = 1_700_000_000_000L
+        /** Maximum allowed size in bytes for a compressed research bundle embedded in a Firestore document. */
         const val MAX_BUNDLE_ZIP_BYTES = 700_000L
+        /** Target maximum size in bytes per ZIP chunk before Base64 encoding for Firestore upload. */
         const val MAX_CHUNK_ZIP_BYTES = 550_000L
+        /** Maximum allowed length in characters for the Base64-encoded ZIP bundle field. */
         const val MAX_BUNDLE_BASE64_CHARS = 950_000
 
         private val REQUIRED_TOP_LEVEL_KEYS = setOf(
@@ -565,6 +585,7 @@ class FirebaseResearchSync(
         }
     }
 
+    /** Cancels background synchronization coroutines managed by this instance. */
     override fun stop() {
         scope.cancel()
     }

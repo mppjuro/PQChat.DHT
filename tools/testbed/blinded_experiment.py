@@ -38,6 +38,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
+#: Absolute path to the repository root directory.
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
@@ -45,6 +46,7 @@ if PROJECT_ROOT not in sys.path:
 from tools.testbed.dht_cluster import DhtCluster
 from tools.testbed import bencode, ed25519
 
+#: Traffic-shaping policies evaluated in the blinded experiment.
 POLICIES = (
     "SILENCE",
     "VANILLA_DHT",
@@ -52,13 +54,17 @@ POLICIES = (
     "CONSTANT_POISSON",
     "EPOCH_POLICY",
 )
+#: Adversary observation perspectives tested against blinded traces.
 PERSPECTIVES = (
     "ACCESS_OPERATOR",
     "DHT_NODE",
     "GLOBAL_TESTBED_OBSERVER",
 )
+#: Android power/network operating regimes simulated across sessions.
 REGIMES = ("NORMAL", "DOZE")
+#: Synthetic group conversation sizes evaluated in the experiment.
 GROUP_SIZES = (2, 4, 6, 8, 10)
+#: Fixed BEP 44 frame size in bytes emitted for every DHT record.
 FRAME_BYTES = 900
 
 
@@ -66,11 +72,17 @@ FRAME_BYTES = 900
 class TraceEvent:
     """Single blinded KRPC/link observation emitted by the private DHT testbed."""
 
+    #: Event timestamp in seconds relative to session start.
     timestamp_sec: float
+    #: Opaque pseudonym identifying the emitting client in this session.
     opaque_client_id: str
+    #: Packet direction and RPC kind (e.g., OUT_PUT, OUT_GET, OUT_FIND_NODE).
     direction: str  # "OUT_PUT", "OUT_GET", "OUT_FIND_NODE"
+    #: Observed packet or frame size in bytes.
     size_bytes: int
+    #: Hex-encoded 20-byte DHT target visible to DHT observers, or None when redacted.
     target_hex: Optional[str] = None
+    #: Whether an adversary-controlled DHT node observed this packet.
     observed_by_dht_node: bool = False
 
 
@@ -78,11 +90,17 @@ class TraceEvent:
 class BlindedSessionBundle:
     """Blinded trace passed to adversary evaluators (contains ZERO ground-truth labels)."""
 
+    #: Opaque pseudonym identifying the simulated session.
     opaque_session_id: str
+    #: Operating regime under which the session was generated (NORMAL or DOZE).
     regime: str
+    #: Total simulated session duration in hours.
     num_hours: int
+    #: List of opaque client pseudonyms participating in the session.
     client_ids: List[str]
+    #: Chronologically ordered trace observations visible to the evaluator.
     events: List[TraceEvent]
+    #: Mapping from opaque group query ID to one known seed member pseudonym.
     seed_group_members: Dict[str, str]  # opaque_group_query_id -> single known seed opaque_client_id
 
 
@@ -90,11 +108,17 @@ class BlindedSessionBundle:
 class SealedGroundTruth:
     """Ground truth kept sealed from evaluators and used only for post-prediction scoring."""
 
+    #: Opaque pseudonym identifying the simulated session.
     opaque_session_id: str
+    #: Traffic policy name used to generate this session.
     policy: str
+    #: Operating regime name used to generate this session.
     regime: str
+    #: Mapping from opaque client ID to the set of active hour indices.
     active_hours: Dict[str, Set[int]]  # opaque_client_id -> set of active hour indices
+    #: Mapping from each paired opaque client ID to its partner's opaque ID.
     pairs: Dict[str, str]  # opaque_client_id -> partner opaque_client_id
+    #: Mapping from opaque group query ID to (group_size, member_set).
     groups: Dict[str, Tuple[int, Set[str]]]  # opaque_group_query_id -> (size_m, member set)
 
 
@@ -882,6 +906,7 @@ def write_experiment_outputs(report: Dict[str, Any], out_dir: str) -> Tuple[str,
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    """CLI entry point for running the blinded private-DHT experiment and writing reports."""
     parser = argparse.ArgumentParser(description="Blinded Private-DHT Synthetic Conversation Experiment")
     parser.add_argument("--heldout-sessions", type=int, default=10, help="Number of held-out sessions per policy/regime")
     parser.add_argument("--train-sessions", type=int, default=2, help="Number of disjoint calibration sessions")

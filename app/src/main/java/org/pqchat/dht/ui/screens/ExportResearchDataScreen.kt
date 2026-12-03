@@ -83,6 +83,14 @@ import org.pqchat.dht.ui.viewmodel.ChatViewModel
 import java.io.File
 import java.util.Locale
 
+/**
+ * Offline research telemetry export screen enabling closed-group experiment collection,
+ * active DHT retention probes, archive inventory preview, and AES-256 encrypted ZIP export
+ * via Android Sharesheet or Storage Access Framework.
+ *
+ * @param viewModel Shared [ChatViewModel] exposing research flags and encrypted export builders.
+ * @param onBack Callback invoked when returning to [SettingsScreen].
+ */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalComposeUiApi::class)
 @Composable
 fun ExportResearchDataScreen(

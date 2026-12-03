@@ -36,6 +36,11 @@ import org.pqchat.dht.traffic.AdaptivePollingManager
 import org.pqchat.dht.traffic.PoissonTrafficGenerator
 import java.util.UUID
 
+/**
+ * Primary [AndroidViewModel] coordinating all UI state, DHT/Tor networking, cryptographic
+ * handshakes, 1-on-1 and group messaging, media/voice pipelines, backups, duress wipe,
+ * safety canary, and research telemetry across Jetpack Compose screens.
+ */
 class ChatViewModel @JvmOverloads constructor(
     application: Application,
     customDhtLeafNode: DhtLeafNode? = null,
@@ -44,10 +49,20 @@ class ChatViewModel @JvmOverloads constructor(
 
     private val app = application as? org.pqchat.dht.PQChatApplication
     private val database = app?.database ?: AppDatabase.getInstance(application)
+
+    /** Mainline Kademlia DHT leaf node instance used for BEP 44 lookups and publishes. */
     val dhtLeafNode = customDhtLeafNode ?: app?.dhtLeafNode ?: DhtLeafNode(nodeCacheDao = database.dhtNodeCacheDao())
+
+    /** Active DHT transport client (dual-stack Mainline/libp2p when enabled, or leaf node). */
     val transportClient: org.pqchat.dht.dht.leaf.DhtClient = customDhtLeafNode ?: app?.dualStackClient ?: dhtLeafNode
+
+    /** Persistent application settings and preference flow manager. */
     val settingsManager = app?.settingsManager ?: org.pqchat.dht.data.settings.AppSettingsManager(application)
+
+    /** Central repository managing Room persistence, ratchet state, and DHT messaging. */
     val repository = customRepository ?: app?.repository ?: ChatRepository(database, transportClient, settingsManager = settingsManager)
+
+    /** Poisson cover-traffic and outbound WFQ frame emission engine. */
     val trafficGenerator = app?.trafficGenerator ?: PoissonTrafficGenerator(
         transportClient,
         pendingAckQueue = repository.pendingAckQueue,
@@ -58,14 +73,19 @@ class ChatViewModel @JvmOverloads constructor(
         strictShapingEnabled = repository::isStrictPoissonShaping,
         recordCodingProvider = { settingsManager.attachmentCoding.value }
     )
+
+    /** Background polling and WorkManager/AlarmManager coordinator. */
     val pollingScheduler = app?.pollingScheduler ?: org.pqchat.dht.service.PollingScheduler(
         application,
         repository,
         transportClient,
         settingsManager
     )
+
+    /** Adaptive 4-state polling controller exposed by [pollingScheduler]. */
     val pollingManager = pollingScheduler.pollingManager
 
+    /** Empirical Android battery, WakeLock, and network resource profiler. */
     val resourceProfiler: org.pqchat.dht.debug.AndroidResourceProfiler =
         app?.resourceProfiler ?: org.pqchat.dht.debug.AndroidResourceProfiler(
             context = application,
@@ -74,52 +94,89 @@ class ChatViewModel @JvmOverloads constructor(
             trafficGenerator = trafficGenerator
         )
 
+    /** Observable flag indicating whether a resource profiling session is active. */
     val isProfiling: StateFlow<Boolean> = resourceProfiler.isProfiling
+
+    /** Observable count of resource samples captured in the current profiling session. */
     val profileSampleCount: StateFlow<Int> = resourceProfiler.sampleCount
+
+    /** Most recent [org.pqchat.dht.debug.AndroidResourceProfiler.ResourceSample] captured, or `null`. */
     val latestResourceSample: StateFlow<org.pqchat.dht.debug.AndroidResourceProfiler.ResourceSample?> = resourceProfiler.latestSample
 
+    /**
+     * Starts a new empirical resource profiling session under [label].
+     *
+     * @param label Human-readable experiment label written to the exported CSV metadata.
+     */
     fun startProfilingSession(label: String) {
         resourceProfiler.startSession(label)
     }
 
+    /** Stops the currently active resource profiling session. */
     fun stopProfilingSession() {
         resourceProfiler.stopSession()
     }
 
+    /** Clears all recorded resource profiling samples from memory. */
     fun clearProfilingSamples() {
         resourceProfiler.clearSamples()
     }
 
+    /**
+     * Exports all captured resource profiling samples to a CSV file in app storage.
+     *
+     * @return The generated CSV [java.io.File].
+     */
     fun exportProfilingCsvFile(): java.io.File {
         return resourceProfiler.exportToCsvFile()
     }
 
+    /** Observable list of all paired contacts (including Self-Notes loopback). */
     val contacts: StateFlow<List<ContactEntity>> = repository.getAllContactsFlow()
         .stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
 
+    /** Observable list of contacts imported from backup awaiting a fresh QR handshake. */
     val restoredPeers = repository.getRestoredPeersFlow()
         .stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
 
+    /** Observable list of encrypted group chats the user belongs to. */
     val groups: StateFlow<List<GroupEntity>> = repository.getAllGroupsFlow()
         .stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
 
+    /**
+     * Returns a reactive flow of member records belonging to [groupId].
+     *
+     * @param groupId Group identifier to observe.
+     * @return Flow emitting the current [GroupMemberEntity] list.
+     */
     fun getGroupMembersFlow(groupId: String): Flow<List<GroupMemberEntity>> =
         repository.getGroupMembersFlow(groupId)
 
     private val _selectedContactId = MutableStateFlow<String?>(null)
+
+    /** Currently open contact or group identifier, or `null` when on the contact list. */
     val selectedContactId: StateFlow<String?> = _selectedContactId.asStateFlow()
 
     private val _replyingToMessage = MutableStateFlow<MessageEntity?>(null)
+
+    /** Message currently targeted for an inline reply in the composer, or `null`. */
     val replyingToMessage: StateFlow<MessageEntity?> = _replyingToMessage.asStateFlow()
 
+    /**
+     * Sets the active reply target message displayed above the chat composer.
+     *
+     * @param message Message to quote in the next outgoing message, or `null` to clear.
+     */
     fun setReplyingToMessage(message: MessageEntity?) {
         _replyingToMessage.value = message
     }
 
+    /** Clears the active reply target message in the composer. */
     fun clearReplyingToMessage() {
         _replyingToMessage.value = null
     }
 
+    /** Observable list of decrypted messages for the currently selected contact or group. */
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     val messages: StateFlow<List<MessageEntity>> = _selectedContactId
         .flatMapLatest { id ->
@@ -128,6 +185,7 @@ class ChatViewModel @JvmOverloads constructor(
         }
         .stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
 
+    /** Indicates whether a periodic or manual PQC rekey is pending for the selected chat. */
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     val isRekeyInProgress: StateFlow<Boolean> = _selectedContactId
         .flatMapLatest { id ->
@@ -136,9 +194,17 @@ class ChatViewModel @JvmOverloads constructor(
         }
         .stateIn(viewModelScope, SharingStarted.Lazily, false)
 
+    /** Map of contact IDs to verified cryptographic key-revocation alerts received from peers. */
     val verifiedRevocationAlerts: StateFlow<Map<String, KeyRevocationManager.VerifiedRevocationAlert>> =
         repository.verifiedRevocationAlerts
 
+    /**
+     * Signs and transmits a key-revocation frame for a compromised 1-on-1 contact session
+     * using the offline master identity key.
+     *
+     * @param contactId Identifier of the contact session to revoke.
+     * @param note Human-readable revocation reason attached to the signed frame.
+     */
     fun revokeCompromisedContact(
         contactId: String,
         note: String = "Compromised device revoked"
@@ -160,6 +226,15 @@ class ChatViewModel @JvmOverloads constructor(
         }
     }
 
+    /**
+     * Broadcasts a signed key-revocation frame for a compromised group member and triggers
+     * group epoch rekeying.
+     *
+     * @param groupId Target group identifier.
+     * @param memberId Group member identifier being revoked.
+     * @param associatedContactId Optional 1-on-1 contact ID linked to [memberId].
+     * @param note Human-readable revocation reason attached to the frame.
+     */
     fun revokeCompromisedGroupMember(
         groupId: String,
         memberId: String,
@@ -184,8 +259,10 @@ class ChatViewModel @JvmOverloads constructor(
         }
     }
 
+    /** Map of active multi-chunk image downloads keyed by transfer identifier. */
     val imageDownloadProgress: StateFlow<Map<String, ChatRepository.ImageDownloadProgress>> = repository.imageDownloadProgress
 
+    /** Active chunked image downloads filtered to the currently selected conversation. */
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     val currentContactDownloadProgress: StateFlow<List<ChatRepository.ImageDownloadProgress>> = _selectedContactId
         .flatMapLatest { contactId ->
@@ -197,17 +274,34 @@ class ChatViewModel @JvmOverloads constructor(
         .stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
 
     private val _dhtPeerCount = MutableStateFlow(0)
+
+    /** Observable count of active nodes in the local Kademlia DHT routing table. */
     val dhtPeerCount: StateFlow<Int> = _dhtPeerCount.asStateFlow()
 
+    /** Current adaptive polling lifecycle state. */
     val pollingState = pollingManager.currentState
+
+    /** Countdown in milliseconds until the next scheduled DHT poll, or `-1` in Doze sleep. */
     val nextPollInMs = pollingManager.nextPollInMs
+
+    /** Observable flag indicating whether a DHT poll cycle is actively executing. */
     val isSyncing = pollingManager.isSyncing
 
+    /** Whether the persistent low-latency foreground service (`ChatHeadService`) is enabled. */
     val isForegroundServiceEnabled = settingsManager.isForegroundServiceEnabled
 
     private val _aliceHandshakeState = MutableStateFlow<HandshakeManager.AliceInitResult?>(null)
+
+    /** Active Alice handshake initialization state (`pk_A`, `Seed_init`, QR payload), or `null`. */
     val aliceHandshakeState: StateFlow<HandshakeManager.AliceInitResult?> = _aliceHandshakeState.asStateFlow()
 
+    /**
+     * Summary emitted once Alice or Bob completes a handshake and is ready for SAS verification.
+     *
+     * @property contactId Newly created or restored contact identifier.
+     * @property contactName Display name assigned to the contact.
+     * @property sas Short Authentication String derived from the handshake transcript.
+     */
     data class HandshakeCompletedState(
         val contactId: String,
         val contactName: String,
@@ -215,6 +309,8 @@ class ChatViewModel @JvmOverloads constructor(
     )
 
     private val _handshakeCompleted = MutableStateFlow<HandshakeCompletedState?>(null)
+
+    /** Observable handshake completion payload awaiting user SAS verification, or `null`. */
     val handshakeCompleted: StateFlow<HandshakeCompletedState?> = _handshakeCompleted.asStateFlow()
 
     private class RestoredPairingAttempt(val peer: RestoredPeer) {
@@ -224,16 +320,23 @@ class ChatViewModel @JvmOverloads constructor(
     private val restoredPairingLock = Any()
     private var restoredPairingAttempt: RestoredPairingAttempt? = null
     private val _restoredPeerForPairing = MutableStateFlow<RestoredPeer?>(null)
+
+    /** Restored backup peer currently queued for mandatory QR re-pairing, or `null`. */
     val restoredPeerForPairing = _restoredPeerForPairing.asStateFlow()
 
     private val isBobHandshakeProcessing = java.util.concurrent.atomic.AtomicBoolean(false)
 
     private val _bobHandshakeDetail = MutableStateFlow<String?>(null)
+
+    /** Detailed diagnostic string for Bob's DHT put/retry progress during handshake. */
     val bobHandshakeDetail: StateFlow<String?> = _bobHandshakeDetail.asStateFlow()
 
     private val _bobHandshakeStatus = MutableStateFlow(BobHandshakeStatus.IDLE)
+
+    /** Current state-machine status for Bob's side of the handshake flow. */
     val bobHandshakeStatus: StateFlow<BobHandshakeStatus> = _bobHandshakeStatus.asStateFlow()
 
+    /** Optional test hook notified whenever [bobHandshakeStatus] transitions. */
     @androidx.annotation.VisibleForTesting
     var onBobStatusChangedForTesting: ((BobHandshakeStatus) -> Unit)? = null
 
@@ -246,61 +349,118 @@ class ChatViewModel @JvmOverloads constructor(
     }
 
     private val _isHandshaking = MutableStateFlow(false)
+
+    /** `true` while an Alice or Bob QR/stego handshake flow is actively running. */
     val isHandshaking: StateFlow<Boolean> = _isHandshaking.asStateFlow()
 
     private val _statusNotification = MutableStateFlow<String?>(null)
+
+    /** Transient status banner message displayed in the UI, or `null` when dismissed. */
     val statusNotification: StateFlow<String?> = _statusNotification.asStateFlow()
 
+    /** Observable UI theme mode preference. */
     val themeMode: StateFlow<org.pqchat.dht.data.settings.ThemeMode> = settingsManager.themeMode
+
+    /** Whether pressing the keyboard Enter key submits messages immediately. */
     val isSendOnEnterEnabled: StateFlow<Boolean> = settingsManager.isSendOnEnterEnabled
+
+    /** Configured polling interval in milliseconds for `FOREGROUND_CHAT`. */
     val intervalForegroundChat: StateFlow<Long> = settingsManager.intervalForegroundChat
+
+    /** Configured polling interval in milliseconds for `APP_ACTIVE_OTHER`. */
     val intervalAppActive: StateFlow<Long> = settingsManager.intervalAppActive
+
+    /** Configured polling interval in milliseconds for `BACKGROUND_IDLE`. */
     val intervalBackgroundIdle: StateFlow<Long> = settingsManager.intervalBackgroundIdle
+
+    /** Configured polling interval in milliseconds for `DOZE_SLEEP`. */
     val intervalDozeSleep: StateFlow<Long> = settingsManager.intervalDozeSleep
 
+    /** Configured republish interval in milliseconds for Tier 1 (0–2h). */
     val intervalRepublishTier1: StateFlow<Long> = settingsManager.intervalRepublishTier1
+
+    /** Configured republish interval in milliseconds for Tier 2 (2–12h). */
     val intervalRepublishTier2: StateFlow<Long> = settingsManager.intervalRepublishTier2
+
+    /** Configured republish interval in milliseconds for Tier 3 (12–48h). */
     val intervalRepublishTier3: StateFlow<Long> = settingsManager.intervalRepublishTier3
+
+    /** Maximum retention TTL in milliseconds before unacknowledged messages expire offline. */
     val republishMaxTtl: StateFlow<Long> = settingsManager.republishMaxTtl
 
+    /** Maximum image pixel edge dimension used during PNG8 compression. */
     val imageMaxEdge: StateFlow<Int> = settingsManager.imageMaxEdge
+
+    /** Palette color count used during PNG8 image quantization. */
     val imageColorCount: StateFlow<Int> = settingsManager.imageColorCount
 
+    /** Whether blind crowdsourced third-party BEP 44 republishing is enabled. */
     val isCrowdsourcedRepublishEnabled: StateFlow<Boolean> = settingsManager.isCrowdsourcedRepublishEnabled
+
+    /** Whether fail-closed embedded Tor SOCKS5/TCP routing is enabled. */
     val isTorEnabled: StateFlow<Boolean> = settingsManager.isTorEnabled
+
+    /** Whether Android BiometricPrompt lock is enabled on app launch. */
     val isBiometricLockEnabled: StateFlow<Boolean> = settingsManager.isBiometricLockEnabled
+
+    /** Whether a normal application unlock PIN is configured. */
     val isAppLockPinSet: StateFlow<Boolean> = settingsManager.isAppLockPinSet
+
+    /** Whether a Duress PIN for emergency key destruction is configured. */
     val isDuressPinSet: StateFlow<Boolean> = settingsManager.isDuressPinSet
+
+    /** Whether the app is currently locked into the post-wipe Decoy Notes duress mode. */
     val isDuressActive: StateFlow<Boolean> = settingsManager.isDuressActive
+
+    /** Whether strict Poisson traffic shaping and WFQ queuing are enabled. */
     val isStrictPoissonShapingEnabled: StateFlow<Boolean> = settingsManager.isStrictPoissonShapingEnabled
+
+    /** Whether cover-traffic ACKs include zero-overhead read-receipt bitmaps. */
     val isReadReceiptsEnabled: StateFlow<Boolean> = settingsManager.isReadReceiptsEnabled
+
+    /** Live bootstrap/circuit state of the embedded Tor manager. */
     val torState: StateFlow<org.pqchat.dht.network.tor.TorState> =
         app?.embeddedTorManager?.state ?: MutableStateFlow(org.pqchat.dht.network.tor.TorState.Disconnected)
 
+    /** Enables or disables fail-closed embedded Tor transport in settings. */
     fun setTorEnabled(enabled: Boolean) {
         settingsManager.setTorEnabled(enabled)
     }
 
+    /** Enables or disables read-receipt bitmaps inside cover-traffic ACKs. */
     fun setReadReceiptsEnabled(enabled: Boolean) {
         settingsManager.setReadReceiptsEnabled(enabled)
     }
 
+    /** Enables or disables biometric authentication on the lock screen. */
     fun setBiometricLockEnabled(enabled: Boolean) {
         settingsManager.setBiometricLockEnabled(enabled)
     }
 
+    /** Configures or clears (`null`) the normal numeric app lock PIN. */
     fun setAppLockPin(pin: String?) {
         settingsManager.setAppLockPin(pin)
     }
 
+    /** Configures or clears (`null`) the emergency Duress PIN. */
     fun setDuressPin(pin: String?) {
         settingsManager.setDuressPin(pin)
     }
 
+    /**
+     * Verifies a submitted lock-screen PIN against the stored app PIN and Duress PIN.
+     *
+     * @param pin Candidate PIN entered by the user.
+     * @return [org.pqchat.dht.data.settings.PinAuthResult] indicating unlock, duress, or invalid PIN.
+     */
     fun verifyPin(pin: String): org.pqchat.dht.data.settings.PinAuthResult {
         return settingsManager.verifyPin(pin)
     }
 
+    /**
+     * Executes immediate duress wipe: attempts to queue a `0x0B` Safety Canary frame,
+     * deletes the Android Keystore master key, and switches the UI to decoy notes mode.
+     */
     fun triggerDuressMode() {
         runCatching {
             kotlinx.coroutines.runBlocking(Dispatchers.IO) {
@@ -313,13 +473,20 @@ class ChatViewModel @JvmOverloads constructor(
         settingsManager.setDuressActive(true)
     }
 
+    /** Clears the persisted duress-active state flag. */
     fun clearDuressActive() {
         settingsManager.clearDuressActive()
     }
 
     // Offline Shamir's Secret Sharing (k=2, n=3 over GF(256)) Identity Recovery
+    /** Short hexadecimal fingerprint of the device's master identity seed. */
     val masterIdentityFingerprint: StateFlow<String> = settingsManager.masterIdentityFingerprint
 
+    /**
+     * Splits the master identity seed into 2-of-3 offline Shamir recovery shares.
+     *
+     * @return List of three [org.pqchat.dht.crypto.ShamirSecretSharing.Share] objects.
+     */
     fun generateShamirRecoveryShares(): List<org.pqchat.dht.crypto.ShamirSecretSharing.Share> {
         val seed = settingsManager.getOrCreateMasterIdentitySeed()
         return try {
@@ -329,6 +496,13 @@ class ChatViewModel @JvmOverloads constructor(
         }
     }
 
+    /**
+     * Reconstructs and restores the master identity seed from two scanned Shamir QR strings.
+     *
+     * @param share1Raw First `PQCHAT-SSS-V1:...` share string.
+     * @param share2Raw Second `PQCHAT-SSS-V1:...` share string.
+     * @return [Result] wrapping the restored identity fingerprint on success.
+     */
     fun recoverIdentityFromShamirShares(share1Raw: String, share2Raw: String): Result<String> {
         return try {
             val s1 = org.pqchat.dht.crypto.ShamirSecretSharing.decodeQrString(share1Raw)
@@ -352,12 +526,30 @@ class ChatViewModel @JvmOverloads constructor(
     }
 
     // Offline Steganographic PNG-8 Backup (Contacts, Master Identity Seed & Local Config)
+    /**
+     * Summary returned after successfully importing an encrypted PNG-8 steganographic backup.
+     *
+     * @property restoredIdentityFingerprint Fingerprint of the restored master identity, or `null` if omitted.
+     * @property restoredContactsCount Number of contact entries imported as restored peers.
+     * @property restoredConfig `true` if local application settings were also restored.
+     */
     data class StegoBackupImportSummary(
         val restoredIdentityFingerprint: String?,
         val restoredContactsCount: Int,
         val restoredConfig: Boolean
     )
 
+    /**
+     * Encrypts and embeds selected contacts, optional master identity seed, and local config
+     * into a steganographic PNG-8 cover image.
+     *
+     * @param passphrase Secret passphrase used to derive the backup encryption key.
+     * @param selectedContactIds Set of contact IDs to include in the backup archive.
+     * @param includeMasterIdentity Whether to include the 32-byte master identity seed.
+     * @param includeLocalConfig Whether to include local settings snapshot.
+     * @param coverStyle Cover artwork style used to generate the PNG-8 carrier image.
+     * @return [Result] containing the encoded PNG-8 bytes on success.
+     */
     suspend fun exportStegoBackupPng(
         passphrase: String,
         selectedContactIds: Set<String>,
@@ -431,10 +623,25 @@ class ChatViewModel @JvmOverloads constructor(
         }
     }
 
+    /**
+     * Validates whether [pngBytes] contain a well-formed encrypted PNG-8 backup header
+     * without decrypting its payload.
+     *
+     * @param pngBytes Raw PNG image bytes to inspect.
+     * @return [org.pqchat.dht.media.StegoIdentityBackup.BackupInspectionResult] describing validity and metadata.
+     */
     fun inspectStegoBackupPng(pngBytes: ByteArray): org.pqchat.dht.media.StegoIdentityBackup.BackupInspectionResult {
         return org.pqchat.dht.media.StegoIdentityBackup.validateStegoBackupPng(pngBytes)
     }
 
+    /**
+     * Decrypts a PNG-8 steganographic backup using [passphrase] and restores contacts,
+     * optional master identity seed, and local preferences.
+     *
+     * @param pngBytes Raw PNG-8 backup image bytes.
+     * @param passphrase Secret passphrase protecting the backup payload.
+     * @return [Result] containing a [StegoBackupImportSummary] on success.
+     */
     suspend fun importStegoBackupPng(
         pngBytes: ByteArray,
         passphrase: String
@@ -480,6 +687,11 @@ class ChatViewModel @JvmOverloads constructor(
         }
     }
 
+    /**
+     * Prepares the handshake flow to re-pair with a [RestoredPeer] imported from backup.
+     *
+     * @param peer Restored peer metadata awaiting fresh key exchange.
+     */
     fun beginRestoredPeerPairing(peer: RestoredPeer) {
         resetHandshakeState()
         synchronized(restoredPairingLock) {
@@ -488,26 +700,45 @@ class ChatViewModel @JvmOverloads constructor(
         }
     }
 
+    /** Enables or disables strict Poisson traffic shaping and WFQ scheduling. */
     fun setStrictPoissonShapingEnabled(enabled: Boolean) {
         settingsManager.setStrictPoissonShapingEnabled(enabled)
     }
 
     // Safety Canary / Dead Man's Switch
+    /** Whether the inactivity Dead Man's Switch safety canary is enabled. */
     val isDeadManSwitchEnabled: StateFlow<Boolean> = settingsManager.isDeadManSwitchEnabled
+
+    /** Inactivity threshold in hours before the Dead Man's Switch triggers. */
     val deadManSwitchTimeoutHours: StateFlow<Int> = settingsManager.deadManSwitchTimeoutHours
+
+    /** Set of trusted contact IDs notified when a Safety Canary or SOS fires. */
     val deadManTrustedContactIds: StateFlow<Set<String>> = settingsManager.deadManTrustedContactIds
+
+    /** Optional user-configured emergency note embedded inside Safety Canary frames. */
     val deadManEmergencyNote: StateFlow<String> = settingsManager.deadManEmergencyNote
+
+    /** Epoch timestamp in milliseconds of the last recorded user activity. */
     val lastUserActivityTimestamp: StateFlow<Long> = settingsManager.lastUserActivityTimestamp
+
+    /** Whether a Safety Canary alert has been triggered in the current state. */
     val isCanaryTriggered: StateFlow<Boolean> = settingsManager.isCanaryTriggered
 
+    /** Enables or disables the inactivity Dead Man's Switch. */
     fun setDeadManSwitchEnabled(enabled: Boolean) {
         settingsManager.setDeadManSwitchEnabled(enabled)
     }
 
+    /** Updates the Dead Man's Switch inactivity timeout in hours. */
     fun setDeadManSwitchTimeoutHours(hours: Int) {
         settingsManager.setDeadManSwitchTimeoutHours(hours)
     }
 
+    /**
+     * Adds or removes [contactId] from the set of trusted Safety Canary recipients.
+     *
+     * @param contactId Contact identifier to toggle.
+     */
     fun toggleDeadManTrustedContact(contactId: String) {
         val current = settingsManager.deadManTrustedContactIds.value
         if (current.contains(contactId)) {
@@ -517,18 +748,29 @@ class ChatViewModel @JvmOverloads constructor(
         }
     }
 
+    /** Sets the custom emergency note transmitted with Safety Canary alerts. */
     fun setDeadManEmergencyNote(note: String) {
         settingsManager.setDeadManEmergencyNote(note)
     }
 
+    /** Updates the last-user-activity timestamp to reset the Dead Man's Switch timer. */
     fun recordUserActivity() {
         settingsManager.recordUserActivity()
     }
 
+    /** Resets the [isCanaryTriggered] indicator flag back to `false`. */
     fun resetCanaryTriggered() {
         settingsManager.setCanaryTriggered(false)
     }
 
+    /**
+     * Immediately queues an encrypted manual SOS `0x0B` Safety Canary frame to all
+     * trusted contacts (or all contacts if none are specifically selected).
+     *
+     * @param latitude Optional latitude coordinate included in the SOS payload.
+     * @param longitude Optional longitude coordinate included in the SOS payload.
+     * @param note Optional custom emergency message overriding the default note.
+     */
     fun triggerManualSos(latitude: Double = 0.0, longitude: Double = 0.0, note: String? = null) {
         viewModelScope.launch(Dispatchers.IO) {
             val queued = repository.triggerSafetyCanary(
@@ -547,44 +789,93 @@ class ChatViewModel @JvmOverloads constructor(
     }
 
     // Master's Thesis Research Telemetry & Offline Experiment Export
+    /** Whether anonymous aggregated research telemetry upload is enabled. */
     val isAnonymousStatsEnabled: StateFlow<Boolean> = settingsManager.isAnonymousStatsEnabled
+
+    /** Whether local offline closed-group experiment CSV/log collection is enabled. */
     val isOfflineExperimentEnabled: StateFlow<Boolean> = settingsManager.offlineExperimentEnabled
+
+    /** Whether periodic 15-minute active DHT retention probes are enabled. */
     val isActiveProbesEnabled: StateFlow<Boolean> = settingsManager.activeProbesEnabled
+
+    /** Configured interval in milliseconds between active research telemetry probes. */
     val statsProbeIntervalMs: StateFlow<Long> = settingsManager.statsProbeIntervalMs
 
+    /** Active [org.pqchat.dht.research.ResearchTelemetryManager] instance, or `null` in standalone tests. */
     val researchTelemetry: org.pqchat.dht.research.ResearchTelemetryManager?
         get() = app?.researchTelemetryManager
 
+    /** Total number of recorded research packet/interval events. */
     val researchEventsCount: StateFlow<Int> = researchTelemetry?.eventsCount ?: MutableStateFlow(0)
+
+    /** Count of initial `FIRST_SEND` message transmissions recorded in telemetry. */
     val researchFirstSendCount: StateFlow<Int> = researchTelemetry?.firstSendCount ?: MutableStateFlow(0)
+
+    /** Count of own unacknowledged message republish attempts recorded in telemetry. */
     val researchOwnRepublishCount: StateFlow<Int> = researchTelemetry?.ownRepublishCount ?: MutableStateFlow(0)
+
+    /** Count of crowdsourced third-party republish events recorded in telemetry. */
     val researchCrowdRepublishCount: StateFlow<Int> = researchTelemetry?.crowdRepublishCount ?: MutableStateFlow(0)
+
+    /** Count of incoming packets recorded in research telemetry. */
     val researchPacketsReceivedCount: StateFlow<Int> = researchTelemetry?.packetsReceivedCount ?: MutableStateFlow(0)
+
+    /** Count of DHT TTL survival samples collected by active probes. */
     val researchTtlSamplesCount: StateFlow<Int> = researchTelemetry?.ttlSamplesCount ?: MutableStateFlow(0)
+
+    /** Human-readable status of optional remote telemetry synchronization. */
     val researchSyncStatus: StateFlow<String> = researchTelemetry?.syncStatus ?: MutableStateFlow("Disabled")
 
     // Dual-Stack Mainline BEP-44 + libp2p Kademlia transport & telemetry state
+    /** Configured dual-stack DHT transport mode (Mainline, libp2p, or Auto). */
     val transportMode: StateFlow<org.pqchat.dht.network.transport.TransportMode> = settingsManager.transportMode
+
+    /** Per-packet-type routing policy across Mainline BEP 44 and libp2p Kademlia. */
     val transportPriorityPolicy: StateFlow<org.pqchat.dht.network.transport.TransportPriorityPolicy> =
         settingsManager.transportPriorityPolicy
+
+    /** Currently active DHT transport backend used by [org.pqchat.dht.network.transport.DualStackDhtClient]. */
     val activeTransportBackend: StateFlow<org.pqchat.dht.network.transport.TransportBackend> =
         (transportClient as? org.pqchat.dht.network.transport.DualStackDhtClient)?.activeBackend
             ?: MutableStateFlow(org.pqchat.dht.network.transport.TransportBackend.MAINLINE_BEP44)
+
+    /** Current AutoNAT reachability status reported by the secondary libp2p transport. */
     val autoNatStatus: StateFlow<org.pqchat.dht.network.transport.AutoNatStatus> =
         ((transportClient as? org.pqchat.dht.network.transport.DualStackDhtClient)?.secondaryLibp2p as? org.pqchat.dht.network.transport.Libp2pKademliaTransport)?.autoNatStatus
             ?: MutableStateFlow(org.pqchat.dht.network.transport.AutoNatStatus.UNKNOWN)
+
+    /** Total Mainline BEP 44 DHT operations recorded in research telemetry. */
     val researchMainlineOpsCount: StateFlow<Int> = researchTelemetry?.mainlineOpsCount ?: MutableStateFlow(0)
+
+    /** Total libp2p Kademlia DHT operations recorded in research telemetry. */
     val researchLibp2pOpsCount: StateFlow<Int> = researchTelemetry?.libp2pOpsCount ?: MutableStateFlow(0)
+
+    /** Success rate percentage for Mainline BEP 44 operations. */
     val researchMainlineSuccessRatePct: StateFlow<Double> = researchTelemetry?.mainlineSuccessRatePct ?: MutableStateFlow(0.0)
+
+    /** Success rate percentage for libp2p Kademlia operations. */
     val researchLibp2pSuccessRatePct: StateFlow<Double> = researchTelemetry?.libp2pSuccessRatePct ?: MutableStateFlow(0.0)
+
+    /** Mean round-trip time in milliseconds for Mainline BEP 44 operations. */
     val researchMainlineAvgRttMs: StateFlow<Double> = researchTelemetry?.mainlineAvgRttMs ?: MutableStateFlow(0.0)
+
+    /** Mean round-trip time in milliseconds for libp2p Kademlia operations. */
     val researchLibp2pAvgRttMs: StateFlow<Double> = researchTelemetry?.libp2pAvgRttMs ?: MutableStateFlow(0.0)
+
+    /** Total number of dual-stack transport failover events recorded. */
     val researchTransportFailoverCount: StateFlow<Int> = researchTelemetry?.transportFailoverCount ?: MutableStateFlow(0)
 
+    /** Sets the dual-stack DHT transport mode in settings. */
     fun setTransportMode(mode: org.pqchat.dht.network.transport.TransportMode) {
         settingsManager.setTransportMode(mode)
     }
 
+    /**
+     * Updates the preferred transport path for a specific [packetType].
+     *
+     * @param packetType Packet classification whose routing preference is changed.
+     * @param preference Desired transport path preference.
+     */
     fun setPacketTransportPreference(
         packetType: org.pqchat.dht.network.transport.TransportPacketType,
         preference: org.pqchat.dht.network.transport.TransportPathPreference
@@ -592,34 +883,57 @@ class ChatViewModel @JvmOverloads constructor(
         settingsManager.setPacketTransportPreference(packetType, preference)
     }
 
+    /** Restores the dual-stack packet transport priority policy to its default values. */
     fun resetTransportPriorityPolicyToDefaults() {
         settingsManager.resetTransportPriorityPolicyToDefaults()
     }
 
+    /**
+     * Computes aggregated Mainline vs. libp2p transport comparison metrics, if telemetry is active.
+     *
+     * @return [org.pqchat.dht.research.DualStackComparisonSummary], or `null` if unavailable.
+     */
     fun getTransportComparisonSummary(): org.pqchat.dht.research.DualStackComparisonSummary? {
         return researchTelemetry?.computeTransportComparisonStats()
     }
 
+    /** Enables or disables anonymous aggregated telemetry upload. */
     fun setAnonymousStatsEnabled(enabled: Boolean) {
         settingsManager.setAnonymousStatsEnabled(enabled)
     }
 
+    /** Enables or disables local offline closed-group experiment collection. */
     fun setOfflineExperimentEnabled(enabled: Boolean) {
         settingsManager.setOfflineExperimentEnabled(enabled)
     }
 
+    /** Enables or disables periodic active DHT retention probes. */
     fun setActiveProbesEnabled(enabled: Boolean) {
         settingsManager.setActiveProbesEnabled(enabled)
     }
 
+    /** Sets the active telemetry probe interval in milliseconds. */
     fun setStatsProbeIntervalMs(millis: Long) {
         settingsManager.setStatsProbeIntervalMs(millis)
     }
 
+    /**
+     * Returns an inventory summary of currently recorded local research CSVs and retention logs.
+     *
+     * @return [org.pqchat.dht.research.ResearchExportSummary], or `null` if telemetry is unavailable.
+     */
     fun getResearchExportSummary(): org.pqchat.dht.research.ResearchExportSummary? {
         return researchTelemetry?.getResearchExportSummary()
     }
 
+    /**
+     * Builds an AES-256 encrypted research experiment ZIP archive and returns a share [android.content.Intent].
+     *
+     * @param context Android context used to create the `FileProvider` share URI.
+     * @param password Passphrase protecting the encrypted archive.
+     * @param testerTag Optional non-PII cohort/tester tag embedded in the manifest.
+     * @return Pair of share [android.content.Intent] and bundle metadata, or `null` if unavailable.
+     */
     suspend fun createEncryptedExperimentShareIntent(
         context: android.content.Context,
         password: CharArray,
@@ -628,6 +942,14 @@ class ChatViewModel @JvmOverloads constructor(
         return researchTelemetry?.createEncryptedExperimentShareIntent(context, password, testerTag)
     }
 
+    /**
+     * Builds an AES-256 encrypted research experiment ZIP archive inside [outputDir].
+     *
+     * @param outputDir Directory where the encrypted ZIP file will be written.
+     * @param password Passphrase protecting the encrypted archive.
+     * @param testerTag Optional non-PII cohort/tester tag embedded in the manifest.
+     * @return [org.pqchat.dht.research.EncryptedExperimentBundleResult], or `null` if unavailable.
+     */
     suspend fun buildEncryptedExperimentArchive(
         outputDir: java.io.File,
         password: CharArray,
@@ -638,16 +960,29 @@ class ChatViewModel @JvmOverloads constructor(
         }
     }
 
+    /** Triggers an immediate aggregated research telemetry upload if enabled. */
     fun triggerFirebaseSyncNow() {
         viewModelScope.launch {
             researchTelemetry?.forceFirebaseSync()
         }
     }
 
+    /**
+     * Creates an Android share [android.content.Intent] for the unencrypted research CSV export.
+     *
+     * @param context Android context used for FileProvider URI resolution.
+     * @return Share [android.content.Intent], or `null` if unavailable.
+     */
     fun getShareCsvIntent(context: android.content.Context): android.content.Intent? {
         return researchTelemetry?.createShareCsvIntent(context)
     }
 
+    /**
+     * Creates an Android share [android.content.Intent] for the research ZIP bundle.
+     *
+     * @param context Android context used for FileProvider URI resolution.
+     * @return Share [android.content.Intent], or `null` if unavailable.
+     */
     fun getShareZipIntent(context: android.content.Context): android.content.Intent? {
         return researchTelemetry?.createShareZipIntent(context)
     }
@@ -692,58 +1027,71 @@ class ChatViewModel @JvmOverloads constructor(
         }
     }
 
+    /** Updates the application UI [org.pqchat.dht.data.settings.ThemeMode]. */
     fun setThemeMode(mode: org.pqchat.dht.data.settings.ThemeMode) {
         settingsManager.setThemeMode(mode)
     }
 
+    /** Enables or disables sending messages with the keyboard Enter key. */
     fun setSendOnEnterEnabled(enabled: Boolean) {
         settingsManager.setSendOnEnterEnabled(enabled)
     }
 
+    /** Updates the `FOREGROUND_CHAT` polling interval in milliseconds and syncs [pollingManager]. */
     fun setIntervalForegroundChat(ms: Long) {
         settingsManager.setIntervalForegroundChat(ms)
         syncPollingIntervals()
     }
 
+    /** Updates the `APP_ACTIVE_OTHER` polling interval in milliseconds and syncs [pollingManager]. */
     fun setIntervalAppActive(ms: Long) {
         settingsManager.setIntervalAppActive(ms)
         syncPollingIntervals()
     }
 
+    /** Updates the `BACKGROUND_IDLE` polling interval in milliseconds and syncs [pollingManager]. */
     fun setIntervalBackgroundIdle(ms: Long) {
         settingsManager.setIntervalBackgroundIdle(ms)
         syncPollingIntervals()
     }
 
+    /** Updates the `DOZE_SLEEP` polling interval in milliseconds and syncs [pollingManager]. */
     fun setIntervalDozeSleep(ms: Long) {
         settingsManager.setIntervalDozeSleep(ms)
         syncPollingIntervals()
     }
 
+    /** Updates the Tier 1 (0–2h) republish interval in milliseconds. */
     fun setIntervalRepublishTier1(ms: Long) {
         settingsManager.setIntervalRepublishTier1(ms)
     }
 
+    /** Updates the Tier 2 (2–12h) republish interval in milliseconds. */
     fun setIntervalRepublishTier2(ms: Long) {
         settingsManager.setIntervalRepublishTier2(ms)
     }
 
+    /** Updates the Tier 3 (12–48h) republish interval in milliseconds. */
     fun setIntervalRepublishTier3(ms: Long) {
         settingsManager.setIntervalRepublishTier3(ms)
     }
 
+    /** Updates the maximum offline message retention TTL in milliseconds. */
     fun setRepublishMaxTtl(ms: Long) {
         settingsManager.setRepublishMaxTtl(ms)
     }
 
+    /** Updates the maximum image edge size in pixels for PNG8 compression. */
     fun setImageMaxEdge(maxEdge: Int) {
         settingsManager.setImageMaxEdge(maxEdge)
     }
 
+    /** Updates the color palette size used when quantizing PNG8 image attachments. */
     fun setImageColorCount(colors: Int) {
         settingsManager.setImageColorCount(colors)
     }
 
+    /** Enables or disables blind crowdsourced republishing of third-party BEP 44 packets. */
     fun setCrowdsourcedRepublishEnabled(enabled: Boolean) {
         settingsManager.setCrowdsourcedRepublishEnabled(enabled)
     }
@@ -757,6 +1105,7 @@ class ChatViewModel @JvmOverloads constructor(
         )
     }
 
+    /** Opens the encrypted Self-Notes loopback conversation and ensures its contact entry exists. */
     fun openSelfNotes() {
         _selectedContactId.value = ChatRepository.SELF_CONTACT_ID
         pollingManager.onChatOpened(ChatRepository.SELF_CONTACT_ID)
@@ -766,8 +1115,11 @@ class ChatViewModel @JvmOverloads constructor(
     }
 
     private val _ephemeralTtlSeconds = MutableStateFlow(0L)
+
+    /** Ephemeral disappearing-message TTL in seconds applied to newly sent messages (`0` = disabled). */
     val ephemeralTtlSeconds: StateFlow<Long> = _ephemeralTtlSeconds.asStateFlow()
 
+    /** Sets the ephemeral disappearing-message TTL in seconds for upcoming messages. */
     fun setEphemeralTtl(seconds: Long) {
         _ephemeralTtlSeconds.value = seconds
     }
@@ -776,6 +1128,12 @@ class ChatViewModel @JvmOverloads constructor(
     private val hasPendingSync = java.util.concurrent.atomic.AtomicBoolean(false)
     private var lastSelectedGroupBroadcastId: String? = null
 
+    /**
+     * Selects a contact or group conversation, activates foreground polling, relays any missing
+     * group sender keys on first open, marks incoming messages as read, and polls immediately.
+     *
+     * @param contactId Contact or group identifier to open.
+     */
     fun selectContact(contactId: String) {
         val isFirstSelection = (lastSelectedGroupBroadcastId != contactId)
         if (_selectedContactId.value != contactId) {
@@ -795,6 +1153,7 @@ class ChatViewModel @JvmOverloads constructor(
         }
     }
 
+    /** Closes the active conversation selection and notifies [pollingManager]. */
     fun unselectContact() {
         _selectedContactId.value = null
         _replyingToMessage.value = null
@@ -802,6 +1161,12 @@ class ChatViewModel @JvmOverloads constructor(
         pollingManager.onChatClosed()
     }
 
+    /**
+     * Creates a new Sender-Keys group chat with [groupName] and [contactIds], then opens it.
+     *
+     * @param groupName Display name for the new group.
+     * @param contactIds Initial peer contact identifiers to invite.
+     */
     fun createGroup(groupName: String, contactIds: List<String>) {
         if (groupName.isBlank()) return
         viewModelScope.launch {
@@ -812,6 +1177,11 @@ class ChatViewModel @JvmOverloads constructor(
         }
     }
 
+    /**
+     * Leaves [groupId], rotates away from the group session, and clears selection if open.
+     *
+     * @param groupId Group identifier to leave.
+     */
     fun leaveGroup(groupId: String) {
         viewModelScope.launch {
             repository.leaveGroup(groupId)
@@ -891,6 +1261,13 @@ class ChatViewModel @JvmOverloads constructor(
         }
     }
 
+    /**
+     * Sends an encrypted text message to [targetContactId] (or the active chat), attaching
+     * any pending reply reference and configured ephemeral TTL.
+     *
+     * @param text Plaintext message body to encrypt and transmit.
+     * @param targetContactId Optional destination contact or group ID overriding [selectedContactId].
+     */
     fun sendMessage(text: String, targetContactId: String? = null) {
         val contactId = targetContactId ?: _selectedContactId.value ?: return
         if (_selectedContactId.value == null) {
@@ -915,6 +1292,13 @@ class ChatViewModel @JvmOverloads constructor(
         }
     }
 
+    /**
+     * Sends an emoji reaction referencing [targetMessage] in a 1-on-1 or group chat.
+     *
+     * @param targetMessage Message entity being reacted to.
+     * @param emoji Emoji reaction string.
+     * @param targetContactId Optional destination contact or group ID overriding [selectedContactId].
+     */
     fun sendReaction(targetMessage: MessageEntity, emoji: String, targetContactId: String? = null) {
         val contactId = targetContactId ?: _selectedContactId.value ?: return
         if (_selectedContactId.value == null) {
@@ -933,6 +1317,16 @@ class ChatViewModel @JvmOverloads constructor(
         }
     }
 
+    /**
+     * Sends an encrypted offline location pin frame (`0x07`) to a contact or group.
+     *
+     * @param latitude WGS84 latitude in degrees.
+     * @param longitude WGS84 longitude in degrees.
+     * @param altitude Altitude in meters.
+     * @param accuracy Horizontal accuracy radius in meters.
+     * @param note Optional descriptive note attached to the pin.
+     * @param targetContactId Optional destination contact or group ID overriding [selectedContactId].
+     */
     fun sendLocationPin(
         latitude: Double,
         longitude: Double,
@@ -962,12 +1356,23 @@ class ChatViewModel @JvmOverloads constructor(
         }
     }
 
+    /**
+     * Marks all incoming messages for [contactId] as read and attaches a read-receipt bitmap.
+     *
+     * @param contactId Contact or group identifier whose messages are marked read.
+     */
     fun markCurrentChatRead(contactId: String) {
         viewModelScope.launch(Dispatchers.IO) {
             repository.markIncomingMessagesAsRead(contactId)
         }
     }
 
+    /**
+     * Encodes and sends a single-frame vector sketch (`0x08`) to a contact or group.
+     *
+     * @param sketch Vector stroke payload to encode and transmit.
+     * @param targetContactId Optional destination contact or group ID overriding [selectedContactId].
+     */
     fun sendVectorSketch(
         sketch: org.pqchat.dht.media.VectorSketchCodec.VectorSketch,
         targetContactId: String? = null
@@ -997,6 +1402,13 @@ class ChatViewModel @JvmOverloads constructor(
         }
     }
 
+    /**
+     * Compresses and sends a Markdown micro-document inside a single 900-byte `0x0C` frame.
+     *
+     * @param title Document title.
+     * @param markdownBody Markdown text body to compress.
+     * @param targetContactId Optional destination contact or group ID overriding [selectedContactId].
+     */
     fun sendCompressedMicroDoc(
         title: String,
         markdownBody: String,
@@ -1023,6 +1435,13 @@ class ChatViewModel @JvmOverloads constructor(
         }
     }
 
+    /**
+     * Sends a trusted contact introducer card (`0x0C`) carrying an 864-byte QR handshake payload.
+     *
+     * @param introducedName Suggested display name for the introduced contact.
+     * @param qrPayloadBase64 Base64-encoded 864-byte Alice handshake QR payload.
+     * @param targetContactId Optional destination contact ID overriding [selectedContactId].
+     */
     fun sendContactIntroducer(
         introducedName: String,
         qrPayloadBase64: String,
@@ -1049,6 +1468,11 @@ class ChatViewModel @JvmOverloads constructor(
         }
     }
 
+    /**
+     * Accepts a received contact introducer card by initiating Bob's handshake with its payload.
+     *
+     * @param introducerData Parsed [org.pqchat.dht.protocol.ContactIntroducerData] payload.
+     */
     fun acceptContactIntroducer(introducerData: org.pqchat.dht.protocol.ContactIntroducerData) {
         processBobHandshake(
             qrBytes = introducerData.qrPayload,
@@ -1056,6 +1480,11 @@ class ChatViewModel @JvmOverloads constructor(
         )
     }
 
+    /**
+     * Retries transmission of an existing outgoing message identified by [messageId].
+     *
+     * @param messageId Room database message ID to resend.
+     */
     fun resendMessage(messageId: Long) {
         viewModelScope.launch(Dispatchers.IO) {
             _statusNotification.value = "Resending message..."
@@ -1068,15 +1497,27 @@ class ChatViewModel @JvmOverloads constructor(
         }
     }
 
+    /** Returns a reactive flow for a single group poll identified by [pollId]. */
     fun getPollFlow(pollId: String): Flow<org.pqchat.dht.data.db.PollEntity?> =
         repository.getPollFlow(pollId)
 
+    /** Returns a reactive flow of votes recorded for the poll identified by [pollId]. */
     fun getPollVotesFlow(pollId: String): Flow<List<org.pqchat.dht.data.db.PollVoteEntity>> =
         repository.getPollVotesFlow(pollId)
 
+    /** Returns a reactive flow of all polls created inside [groupId]. */
     fun getPollsForGroupFlow(groupId: String): Flow<List<org.pqchat.dht.data.db.PollEntity>> =
         repository.getPollsForGroupFlow(groupId)
 
+    /**
+     * Creates and broadcasts a cryptographic group poll (`0x0A`) within [groupId].
+     *
+     * @param groupId Target group identifier.
+     * @param question Poll question text.
+     * @param options List of at least two answer choice strings.
+     * @param isMultiChoice `true` to allow selecting multiple options.
+     * @param durationHours Poll expiration duration in hours.
+     */
     fun createGroupPoll(
         groupId: String,
         question: String,
@@ -1101,6 +1542,13 @@ class ChatViewModel @JvmOverloads constructor(
         }
     }
 
+    /**
+     * Casts a vote bitmask on [pollId] inside [groupId] and broadcasts it to the group.
+     *
+     * @param groupId Target group identifier.
+     * @param pollId Poll identifier being voted on.
+     * @param selectedBitmask Bitmask of chosen option indices.
+     */
     fun voteGroupPoll(
         groupId: String,
         pollId: String,
@@ -1138,6 +1586,7 @@ class ChatViewModel @JvmOverloads constructor(
         }
     }
 
+    /** Initiates a manual hybrid `ML-KEM-512 + X25519` rekey offer (`0x03`) for the active chat. */
     fun initiateRekey() {
         val contactId = _selectedContactId.value ?: return
         viewModelScope.launch(Dispatchers.IO) {
@@ -1149,6 +1598,15 @@ class ChatViewModel @JvmOverloads constructor(
         }
     }
 
+    /**
+     * Pre-compressed PNG8 image attachment along with its FEC coding plan and budget check.
+     *
+     * @property bytes Compressed PNG8 image byte array.
+     * @property coding Active [AttachmentCoding] redundancy level used for sizing.
+     * @property firstWrites Number of initial DHT records required for transmission.
+     * @property reservedWrites Total DHT write slots reserved including FEC parity shards.
+     * @property withinLimit `true` if the attachment fits within chunk/budget constraints.
+     */
     data class PreparedImage(
         val bytes: ByteArray,
         val coding: AttachmentCoding,
@@ -1157,6 +1615,12 @@ class ChatViewModel @JvmOverloads constructor(
         val withinLimit: Boolean
     )
 
+    /**
+     * Compresses [rawBytes] into a quantized PNG8 image and computes its attachment chunk/FEC plan.
+     *
+     * @param rawBytes Source image bytes selected by the user.
+     * @return [PreparedImage] ready for budget preview and transmission.
+     */
     suspend fun prepareImage(rawBytes: ByteArray): PreparedImage = withContext(Dispatchers.IO) {
         val maxEdge = settingsManager.imageMaxEdge.value
         val colorCount = settingsManager.imageColorCount.value
@@ -1170,6 +1634,12 @@ class ChatViewModel @JvmOverloads constructor(
         PreparedImage(bytes, coding, plan?.initialRecords ?: 0, plan?.budgetedRecords ?: 0, plan != null)
     }
 
+    /**
+     * Queues a [PreparedImage] for chunked DHT delivery to [contactId].
+     *
+     * @param contactId Destination contact or group identifier.
+     * @param image Pre-compressed [PreparedImage] produced by [prepareImage].
+     */
     fun sendPreparedImage(contactId: String, image: PreparedImage) {
         if (!image.withinLimit || _selectedContactId.value != contactId) return
         viewModelScope.launch(Dispatchers.IO) {
@@ -1676,20 +2146,39 @@ class ChatViewModel @JvmOverloads constructor(
         }
     }
 
+    /** Enables or disables the persistent foreground polling service via [pollingScheduler]. */
     fun setForegroundServiceEnabled(enabled: Boolean) {
         pollingScheduler.setForegroundServiceEnabled(enabled)
     }
 
+    /**
+     * Persists the SAS verification status for [contactId].
+     *
+     * @param contactId Contact identifier to update.
+     * @param isVerified `true` to mark the contact's SAS fingerprint as verified.
+     */
     fun setContactVerified(contactId: String, isVerified: Boolean) {
         viewModelScope.launch(Dispatchers.IO) {
             repository.setContactVerified(contactId, isVerified)
         }
     }
 
+    /**
+     * Toggles the SAS verification status of [contactId] based on [currentVerified].
+     *
+     * @param contactId Contact identifier to update.
+     * @param currentVerified Current verification flag before toggling.
+     */
     fun toggleContactVerified(contactId: String, currentVerified: Boolean) {
         setContactVerified(contactId, !currentVerified)
     }
 
+    /**
+     * Updates the display alias of [contactId] in Room storage if [newName] is non-blank.
+     *
+     * @param contactId Contact identifier to rename.
+     * @param newName New display name.
+     */
     fun updateContactName(contactId: String, newName: String) {
         val trimmed = newName.trim()
         if (trimmed.isEmpty()) return
@@ -1698,6 +2187,13 @@ class ChatViewModel @JvmOverloads constructor(
         }
     }
 
+    /**
+     * Finalizes a completed handshake as verified (committing a staged restored-peer pairing
+     * if applicable), selects the conversation, and resets handshake state.
+     *
+     * @param contactId Newly paired or restored contact identifier.
+     * @return `true` if verification and persistence succeeded.
+     */
     suspend fun confirmHandshakeAndVerify(contactId: String): Boolean {
         val restored = synchronized(restoredPairingLock) { restoredPairingAttempt }
         if (restored != null) {
@@ -1730,12 +2226,23 @@ class ChatViewModel @JvmOverloads constructor(
         return true
     }
 
+    /**
+     * Opens a newly completed contact session without marking its SAS fingerprint as verified.
+     *
+     * @param contactId Contact identifier to open.
+     */
     fun confirmHandshakeWithoutVerification(contactId: String) {
         if (_restoredPeerForPairing.value != null) return
         _selectedContactId.value = contactId
         resetHandshakeState()
     }
 
+    /**
+     * Cancels active foreground handshake coroutines, zeroes ephemeral Alice handshake keys,
+     * and clears UI handshake state while preserving any background Bob republish job.
+     *
+     * @param keepRestoredPeer `true` to retain a pending restored-peer pairing target on retry.
+     */
     fun resetHandshakeState(keepRestoredPeer: Boolean = false) {
         aliceHandshakeJob?.cancel()
         aliceHandshakeJob = null
@@ -1758,41 +2265,72 @@ class ChatViewModel @JvmOverloads constructor(
         }
     }
 
+    /** Dismisses the currently displayed transient status notification banner. */
     fun dismissNotification() {
         _statusNotification.value = null
     }
 
+    /** Push-to-talk audio recorder capturing PCM16 frames for LPC-10 voice notes. */
     val voiceRecorder = org.pqchat.dht.media.voice.VoiceRecorder(viewModelScope)
+
+    /** Audio player decoding and playing received LPC-10 micro-voice notes. */
     val voicePlayer = org.pqchat.dht.media.voice.VoicePlayer(viewModelScope)
 
     private val _isRecordingVoice = MutableStateFlow(false)
+
+    /** `true` while push-to-talk voice recording is actively capturing audio. */
     val isRecordingVoice: StateFlow<Boolean> = _isRecordingVoice.asStateFlow()
 
     private val _recordingAmplitude = MutableStateFlow(0f)
+
+    /** Live normalized microphone amplitude emitted during voice recording. */
     val recordingAmplitude: StateFlow<Float> = _recordingAmplitude.asStateFlow()
 
     private val _recordingDurationMs = MutableStateFlow(0)
+
+    /** Elapsed recording duration in milliseconds for the current voice note. */
     val recordingDurationMs: StateFlow<Int> = _recordingDurationMs.asStateFlow()
 
     private val _recordingBytesCount = MutableStateFlow(0)
+
+    /** Estimated encoded LPC-10 payload byte size for the current recording. */
     val recordingBytesCount: StateFlow<Int> = _recordingBytesCount.asStateFlow()
 
     private val _recordingFramesCount = MutableStateFlow(1)
+
+    /** Estimated number of `0x09` DHT frames (`1..3`) required for the current recording. */
     val recordingFramesCount: StateFlow<Int> = _recordingFramesCount.asStateFlow()
 
     private val _voiceMaxFrames = MutableStateFlow(3)
+
+    /** User-configured maximum frame budget (`1..3`) for push-to-talk voice recordings. */
     val voiceMaxFrames: StateFlow<Int> = _voiceMaxFrames.asStateFlow()
 
     private val _playingMessageId = MutableStateFlow<Long?>(null)
+
+    /** Room ID of the voice note message currently playing, or `null` when idle. */
     val playingMessageId: StateFlow<Long?> = _playingMessageId.asStateFlow()
 
     private val _playbackProgress = MutableStateFlow(0f)
+
+    /** Normalized playback progress in `[0f, 1f]` for the currently playing voice note. */
     val playbackProgress: StateFlow<Float> = _playbackProgress.asStateFlow()
 
+    /**
+     * Sets the maximum DHT frame count (`1..3`) permitted for push-to-talk voice notes.
+     *
+     * @param maxFrames Desired maximum frame budget, clamped to `1..3`.
+     */
     fun setVoiceMaxFrames(maxFrames: Int) {
         _voiceMaxFrames.value = maxFrames.coerceIn(1, 3)
     }
 
+    /**
+     * Begins push-to-talk microphone capture up to [maxFrames] LPC-10 segments.
+     *
+     * @param maxFrames Maximum number of `0x09` DHT frames allowed for this recording.
+     * @return `true` if audio recording started successfully.
+     */
     fun startVoiceRecording(maxFrames: Int = _voiceMaxFrames.value): Boolean {
         if (_isRecordingVoice.value) return false
         _recordingDurationMs.value = 0
@@ -1821,6 +2359,13 @@ class ChatViewModel @JvmOverloads constructor(
         return started
     }
 
+    /**
+     * Stops active voice recording and either discards it or encodes it via LPC-10 and sends
+     * the resulting `0x09` voice note frames to the selected chat.
+     *
+     * @param cancel `true` to discard the recording without sending.
+     * @param preStoppedResult Optional recording result provided when auto-stopped at frame limit.
+     */
     fun stopAndSendVoiceRecording(
         cancel: Boolean = false,
         preStoppedResult: org.pqchat.dht.media.voice.VoiceRecorder.RecordingResult? = null
@@ -1873,6 +2418,12 @@ class ChatViewModel @JvmOverloads constructor(
         }
     }
 
+    /**
+     * Starts or toggles playback of a received or sent LPC-10 voice note.
+     *
+     * @param messageId Room message ID of the voice note being played.
+     * @param voiceBytes Encoded LPC-10 voice payload bytes.
+     */
     fun playVoiceNote(messageId: Long, voiceBytes: ByteArray) {
         if (_playingMessageId.value == messageId) {
             stopVoiceNote()
@@ -1892,6 +2443,7 @@ class ChatViewModel @JvmOverloads constructor(
         )
     }
 
+    /** Stops active voice note playback and resets playback progress state. */
     fun stopVoiceNote() {
         voicePlayer.stop()
         _playingMessageId.value = null

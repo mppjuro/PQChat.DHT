@@ -20,6 +20,12 @@ enum class RepublishTier {
  * - 2 - 12h: 1 hour (default)
  * - 12 - 48h: 1.5 hours / 90 minutes (default, calibrated to prevent BEP 44 ~2h node TTL eviction)
  * - >= 48h: TTL expired -> EXPIRED_OFFLINE, stop radio wakeups.
+ * @property tier1IntervalMs Republish interval in milliseconds during [RepublishTier.TIER1_INITIAL].
+ * @property tier1ThresholdMs Age threshold in milliseconds separating Tier 1 and Tier 2.
+ * @property tier2IntervalMs Republish interval in milliseconds during [RepublishTier.TIER2_EXTENDED].
+ * @property tier2ThresholdMs Age threshold in milliseconds separating Tier 2 and Tier 3.
+ * @property tier3IntervalMs Republish interval in milliseconds during [RepublishTier.TIER3_LONG_TERM].
+ * @property maxTtlMs Maximum message retention TTL in milliseconds before expiration.
  */
 data class RepublishPolicy(
     val tier1IntervalMs: Long = DefaultRepublishConfig.TIER1_INTERVAL,
@@ -64,6 +70,12 @@ data class RepublishPolicy(
 
 /**
  * Decision representing how WorkManager should be scheduled based on active unacknowledged messages.
+ *
+ * @property shouldSchedule `true` if periodic republish work should remain scheduled.
+ * @property intervalMinutes Computed WorkManager repeat interval in minutes (minimum 15).
+ * @property tier Highest-priority active [RepublishTier], or `null` when no tasks remain.
+ * @property activeTaskCount Number of active unexpired republish tasks.
+ * @property expiredTaskIds Message IDs that exceeded [RepublishPolicy.maxTtlMs] during evaluation.
  */
 data class WorkScheduleDecision(
     val shouldSchedule: Boolean,

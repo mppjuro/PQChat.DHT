@@ -36,6 +36,17 @@ import org.pqchat.dht.ui.viewmodel.ChatViewModel
 import androidx.compose.animation.core.*
 import kotlinx.coroutines.delay
 
+/**
+ * Primary home screen displaying the pinned Self-Notes loopback entry, group chats,
+ * restored backup peers requiring re-pairing, P2P contacts, and live DHT/Poisson status.
+ *
+ * @param viewModel Shared [ChatViewModel] providing contact, group, and polling state flows.
+ * @param onContactClick Callback invoked with a contact or group ID when a row is tapped.
+ * @param onNewChatClick Callback invoked to start an Alice QR/stego handshake.
+ * @param onJoinChatClick Callback invoked to open the Bob QR/stego scanner flow.
+ * @param onDiagnosticsClick Callback invoked to navigate to [DiagnosticsScreen].
+ * @param onSettingsClick Callback invoked to navigate to [SettingsScreen].
+ */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ContactListScreen(
@@ -572,6 +583,14 @@ fun ContactListScreen(
     }
 }
 
+/**
+ * List card rendering a 1-on-1 P2P contact with SAS verification badge, revocation alert,
+ * and inbound/outbound ratchet counters.
+ *
+ * @param contact Contact entity to display.
+ * @param isRevoked `true` if a verified revocation canary was received for this contact.
+ * @param onClick Callback invoked when the contact card is clicked.
+ */
 @Composable
 fun ContactItem(
     contact: ContactEntity,
@@ -700,6 +719,12 @@ fun ContactItem(
     }
 }
 
+/**
+ * List card rendering an encrypted group chat with its current Sender Keys epoch and TX counter.
+ *
+ * @param group Group entity to display.
+ * @param onClick Callback invoked when the group card is clicked.
+ */
 @Composable
 fun GroupItem(
     group: GroupEntity,
@@ -778,6 +803,13 @@ fun GroupItem(
     }
 }
 
+/**
+ * Modal dialog allowing the user to name a new group chat and select initial peer contacts.
+ *
+ * @param contacts Eligible peer contacts available to invite into the group.
+ * @param onDismiss Callback invoked when the dialog is cancelled or dismissed.
+ * @param onCreateGroup Callback invoked with `(name, selectedContactIds)` on confirmation.
+ */
 @Composable
 fun CreateGroupDialog(
     contacts: List<ContactEntity>,

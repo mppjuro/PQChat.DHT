@@ -7,6 +7,10 @@ import org.pqchat.dht.protocol.RatchetChain
 
 /** Separates persisted legacy rendezvous keys from the message ratchet. */
 internal object MigrationResyncKeys : Migration(19, 20) {
+    /**
+     * Migrates legacy per-contact resynchronization root keys in `contacts` to direction- and
+     * epoch-scoped root keys re-encrypted with row- and column-bound Keystore AAD.
+     */
     override fun migrate(db: SupportSQLiteDatabase) {
         db.query(
             "SELECT id, isInitiator, rekeyEpoch, resyncRootKeyOut, resyncRootKeyIn FROM contacts " +

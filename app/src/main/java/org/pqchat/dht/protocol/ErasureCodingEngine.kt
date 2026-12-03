@@ -2,8 +2,13 @@ package org.pqchat.dht.protocol
 
 /** Systematic Reed–Solomon coding for a bounded block of authenticated shards. */
 object ErasureCodingEngine {
+    /** Maximum number of systematic data shards supported per erasure-coded block. */
     const val MAX_DATA_SHARDS = 8
+
+    /** Maximum total shards (data plus parity) supported per erasure-coded block. */
     const val MAX_TOTAL_SHARDS = 12
+
+    /** Maximum byte length of any single shard in an erasure-coded block. */
     const val MAX_SHARD_BYTES = 800
 
     private const val FIELD_SIZE = 256

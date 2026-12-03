@@ -24,6 +24,12 @@ class RepublishWorker(
     workerParams: WorkerParameters
 ) : CoroutineWorker(appContext, workerParams) {
 
+    /**
+     * Expires outdated offline messages, checks pending ACKs, retransmits unconfirmed group
+     * controls, executes a backoff republish pass, and updates the WorkManager republish schedule.
+     *
+     * @return `Result.success()` on completion, `Result.failure()` if uninitialized, or `Result.retry()` on failure.
+     */
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         val app = applicationContext as? PQChatApplication
         val repository = app?.repository
@@ -64,11 +70,23 @@ class RepublishWorker(
         }
     }
 
+    /** Companion constants and WorkManager scheduling helpers for [RepublishWorker]. */
     companion object {
+        /** Unique WorkManager name for periodic republish execution. */
         const val WORK_NAME = "PQChatRepublishPeriodicWorker"
+
+        /** WorkManager tag applied to periodic republish work requests. */
         const val TAG_REPUBLISH = "republish_work"
+
+        /** Default repeat interval in minutes (75 min with 15 min flex for a 60–90 min window). */
         const val DEFAULT_INTERVAL_MINUTES = 75L // 60–90 min window (75m ± 15m flex)
 
+        /**
+         * Enqueues or updates the unique periodic [RepublishWorker] with a 15-minute flex interval.
+         *
+         * @param context Android application context.
+         * @param intervalMinutes Requested repeat interval in minutes (clamped to >= 15).
+         */
         fun scheduleRepublishWork(context: Context, intervalMinutes: Long = DEFAULT_INTERVAL_MINUTES) {
             try {
                 // Ensure interval is within 60–90 minutes range (constrained by minimum 15m)
@@ -96,6 +114,11 @@ class RepublishWorker(
             }
         }
 
+        /**
+         * Cancels the unique periodic republish work identified by [WORK_NAME].
+         *
+         * @param context Android application context.
+         */
         fun cancelRepublishWork(context: Context) {
             try {
                 WorkManager.getInstance(context).cancelUniqueWork(WORK_NAME)

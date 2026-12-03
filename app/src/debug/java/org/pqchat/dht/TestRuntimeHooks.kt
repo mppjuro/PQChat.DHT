@@ -12,6 +12,10 @@ import org.pqchat.dht.media.voice.VoiceRecorder
 import org.pqchat.dht.ui.MainActivity
 import org.pqchat.dht.ui.util.SecureScreenConfig
 
+/**
+ * Debug-build runtime hooks supporting local emulator testbeds, fast-mode intervals,
+ * and automated network-chaos probes.
+ */
 internal object TestRuntimeHooks {
     private const val USE_REAL_DHT = "use_real_dht"
     private const val IS_LOCAL_TESTBED = "is_local_testbed"
@@ -22,6 +26,7 @@ internal object TestRuntimeHooks {
     private const val LOCAL_HOST = "10.0.2.2"
     private const val LOCAL_PORT = 30000
 
+    /** Configures emulator runs to target the host-forwarded local DHT cluster by default. */
     fun configureDht() {
         if (!DhtLeafNode.isEmulator()) return
         DhtLeafNode.isLocalTestbedMode = true
@@ -30,9 +35,11 @@ internal object TestRuntimeHooks {
         }
     }
 
+    /** Returns the accelerated Poisson rate (`0.2 Hz`) when chaos probing is active, otherwise `1/480 Hz`. */
     fun poissonLambda(context: Context): Double =
         if (isNetworkProbeEnabled(context)) 1.0 / 5.0 else 1.0 / 480.0
 
+    /** Launches log-only telemetry observers when the debug network-chaos probe marker file exists. */
     fun observeNetworkProbe(app: PQChatApplication, scope: CoroutineScope) {
         if (!isNetworkProbeEnabled(app)) return
         scope.launch {
@@ -52,6 +59,7 @@ internal object TestRuntimeHooks {
         }
     }
 
+    /** Applies E2E bootstrap, fast-mode, and screenshot-capture intent extras in debug emulator runs. */
     fun applyLaunchOptions(activity: MainActivity, intent: Intent?): Boolean {
         if (intent == null || !hasLaunchOptions(intent)) return false
         val app = activity.application as? PQChatApplication ?: return false

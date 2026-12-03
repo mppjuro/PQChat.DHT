@@ -31,6 +31,9 @@ class LoopbackMeasurementHarness(
     private val dhtClient: DhtClient? = null
 ) {
 
+    /**
+     * Default retention evaluation horizons and sample sizing constants.
+     */
     companion object {
         /**
          * Standard retention horizons evaluated by the harness:
@@ -45,6 +48,7 @@ class LoopbackMeasurementHarness(
             24.0
         )
 
+        /** Default number of probe records evaluated per retention horizon. */
         const val DEFAULT_SAMPLE_SIZE_PER_HORIZON = 300
     }
 
@@ -60,11 +64,17 @@ class LoopbackMeasurementHarness(
      * Network environment classification for measurement trials.
      */
     enum class NetworkEnvironment(
+        /** Human-readable display label for reports and charts. */
         val displayName: String,
+        /** Baseline one-hop round-trip latency in milliseconds. */
         val baseRttMs: Long,
+        /** Symmetric random latency jitter amplitude in milliseconds. */
         val jitterMs: Long,
+        /** Simulated per-hop packet loss probability (`0.0..1.0`). */
         val packetLossRate: Double,
+        /** Typical carrier NAT mapping idle timeout in seconds. */
         val natTimeoutSec: Int,
+        /** Baseline probability of requiring a KRPC query retransmission. */
         val retransmitProb: Double
     ) {
         WIFI("Wi-Fi (Stable)", baseRttMs = 28L, jitterMs = 12L, packetLossRate = 0.008, natTimeoutSec = 300, retransmitProb = 0.02),
@@ -77,20 +87,35 @@ class LoopbackMeasurementHarness(
      * Contains ONLY network telemetry metrics. Absolutely NO keys, seeds, or plaintext.
      */
     data class TelemetryMetric(
+        /** Monotonic 1-based measurement identifier. */
         val measurementId: Long,
+        /** UTC epoch timestamp in milliseconds when the trial started. */
         val timestampEpochMs: Long,
+        /** Provenance indicating live DHT measurement or simulation. */
         val dataSource: DataSource,
+        /** Network environment profile under which the trial executed. */
         val networkEnv: NetworkEnvironment,
+        /** Operation category label (for example `LOOPBACK_PUT_GET` or `RETENTION_PROBE`). */
         val operation: String,
+        /** Round-trip time in milliseconds for the BEP-44 `put` phase. */
         val rttPutMs: Long,
+        /** Round-trip time in milliseconds for the BEP-44 `get` phase. */
         val rttGetMs: Long,
+        /** Combined round-trip time in milliseconds (`rttPutMs + rttGetMs`). */
         val rttTotalMs: Long,
+        /** Whether the payload was stored and verified back intact. */
         val deliverySuccess: Boolean,
+        /** Number of retransmissions performed during the trial. */
         val retransmissions: Int,
+        /** Elapsed retention horizon in hours for retention probes (`0.0` for immediate loopback). */
         val retentionHours: Double,
+        /** Whether periodic blind republishing was active during retention evaluation. */
         val republishEnabled: Boolean,
+        /** Number of DHT nodes queried during the trial. */
         val nodesQueried: Int,
+        /** Number of DHT nodes that responded or confirmed storage. */
         val nodesResponded: Int,
+        /** Optional diagnostic failure code when [deliverySuccess] is false. */
         val errorCode: String? = null
     )
 
@@ -98,20 +123,35 @@ class LoopbackMeasurementHarness(
      * Statistical aggregate summary for a trial batch.
      */
     data class AggregateReport(
+        /** Network environment profile evaluated in this batch. */
         val networkEnv: NetworkEnvironment,
+        /** Provenance of the underlying trial records. */
         val dataSource: DataSource,
+        /** Total number of trials executed in the batch. */
         val totalTrials: Int,
+        /** Count of trials where delivery succeeded and verified intact. */
         val successfulDeliveries: Int,
+        /** Percentage (`0.0..100.0`) of trials that succeeded. */
         val deliverySuccessRate: Double,
+        /** 50th percentile `put` latency in milliseconds. */
         val putP50Ms: Double,
+        /** 90th percentile `put` latency in milliseconds. */
         val putP90Ms: Double,
+        /** 99th percentile `put` latency in milliseconds. */
         val putP99Ms: Double,
+        /** 50th percentile `get` latency in milliseconds across successful trials. */
         val getP50Ms: Double,
+        /** 90th percentile `get` latency in milliseconds across successful trials. */
         val getP90Ms: Double,
+        /** 99th percentile `get` latency in milliseconds across successful trials. */
         val getP99Ms: Double,
+        /** 50th percentile combined `put + get` latency in milliseconds across successful trials. */
         val totalP50Ms: Double,
+        /** 90th percentile combined `put + get` latency in milliseconds across successful trials. */
         val totalP90Ms: Double,
+        /** 99th percentile combined `put + get` latency in milliseconds across successful trials. */
         val totalP99Ms: Double,
+        /** Mean number of retransmissions per trial across the batch. */
         val averageRetransmissions: Double
     )
 
@@ -119,16 +159,25 @@ class LoopbackMeasurementHarness(
      * Data retention probe evaluation result.
      */
     data class RetentionPointResult(
+        /** Evaluated retention horizon in hours. */
         val hours: Double,
+        /** Whether active republication was enabled for this evaluation point. */
         val republishEnabled: Boolean,
+        /** Provenance of the retention measurements at this horizon. */
         val dataSource: DataSource,
+        /** Fraction (`0.0..1.0`) of tested records that remained retrievable. */
         val survivalRate: Double,
+        /** Total number of probe records tested at this horizon. */
         val testedRecords: Int,
+        /** Number of probe records successfully retrieved and verified. */
         val survivingRecords: Int,
+        /** Mean retrieval round-trip time in milliseconds across surviving records. */
         val meanRetrieveRttMs: Double
     )
 
     private val idCounter = AtomicLong(1L)
+
+    /** Accumulated telemetry metrics recorded across all harness runs. */
     val collectedMetrics = mutableListOf<TelemetryMetric>()
 
     /**

@@ -34,7 +34,7 @@ import time
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
-# Ensure project root is in sys.path
+#: Absolute repository root path added to ``sys.path`` for local package imports.
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
@@ -42,24 +42,33 @@ if PROJECT_ROOT not in sys.path:
 from tools.testbed import bencode
 from tools.testbed import ed25519
 
+#: Fixed 900-byte BEP 44 probe payload size matching ``BinaryFrameCodec``.
 FRAME_PAYLOAD_BYTES = 900
+
+#: Public BitTorrent Mainline DHT bootstrap host/port endpoints.
 DEFAULT_BOOTSTRAP_NODES: List[Tuple[str, int]] = [
     ("router.bittorrent.com", 6881),
     ("dht.transmissionbt.com", 6881),
     ("router.utorrent.com", 6881),
     ("dht.libtorrent.org", 25401),
 ]
+
+#: Default local bootstrap endpoint for private Kademlia testbed runs.
 DEFAULT_TESTBED_BOOTSTRAP_NODES: List[Tuple[str, int]] = [
     ("127.0.0.1", 6881),
 ]
 
+#: Allowed telemetry provenance tags across CLI execution modes.
 VALID_DATA_SOURCES = ("LIVE", "TESTBED", "SIMULATED")
+
+#: Mapping from ``--env`` CLI flags to ``(data_source, network_environment)`` pairs.
 ENV_TO_DATA_SOURCE = {
     "live": ("LIVE", "LIVE_DHT"),
     "testbed": ("TESTBED", "PRIVATE_TESTBED"),
     "simulated": ("SIMULATED", "MOCK_CLUSTER"),
 }
 
+#: Ordered column names for retention telemetry CSV output.
 CSV_FIELDS = [
     "measurement_id",
     "timestamp_epoch_ms",
@@ -78,9 +87,13 @@ CSV_FIELDS = [
     "error_code",
 ]
 
-# Churn & BEP 44 parameters for calibrated SIMULATED mode
+#: Calibrated public DHT node half-life in hours (~55 minutes) for SIMULATED mode.
 HALF_LIFE_HOURS = 0.9167  # ~55 minutes node half-life in public DHT
+
+#: Native BEP 44 record eviction threshold in hours (~2 hours).
 BEP44_TTL_HOURS = 2.0     # Native BEP 44 node eviction threshold (~2h)
+
+#: Calibrated Tier 3 active republish interval in hours.
 REPUBLISH_INTERVAL_HOURS = 1.5  # Tier 3 calibrated republish interval
 
 
@@ -213,13 +226,18 @@ class DhtProtocol(asyncio.DatagramProtocol):
     """Asyncio UDP datagram protocol handler for KRPC queries."""
 
     def __init__(self):
+        """Initialize the UDP protocol state with no transport and an empty query map."""
+        #: Bound asyncio datagram transport for sending KRPC packets.
         self.transport = None
+        #: In-flight KRPC transaction futures keyed by 2-byte transaction ID.
         self.pending_queries: Dict[bytes, asyncio.Future] = {}
 
     def connection_made(self, transport):
+        """Store the asyncio datagram transport once the UDP socket is ready."""
         self.transport = transport
 
     def datagram_received(self, data: bytes, addr: Tuple[str, int]):
+        """Decode an incoming KRPC datagram and resolve its pending query future."""
         try:
             msg = bencode.bdecode(data)
             if not isinstance(msg, dict):
@@ -233,6 +251,7 @@ class DhtProtocol(asyncio.DatagramProtocol):
             pass
 
     def error_received(self, exc):
+        """Ignore transient UDP socket errors raised by the asyncio transport."""
         pass
 
 
@@ -240,15 +259,24 @@ class LiveDhtClient:
     """Async UDP KRPC client for live Mainline DHT or private Kademlia testbed."""
 
     def __init__(self, bootstrap_nodes: Optional[List[Tuple[str, int]]] = None, timeout: float = 8.0):
+        """Initialize client node ID, bootstrap targets, and routing state."""
+        #: Ephemeral 20-byte Kademlia node identifier for this probe session.
         self.node_id = os.urandom(20)
+        #: Initial ``(host, port)`` bootstrap nodes used for peer discovery.
         self.bootstrap_nodes = bootstrap_nodes or list(DEFAULT_BOOTSTRAP_NODES)
+        #: Per-query UDP response timeout in seconds.
         self.timeout = timeout
+        #: Discovered DHT peers mapping 20-byte node ID to ``(ip, port)``.
         self.routing_table: Dict[bytes, Tuple[str, int]] = {}
+        #: Active asyncio UDP datagram transport, if started.
         self.transport = None
+        #: Bound ``DhtProtocol`` instance handling incoming KRPC responses.
         self.protocol = None
+        #: Monotonic 16-bit transaction ID counter for outbound KRPC queries.
         self._tx_counter = random.randint(1, 1000)
 
     async def start(self):
+        """Create and bind the local UDP datagram endpoint."""
         loop = asyncio.get_running_loop()
         self.transport, self.protocol = await loop.create_datagram_endpoint(
             lambda: DhtProtocol(),
@@ -256,14 +284,17 @@ class LiveDhtClient:
         )
 
     def close(self):
+        """Close the UDP datagram transport if it is open."""
         if self.transport:
             self.transport.close()
 
     def _next_tx(self) -> bytes:
+        """Return the next packed 2-byte big-endian KRPC transaction ID."""
         self._tx_counter = (self._tx_counter + 1) & 0xFFFF
         return struct.pack("!H", self._tx_counter)
 
     async def send_query(self, addr: Tuple[str, int], query_name: bytes, args: dict) -> Optional[dict]:
+        """Send a Bencode KRPC query to ``addr`` and await its decoded response."""
         tx_id = self._next_tx()
         payload = bencode.bencode({
             b"t": tx_id,
@@ -325,6 +356,7 @@ class LiveDhtClient:
         return len(self.routing_table)
 
     def get_closest_peers(self, target: bytes, k: int = 8) -> List[Tuple[str, int]]:
+        """Return up to ``k`` known peer addresses sorted by XOR distance to ``target``."""
         if not self.routing_table:
             return []
         sorted_nodes = sorted(self.routing_table.items(), key=lambda item: xor_distance(item[0], target))
@@ -425,10 +457,14 @@ class MockDhtCluster:
     """
 
     def __init__(self, k_replication: int = 8):
+        """Initialize the simulated DHT cluster with replication factor ``k_replication``."""
+        #: Replication factor ``k`` assumed per BEP 44 PUT/GET operation.
         self.k_replication = k_replication
+        #: In-memory store of simulated BEP 44 records keyed by 20-byte target ID.
         self.records: Dict[bytes, dict] = {}
 
     def put_record(self, target: bytes, pk: bytes, sk: bytes, v: bytes, seq: int) -> Tuple[bool, float, int]:
+        """Store or refresh a simulated BEP 44 record and return ``(success, rtt_ms, nodes_queried)``."""
         rtt_ms = random.gauss(85.0, 22.0)
         self.records[target] = {
             "target": target,
@@ -451,6 +487,7 @@ class MockDhtCluster:
         expected_payload_sha256: Optional[str] = None,
         min_seq: int = 1,
     ) -> Tuple[bool, float, int, int, str]:
+        """Simulate BEP 44 GET verification and probabilistic churn-based retention survival."""
         rtt_ms = random.gauss(95.0, 28.0)
         rec = self.records.get(target)
         if not rec:
@@ -992,6 +1029,7 @@ def run_summary(args: argparse.Namespace) -> None:
 
 
 def main() -> None:
+    """Parse CLI arguments and dispatch publish, retrieve, or summary mode."""
     parser = argparse.ArgumentParser(description="BitTorrent DHT 24h Retention & Churn Measurement Tool")
     parser.add_argument(
         "--mode",

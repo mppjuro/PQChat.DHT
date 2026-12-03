@@ -22,15 +22,33 @@ import java.util.concurrent.atomic.AtomicInteger
 
 /** Processes authenticated shards without issuing additional GETs from an adaptive poll task. */
 internal class CodedAttachmentReceiver(private val ctx: ChatRepositoryContext) {
+    /**
+     * Describes a single coded attachment shard target selected for probing during adaptive polling.
+     */
     data class Probe(
+        /** 20-byte DHT target address derived for this coded shard. */
         val target: ByteArray,
+        /** Zero-based shard index within the erasure-coded attachment transfer. */
         val index: Int,
+        /** Ratchet message counter associated with this coded attachment transfer. */
         val counter: Int,
+        /** Contact rekey epoch expected when validating the probed shard. */
         val expectedEpoch: Long,
+        /** Whether this probe targets a persisted skipped-key slot rather than the current slot. */
         val skipped: Boolean
     )
 
-    enum class Result { NONE, PARTIAL, COMPLETE }
+    /**
+     * Outcome of probing or accepting a coded attachment shard.
+     */
+    enum class Result {
+        /** No valid shard was found or the shard could not be accepted. */
+        NONE,
+        /** At least one valid shard was stored, but more shards are needed for recovery. */
+        PARTIAL,
+        /** Enough shards were collected to recover and persist the full attachment payload. */
+        COMPLETE
+    }
 
     private data class Descriptor(
         val plan: AttachmentCodingPlan,
@@ -43,6 +61,10 @@ internal class CodedAttachmentReceiver(private val ctx: ChatRepositoryContext) {
 
     private val probeOffsets = ConcurrentHashMap<String, AtomicInteger>()
 
+    /**
+     * Selects the next missing coded attachment shard `Probe` for `contact` across `currentSlot`
+     * or periodically from `skippedKeys`, returning `null` if no database or missing shard exists.
+     */
     suspend fun nextProbe(
         contact: ContactEntity,
         currentSlot: RatchetChain.SlotParameters,
@@ -100,6 +122,10 @@ internal class CodedAttachmentReceiver(private val ctx: ChatRepositoryContext) {
         return status
     }
 
+    /**
+     * Acquires the contact lock for `contactId`, validates the epoch and ratchet state for `probe`,
+     * and decrypts, stores, and attempts Reed-Solomon recovery for `item`.
+     */
     suspend fun acceptProbe(contactId: String, probe: Probe, item: DhtLeafNode.MutableItem): Result =
         ctx.getContactMutex(contactId).withLock {
             val contact = ctx.contactDao.getContactById(contactId) ?: return@withLock Result.NONE

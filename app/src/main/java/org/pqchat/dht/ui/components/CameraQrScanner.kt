@@ -46,6 +46,16 @@ import org.pqchat.dht.ui.theme.ElectricGreen
 import org.pqchat.dht.ui.theme.NeonCyan
 import java.util.concurrent.Executors
 
+/**
+ * CameraX-powered QR viewfinder composable supporting both single static QR codes and
+ * animated multipart QR handshake frames via [org.pqchat.dht.ui.util.QrCodeUtil.MultipartQrAssembler].
+ *
+ * Displays a hardware-unavailable fallback card when no camera is present, an animated
+ * scanline HUD, torch toggle, and multipart scan progress indicator.
+ *
+ * @param modifier Layout modifier applied to the scanner container.
+ * @param onQrScanned Callback invoked on the main thread with the assembled QR payload string.
+ */
 @Composable
 fun CameraQrScanner(
     modifier: Modifier = Modifier,

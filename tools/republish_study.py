@@ -36,15 +36,21 @@ import sys
 from collections import defaultdict
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+#: Experimental republishing strategy profiles evaluated in the study.
 PROFILES = (
     "CONTROL_NO_REPUBLISH",
     "OWN_REPUBLISH_90M",
     "CROWD_REPUBLISH_COOP",
     "ADAPTIVE_HYBRID",
 )
+
+#: Recipient offline duration buckets in hours.
 OFFLINE_BUCKETS_HOURS = (0.5, 2.0, 6.0, 12.0, 24.0, 48.0)
+
+#: Valid BEP 44 probe outcome statuses distinguishing misses from timeouts.
 RECORD_STATUSES = ("FOUND", "NOT_FOUND", "AMBIGUOUS_TIMEOUT")
 
+#: Ordered CSV column names for republishing study observation files.
 OBSERVATION_FIELDS = [
     "trial_id",
     "block_id",
@@ -208,10 +214,12 @@ def generate_reference_campaign(
 
 
 def _parse_bool(v: Any) -> bool:
+    """Parse a CSV string or scalar boolean value into ``bool``."""
     return str(v).strip().lower() in ("true", "1", "yes")
 
 
 def _percentile(values: Sequence[float], q: float) -> float:
+    """Return the ``q``-quantile value from ``values``, or ``0.0`` when empty."""
     if not values:
         return 0.0
     s = sorted(values)
@@ -392,6 +400,7 @@ def analyze_campaign_from_manifest(manifest_path: str) -> Dict[str, Any]:
 
 
 def _tex_escape(s: str) -> str:
+    """Escape underscores in ``s`` for safe inclusion in LaTeX output."""
     return s.replace("_", "\\_")
 
 
@@ -536,6 +545,7 @@ def generate_latex_report(summary: Dict[str, Any], out_dir: str, compile_pdf: bo
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    """Run the CLI entrypoint for generating, analyzing, and reporting republish studies."""
     parser = argparse.ArgumentParser(description="Randomized Republishing Study & LaTeX Report Generator")
     parser.add_argument("--manifest", default=None, help="Existing campaign_manifest.json to analyze")
     parser.add_argument("--generate-reference", action="store_true", help="Generate deterministic reference campaign first")

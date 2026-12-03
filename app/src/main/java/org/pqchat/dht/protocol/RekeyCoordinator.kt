@@ -4,20 +4,34 @@ import org.pqchat.dht.crypto.BinaryFrameCodec
 import org.pqchat.dht.crypto.HybridKemEngine
 import java.util.Arrays
 
+/**
+ * Coordinates periodic hybrid (`ML-KEM-512` + `X25519`) post-quantum ratchet rekeying
+ * using Type `0x03` Rekey Offer and Type `0x04` Rekey Response frames.
+ */
 object RekeyCoordinator {
 
+    /** Number of messages between automatic periodic post-quantum rekey offers. */
     const val REKEY_INTERVAL = 50
 
+    /**
+     * Ephemeral hybrid keypair state held by the rekey initiator until the peer's Type `0x04` response arrives.
+     */
     data class PendingRekeyOffer(
+        /** Monotonic rekey epoch number associated with this offer. */
         val epoch: Long,
+        /** Combined 1664-byte ephemeral hybrid private key (`1632 B ML-KEM + 32 B X25519`). */
         val skNew: ByteArray, // 1664 B: 1632 B ML-KEM sk + 32 B X25519 sk
+        /** Combined 832-byte ephemeral hybrid public key (`800 B ML-KEM + 32 B X25519`). */
         val pkNew: ByteArray, // 832 B: 800 B ML-KEM pk + 32 B X25519 pk
+        /** UTC timestamp in milliseconds when this offer was created. */
         val createdAt: Long = System.currentTimeMillis()
     ) {
+        /** Zeroes the ephemeral hybrid private key buffer [skNew] in memory. */
         fun destroy() {
             Arrays.fill(skNew, 0.toByte())
         }
 
+        /** Compares two [PendingRekeyOffer] instances by [epoch], key contents, and [createdAt]. */
         override fun equals(other: Any?): Boolean {
             if (this === other) return true
             if (other !is PendingRekeyOffer) return false
@@ -27,6 +41,7 @@ object RekeyCoordinator {
                     createdAt == other.createdAt
         }
 
+        /** Computes a content-based hash code across [epoch], [skNew], [pkNew], and [createdAt]. */
         override fun hashCode(): Int {
             var result = epoch.hashCode()
             result = 31 * result + skNew.contentHashCode()

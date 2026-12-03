@@ -17,6 +17,14 @@ import org.pqchat.dht.dht.leaf.TorTransportMode
  */
 class DhtAlarmReceiver : BroadcastReceiver() {
 
+    /**
+     * Acquires a transient partial wake lock on [ACTION_DOZE_POLL], executes a constant-batch
+     * DHT poll and a coalesced cover-traffic tick if Tor is not blocked, and reschedules the
+     * next Doze maintenance alarm before finishing.
+     *
+     * @param context The application context receiving the alarm broadcast.
+     * @param intent The alarm intent, expected to carry [ACTION_DOZE_POLL].
+     */
     override fun onReceive(context: Context, intent: Intent?) {
         if (intent?.action != ACTION_DOZE_POLL) return
 
@@ -71,8 +79,11 @@ class DhtAlarmReceiver : BroadcastReceiver() {
         }
     }
 
+    /** Companion constants for [DhtAlarmReceiver]. */
     companion object {
         private const val TAG = "DhtAlarmReceiver"
+
+        /** Broadcast intent action used to trigger a Doze maintenance DHT poll. */
         const val ACTION_DOZE_POLL = "org.pqchat.dht.ACTION_DOZE_POLL"
     }
 }

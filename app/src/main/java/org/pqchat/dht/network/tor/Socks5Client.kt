@@ -12,9 +12,16 @@ import java.net.Socket
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
 
+/**
+ * Base exception thrown when a SOCKS5 handshake, connection, or relay operation fails.
+ */
 open class Socks5Exception(message: String, cause: Throwable? = null) : IOException(message, cause)
 
+/**
+ * Exception thrown when the SOCKS5 proxy rejects a command (for example UDP ASSOCIATE on standard Tor).
+ */
 class Socks5CommandNotSupportedException(
+    /** RFC 1928 reply code returned by the SOCKS5 server. */
     val replyCode: Int,
     message: String = "SOCKS5 UDP ASSOCIATE (CMD 0x03) rejected with reply code 0x%02X (Command not supported by Tor daemon)".format(replyCode)
 ) : Socks5Exception(message)
@@ -28,21 +35,35 @@ class Socks5CommandNotSupportedException(
  * - Proxy capability detection (standard Tor daemon vs full UDP relay).
  */
 class Socks5Client(
+    /** Hostname or IP address of the SOCKS5 proxy server. */
     val proxyHost: String = "127.0.0.1",
+    /** TCP port of the SOCKS5 proxy server. */
     val proxyPort: Int = 9050,
     private val connectTimeoutMs: Int = 5000,
     private val readTimeoutMs: Int = 10000
 ) {
 
+    /**
+     * Detected command capabilities of the target SOCKS5 proxy.
+     */
     data class Socks5Capabilities(
+        /** True if the proxy accepts SOCKS5 no-auth handshakes and TCP CONNECT requests. */
         val supportsTcpConnect: Boolean,
+        /** True if the proxy supports SOCKS5 UDP ASSOCIATE (`CMD 0x03`). */
         val supportsUdpAssociate: Boolean,
+        /** RFC 1928 reply code returned when UDP ASSOCIATE is rejected, or null if supported/unreachable. */
         val udpRejectionCode: Int? = null,
+        /** Human-readable summary of the detected proxy capabilities. */
         val description: String = ""
     )
 
+    /**
+     * Decapsulated UDP datagram received through a [Socks5UdpAssociation].
+     */
     data class Socks5UdpPacket(
+        /** Raw datagram payload stripped of its RFC 1928 SOCKS5 UDP header. */
         val data: ByteArray,
+        /** Remote sender address extracted from the SOCKS5 UDP header. */
         val sender: InetSocketAddress
     )
 
@@ -245,10 +266,13 @@ class Socks5Client(
      */
     class Socks5UdpAssociation(
         private val controlSocket: Socket,
+        /** Local bound UDP socket used to exchange encapsulated datagrams with the SOCKS5 relay. */
         val localDatagramSocket: DatagramSocket,
+        /** Proxy UDP relay endpoint returned by the SOCKS5 `UDP ASSOCIATE` response. */
         val relayEndpoint: InetSocketAddress
     ) : Closeable {
 
+        /** Whether this UDP association and its underlying sockets have been closed. */
         @Volatile
         var isClosed: Boolean = false
             private set
@@ -364,6 +388,9 @@ class Socks5Client(
             }
         }
 
+        /**
+         * Closes the TCP control connection and local UDP socket, terminating the association.
+         */
         override fun close() {
             if (isClosed) return
             isClosed = true

@@ -14,11 +14,31 @@ import java.security.SecureRandom
  */
 object HybridKemEngine {
 
-    enum class ProtocolVersion(val wireId: Byte) {
+    /**
+     * Wire protocol version identifier negotiating legacy ML-KEM-only vs. hybrid X25519 + ML-KEM-512 key exchange.
+     */
+    enum class ProtocolVersion(
+        /**
+         * Single-byte protocol version identifier transmitted on the wire.
+         */
+        val wireId: Byte
+    ) {
+        /**
+         * Legacy ML-KEM-512 only handshake (`0x01`).
+         */
         V1_MLKEM_ONLY(0x01),
+        /**
+         * Hybrid X25519 + ML-KEM-512 handshake (`0x02`).
+         */
         V2_HYBRID_X25519_MLKEM(0x02);
 
+        /**
+         * Factory helpers for decoding [ProtocolVersion] from wire bytes.
+         */
         companion object {
+            /**
+             * Resolves a [ProtocolVersion] from its single-byte [id], throwing [IllegalArgumentException] if unknown.
+             */
             fun fromWireId(id: Byte): ProtocolVersion = when (id) {
                 0x01.toByte() -> V1_MLKEM_ONLY
                 0x02.toByte() -> V2_HYBRID_X25519_MLKEM
@@ -27,22 +47,58 @@ object HybridKemEngine {
         }
     }
 
+    /**
+     * X25519 public key size in bytes (`32` bytes).
+     */
     const val X25519_PUBLIC_KEY_SIZE = 32
+    /**
+     * X25519 private key size in bytes (`32` bytes).
+     */
     const val X25519_PRIVATE_KEY_SIZE = 32
+    /**
+     * X25519 ECDH shared secret size in bytes (`32` bytes).
+     */
     const val X25519_SHARED_SECRET_SIZE = 32
 
+    /**
+     * Combined hybrid public key size (`800` B ML-KEM-512 + `32` B X25519 = `832` bytes).
+     */
     const val HYBRID_PUBLIC_KEY_SIZE = MLKemEngine.PUBLIC_KEY_SIZE + X25519_PUBLIC_KEY_SIZE // 800 + 32 = 832
+    /**
+     * Combined hybrid ciphertext size (`768` B ML-KEM-512 + `32` B X25519 ephemeral pk = `800` bytes).
+     */
     const val HYBRID_CIPHERTEXT_SIZE = MLKemEngine.CIPHERTEXT_SIZE + X25519_PUBLIC_KEY_SIZE // 768 + 32 = 800
+    /**
+     * Combined hybrid shared secret size after HKDF-SHA512 mixing (`32` bytes).
+     */
     const val SHARED_SECRET_SIZE = 32
 
     private val HYBRID_KDF_INFO = "Hybrid_X25519_MLKEM512_v2".toByteArray(Charsets.UTF_8)
 
+    /**
+     * Combined post-quantum (ML-KEM-512) and classical (X25519) key pair.
+     */
     data class HybridKeyPair(
+        /**
+         * 800-byte ML-KEM-512 public encapsulation key.
+         */
         val mlKemPublicKey: ByteArray,
+        /**
+         * ML-KEM-512 private decapsulation key bytes.
+         */
         val mlKemPrivateKey: ByteArray,
+        /**
+         * 32-byte X25519 public key.
+         */
         val x25519PublicKey: ByteArray,
+        /**
+         * 32-byte X25519 private scalar.
+         */
         val x25519PrivateKey: ByteArray
     ) {
+        /**
+         * Lazily concatenated 832-byte hybrid public key (`mlKemPublicKey || x25519PublicKey`).
+         */
         val combinedPublicKey: ByteArray by lazy {
             val combined = ByteArray(HYBRID_PUBLIC_KEY_SIZE)
             System.arraycopy(mlKemPublicKey, 0, combined, 0, MLKemEngine.PUBLIC_KEY_SIZE)
@@ -50,11 +106,17 @@ object HybridKemEngine {
             combined
         }
 
+        /**
+         * Zeroes both private key buffers in memory.
+         */
         fun wipe() {
             mlKemPrivateKey.fill(0)
             x25519PrivateKey.fill(0)
         }
 
+        /**
+         * Compares two [HybridKeyPair] instances by byte-array content equality across all key components.
+         */
         override fun equals(other: Any?): Boolean {
             if (this === other) return true
             if (other !is HybridKeyPair) return false
@@ -64,6 +126,9 @@ object HybridKemEngine {
                     x25519PrivateKey.contentEquals(other.x25519PrivateKey)
         }
 
+        /**
+         * Computes a content-based hash code across all four key-pair byte arrays.
+         */
         override fun hashCode(): Int {
             var result = mlKemPublicKey.contentHashCode()
             result = 31 * result + mlKemPrivateKey.contentHashCode()
@@ -73,14 +138,29 @@ object HybridKemEngine {
         }
     }
 
+    /**
+     * Output of hybrid encapsulation containing the combined 32-byte shared secret and 800-byte ciphertext.
+     */
     data class HybridEncapsulationResult(
+        /**
+         * 32-byte HKDF-combined shared secret.
+         */
         val sharedSecret: ByteArray,       // 32 bytes
+        /**
+         * 800-byte combined ciphertext (`768` B ML-KEM-512 ciphertext + `32` B ephemeral X25519 public key).
+         */
         val combinedCiphertext: ByteArray  // 800 bytes: ML-KEM ct (768) + X25519 eph pk (32)
     ) {
+        /**
+         * Zeroes [sharedSecret] in memory.
+         */
         fun wipe() {
             sharedSecret.fill(0)
         }
 
+        /**
+         * Compares two [HybridEncapsulationResult] instances by byte-array content equality.
+         */
         override fun equals(other: Any?): Boolean {
             if (this === other) return true
             if (other !is HybridEncapsulationResult) return false
@@ -88,6 +168,9 @@ object HybridKemEngine {
                     combinedCiphertext.contentEquals(other.combinedCiphertext)
         }
 
+        /**
+         * Computes a content-based hash code from [sharedSecret] and [combinedCiphertext].
+         */
         override fun hashCode(): Int {
             var result = sharedSecret.contentHashCode()
             result = 31 * result + combinedCiphertext.contentHashCode()

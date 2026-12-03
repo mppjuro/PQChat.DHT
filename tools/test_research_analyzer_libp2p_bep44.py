@@ -1,3 +1,5 @@
+"""Unit tests for multi-node libp2p OOB vs. BEP 44 convergence analysis in ``tools.research_analyzer``."""
+
 import csv
 import json
 import os
@@ -16,14 +18,21 @@ from tools.research_analyzer import (
 
 
 class ResearchAnalyzerLibp2pBep44Test(unittest.TestCase):
+    """Verify multi-node telemetry deduplication, correlation, convergence, and LaTeX export."""
+
     def setUp(self):
+        """Allocate a temporary directory for synthetic multi-node research datasets."""
+        #: Temporary directory handle cleaned up in ``tearDown``.
         self.tmp = tempfile.TemporaryDirectory()
+        #: Filesystem path string for ``self.tmp``.
         self.root = self.tmp.name
 
     def tearDown(self):
+        """Remove the temporary test directory and all generated artifacts."""
         self.tmp.cleanup()
 
     def _build_multinode_dataset(self) -> str:
+        """Write multi-node CSV and JSON fixtures exercising ingestion and deduplication."""
         data_dir = os.path.join(self.root, "inputs")
         os.makedirs(data_dir, exist_ok=True)
 
@@ -170,6 +179,7 @@ class ResearchAnalyzerLibp2pBep44Test(unittest.TestCase):
         return data_dir
 
     def test_pearson_and_spearman_correlation(self):
+        """Verify Pearson and Spearman correlation helpers on a strictly linear series."""
         xs = [900.0, 1800.0, 3600.0, 7200.0, 14400.0]
         ys = [100.0, 200.0, 400.0, 800.0, 1600.0]
         p = compute_pearson_correlation(xs, ys)
@@ -181,6 +191,7 @@ class ResearchAnalyzerLibp2pBep44Test(unittest.TestCase):
         self.assertAlmostEqual(s["rho"], 1.0, places=5)
 
     def test_multinode_aggregation_correlation_convergence_and_tex_export(self):
+        """Verify end-to-end multi-node loading, stats computation, idempotent TeX export, and CLI."""
         data_dir = self._build_multinode_dataset()
         out_dir = os.path.join(self.root, "out")
         ds = ResearchDataset()

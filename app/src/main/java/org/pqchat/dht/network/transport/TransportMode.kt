@@ -11,7 +11,9 @@ import org.pqchat.dht.traffic.PacketClass
  * or configurable per-packet-type routing priorities with transparent automatic fallback.
  */
 enum class TransportMode(
+    /** Short human-readable label for UI display. */
     val displayName: String,
+    /** Detailed summary of how this routing mode behaves. */
     val description: String
 ) {
     MAINLINE_BEP44_ONLY(
@@ -35,7 +37,11 @@ enum class TransportMode(
         description = "Per-packet-type preferred transport path with automatic fallback (DHT for handshakes/text, direct libp2p for vector graphics & LPC-10 voice)"
     );
 
+    /**
+     * Parsing helpers for [TransportMode].
+     */
     companion object {
+        /** Parses a [TransportMode] enum name or falls back to [defaultMode] when blank or unknown. */
         fun fromNameOrDefault(raw: String?, defaultMode: TransportMode = AUTO_FALLBACK): TransportMode {
             if (raw.isNullOrBlank()) return defaultMode
             return entries.firstOrNull { it.name == raw } ?: defaultMode
@@ -46,7 +52,10 @@ enum class TransportMode(
 /**
  * Underlying network backend that handled or attempted a DHT operation.
  */
-enum class TransportBackend(val wireName: String) {
+enum class TransportBackend(
+    /** Canonical backend name used in telemetry and persisted logs. */
+    val wireName: String
+) {
     MAINLINE_BEP44("MAINLINE_BEP44"),
     LIBP2P_KADEMLIA("LIBP2P_KADEMLIA")
 }
@@ -55,8 +64,11 @@ enum class TransportBackend(val wireName: String) {
  * Logical payload category used to resolve preferred primary transport and fallback path.
  */
 enum class TransportPacketType(
+    /** Short human-readable category name for UI display. */
     val displayName: String,
+    /** Description of the message and payload types mapped to this category. */
     val description: String,
+    /** Compact integer code transmitted over `/pqchat/direct/1.0.0`. */
     val wireCode: Int
 ) {
     HANDSHAKE(
@@ -85,10 +97,15 @@ enum class TransportPacketType(
         wireCode = 5
     );
 
+    /**
+     * Wire-code and frame-type mapping helpers for [TransportPacketType].
+     */
     companion object {
+        /** Resolves a [TransportPacketType] from its [wireCode], defaulting to [SMALL_TEXT]. */
         fun fromWireCode(code: Int): TransportPacketType =
             entries.firstOrNull { it.wireCode == code } ?: SMALL_TEXT
 
+        /** Maps a binary frame message type byte (and optional vector-sketch flag) to a [TransportPacketType]. */
         fun fromFrameType(msgType: Byte, isVectorSketch: Boolean = false): TransportPacketType {
             if (isVectorSketch) return VECTOR_GRAPHIC
             return when (msgType) {
@@ -106,6 +123,7 @@ enum class TransportPacketType(
             }
         }
 
+        /** Maps an outbound queue [PacketClass] to its corresponding [TransportPacketType]. */
         fun fromPacketClass(packetClass: PacketClass): TransportPacketType = when (packetClass) {
             PacketClass.URGENT_CONTROL -> HANDSHAKE
             PacketClass.DIRECT_MESSAGE,
@@ -120,11 +138,17 @@ enum class TransportPacketType(
  * Preferred primary path and automatic fallback strategy for a [TransportPacketType].
  */
 enum class TransportPathPreference(
+    /** Short human-readable label for UI display. */
     val displayName: String,
+    /** Primary transport backend attempted first. */
     val primaryBackend: TransportBackend,
+    /** Optional fallback transport backend attempted when the primary fails, or null if disabled. */
     val fallbackBackend: TransportBackend?,
+    /** Whether to prefer `/pqchat/direct/1.0.0` streaming on libp2p before Kademlia DHT puts. */
     val preferDirectLibp2p: Boolean = false,
+    /** Whether fallback to Mainline BEP-44 transmits each 900-byte fragment independently. */
     val useFragmentedDhtFallback: Boolean = false,
+    /** Whether both backends should be executed concurrently in a race. */
     val raceBoth: Boolean = false
 ) {
     DHT_PRIMARY_LIBP2P_FALLBACK(
@@ -159,7 +183,11 @@ enum class TransportPathPreference(
         preferDirectLibp2p = true
     );
 
+    /**
+     * Parsing helpers for [TransportPathPreference].
+     */
     companion object {
+        /** Parses a [TransportPathPreference] enum name or falls back to [defaultPreference] when blank or unknown. */
         fun fromNameOrDefault(
             raw: String?,
             defaultPreference: TransportPathPreference = DHT_PRIMARY_LIBP2P_FALLBACK
@@ -178,14 +206,22 @@ enum class TransportPathPreference(
  * - Vector graphics & LPC-10 voice notes: direct libp2p connection primary, fragmented DHT transfer fallback.
  */
 data class TransportPriorityPolicy(
+    /** Path preference applied to [TransportPacketType.HANDSHAKE] traffic. */
     val handshake: TransportPathPreference = TransportPathPreference.DHT_PRIMARY_LIBP2P_FALLBACK,
+    /** Path preference applied to [TransportPacketType.SMALL_TEXT] traffic. */
     val smallText: TransportPathPreference = TransportPathPreference.DHT_PRIMARY_LIBP2P_FALLBACK,
+    /** Path preference applied to [TransportPacketType.VECTOR_GRAPHIC] traffic. */
     val vectorGraphic: TransportPathPreference = TransportPathPreference.LIBP2P_DIRECT_PRIMARY_DHT_FALLBACK,
+    /** Path preference applied to [TransportPacketType.VOICE_NOTE_LPC10] traffic. */
     val voiceNoteLpc10: TransportPathPreference = TransportPathPreference.LIBP2P_DIRECT_PRIMARY_DHT_FALLBACK,
+    /** Path preference applied to [TransportPacketType.COVER_AND_BACKGROUND] traffic. */
     val coverAndBackground: TransportPathPreference = TransportPathPreference.DHT_PRIMARY_LIBP2P_FALLBACK,
+    /** Per-attempt timeout in milliseconds for direct libp2p stream pushes. */
     val directAttemptTimeoutMs: Long = DEFAULT_DIRECT_ATTEMPT_TIMEOUT_MS,
+    /** Per-frame timeout in milliseconds for Mainline BEP-44 DHT attempts before fallback. */
     val dhtAttemptTimeoutMs: Long = DEFAULT_DHT_ATTEMPT_TIMEOUT_MS
 ) {
+    /** Returns the configured [TransportPathPreference] for [packetType]. */
     fun preferenceFor(packetType: TransportPacketType): TransportPathPreference = when (packetType) {
         TransportPacketType.HANDSHAKE -> handshake
         TransportPacketType.SMALL_TEXT -> smallText
@@ -194,6 +230,7 @@ data class TransportPriorityPolicy(
         TransportPacketType.COVER_AND_BACKGROUND -> coverAndBackground
     }
 
+    /** Returns a copy of this policy with [packetType] updated to [preference]. */
     fun withPreference(
         packetType: TransportPacketType,
         preference: TransportPathPreference
@@ -205,9 +242,17 @@ data class TransportPriorityPolicy(
         TransportPacketType.COVER_AND_BACKGROUND -> copy(coverAndBackground = preference)
     }
 
+    /**
+     * Default timeout constants and preset policy for [TransportPriorityPolicy].
+     */
     companion object {
+        /** Default timeout in milliseconds for direct libp2p stream attempts. */
         const val DEFAULT_DIRECT_ATTEMPT_TIMEOUT_MS = 3_000L
+
+        /** Default timeout in milliseconds for Mainline DHT attempts before fallback. */
         const val DEFAULT_DHT_ATTEMPT_TIMEOUT_MS = 5_000L
+
+        /** Default [TransportPriorityPolicy] instance. */
         val DEFAULT = TransportPriorityPolicy()
     }
 }
@@ -248,17 +293,25 @@ fun classifyTransportFailure(errorMessage: String?, timedOut: Boolean = false): 
 
 /**
  * Pre-signed 900-byte BEP-44 record unit suitable for both direct libp2p streaming and fragmented DHT fallback.
- * When [signingSeed] is provided, [DhtClient.putMutable] is preferred on Mainline DHT backends.
+ * When [signingSeed] is provided, [org.pqchat.dht.dht.leaf.DhtClient.putMutable] is preferred on Mainline DHT backends.
  */
 data class SignedFrameUnit(
+    /** 20-byte BEP-44 SHA-1 target derived from [publicKey]. */
     val target: ByteArray,
+    /** Rigid 900-byte encrypted frame payload. */
     val payload: ByteArray,
+    /** Monotonic BEP-44 sequence number. */
     val seq: Long,
+    /** Optional BEP-44 salt bytes, or null when unsalted. */
     val salt: ByteArray? = null,
+    /** 32-byte ephemeral Ed25519 public key for this slot. */
     val publicKey: ByteArray,
+    /** 64-byte Ed25519 signature over the BEP-44 signing payload. */
     val signature: ByteArray,
+    /** Optional 32-byte Ed25519 signing seed used by Mainline DHT backends that sign on send. */
     val signingSeed: ByteArray? = null
 ) {
+    /** Compares two [SignedFrameUnit] instances by value across all byte-array fields. */
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
         if (other !is SignedFrameUnit) return false
@@ -270,6 +323,7 @@ data class SignedFrameUnit(
             signature.contentEquals(other.signature)
     }
 
+    /** Computes a content-based hash code across [target], [payload], [seq], [salt], [publicKey], and [signature]. */
     override fun hashCode(): Int {
         var result = target.contentHashCode()
         result = 31 * result + payload.contentHashCode()
@@ -285,15 +339,25 @@ data class SignedFrameUnit(
  * Outcome metadata returned by priority-routed send operations in [DualStackDhtClient].
  */
 data class TransportSendResult(
+    /** Whether all frames in the batch were delivered successfully. */
     val success: Boolean,
+    /** Logical [TransportPacketType] routed by this operation. */
     val packetType: TransportPacketType,
+    /** Resolved [TransportPathPreference] applied to the send attempt. */
     val chosenPreference: TransportPathPreference,
+    /** Backend that ultimately succeeded, or null if all attempts failed. */
     val finalBackend: TransportBackend?,
+    /** True if delivery completed over `/pqchat/direct/1.0.0`. */
     val usedDirectLibp2p: Boolean = false,
+    /** True if delivery fell back to a secondary backend after primary failure or circuit-breaker skip. */
     val usedFallback: Boolean = false,
+    /** True if direct libp2p delivery fell back to fragmented Mainline BEP-44 DHT storage. */
     val usedFragmentedDhtFallback: Boolean = false,
+    /** Normalized reason for primary path failure when fallback or failure occurred. */
     val primaryFailureReason: TransportFailureReason = TransportFailureReason.NONE,
+    /** Number of frames successfully delivered before completion or failure. */
     val framesDelivered: Int = 0,
+    /** Total number of frames in the submitted batch. */
     val totalFrames: Int = 1
 )
 
@@ -314,25 +378,46 @@ enum class AutoNatStatus {
  * Strictly contains zero plaintext, zero keys, and only an 8-character target prefix.
  */
 data class TransportOperationSample(
+    /** Operation identifier such as `GET`, `PUT`, `DIRECT_PUT`, or `FRAGMENTED_DHT_PUT`. */
     val operation: String,
+    /** Global [TransportMode] active when the operation executed. */
     val configuredMode: TransportMode,
+    /** Transport backend that executed this sampled attempt. */
     val backend: TransportBackend,
+    /** 8-character hexadecimal prefix of the 20-byte DHT target. */
     val targetPrefix: String,
+    /** BEP-44 sequence number associated with the operation. */
     val seqNum: Long = 1L,
+    /** Wire payload size in bytes (typically 900 bytes on success). */
     val payloadBytes: Int = 900,
+    /** Measured round-trip latency in milliseconds for this attempt. */
     val rttMs: Long = 0L,
+    /** Whether this attempt succeeded. */
     val success: Boolean = true,
+    /** Whether this attempt ran as a fallback after another path failed or was skipped. */
     val wasFallback: Boolean = false,
+    /** Whether this attempt won a parallel dual-stack race. */
     val raceWinner: Boolean = false,
+    /** Number of DHT or libp2p peers queried during the operation. */
     val nodesQueried: Int = 0,
+    /** Number of peers that returned a valid response or ACK. */
     val nodesResponded: Int = 0,
+    /** Number of iterative Kademlia lookup hops executed. */
     val lookupHops: Int = 0,
+    /** Republish attempt counter for diagnostic telemetry. */
     val republishAttempt: Int = 0,
+    /** Observed AutoNAT reachability state when the backend is libp2p. */
     val autoNatStatus: AutoNatStatus = AutoNatStatus.UNKNOWN,
+    /** True if the operation traversed a Circuit Relay v2 tunnel. */
     val usedCircuitRelay: Boolean = false,
+    /** True if Tor routing or Tor fail-closed blocking was active during the operation. */
     val torActive: Boolean = false,
+    /** Normalized or backend error summary when the attempt failed. */
     val errorCode: String? = null,
+    /** UTC epoch timestamp in milliseconds when the sample was emitted. */
     val timestampEpochMs: Long = System.currentTimeMillis(),
+    /** Logical [TransportPacketType] associated with the operation. */
     val packetType: TransportPacketType = TransportPacketType.SMALL_TEXT,
+    /** True if the operation completed via `/pqchat/direct/1.0.0` direct streaming. */
     val usedDirectStream: Boolean = false
 )

@@ -30,13 +30,23 @@ from .dht_node import DhtNode, DhtPeer, QueryLogEntry, TelemetryLogger
 
 @dataclass
 class CorrelationEvaluationResult:
+    """Aggregated correlation attack metrics for a simulated DHT traffic trace."""
+
+    #: Fraction of messages whose true sender-receiver pair is ranked first.
     top1_accuracy: float
+    #: Accuracy improvement over the uniform random-guessing baseline.
     adversary_advantage: float
+    #: Mean normalized Shannon entropy of candidate probability distributions.
     shannon_entropy_ratio: float
+    #: Mean number of observed candidate receivers per message.
     candidate_set_size: float
+    #: Cumulative Bayesian intersection accuracy indexed by message count M.
     multi_msg_accuracy: Dict[int, float]
+    #: Correlation accuracy binned by arrival time offset (t_GET - t_PUT).
     delta_t_accuracy: Dict[float, float]
+    #: Fraction of messages co-observed on at least one malicious node.
     storing_node_compromise_rate: float
+    #: Fractional reduction in top-1 accuracy attributable to VPN multiplexing.
     vpn_anonymity_gain: float
 
 
@@ -46,7 +56,10 @@ class AttackEvaluator:
     """
 
     def __init__(self, num_pairs: int, baseline_guessing: float):
+        """Initializes the evaluator with pair count and random-guessing baseline."""
+        #: Number of communicating sender-receiver pairs in the trace.
         self.num_pairs = num_pairs
+        #: Expected top-1 accuracy under uniform random guessing (1 / num_pairs).
         self.baseline_guessing = baseline_guessing
 
     def evaluate_trace(
@@ -244,6 +257,7 @@ class SybilEclipseAttacker:
 
     @staticmethod
     def xor_dist(a: bytes, b: bytes) -> bytes:
+        """Computes the bitwise XOR distance between two equal-length byte strings."""
         return bytes(x ^ y for x, y in zip(a, b))
 
     @classmethod
@@ -355,6 +369,7 @@ class ActivePayloadMutator:
 
     @staticmethod
     def flip_bit(data: bytes, byte_pos: int, bit_pos: int = 0) -> bytes:
+        """Flips a single bit at byte_pos and bit_pos within a byte buffer."""
         arr = bytearray(data)
         if 0 <= byte_pos < len(arr):
             arr[byte_pos] ^= (1 << (bit_pos % 8))
@@ -362,6 +377,7 @@ class ActivePayloadMutator:
 
     @classmethod
     def generate_mutations(cls, valid_frame_900b: bytes) -> Dict[str, bytes]:
+        """Generates bit-flipped and size-violating mutations of a valid 900-byte frame."""
         assert len(valid_frame_900b) == 900, "Base frame must be exactly 900 bytes"
         return {
             "bit_flip_iv": cls.flip_bit(valid_frame_900b, byte_pos=3, bit_pos=0),
@@ -651,6 +667,7 @@ class ActiveEclipseAndPoisoningAttacker:
         k: int = 8,
         max_per_subnet: int = 2
     ) -> Dict[str, Any]:
+        """Evaluates bogon filtering and /24 subnet caps against active routing table poisoning."""
         rng = np.random.RandomState(2026)
         client_id = rng.bytes(20)
 
@@ -787,6 +804,7 @@ class TokenAndMitmAttacker:
     return poisoned write tokens (empty or oversized > 64 bytes).
     """
 
+    #: Active MITM tampering behaviors tested against BEP 44 verification.
     TAMPER_MODES = [
         "mitm_flip_v",
         "mitm_flip_sig",
@@ -802,6 +820,7 @@ class TokenAndMitmAttacker:
         "corrupt_bencode",
     ]
 
+    #: Malformed BEP 44 write-token behaviors tested against client token validation.
     TOKEN_POISON_MODES = [
         "poison_token_oversized",
         "poison_token_empty",
@@ -810,6 +829,7 @@ class TokenAndMitmAttacker:
 
     @classmethod
     def evaluate_mitm_and_token_defenses(cls, trials_per_mode: int = 8) -> Dict[str, Any]:
+        """Verifies rejection of MITM-tampered responses and poisoned write tokens."""
         rng = np.random.RandomState(4040)
         client_id = rng.bytes(20)
         honest_node = DhtNode(rng.bytes(20), "192.0.2.10", 6881, is_malicious=False)
@@ -901,6 +921,7 @@ class SelectiveDroppingAndTombstoneAttacker:
         byzantine_replicas: int = 3,
         num_trials: int = 50
     ) -> Dict[str, Any]:
+        """Evaluates quorum highest-seq tombstone resolution and multi-replica rekey delivery."""
         assert total_replicas > byzantine_replicas >= 1
         rng = np.random.RandomState(7070)
         py_rng = random.Random(7070)
@@ -1025,6 +1046,7 @@ class GlobalGroupIntersectionAttacker:
 
     @staticmethod
     def _derive_group_slot_target(chain_key: bytes, counter: int, group_id: bytes, member_idx: int) -> bytes:
+        """Derives a per-recipient group DHT slot target from chain key, counter, and member index."""
         info = b"group_target:" + group_id + counter.to_bytes(4, "big") + member_idx.to_bytes(4, "big")
         return hashlib.sha1(hashlib.sha256(chain_key + info).digest()).digest()
 

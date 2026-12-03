@@ -25,9 +25,18 @@ object KeystoreCrypto {
     private const val KEY_ALIAS = "pqchat_db_master_key"
     private const val AES_GCM_TRANSFORMATION = "AES/GCM/NoPadding"
     private const val GCM_TAG_LENGTH_BITS = 128
+    /**
+     * AES-GCM initialization vector (nonce) length in bytes (`12` bytes).
+     */
     const val GCM_IV_LENGTH_BYTES = 12
 
+    /**
+     * Legacy row-bound envelope magic byte (`0x51` / ASCII `'Q'`), binding AAD to `table+id`.
+     */
     const val MAGIC_ROW_BOUND: Byte = 0x51 // ASCII 'Q' - v1 (table+id)
+    /**
+     * Current row-and-column-bound envelope magic byte (`0x52` / ASCII `'R'`), binding AAD to `table+id+column`.
+     */
     const val MAGIC_ROW_BOUND_V2: Byte = 0x52 // ASCII 'R' - v2 (table+id+column)
 
     // Injected key provider used strictly in JVM unit test environments
@@ -234,15 +243,39 @@ object KeystoreCrypto {
         }
     }
 
+    /**
+     * Configuration parameters describing how the AndroidKeyStore AES-256-GCM master key is provisioned.
+     */
     data class MasterKeyConfig(
+        /**
+         * KeyStore entry alias under which the master key is stored.
+         */
         val alias: String,
+        /**
+         * Symmetric key length in bits (`256`).
+         */
         val keySize: Int,
+        /**
+         * Allowed cipher block modes (typically `GCM`).
+         */
         val blockModes: List<String>,
+        /**
+         * Allowed cipher padding schemes (typically `NoPadding`).
+         */
         val encryptionPaddings: List<String>,
+        /**
+         * Whether StrongBox hardware security module backing is requested.
+         */
         val useStrongBox: Boolean,
+        /**
+         * Whether key usage requires the device to be currently unlocked.
+         */
         val unlockedDeviceRequired: Boolean
     )
 
+    /**
+     * Builds a [MasterKeyConfig] describing the AES-256-GCM master key specification for the given hardware flags.
+     */
     fun getMasterKeyConfig(useStrongBox: Boolean, unlockedDeviceRequired: Boolean): MasterKeyConfig {
         return MasterKeyConfig(
             alias = KEY_ALIAS,
@@ -330,21 +363,36 @@ object KeystoreCrypto {
         }
     }
 
+    /**
+     * Decrypted database payload alongside the authenticated row/column metadata extracted from its envelope header.
+     */
     data class DecryptedRow(
+        /**
+         * Decrypted plaintext bytes, or `null` if the input ciphertext was `null`.
+         */
         val plaintext: ByteArray?,
+        /**
+         * Authenticated SQLite table name from the row-bound header, or `null` for unheaded payloads.
+         */
         val table: String?,
+        /**
+         * Authenticated row primary key identifier from the header, or `null` for unheaded payloads.
+         */
         val id: String?,
+        /**
+         * Authenticated column name from a v2 (`0x52`) header, or `null` for v1/unheaded payloads.
+         */
         val column: String? = null
     )
 
     /**
      * Encrypts plaintext bytes with row-bound (and optionally column-bound) AAD:
      * If column is provided, uses v2 header:
-     * [MAGIC_ROW_BOUND_V2 1B (0x52)] + [tableLen 1B] + [table] + [idLen 2B] + [id] + [colLen 1B] + [column] + [IV 12B] + [Ciphertext + Tag 16B].
-     * AAD = table + "+" + id + "+" + column.
+     * `[MAGIC_ROW_BOUND_V2 1B (0x52)] + [tableLen 1B] + [table] + [idLen 2B] + [id] + [colLen 1B] + [column] + [IV 12B] + [Ciphertext + Tag 16B]`.
+     * AAD = `table + "+" + id + "+" + column`.
      * Otherwise uses legacy v1 header:
-     * [MAGIC_ROW_BOUND 1B (0x51)] + [tableLen 1B] + [table] + [idLen 2B] + [id] + [IV 12B] + [Ciphertext + Tag 16B].
-     * AAD = table + "+" + id.
+     * `[MAGIC_ROW_BOUND 1B (0x51)] + [tableLen 1B] + [table] + [idLen 2B] + [id] + [IV 12B] + [Ciphertext + Tag 16B]`.
+     * AAD = `table + "+" + id`.
      */
     fun encrypt(plaintext: ByteArray?, table: String, id: String, column: String? = null): ByteArray? {
         if (plaintext == null) return null
@@ -404,7 +452,7 @@ object KeystoreCrypto {
     /**
      * Encrypts plaintext bytes with optional AAD.
      * If aad contains "table+id+column" or "table+id", row/column-bound format is used.
-     * Otherwise standard [IV 12B] + [Ciphertext + Tag 16B] is produced.
+     * Otherwise standard `[IV 12B] + [Ciphertext + Tag 16B]` is produced.
      */
     fun encrypt(plaintext: ByteArray?, aad: ByteArray? = null): ByteArray? {
         if (plaintext == null) return null
@@ -436,12 +484,9 @@ object KeystoreCrypto {
     }
 
     /**
-     * Decrypts ciphertext and extracts row and column metadata (table, id, column) from header if present.
-     * Enforces fail-closed behavior: never returns raw input on authentication failure.
-     */
-    /**
      * Decrypts ciphertext and validates strict MAGIC_ROW_BOUND_V2 (0x52) row+column AAD binding.
      * Blocks any downgrade to legacy v1 (0x51) or unheaded raw ciphertext.
+     * Enforces fail-closed behavior: never returns raw input on authentication failure.
      */
     fun decryptRowBoundV2(
         encrypted: ByteArray?,

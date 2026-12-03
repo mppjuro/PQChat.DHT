@@ -308,7 +308,7 @@ dokka {
     }
     dokkaSourceSets.configureEach {
         skipEmptyPackages.set(true)
-        reportUndocumented.set(false)
+        reportUndocumented.set(true)
         skipDeprecated.set(false)
         documentedVisibilities(
             org.jetbrains.dokka.gradle.engine.parameters.VisibilityModifier.Public,

@@ -23,17 +23,37 @@ import java.nio.charset.StandardCharsets
  * Strictly enforces [MAX_MESSAGE_BYTES] and rigid 900-byte frame bounds on every decode path.
  */
 object Libp2pWireCodec {
+    /** Multistream-select 1.0 protocol identifier. */
     const val PROTOCOL_MULTISTREAM = "/multistream/1.0.0"
+
+    /** libp2p Kademlia DHT RPC protocol identifier. */
     const val PROTOCOL_KAD = "/ipfs/kad/1.0.0"
+
+    /** Circuit Relay v2 hop-side control protocol identifier. */
     const val PROTOCOL_RELAY_HOP = "/libp2p/circuit/relay/0.2.0/hop"
+
+    /** Circuit Relay v2 stop-side incoming connection protocol identifier. */
     const val PROTOCOL_RELAY_STOP = "/libp2p/circuit/relay/0.2.0/stop"
+
+    /** libp2p AutoNAT dial-back reachability protocol identifier. */
     const val PROTOCOL_AUTONAT = "/libp2p/autonat/1.0.0"
+
+    /** PQChat direct-stream frame push protocol identifier. */
     const val PROTOCOL_DIRECT_STREAM = "/pqchat/direct/1.0.0"
 
+    /** Multistream-select response token indicating an unsupported protocol. */
     const val MULTISTREAM_NA = "na"
+
+    /** Maximum permitted length in bytes for any decoded libp2p wire message. */
     const val MAX_MESSAGE_BYTES = 65_536
+
+    /** Maximum number of 900-byte frames accepted in a single direct-stream batch. */
     const val MAX_DIRECT_STREAM_FRAMES = 256
+
+    /** Key namespace prefix wrapping 20-byte SHA-1 BEP-44 targets inside Kademlia keys. */
     const val KEY_NAMESPACE_PREFIX = "/pqchat/bep44/"
+
+    /** Maximum permitted BEP-44 salt length in bytes. */
     const val MAX_SALT_BYTES = 64
 
     // Magic "PQL1" identifying PQChat 900-byte signed BEP-44 record envelope inside libp2p KadRecord.value
@@ -46,102 +66,208 @@ object Libp2pWireCodec {
     private const val WIRE_FIXED32 = 5
 
     // /ipfs/kad/1.0.0 Message.MessageType
+    /** Kademlia RPC type for storing a signed mutable BEP-44 record. */
     const val KAD_PUT_VALUE = 0
+
+    /** Kademlia RPC type for retrieving a signed mutable BEP-44 record. */
     const val KAD_GET_VALUE = 1
+
+    /** Kademlia RPC type for querying closer peers near a target key. */
     const val KAD_FIND_NODE = 4
+
+    /** Kademlia RPC type for peer liveness ping. */
     const val KAD_PING = 5
 
     // /libp2p/circuit/relay/0.2.0/hop HopMessage.Type & Status
+    /** Circuit Relay v2 hop message requesting a relay reservation. */
     const val RELAY_HOP_RESERVE = 0
+
+    /** Circuit Relay v2 hop message requesting a relayed connection to a peer. */
     const val RELAY_HOP_CONNECT = 1
+
+    /** Circuit Relay v2 hop response carrying reservation or connection status. */
     const val RELAY_HOP_STATUS = 2
+
+    /** Circuit Relay v2 stop message notifying a target peer of an incoming relayed stream. */
     const val RELAY_STOP_CONNECT = 0
+
+    /** Circuit Relay v2 stop acknowledgment carrying connection acceptance status. */
     const val RELAY_STOP_STATUS = 1
 
+    /** Circuit Relay v2 status code indicating success. */
     const val RELAY_STATUS_OK = 100
+
+    /** Circuit Relay v2 status code indicating a rejected reservation request. */
     const val RELAY_STATUS_RESERVATION_REFUSED = 200
+
+    /** Circuit Relay v2 status code indicating the target peer holds no active reservation. */
     const val RELAY_STATUS_NO_RESERVATION = 204
+
+    /** Circuit Relay v2 status code indicating failure to connect to the target peer. */
     const val RELAY_STATUS_CONNECTION_FAILED = 400
 
     // /libp2p/autonat/1.0.0 Message.MessageType & ResponseStatus
+    /** AutoNAT message requesting a dial-back reachability probe. */
     const val AUTONAT_DIAL = 0
+
+    /** AutoNAT response reporting the dial-back outcome and observed remote address. */
     const val AUTONAT_DIAL_RESPONSE = 1
+
+    /** AutoNAT response status indicating the peer is publicly reachable. */
     const val AUTONAT_OK = 0
+
+    /** AutoNAT response status indicating the dial-back attempt failed. */
     const val AUTONAT_E_DIAL_ERROR = 100
+
+    /** AutoNAT response status indicating an internal error on the responder. */
     const val AUTONAT_E_INTERNAL_ERROR = 300
 
     // /pqchat/direct/1.0.0 DirectStreamMessage.Type & Status
+    /** Direct-stream message pushing an authenticated 900-byte frame. */
     const val DIRECT_STREAM_PUSH = 0
+
+    /** Direct-stream acknowledgment reporting batch acceptance status and count. */
     const val DIRECT_STREAM_ACK = 1
+
+    /** Direct-stream status code indicating all pushed frames were verified and accepted. */
     const val DIRECT_STATUS_OK = 100
+
+    /** Direct-stream status code indicating malformed payload framing or dimensions. */
     const val DIRECT_STATUS_REJECTED_PAYLOAD = 400
+
+    /** Direct-stream status code indicating failed Ed25519 signature or target verification. */
     const val DIRECT_STATUS_REJECTED_SIGNATURE = 401
+
+    /** Direct-stream status code indicating the receiver is unavailable. */
     const val DIRECT_STATUS_UNAVAILABLE = 503
 
+    /**
+     * Verified components decoded from a `PQL1` signed BEP-44 record envelope.
+     */
     data class DecodedSignedRecord(
+        /** Rigid 900-byte BEP-44 payload value. */
         val v: ByteArray,
+        /** Monotonic BEP-44 sequence number. */
         val seq: Long,
+        /** 32-byte Ed25519 public key whose SHA-1 equals the DHT target. */
         val pk: ByteArray,
+        /** 64-byte Ed25519 signature over the BEP-44 signing payload. */
         val sig: ByteArray,
+        /** Optional BEP-44 salt bytes, or null when unsalted. */
         val salt: ByteArray?
     )
 
+    /**
+     * Wire representation of a closer peer returned in Kademlia RPC responses.
+     */
     data class KadPeerInfo(
+        /** 20-byte Kademlia peer identifier. */
         val peerId: ByteArray,
+        /** Direct TCP hostname or IP address. */
         val host: String,
+        /** Direct TCP port. */
         val port: Int,
+        /** Optional Circuit Relay v2 hop hostname. */
         val relayHost: String? = null,
+        /** Optional Circuit Relay v2 hop port. */
         val relayPort: Int? = null
     )
 
+    /**
+     * Wire representation of a Kademlia DHT key-value record.
+     */
     data class KadRecord(
+        /** Namespaced Kademlia record key. */
         val key: ByteArray,
+        /** Encoded `PQL1` signed record envelope bytes. */
         val value: ByteArray,
+        /** Optional RFC3339 timestamp string indicating when the record was received. */
         val timeReceived: String = ""
     )
 
+    /**
+     * Protobuf-encoded `/ipfs/kad/1.0.0` RPC message.
+     */
     data class KadRpcMessage(
+        /** Kademlia message type constant (such as [KAD_PUT_VALUE] or [KAD_GET_VALUE]). */
         val type: Int,
+        /** Target Kademlia key bytes. */
         val key: ByteArray = ByteArray(0),
+        /** Optional record payload carried by `PUT_VALUE` requests or `GET_VALUE` responses. */
         val record: KadRecord? = null,
+        /** Closer peers suggested for iterative Kademlia lookup. */
         val closerPeers: List<KadPeerInfo> = emptyList()
     )
 
+    /**
+     * Protobuf-encoded `/libp2p/circuit/relay/0.2.0/hop` message.
+     */
     data class RelayHopMessage(
+        /** Hop message type ([RELAY_HOP_RESERVE], [RELAY_HOP_CONNECT], or [RELAY_HOP_STATUS]). */
         val type: Int,
+        /** 20-byte peer identifier associated with the reservation or dial target. */
         val peerId: ByteArray = ByteArray(0),
+        /** Advertised stop-side hostname for incoming relay connections. */
         val stopHost: String = "",
+        /** Advertised stop-side TCP port for incoming relay connections. */
         val stopPort: Int = 0,
+        /** Relay status code (such as [RELAY_STATUS_OK]). */
         val status: Int = RELAY_STATUS_OK
     )
 
+    /**
+     * Protobuf-encoded `/libp2p/circuit/relay/0.2.0/stop` message.
+     */
     data class RelayStopMessage(
+        /** Stop message type ([RELAY_STOP_CONNECT] or [RELAY_STOP_STATUS]). */
         val type: Int,
+        /** 20-byte peer identifier of the connecting or accepting peer. */
         val peerId: ByteArray = ByteArray(0),
+        /** Relay status code (such as [RELAY_STATUS_OK]). */
         val status: Int = RELAY_STATUS_OK
     )
 
+    /**
+     * Protobuf-encoded `/libp2p/autonat/1.0.0` message.
+     */
     data class AutoNatMessage(
+        /** AutoNAT message type ([AUTONAT_DIAL] or [AUTONAT_DIAL_RESPONSE]). */
         val type: Int,
+        /** Advertised hostname to probe during a dial-back request. */
         val dialHost: String = "",
+        /** Advertised TCP port to probe during a dial-back request. */
         val dialPort: Int = 0,
+        /** AutoNAT response status code (such as [AUTONAT_OK]). */
         val status: Int = AUTONAT_OK,
+        /** Remote socket address string observed by the responder. */
         val observedAddr: String = ""
     )
 
+    /**
+     * Protobuf-encoded `/pqchat/direct/1.0.0` direct-stream frame push or acknowledgment.
+     */
     data class DirectStreamMessage(
+        /** Direct-stream message type ([DIRECT_STREAM_PUSH] or [DIRECT_STREAM_ACK]). */
         val type: Int,
+        /** Wire code identifying the logical [TransportPacketType]. */
         val packetTypeCode: Int = TransportPacketType.SMALL_TEXT.wireCode,
+        /** Total number of frames in the direct-stream batch. */
         val totalFrames: Int = 1,
+        /** Zero-based index of this frame within the batch. */
         val frameIndex: Int = 0,
+        /** 20-byte BEP-44 SHA-1 target of the pushed frame. */
         val target: ByteArray = ByteArray(0),
+        /** Encoded `PQL1` signed record envelope for this frame. */
         val recordValue: ByteArray = ByteArray(0),
+        /** Direct-stream status code returned in [DIRECT_STREAM_ACK]. */
         val status: Int = DIRECT_STATUS_OK,
+        /** Number of frames accepted by the receiver in the current batch. */
         val acceptedCount: Int = 0
     )
 
     // ==================== Bound-Safe Varint & Frame I/O ====================
 
+    /** Encodes a non-negative integer as an unsigned LEB128 varint onto [out]. */
     fun writeVarint(out: OutputStream, value: Int) {
         require(value >= 0) { "Unsigned varint cannot be negative: $value" }
         var v = value
@@ -152,6 +278,7 @@ object Libp2pWireCodec {
         out.write(v and 0x7F)
     }
 
+    /** Reads an unsigned LEB128 32-bit varint from [input], rejecting overflow or EOF. */
     fun readVarint(input: InputStream): Int {
         var result = 0
         var shift = 0
@@ -168,6 +295,7 @@ object Libp2pWireCodec {
         throw IOException("Malformed varint (>5 bytes)")
     }
 
+    /** Writes a varint length prefix followed by [payload] and flushes [out]. */
     fun writeLengthPrefixedBytes(out: OutputStream, payload: ByteArray) {
         if (payload.size > MAX_MESSAGE_BYTES) {
             throw IOException("libp2p frame exceeds MAX_MESSAGE_BYTES: ${payload.size}")
@@ -177,6 +305,7 @@ object Libp2pWireCodec {
         out.flush()
     }
 
+    /** Reads a varint-prefixed frame from [input], enforcing [maxLen]. */
     fun readLengthPrefixedBytes(input: InputStream, maxLen: Int = MAX_MESSAGE_BYTES): ByteArray {
         val len = readVarint(input)
         if (len < 0 || len > maxLen) {
@@ -246,11 +375,13 @@ object Libp2pWireCodec {
 
     // ==================== 900B Authenticated Record Envelope ====================
 
+    /** Builds the namespaced Kademlia record key (`/pqchat/bep44/<hex>`) for a 20-byte [target]. */
     fun buildKadKey(target: ByteArray): ByteArray {
         require(target.size == 20) { "Target must be 20-byte SHA-1 hash" }
         return (KEY_NAMESPACE_PREFIX + CryptoUtils.toHex(target)).toByteArray(StandardCharsets.UTF_8)
     }
 
+    /** Extracts the 20-byte SHA-1 target from a `/pqchat/bep44/<hex>` Kademlia key, or returns null if invalid. */
     fun extractTargetFromKadKey(key: ByteArray): ByteArray? {
         val str = String(key, StandardCharsets.UTF_8)
         if (!str.startsWith(KEY_NAMESPACE_PREFIX)) return null
@@ -445,6 +576,7 @@ object Libp2pWireCodec {
 
     // ==================== /ipfs/kad/1.0.0 Message Codec ====================
 
+    /** Encodes a [KadRpcMessage] into its protobuf wire bytes. */
     fun encodeKadRpc(msg: KadRpcMessage): ByteArray {
         val out = ByteArrayOutputStream()
         writeVarintField(out, 1, msg.type, writeZero = true)
@@ -474,6 +606,7 @@ object Libp2pWireCodec {
         return out.toByteArray()
     }
 
+    /** Decodes a protobuf-encoded `/ipfs/kad/1.0.0` [KadRpcMessage] from [data]. */
     fun decodeKadRpc(data: ByteArray): KadRpcMessage {
         if (data.size > MAX_MESSAGE_BYTES) throw IOException("KadRpc exceeds MAX_MESSAGE_BYTES")
         val reader = ProtoReader(data)
@@ -581,6 +714,7 @@ object Libp2pWireCodec {
 
     // ==================== /libp2p/circuit/relay/0.2.0/* Codec ====================
 
+    /** Encodes a [RelayHopMessage] into its protobuf wire bytes. */
     fun encodeRelayHopMessage(msg: RelayHopMessage): ByteArray {
         val out = ByteArrayOutputStream()
         writeVarintField(out, 1, msg.type, writeZero = true)
@@ -592,6 +726,7 @@ object Libp2pWireCodec {
         return out.toByteArray()
     }
 
+    /** Decodes a protobuf-encoded `/libp2p/circuit/relay/0.2.0/hop` [RelayHopMessage] from [data]. */
     fun decodeRelayHopMessage(data: ByteArray): RelayHopMessage {
         if (data.size > MAX_MESSAGE_BYTES) throw IOException("RelayHopMessage exceeds MAX_MESSAGE_BYTES")
         val reader = ProtoReader(data)
@@ -631,6 +766,7 @@ object Libp2pWireCodec {
         return RelayHopMessage(type, peerId, stopHost, stopPort, status)
     }
 
+    /** Encodes a [RelayStopMessage] into its protobuf wire bytes. */
     fun encodeRelayStopMessage(msg: RelayStopMessage): ByteArray {
         val out = ByteArrayOutputStream()
         writeVarintField(out, 1, msg.type, writeZero = true)
@@ -639,6 +775,7 @@ object Libp2pWireCodec {
         return out.toByteArray()
     }
 
+    /** Decodes a protobuf-encoded `/libp2p/circuit/relay/0.2.0/stop` [RelayStopMessage] from [data]. */
     fun decodeRelayStopMessage(data: ByteArray): RelayStopMessage {
         if (data.size > MAX_MESSAGE_BYTES) throw IOException("RelayStopMessage exceeds MAX_MESSAGE_BYTES")
         val reader = ProtoReader(data)
@@ -670,6 +807,7 @@ object Libp2pWireCodec {
 
     // ==================== /libp2p/autonat/1.0.0 Codec ====================
 
+    /** Encodes an [AutoNatMessage] into its protobuf wire bytes. */
     fun encodeAutoNatMessage(msg: AutoNatMessage): ByteArray {
         val out = ByteArrayOutputStream()
         writeVarintField(out, 1, msg.type, writeZero = true)
@@ -681,6 +819,7 @@ object Libp2pWireCodec {
         return out.toByteArray()
     }
 
+    /** Decodes a protobuf-encoded `/libp2p/autonat/1.0.0` [AutoNatMessage] from [data]. */
     fun decodeAutoNatMessage(data: ByteArray): AutoNatMessage {
         if (data.size > MAX_MESSAGE_BYTES) throw IOException("AutoNatMessage exceeds MAX_MESSAGE_BYTES")
         val reader = ProtoReader(data)
@@ -722,6 +861,7 @@ object Libp2pWireCodec {
 
     // ==================== /pqchat/direct/1.0.0 Direct Stream Codec ====================
 
+    /** Encodes a [DirectStreamMessage] into its protobuf wire bytes. */
     fun encodeDirectStreamMessage(msg: DirectStreamMessage): ByteArray {
         val out = ByteArrayOutputStream()
         writeVarintField(out, 1, msg.type, writeZero = true)
@@ -735,6 +875,7 @@ object Libp2pWireCodec {
         return out.toByteArray()
     }
 
+    /** Decodes a protobuf-encoded `/pqchat/direct/1.0.0` [DirectStreamMessage] from [data]. */
     fun decodeDirectStreamMessage(data: ByteArray): DirectStreamMessage {
         if (data.size > MAX_MESSAGE_BYTES) throw IOException("DirectStreamMessage exceeds MAX_MESSAGE_BYTES")
         val reader = ProtoReader(data)

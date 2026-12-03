@@ -5,6 +5,13 @@ import java.util.concurrent.ConcurrentLinkedQueue
 /**
  * Data holder for a pending acknowledgment waiting to be transmitted
  * inside background cover traffic or piggybacked onto an outgoing user message.
+ * @property contactId Identifier of the peer contact whose message is being acknowledged.
+ * @property messageId Unique protocol message identifier being acknowledged.
+ * @property seqNum Ratchet sequence number of the acknowledged message.
+ * @property timestamp Creation timestamp in milliseconds when the ACK was queued.
+ * @property readBaseSeq Optional base sequence number for a piggybacked read-receipt bitmap.
+ * @property readSeqBitmap 64-bit read-receipt bitmask anchored at [readBaseSeq].
+ * @property dhtSeq BEP 44 sequence number used when publishing the cover ACK record.
  */
 class PendingAck(
     val contactId: String,
@@ -16,12 +23,21 @@ class PendingAck(
     val readSeqBitmap: Long = 0L,
     val dhtSeq: Long = org.pqchat.dht.dht.leaf.DhtClient.DEFAULT_MUTABLE_SEQ
 ) {
+    /** Defensive copy of the symmetric ratchet key used to derive the ACK slot and payload. */
     val ratchetKey: ByteArray = ratchetKey.copyOf()
 
+    /** Zeroes the cached [ratchetKey] buffer in memory after emission or replacement. */
     fun zeroSensitiveMemory() {
         ratchetKey.fill(0)
     }
 
+    /**
+     * Returns a new [PendingAck] copy enriched with read-receipt bitmap metadata.
+     *
+     * @param readBaseSeq Base sequence number for the read bitmap.
+     * @param readSeqBitmap Bitmask of read message sequence offsets.
+     * @return Updated [PendingAck] instance.
+     */
     fun withReadReceipt(readBaseSeq: Int, readSeqBitmap: Long): PendingAck =
         PendingAck(
             contactId = contactId,
@@ -34,6 +50,7 @@ class PendingAck(
             dhtSeq = dhtSeq
         )
 
+    /** Compares pending ACKs by contact, message ID, ratchet key, sequence number, and receipt fields. */
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
         if (other !is PendingAck) return false
@@ -46,6 +63,7 @@ class PendingAck(
                 dhtSeq == other.dhtSeq
     }
 
+    /** Computes content-based hash code matching [equals]. */
     override fun hashCode(): Int {
         var result = contactId.hashCode()
         result = 31 * result + messageId.hashCode()
@@ -64,18 +82,28 @@ class PendingAck(
 class PendingAckQueue {
     private val queue = ConcurrentLinkedQueue<PendingAck>()
 
+    /**
+     * Appends a [PendingAck] to the FIFO cover-traffic acknowledgment queue.
+     *
+     * @param ack Pending acknowledgment to queue.
+     */
     fun enqueue(ack: PendingAck) {
         queue.add(ack)
     }
 
+    /** Removes and returns the oldest queued [PendingAck], or `null` if empty. */
     fun poll(): PendingAck? = queue.poll()
 
+    /** Returns the oldest queued [PendingAck] without removing it, or `null` if empty. */
     fun peek(): PendingAck? = queue.peek()
 
+    /** Number of pending acknowledgments currently in the queue. */
     val size: Int get() = queue.size
 
+    /** Returns `true` if no pending acknowledgments are queued. */
     fun isEmpty(): Boolean = queue.isEmpty()
 
+    /** Removes all pending acknowledgments from the queue. */
     fun clear() {
         queue.clear()
     }
@@ -125,5 +153,10 @@ class PendingAckQueue {
         return updated
     }
 
+    /**
+     * Returns a snapshot list of all currently queued [PendingAck] items.
+     *
+     * @return List of queued acknowledgments.
+     */
     fun getAll(): List<PendingAck> = queue.toList()
 }

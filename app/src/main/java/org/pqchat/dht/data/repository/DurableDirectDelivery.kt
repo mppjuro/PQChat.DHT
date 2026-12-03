@@ -13,7 +13,15 @@ import org.pqchat.dht.protocol.RatchetChain
 import org.pqchat.dht.protocol.SlidingWindowBitmap
 import org.pqchat.dht.traffic.PacketClass
 
+/**
+ * Persists outgoing direct text messages and incoming text/ACK outbox writes atomically within a
+ * Room database transaction before dispatching them to the DHT outbox publisher.
+ */
 internal class DurableDirectDelivery(private val ctx: ChatRepositoryContext) {
+    /**
+     * Atomically stores an outgoing text message in `PENDING_DELIVERY` status, enqueues its
+     * coded DHT outbox records, and advances the contact's outgoing ratchet state.
+     */
     suspend fun reserveText(
         contact: ContactEntity,
         slot: RatchetChain.SlotParameters,
@@ -70,6 +78,11 @@ internal class DurableDirectDelivery(private val ctx: ChatRepositoryContext) {
         ctx.pendingAckQueue.removeForContact(contactId, contact.counterIn)
     }
 
+    /**
+     * Validates and atomically persists a decrypted incoming text frame, schedules its cover ACK
+     * outbox records, updates the contact's incoming ratchet state and sliding-window bitmap, and
+     * removes any consumed skipped-key entry.
+     */
     suspend fun storeIncomingText(
         contact: ContactEntity,
         counter: Int,

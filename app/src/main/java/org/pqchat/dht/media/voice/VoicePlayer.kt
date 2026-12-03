@@ -14,6 +14,9 @@ import kotlin.math.max
 class VoicePlayer(
     private val scope: CoroutineScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 ) {
+    /**
+     * Global test-mode controls for [VoicePlayer].
+     */
     companion object {
         /**
          * Enables silent timer-driven PCM playback progress for headless CI emulators
@@ -27,6 +30,7 @@ class VoicePlayer(
     private var playJob: Job? = null
     private var audioTrack: AudioTrack? = null
 
+    /** Returns `true` if voice playback is currently active. */
     fun isPlaying(): Boolean = isPlayingState.get()
 
     /**

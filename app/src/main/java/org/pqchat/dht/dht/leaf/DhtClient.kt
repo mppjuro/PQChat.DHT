@@ -2,10 +2,22 @@ package org.pqchat.dht.dht.leaf
 
 import kotlinx.coroutines.Job
 
+/**
+ * Configuration for routing KRPC DHT traffic through a Tor SOCKS5 proxy.
+ *
+ * @property enabled Whether Tor SOCKS5 routing is enabled (`true` enforces fail-closed policy).
+ * @property socksHost Hostname or IP address of the local Tor SOCKS5 proxy.
+ * @property socksPort TCP port on which the Tor SOCKS5 proxy listens.
+ * @property timeoutMs Connection and read timeout in milliseconds for SOCKS5 handshakes.
+ */
 data class TorProxyConfig(
+    /** Whether Tor SOCKS5 routing is enabled (`true` enforces fail-closed policy). */
     val enabled: Boolean = true,
+    /** Hostname or IP address of the local Tor SOCKS5 proxy. */
     val socksHost: String = "127.0.0.1",
+    /** TCP port on which the Tor SOCKS5 proxy listens. */
     val socksPort: Int = 9050,
+    /** Connection and read timeout in milliseconds for SOCKS5 handshakes. */
     val timeoutMs: Int = 3000
 )
 
@@ -28,13 +40,21 @@ enum class TorTransportMode {
  * Used for empirical academic analysis (nodes queried, responding replicas, Kademlia routing hops, write tokens, put sent/ack, errors).
  */
 data class DhtOpMetrics(
+    /** Total number of DHT nodes queried during the operation. */
     val nodesQueried: Int = 0,
+    /** Number of DHT nodes that returned a valid response. */
     val nodesResponded: Int = 0,
+    /** Number of iterative Kademlia lookup hops executed. */
     val lookupHops: Int = 0,
+    /** Number of BEP-44 write tokens collected. */
     val tokensReceived: Int = 0,
+    /** Number of replica nodes targeted with `put` requests. */
     val putNodesAttempted: Int = 0,
+    /** Number of replica nodes that acknowledged `put` storage. */
     val putNodesSucceeded: Int = 0,
+    /** Error summary string if the operation failed, or null on success. */
     val dhtError: String? = null,
+    /** Whether the operation ran against the live public DHT rather than local/loopback mode. */
     val isLiveNetwork: Boolean = false
 )
 
@@ -73,13 +93,28 @@ interface DhtClient {
      */
     val lastOperationMetrics: DhtOpMetrics get() = DhtOpMetrics()
 
+    /** Number of nodes queried in the most recent DHT operation. */
     val lastNodesQueried: Int get() = lastOperationMetrics.nodesQueried
+
+    /** Number of nodes that responded in the most recent DHT operation. */
     val lastNodesResponded: Int get() = lastOperationMetrics.nodesResponded
+
+    /** Number of iterative lookup hops executed in the most recent DHT operation. */
     val lastLookupHops: Int get() = lastOperationMetrics.lookupHops
+
+    /** Number of BEP-44 write tokens received in the most recent DHT operation. */
     val lastTokensReceived: Int get() = lastOperationMetrics.tokensReceived
+
+    /** Number of replica nodes targeted for `put` in the most recent DHT operation. */
     val lastPutNodesAttempted: Int get() = lastOperationMetrics.putNodesAttempted
+
+    /** Number of replica nodes that acknowledged `put` in the most recent DHT operation. */
     val lastPutNodesSucceeded: Int get() = lastOperationMetrics.putNodesSucceeded
+
+    /** Error string from the most recent DHT operation, or null if healthy. */
     val lastDhtError: String? get() = lastOperationMetrics.dhtError
+
+    /** Whether the most recent DHT operation ran on the live public DHT network. */
     val isLastOperationOnLiveNetwork: Boolean get() = lastOperationMetrics.isLiveNetwork
 
     /**
@@ -148,6 +183,9 @@ interface DhtClient {
         minSeq: Long = -1L
     ): DhtLeafNode.MutableItem?
 
+    /**
+     * BEP-44 protocol constants shared across [DhtClient] implementations.
+     */
     companion object {
         /**
          * Constant sequence number used for BEP 44 mutable puts across unique ephemeral targets.

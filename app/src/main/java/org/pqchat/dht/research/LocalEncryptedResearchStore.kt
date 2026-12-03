@@ -13,6 +13,7 @@ import kotlinx.coroutines.flow.asStateFlow
 /** App-private samples collected under local consent. Only the encrypted snapshot is shared. */
 class LocalEncryptedResearchStore(private val directory: File) {
     private val _writeFailed = MutableStateFlow(false)
+    /** Observable flag that becomes true if writing a local research CSV row fails with an I/O error. */
     val writeFailed = _writeFailed.asStateFlow()
 
     private enum class Table(val filename: String, val header: String) {
@@ -21,6 +22,7 @@ class LocalEncryptedResearchStore(private val directory: File) {
         INTERVALS("research_traffic_intervals.csv", "event_id,role,scheduled_delay_ms,actual_delay_ms,wake_up_jitter_ms,poisson_lambda")
     }
 
+    /** Appends a [PacketTelemetryEvent] row to the local packet events CSV table. */
     fun record(event: PacketTelemetryEvent) {
         val network = when (event.networkType) {
             "WIFI", "LTE_CELLULAR", "VPN", "ETHERNET", "TOR_SOCKS5" -> event.networkType
@@ -30,12 +32,14 @@ class LocalEncryptedResearchStore(private val directory: File) {
             event.nodesQueried, event.nodesResponded, event.success, network)
     }
 
+    /** Appends a [TtlSampleEvent] row to the local DHT retention samples CSV table. */
     fun record(sample: TtlSampleEvent) {
         append(Table.RETENTION, sample.sampleId, sample.elapsedHours, sample.isAlive, sample.kAlive,
             sample.replicationK, sample.republishMode, sample.probeRttMs, sample.nodesQueried,
             sample.nodesResponded, sample.replicaSurvivalRatio)
     }
 
+    /** Appends a [TrafficIntervalEvent] row to the local traffic intervals CSV table. */
     fun record(event: TrafficIntervalEvent) {
         append(Table.INTERVALS, event.eventId, event.role, event.scheduledDelayMs,
             event.actualDelayMs, event.wakeUpJitterMs, event.poissonLambda)

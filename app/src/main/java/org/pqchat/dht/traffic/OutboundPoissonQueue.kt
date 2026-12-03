@@ -16,6 +16,8 @@ import java.util.concurrent.ConcurrentLinkedDeque
  * 3: Group messages (weight 2)
  * 4: PNG8 image chunks (weight 1)
  * 5: Cover ACK / Blind Republish / Decoy (weight 1)
+ * @property priority Numeric priority rank where lower values are dispatched first.
+ * @property weight Relative slot weight in the Weighted Fair Queuing schedule.
  */
 enum class PacketClass(val priority: Int, val weight: Int) {
     URGENT_CONTROL(1, 8),          // 1: urgent Rekey/Handshake/Canary
@@ -24,7 +26,15 @@ enum class PacketClass(val priority: Int, val weight: Int) {
     IMAGE_CHUNK(4, 1),             // 4: PNG8 image chunks
     BACKGROUND_COVER(5, 1);        // 5: Cover ACK / Blind Republish / Decoy
 
+    /** Companion factory mapping protocol message types to [PacketClass]. */
     companion object {
+        /**
+         * Maps a wire frame message type byte and group context flag to its WFQ [PacketClass].
+         *
+         * @param msgType Protocol frame type byte (`0x01`..`0x0E`).
+         * @param isGroup Whether the frame belongs to a group conversation.
+         * @return Corresponding [PacketClass] for outbound scheduling.
+         */
         fun fromType(msgType: Byte, isGroup: Boolean = false): PacketClass {
             return when (msgType) {
                 0x01.toByte(), 0x03.toByte(), 0x04.toByte(), 0x06.toByte(), 0x0B.toByte(), 0x0D.toByte(), 0x0E.toByte() -> URGENT_CONTROL
@@ -40,6 +50,25 @@ enum class PacketClass(val priority: Int, val weight: Int) {
 /**
  * Data holder for a 900-byte pre-packed wire frame queued for emission
  * strictly on Poisson process ticks (Strict Poisson Traffic Shaping).
+ * @property target 20-byte BEP 44 target hash where the record will be stored.
+ * @property payload Wire frame bytes (900 bytes for standard BEP 44 frames).
+ * @property seq Monotonic BEP 44 sequence number.
+ * @property salt Optional BEP 44 salt bytes.
+ * @property sk 32-byte Ed25519 private key seed used to sign the mutable item (empty if pre-signed).
+ * @property skipLocalStore Whether to skip persisting this record in local DHT storage.
+ * @property seqNum Application-level ratchet sequence number associated with the frame.
+ * @property messageId Optional Room message ID linked to this outbound frame.
+ * @property contactId Optional contact or group identifier associated with this frame.
+ * @property timestamp Obfuscated frame timestamp in milliseconds.
+ * @property isDummyCover `true` if this frame carries synthetic decoy noise.
+ * @property packetClass WFQ traffic class governing scheduling priority.
+ * @property isCoverAck `true` if this frame carries a cover-traffic acknowledgment.
+ * @property isBlindRepublish `true` if this frame republishes a cached third-party BEP 44 item.
+ * @property preSignedPublicKey Optional 32-byte Ed25519 public key for pre-signed records.
+ * @property preSignedSig Optional 64-byte Ed25519 signature for pre-signed records.
+ * @property transportPacketType Transport-layer classification used for dual-stack routing.
+ * @property beforeSend Optional suspending guard invoked immediately before transmission; returning `false` aborts send.
+ * @property onSent Optional suspending callback invoked with transmission success status.
  */
 data class OutboundPoissonFrame(
     val target: ByteArray,
@@ -62,10 +91,13 @@ data class OutboundPoissonFrame(
     val beforeSend: (suspend () -> Boolean)? = null,
     val onSent: (suspend (success: Boolean) -> Unit)? = null
 ) {
+    /** Overwrites the private key seed [sk] and [payload] buffers with zeros. */
     fun zeroSensitiveMemory() {
         sk.fill(0)
         payload.fill(0)
     }
+
+    /** Compares frames by target, payload, sequence numbers, signing seed, metadata, and packet class. */
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
         if (other !is OutboundPoissonFrame) return false
@@ -80,6 +112,7 @@ data class OutboundPoissonFrame(
                 packetClass == other.packetClass
     }
 
+    /** Computes content-based hash code matching [equals]. */
     override fun hashCode(): Int {
         var result = target.contentHashCode()
         result = 31 * result + payload.contentHashCode()
@@ -139,6 +172,7 @@ class OutboundPoissonQueue {
     private val _enqueueCount = MutableStateFlow(0L)
     internal val enqueueCount = _enqueueCount.asStateFlow()
 
+    /** Disables dummy cover injection and interleaving delays when enabled for tests. */
     @Volatile
     var isFastMode: Boolean = false
 
@@ -150,8 +184,9 @@ class OutboundPoissonQueue {
         PacketClass.BACKGROUND_COVER to ConcurrentLinkedDeque<OutboundPoissonFrame>()
     )
 
+    /** WFQ schedule constants and dummy cover frame factory for [OutboundPoissonQueue]. */
     companion object {
-        // 8-slot fair schedule cycle: Direct (50%), Group (25%), Image (12.5%), Cover (12.5%)
+        /** 8-slot fair schedule cycle: Direct (50%), Group (25%), Image (12.5%), Cover (12.5%). */
         val WFQ_CYCLE = listOf(
             PacketClass.DIRECT_MESSAGE,
             PacketClass.GROUP_MESSAGE,
@@ -163,6 +198,11 @@ class OutboundPoissonQueue {
             PacketClass.BACKGROUND_COVER
         )
 
+        /**
+         * Generates a 900-byte CSPRNG dummy cover frame signed with a fresh ephemeral Ed25519 keypair.
+         *
+         * @return Newly constructed [OutboundPoissonFrame] classified as [PacketClass.BACKGROUND_COVER].
+         */
         fun createDummyFrame(): OutboundPoissonFrame {
             val dummySeed = org.pqchat.dht.crypto.CryptoUtils.secureRandomBytes(32)
             var dummyKeyPair: org.pqchat.dht.crypto.Ed25519Engine.KeyPair? = null
@@ -288,6 +328,11 @@ class OutboundPoissonQueue {
         _enqueueCount.update { it + 1 }
     }
 
+    /**
+     * Polls the next queued frame according to the WFQ schedule without a fallback cover provider.
+     *
+     * @return Next [OutboundPoissonFrame] to transmit, or `null` if all queues are empty.
+     */
     fun poll(): OutboundPoissonFrame? = poll(null)
 
     /**
@@ -339,6 +384,11 @@ class OutboundPoissonQueue {
         }
     }
 
+    /**
+     * Peeks at the next frame that would be returned by [poll] without removing it.
+     *
+     * @return Next [OutboundPoissonFrame] in WFQ priority order, or `null` if empty.
+     */
     fun peek(): OutboundPoissonFrame? {
         synchronized(this) {
             val urgent = classQueues[PacketClass.URGENT_CONTROL]!!.peekFirst()
@@ -353,13 +403,16 @@ class OutboundPoissonQueue {
         }
     }
 
+    /** Total number of frames currently buffered across all priority class queues. */
     val size: Int
         get() = synchronized(this) {
             classQueues.values.sumOf { it.size }
         }
 
+    /** Returns `true` if no outbound frames are currently buffered in any class queue. */
     fun isEmpty(): Boolean = size == 0
 
+    /** Removes all queued frames across all classes and resets the WFQ schedule cursor. */
     fun clear() {
         synchronized(this) {
             classQueues.values.forEach { it.clear() }
@@ -367,8 +420,20 @@ class OutboundPoissonQueue {
         }
     }
 
+    /**
+     * Alias for [removeForMessageId] that removes all queued frames linked to [messageId].
+     *
+     * @param messageId Room message identifier to purge.
+     * @return `true` if at least one frame was removed.
+     */
     fun removeForMessage(messageId: Long): Boolean = removeForMessageId(messageId)
 
+    /**
+     * Removes all queued frames whose [OutboundPoissonFrame.messageId] equals [messageId].
+     *
+     * @param messageId Room message identifier to purge.
+     * @return `true` if at least one frame was removed.
+     */
     fun removeForMessageId(messageId: Long): Boolean {
         synchronized(this) {
             var removed = false
@@ -385,6 +450,11 @@ class OutboundPoissonQueue {
         }
     }
 
+    /**
+     * Returns a non-destructive snapshot of all queued frames ordered according to WFQ dispatch.
+     *
+     * @return List of buffered [OutboundPoissonFrame] instances in scheduled emission order.
+     */
     fun getAll(): List<OutboundPoissonFrame> {
         synchronized(this) {
             val result = mutableListOf<OutboundPoissonFrame>()

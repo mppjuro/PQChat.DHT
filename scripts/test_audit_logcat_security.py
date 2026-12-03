@@ -5,6 +5,7 @@ from pathlib import Path
 import sys
 import unittest
 
+#: Path to the scripts directory added to sys.path for importing audit_logcat_security.
 SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
@@ -16,6 +17,7 @@ class AuditLogcatSecurityTest(unittest.TestCase):
     """Verify logcat security leak detection and UI Automator dumper filtering."""
 
     def test_ignores_uiautomator_dumper_invisible_child_plaintext(self):
+        """Verifies AccessibilityNodeInfoDumper invisible-child lines do not trigger false plaintext leaks."""
         threadtime_line = (
             "12-02 17:03:52.244  6591  6591 I AccessibilityNodeInfoDumper: "
             "Skipping invisible child: android.view.accessibility.AccessibilityNodeInfo@1313b; "
@@ -39,6 +41,7 @@ class AuditLogcatSecurityTest(unittest.TestCase):
         )
 
     def test_flags_app_plaintext_and_spoofed_nested_dumper_prefix(self):
+        """Verifies real application plaintext leaks and spoofed dumper prefixes are flagged."""
         direct_leak = (
             "12-02 17:03:52.300  3761  3761 D ChatRepository: "
             "Decrypted message Charlie_here_group_pqc_confirmed"
@@ -57,6 +60,7 @@ class AuditLogcatSecurityTest(unittest.TestCase):
             self.assertEqual(findings[0].rule_id, "forbidden_test_plaintext")
 
     def test_still_flags_secrets_inside_dumper_line(self):
+        """Verifies keys, TARGET0 digests, and 864-byte QR payloads are flagged even inside dumper lines."""
         pairing_b64 = base64.b64encode(bytes(range(256)) * 3 + bytes(range(96))).decode("ascii")
         dumper_prefix = (
             "12-02 17:03:52.244  6591  6591 I AccessibilityNodeInfoDumper: "
@@ -75,6 +79,7 @@ class AuditLogcatSecurityTest(unittest.TestCase):
             self.assertEqual(findings[0].rule_id, expected_rule)
 
     def test_flags_aead_and_strict_mode_violations(self):
+        """Verifies AEADBadTagException and StrictMode violation log entries are detected."""
         aead_line = "12-02 17:03:52.400  3761  3797 E CryptoEngine: javax.crypto.AEADBadTagException: mac check failed"
         strict_line = "12-02 17:03:52.401  3761  3761 D StrictMode: StrictMode policy violation: android.os.strictmode.DiskReadViolation"
 

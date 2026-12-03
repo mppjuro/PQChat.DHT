@@ -8,6 +8,13 @@ import java.util.zip.DataFormatException
 import java.util.zip.Deflater
 import java.util.zip.Inflater
 
+/**
+ * Binary wire-frame codec enforcing the rigid 900-byte BEP-44 payload invariant.
+ *
+ * Every outbound frame is packed into an 872-byte inner plaintext (`13` B header + `859` B body,
+ * padded with CSPRNG noise) and encrypted with AES-256-GCM (`12` B IV + `16` B tag + `872` B ciphertext)
+ * to produce an exact `900`-byte frame (`904` bytes Bencode-encoded, within the `1000`-byte BEP-44 cap).
+ */
 object BinaryFrameCodec {
     /**
      * BEP 44 hard limit for the bencoded 'v' field (including bencode string length prefix "len:...").
@@ -20,153 +27,465 @@ object BinaryFrameCodec {
      */
     const val MAX_FRAME_PAYLOAD_BYTES = 900
 
+    /**
+     * Total wire frame size in bytes (`900` bytes), alias of [MAX_FRAME_PAYLOAD_BYTES].
+     */
     const val TOTAL_FRAME_SIZE = MAX_FRAME_PAYLOAD_BYTES
+    /**
+     * AES-GCM initialization vector size in bytes (`12` bytes).
+     */
     const val IV_SIZE = 12
+    /**
+     * AES-GCM authentication tag size in bytes (`16` bytes).
+     */
     const val TAG_SIZE = 16
+    /**
+     * AEAD ciphertext / padded inner plaintext size in bytes (`872` bytes).
+     */
     const val CIPHERTEXT_SIZE = MAX_FRAME_PAYLOAD_BYTES - IV_SIZE - TAG_SIZE // 872
+    /**
+     * Fixed inner plaintext header size in bytes (`13` bytes: type + seqNum + ackNum + timestampUTC).
+     */
     const val INNER_HEADER_SIZE = 13
+    /**
+     * Fixed inner payload body size in bytes (`859` bytes) after the 13-byte header.
+     */
     const val INNER_PAYLOAD_SIZE = CIPHERTEXT_SIZE - INNER_HEADER_SIZE // 859
 
+    /**
+     * Message type `0x01`: Bob's handshake finalization carrying hybrid KEM ciphertext, salt, and confirmation tag.
+     */
     const val TYPE_HANDSHAKE_FINALIZE: Byte = 0x01
+    /**
+     * Message type `0x02`: Direct or group UTF-8 text message (with optional reply and ephemeral TTL headers).
+     */
     const val TYPE_TEXT_MESSAGE: Byte = 0x02
+    /**
+     * Message type `0x03`: Periodic post-quantum hybrid KEM rekey offer carrying an 832-byte public key.
+     */
     const val TYPE_REKEY_OFFER: Byte = 0x03
+    /**
+     * Message type `0x04`: Periodic post-quantum hybrid KEM rekey response carrying an 800-byte ciphertext.
+     */
     const val TYPE_REKEY_RESPONSE: Byte = 0x04
+    /**
+     * Message type `0x05`: Multi-chunk binary attachment/media transfer fragment.
+     */
     const val TYPE_CHUNK_DATA: Byte = 0x05
+    /**
+     * Message type `0x06`: Group control plane message (invite, epoch rekey, leave, or key bundle).
+     */
     const val TYPE_GROUP_CONTROL: Byte = 0x06
+    /**
+     * Message type `0x07`: Emoji reaction targeting a prior message sequence epoch and number.
+     */
     const val TYPE_REACTION: Byte = 0x07
+    /**
+     * Message type `0x08`: Encrypted location pin with coordinates, accuracy, and optional note.
+     */
     const val TYPE_LOCATION_PIN: Byte = 0x08
+    /**
+     * Message type `0x09`: Ultra-low-bitrate micro-voice note segment.
+     */
     const val TYPE_VOICE_NOTE: Byte = 0x09
+    /**
+     * Message type `0x0A`: Decentralized group poll action (create, vote, or close).
+     */
     const val TYPE_GROUP_POLL: Byte = 0x0A
+    /**
+     * Message type `0x0B`: Covert Safety Canary SOS / duress / dead-man alert frame.
+     */
     const val TYPE_SAFETY_CANARY: Byte = 0x0B
+    /**
+     * Message type `0x0C`: Compressed micro-document or lossless-packed Trusted Contact Introducer card.
+     */
     const val TYPE_COMPRESSED_MICRO_DOC: Byte = 0x0C
+    /**
+     * Message type `0x0D`: Single-frame zero-metadata sealed group invitation.
+     */
     const val TYPE_SEALED_GROUP_INVITE: Byte = 0x0D
+    /**
+     * Message type `0x0E`: Rendezvous fallback / ratchet desync recovery beacon.
+     */
     const val TYPE_RATCHET_RESYNC: Byte = 0x0E
+    /**
+     * Message type `0x0F`: Offline Master Key signed decentralized key revocation certificate.
+     */
     const val TYPE_KEY_REVOCATION: Byte = 0x0F
 
+    /**
+     * Wire format version for Type `0x0F` key revocation frames (`0x01`).
+     */
     const val KEY_REVOCATION_VERSION: Byte = 0x01
+    /**
+     * Revocation flag (`0x01`) requiring peers to establish a fresh QR handshake before resuming communication.
+     */
     const val KEY_REVOCATION_FLAG_REQUIRE_QR_REHANDSHAKE: Byte = 0x01
+    /**
+     * Revocation flag (`0x02`) scoping the revocation certificate to a specific group ID.
+     */
     const val KEY_REVOCATION_FLAG_GROUP_SCOPED: Byte = 0x02
 
+    /**
+     * Revocation reason code (`0x01`): device compromise suspected or confirmed.
+     */
     const val REVOCATION_REASON_DEVICE_COMPROMISED: Byte = 0x01
+    /**
+     * Revocation reason code (`0x02`): device or identity key material lost.
+     */
     const val REVOCATION_REASON_KEY_LOST: Byte = 0x02
+    /**
+     * Revocation reason code (`0x03`): duress PIN triggered or coerced unlock.
+     */
     const val REVOCATION_REASON_DURESS_COMPROMISE: Byte = 0x03
+    /**
+     * Revocation reason code (`0x04`): member rejected or evicted from a group.
+     */
     const val REVOCATION_REASON_GROUP_MEMBER_REJECTED: Byte = 0x04
 
     // Type 0x0F fixed body layout:
     // version(1) + flags(1) + reasonCode(1) + revokedEpoch(8) + revokedAtTimestampUtc(8)
     // + groupId(16) + compromisedIdentityHash(32) + offlineMasterPublicKey(32)
     // + offlineMasterSignature(64) + idLen(1) + noteLen(1) = 165 bytes
+    /**
+     * Fixed header byte size of a Type `0x0F` key revocation body before variable-length strings (`165` bytes).
+     */
     const val KEY_REVOCATION_FIXED_HEADER_SIZE = 165
+    /**
+     * Maximum UTF-8 byte length of the revoked identifier field in Type `0x0F` frames (`64` bytes).
+     */
     const val KEY_REVOCATION_MAX_ID_BYTES = 64
+    /**
+     * Maximum UTF-8 byte length of the optional note field in Type `0x0F` frames (`160` bytes).
+     */
     const val KEY_REVOCATION_MAX_NOTE_BYTES = 160
     private val KEY_REVOCATION_TRANSCRIPT_DOMAIN =
         "PQCHAT_KEY_REVOCATION_FRAME_V1".toByteArray(Charsets.UTF_8)
 
     // Micro-Reply 8-byte embedded header: MAGIC_REPLY (2B) + replyToSeqEpoch (2B) + replyToSeqNum (4B)
+    /**
+     * Magic 16-bit prefix (`0x5250`, ASCII `"RP"`) indicating an embedded micro-reply header.
+     */
     const val MAGIC_REPLY: Short = 0x5250
+    /**
+     * Embedded micro-reply header size in bytes (`8` bytes).
+     */
     const val REPLY_HEADER_SIZE = 8
 
     // Type 0x0E (Ratchet Resync Beacon) constants
+    /**
+     * Wire format version for Type `0x0E` ratchet resync beacons (`0x01`).
+     */
     const val RATCHET_RESYNC_VERSION: Byte = 0x01
+    /**
+     * Flag (`0x01`) indicating the Type `0x0E` beacon carries a fresh 832-byte hybrid KEM public key.
+     */
     const val RESYNC_FLAG_HAS_HYBRID_PK: Byte = 0x01
+    /**
+     * Fixed header size in bytes of a Type `0x0E` ratchet resync payload (`20` bytes).
+     */
     const val RATCHET_RESYNC_HEADER_SIZE = 20 // version(1) + flags(1) + epoch(4) + counterOut(4) + timestampUtc(8) + hybridPkLen(2)
 
     // Type 0x0D (Sealed Group Invite) constants: zero third-party member metadata in a single 900B frame
+    /**
+     * Wire format version for Type `0x0D` sealed group invites (`0x01`).
+     */
     const val SEALED_GROUP_INVITE_VERSION: Byte = 0x01
+    /**
+     * Flag (`0x01`) indicating the group chain key is AES-256-GCM sealed inside the Type `0x0D` invite.
+     */
     const val SEALED_INVITE_FLAG_ENCRYPTED_KEY: Byte = 0x01
+    /**
+     * Transport preference flag (`0x01`): Mainline Kademlia DHT only.
+     */
     const val SEALED_INVITE_TRANSPORT_MAINLINE: Byte = 0x01
+    /**
+     * Transport preference flag (`0x02`): libp2p Kademlia DHT only.
+     */
     const val SEALED_INVITE_TRANSPORT_LIBP2P: Byte = 0x02
+    /**
+     * Transport preference flag (`0x03`): dual-stack Mainline + libp2p DHT.
+     */
     const val SEALED_INVITE_TRANSPORT_DUAL_STACK: Byte = 0x03
+    /**
+     * Byte length of the DHT channel salt in a Type `0x0D` sealed group invite (`16` bytes).
+     */
     const val SEALED_INVITE_SALT_SIZE = 16
+    /**
+     * Byte length of the AES-GCM wrapping nonce in a Type `0x0D` sealed group invite (`12` bytes).
+     */
     const val SEALED_INVITE_NONCE_SIZE = 12
+    /**
+     * Minimum valid byte length of the sealed group key ciphertext plus GCM tag (`48` bytes).
+     */
     const val SEALED_INVITE_MIN_SEALED_KEY_SIZE = 48
+    /**
+     * Maximum permitted byte length of the sealed group key ciphertext plus GCM tag (`160` bytes).
+     */
     const val SEALED_INVITE_MAX_SEALED_KEY_SIZE = 160
+    /**
+     * Maximum UTF-8 byte length of the group name inside a Type `0x0D` invite (`64` bytes).
+     */
     const val SEALED_INVITE_MAX_GROUP_NAME_BYTES = 64
+    /**
+     * Maximum UTF-8 byte length of the optional DHT bootstrap hint inside a Type `0x0D` invite (`256` bytes).
+     */
     const val SEALED_INVITE_MAX_DHT_HINT_BYTES = 256
+    /**
+     * Fixed header size in bytes of a Type `0x0D` sealed group invite before variable fields (`95` bytes).
+     */
     const val SEALED_INVITE_FIXED_HEADER_SIZE = 95 // 1+1+16+4+16+16+4+16+1+2+1+12+2+1+2
 
+    /**
+     * Type `0x0C` subtype (`0x01`) for Deflate/uncompressed Markdown micro-documents.
+     */
     const val MICRO_DOC_SUBTYPE_MARKDOWN: Byte = 0x01
+    /**
+     * Type `0x0C` subtype (`0x02`) for base-3329 packed Trusted Contact Introducer cards.
+     */
     const val MICRO_DOC_SUBTYPE_INTRODUCER: Byte = 0x02
+    /**
+     * Micro-document compression algorithm ID (`0x00`): uncompressed raw UTF-8 stream.
+     */
     const val MICRO_DOC_COMPRESSION_NONE: Byte = 0x00
+    /**
+     * Micro-document compression algorithm ID (`0x01`): raw zlib Deflate stream.
+     */
     const val MICRO_DOC_COMPRESSION_DEFLATE: Byte = 0x01
+    /**
+     * Introducer compression algorithm ID (`0x02`): lossless base-3329 ML-KEM-512 coefficient packing.
+     */
     const val MICRO_DOC_COMPRESSION_MLKEM512_BASE3329: Byte = 0x02
+    /**
+     * Hard Zip-bomb protection cap on decompressed Type `0x0C` Markdown micro-documents (`8192` bytes).
+     */
     const val MICRO_DOC_MAX_DECOMPRESSED_BYTES = 8192
+    /**
+     * Fixed header size in bytes for Type `0x0C` Markdown micro-documents (`10` bytes).
+     */
     const val MICRO_DOC_MARKDOWN_HEADER_SIZE = 10 // subType(1) + alg(1) + uncompressedLen(2) + encodedLen(2) + ttl(4)
+    /**
+     * Maximum encoded payload bytes available for a single-frame Type `0x0C` Markdown document (`849` bytes).
+     */
     const val MICRO_DOC_MAX_ENCODED_BYTES = INNER_PAYLOAD_SIZE - MICRO_DOC_MARKDOWN_HEADER_SIZE // 849
+    /**
+     * Maximum UTF-8 byte length of a Type `0x0C` micro-document title (`128` bytes).
+     */
     const val MICRO_DOC_MAX_TITLE_BYTES = 128
 
     // ML-KEM-512 public key = 768 bytes encoding 512 coefficients in [0, 3328] + 32B rho.
     // Packing all 512 mod-3329 coefficients in radix 3329 requires ceil(512 * log2(3329) / 8) = 749 bytes lossless.
+    /**
+     * ML-KEM prime modulus `q` (`3329`) used for radix packing of introducer public keys.
+     */
     const val MICRO_DOC_INTRODUCER_MLKEM_Q = 3329
+    /**
+     * Number of 12-bit polynomial coefficients in an ML-KEM-512 public key (`512`).
+     */
     const val MICRO_DOC_INTRODUCER_MLKEM_COEFFS = 512
+    /**
+     * Byte size of the raw polynomial `t` vector in an ML-KEM-512 public key (`768` bytes).
+     */
     const val MICRO_DOC_INTRODUCER_RAW_T_SIZE = 768
+    /**
+     * Byte size of the lossless base-3329 packed polynomial `t` vector (`749` bytes).
+     */
     const val MICRO_DOC_INTRODUCER_PACKED_T_SIZE = 749
+    /**
+     * High-entropy tail size in bytes appended after `t` (`32` B rho + `32` B X25519 pk + `32` B `Seed_init` = `96` bytes).
+     */
     const val MICRO_DOC_INTRODUCER_TAIL_SIZE = 96 // 32B rho + 32B X25519 pk + 32B Seed_init
+    /**
+     * Unpacked raw introducer QR payload size in bytes (`864` bytes).
+     */
     const val MICRO_DOC_INTRODUCER_RAW_QR_SIZE = MICRO_DOC_INTRODUCER_RAW_T_SIZE + MICRO_DOC_INTRODUCER_TAIL_SIZE // 864
+    /**
+     * Base-3329 packed introducer QR payload size in bytes (`845` bytes).
+     */
     const val MICRO_DOC_INTRODUCER_PACKED_QR_SIZE = MICRO_DOC_INTRODUCER_PACKED_T_SIZE + MICRO_DOC_INTRODUCER_TAIL_SIZE // 845
+    /**
+     * Fixed header size in bytes for Type `0x0C` contact introducer frames (`3` bytes).
+     */
     const val MICRO_DOC_INTRODUCER_HEADER_SIZE = 3 // subType(1) + alg(1) + nameLen(1)
+    /**
+     * Maximum UTF-8 byte length of the introduced contact display name (`11` bytes).
+     */
     const val MICRO_DOC_INTRODUCER_MAX_NAME_BYTES = INNER_PAYLOAD_SIZE - MICRO_DOC_INTRODUCER_HEADER_SIZE - MICRO_DOC_INTRODUCER_PACKED_QR_SIZE // 11
 
+    /**
+     * Type `0x06` group control subtype (`0x01`): group invitation with member roster.
+     */
     const val GROUP_SUBTYPE_INVITE: Byte = 0x01
+    /**
+     * Type `0x06` group control subtype (`0x02`): sender chain key rotation for a new group epoch.
+     */
     const val GROUP_SUBTYPE_REKEY: Byte = 0x02
+    /**
+     * Type `0x06` group control subtype (`0x03`): voluntary member departure notification.
+     */
     const val GROUP_SUBTYPE_LEAVE: Byte = 0x03
+    /**
+     * Type `0x06` group control subtype (`0x04`): bundle distributing peer group chain keys.
+     */
     const val GROUP_SUBTYPE_KEY_BUNDLE: Byte = 0x04
+    /**
+     * Number of outbound group messages between automatic sender-key rotations (`50`).
+     */
     const val GROUP_REKEY_MESSAGE_INTERVAL = 50
 
+    /**
+     * Type `0x0A` poll subtype (`0x01`): create a new group poll.
+     */
     const val POLL_SUBTYPE_CREATE: Byte = 0x01
+    /**
+     * Type `0x0A` poll subtype (`0x02`): cast or update a vote bitmask on an existing poll.
+     */
     const val POLL_SUBTYPE_VOTE: Byte = 0x02
+    /**
+     * Type `0x0A` poll subtype (`0x03`): close an active poll to further votes.
+     */
     const val POLL_SUBTYPE_CLOSE: Byte = 0x03
 
+    /**
+     * Poll creation flag (`0x01`) permitting voters to select multiple options simultaneously.
+     */
     const val POLL_FLAG_MULTI_CHOICE: Byte = 0x01
+    /**
+     * Maximum UTF-8 byte length of a poll question string (`200` bytes).
+     */
     const val POLL_MAX_QUESTION_SIZE = 200
+    /**
+     * Maximum number of answer options allowed in a single poll (`8`).
+     */
     const val POLL_MAX_OPTIONS = 8
+    /**
+     * Minimum number of answer options required to create a poll (`2`).
+     */
     const val POLL_MIN_OPTIONS = 2
+    /**
+     * Maximum UTF-8 byte length of each poll option label (`64` bytes).
+     */
     const val POLL_MAX_OPTION_SIZE = 64
 
+    /**
+     * Type `0x0B` Safety Canary trigger reason (`0x01`): dead-man inactivity timer expired.
+     */
     const val CANARY_REASON_DEAD_MAN_TIMEOUT: Byte = 0x01
+    /**
+     * Type `0x0B` Safety Canary trigger reason (`0x02`): duress PIN entered at lock screen.
+     */
     const val CANARY_REASON_DURESS_PIN: Byte = 0x02
+    /**
+     * Type `0x0B` Safety Canary trigger reason (`0x03`): manual user SOS trigger.
+     */
     const val CANARY_REASON_MANUAL_SOS: Byte = 0x03
+    /**
+     * Maximum UTF-8 byte length of the emergency note in a Type `0x0B` Safety Canary frame (`300` bytes).
+     */
     const val CANARY_MAX_NOTE_SIZE = 300
 
+    /**
+     * Maximum UTF-8 byte length of an emoji reaction string in Type `0x07` frames (`64` bytes).
+     */
     const val T7_MAX_EMOJI_SIZE = 64
     private const val DIRECT_REACTION_SENDER_TARGET = Int.MIN_VALUE
+    /**
+     * Maximum UTF-8 byte length of the note string in Type `0x08` location pin frames (`829` bytes).
+     */
     const val T8_MAX_NOTE_SIZE = 829 // 859 - 30 (lat:8, lon:8, alt:8, acc:4, len:2)
 
     // Type 0x09 limits: VoiceClipId (8 B) + SegIdx (1 B) + TotSeg (1 B) + DurMs (2 B) + Mode (1 B) + TTL (4 B) + DataLen (2 B) = 19 B header
+    /**
+     * Fixed header size in bytes of a Type `0x09` micro-voice note payload (`19` bytes).
+     */
     const val T9_HEADER_SIZE = 19
+    /**
+     * Maximum compressed voice data bytes per Type `0x09` frame without a reply header (`840` bytes).
+     */
     const val T9_MAX_VOICE_SIZE = INNER_PAYLOAD_SIZE - T9_HEADER_SIZE // 859 - 19 = 840
+    /**
+     * Maximum compressed voice data bytes per Type `0x09` frame when an 8-byte reply header is present (`832` bytes).
+     */
     const val T9_MAX_VOICE_SIZE_WITH_REPLY = T9_MAX_VOICE_SIZE - REPLY_HEADER_SIZE // 832
 
     // Type 0x01 limits: Hybrid ct (800 B: 768 B ML-KEM + 32 B X25519) + Salt (24 B) + Tag (32 B) = 856 <= 859
+    /**
+     * Hybrid KEM ciphertext size in Type `0x01` handshake finalize frames (`800` bytes).
+     */
     const val T1_CIPHERTEXT_SIZE = HybridKemEngine.HYBRID_CIPHERTEXT_SIZE // 800
+    /**
+     * Salt parameter size in Type `0x01` handshake finalize frames (`24` bytes).
+     */
     const val T1_SALT_SIZE = 24
+    /**
+     * Key-confirmation MAC tag size in Type `0x01` handshake finalize frames (`32` bytes).
+     */
     const val T1_CONFIRMATION_TAG_SIZE = 32
+    /**
+     * Random trailing padding size in Type `0x01` handshake finalize frames (`3` bytes).
+     */
     const val T1_PADDING_SIZE = 3 // 859 - 856
 
     // Type 0x02 limits
+    /**
+     * Maximum UTF-8 byte length of a Type `0x02` text message without reply or ephemeral headers (`857` bytes).
+     */
     const val T2_MAX_TEXT_SIZE = 857 // 859 - 2
+    /**
+     * Maximum UTF-8 byte length of a Type `0x02` text message when an 8-byte reply header is present (`849` bytes).
+     */
     const val T2_MAX_TEXT_WITH_REPLY_SIZE = T2_MAX_TEXT_SIZE - REPLY_HEADER_SIZE // 849
 
     // Type 0x03 limits: Combined pk (832 B: 800 B ML-KEM + 32 B X25519) + RekeyEpoch (4 B) = 836 <= 859
+    /**
+     * Hybrid KEM public key size in Type `0x03` rekey offer frames (`832` bytes).
+     */
     const val T3_PUBLIC_KEY_SIZE = HybridKemEngine.HYBRID_PUBLIC_KEY_SIZE // 832
+    /**
+     * Random trailing padding size in Type `0x03` rekey offer frames (`23` bytes).
+     */
     const val T3_PADDING_SIZE = 23 // 859 - 836
 
     // Type 0x04 limits: Hybrid ct (800 B: 768 B ML-KEM + 32 B X25519) + RekeyEpoch (4 B) = 804 <= 859
+    /**
+     * Hybrid KEM ciphertext size in Type `0x04` rekey response frames (`800` bytes).
+     */
     const val T4_CIPHERTEXT_SIZE = HybridKemEngine.HYBRID_CIPHERTEXT_SIZE // 800
+    /**
+     * Random trailing padding size in Type `0x04` rekey response frames (`55` bytes).
+     */
     const val T4_PADDING_SIZE = 55 // 859 - 804
 
     // Type 0x05 limits
+    /**
+     * Transfer identifier size in bytes for Type `0x05` chunked transfers (`16` bytes).
+     */
     const val T5_TRANSFER_ID_SIZE = 16
+    /**
+     * Maximum payload data bytes per Type `0x05` chunk frame without an ephemeral header (`837` bytes).
+     */
     const val T5_MAX_CHUNK_SIZE = 837 // 859 - 22
 
+    /**
+     * 8-byte magic marker (`0x5051435F4550484DL`, `"PQC_EPHM"`) denoting an embedded ephemeral TTL suffix.
+     */
     const val MAGIC_EPHEMERAL: Long = 0x5051435F4550484DL // "PQC_EPHM"
+    /**
+     * Size in bytes of the embedded ephemeral TTL trailer (`8` B magic + `4` B TTL seconds = `12` bytes).
+     */
     const val EPHEMERAL_HEADER_SIZE = 12 // 8 bytes magic + 4 bytes TTL seconds
+    /**
+     * Timestamp quantization quantum in milliseconds (`1000` ms = `1` second).
+     */
     const val TIMESTAMP_QUANTUM_MS = 1_000L
+    /**
+     * Default symmetric timestamp obfuscation jitter half-range in seconds (`2` seconds).
+     */
     const val DEFAULT_TIMESTAMP_JITTER_SECONDS = 2L
 
     /**
      * Quantizes [timestampUTC] to full seconds (removing sub-second clock-skew fingerprints)
-     * and applies symmetric random jitter in [-maxJitterSeconds, +maxJitterSeconds] seconds (default ±2s).
+     * and applies symmetric random jitter in `[-maxJitterSeconds, +maxJitterSeconds]` seconds (default ±2s).
      * Preserves the 13-byte inner header layout and 900-byte frame invariant.
      */
     fun obfuscateTimestamp(
@@ -192,15 +511,36 @@ object BinaryFrameCodec {
         return (quantized + jitterMs).coerceAtLeast(0L)
     }
 
+    /**
+     * Typed union of decoded inner payloads carried inside an authenticated 900-byte frame.
+     */
     sealed class DecodedPayload {
+        /**
+         * Decoded Type `0x01` handshake finalization payload sent by the initiator.
+         */
         data class HandshakeFinalize(
+            /**
+             * 800-byte hybrid KEM ciphertext (`768` B ML-KEM-512 + `32` B X25519 ephemeral public key).
+             */
             val hybridCiphertext: ByteArray,
+            /**
+             * 24-byte salt mixed into the initial ratchet HKDF derivation.
+             */
             val saltParameter: ByteArray,
+            /**
+             * 32-byte key-confirmation tag binding the handshake transcript.
+             */
             val confirmationTag: ByteArray = ByteArray(T1_CONFIRMATION_TAG_SIZE)
         ) : DecodedPayload() {
             // Backward-compatible alias
+            /**
+             * Backward-compatible alias for [hybridCiphertext].
+             */
             val mlKemCiphertext: ByteArray get() = hybridCiphertext
 
+            /**
+             * Compares two [HandshakeFinalize] payloads by byte-array content equality.
+             */
             override fun equals(other: Any?): Boolean {
                 if (this === other) return true
                 if (other !is HandshakeFinalize) return false
@@ -208,6 +548,9 @@ object BinaryFrameCodec {
                         saltParameter.contentEquals(other.saltParameter) &&
                         confirmationTag.contentEquals(other.confirmationTag)
             }
+            /**
+             * Computes a content-based hash code across all byte-array fields.
+             */
             override fun hashCode(): Int {
                 var result = hybridCiphertext.contentHashCode()
                 result = 31 * result + saltParameter.contentHashCode()
@@ -216,54 +559,126 @@ object BinaryFrameCodec {
             }
         }
 
+        /**
+         * Decoded Type `0x02` UTF-8 text message payload with optional reply and ephemeral TTL metadata.
+         */
         data class TextMessage(
+            /**
+             * Decoded UTF-8 message body text.
+             */
             val text: String,
+            /**
+             * Ephemeral burn-after-reading lifetime in seconds (`0` if persistent).
+             */
             val ephemeralTtlSeconds: Long = 0L,
+            /**
+             * Referenced message ratchet epoch when this message is a micro-reply, or `null`.
+             */
             val replyToSeqEpoch: Int? = null,
+            /**
+             * Referenced message sequence number when this message is a micro-reply, or `null`.
+             */
             val replyToSeqNum: Int? = null
         ) : DecodedPayload()
 
+        /**
+         * Decoded Type `0x03` periodic post-quantum hybrid KEM rekey offer.
+         */
         data class RekeyOffer(
+            /**
+             * Monotonically increasing rekey epoch identifier.
+             */
             val rekeyEpoch: Long,
+            /**
+             * 832-byte hybrid KEM public key (`800` B ML-KEM-512 + `32` B X25519).
+             */
             val hybridPublicKey: ByteArray
         ) : DecodedPayload() {
             // Backward-compatible alias
+            /**
+             * Backward-compatible alias for [hybridPublicKey].
+             */
             val mlKemPublicKey: ByteArray get() = hybridPublicKey
 
+            /**
+             * Compares two [RekeyOffer] instances by [rekeyEpoch] and [hybridPublicKey] content equality.
+             */
             override fun equals(other: Any?): Boolean {
                 if (this === other) return true
                 if (other !is RekeyOffer) return false
                 return rekeyEpoch == other.rekeyEpoch &&
                         hybridPublicKey.contentEquals(other.hybridPublicKey)
             }
+            /**
+             * Computes a content-based hash code from [rekeyEpoch] and [hybridPublicKey].
+             */
             override fun hashCode(): Int =
                 31 * rekeyEpoch.hashCode() + hybridPublicKey.contentHashCode()
         }
 
+        /**
+         * Decoded Type `0x04` periodic post-quantum hybrid KEM rekey response.
+         */
         data class RekeyResponse(
+            /**
+             * Rekey epoch identifier matching the acknowledged [RekeyOffer].
+             */
             val rekeyEpoch: Long,
+            /**
+             * 800-byte hybrid KEM ciphertext encapsulated against the peer's offered public key.
+             */
             val hybridCiphertext: ByteArray
         ) : DecodedPayload() {
             // Backward-compatible alias
+            /**
+             * Backward-compatible alias for [hybridCiphertext].
+             */
             val mlKemCiphertext: ByteArray get() = hybridCiphertext
 
+            /**
+             * Compares two [RekeyResponse] instances by [rekeyEpoch] and [hybridCiphertext] content equality.
+             */
             override fun equals(other: Any?): Boolean {
                 if (this === other) return true
                 if (other !is RekeyResponse) return false
                 return rekeyEpoch == other.rekeyEpoch &&
                         hybridCiphertext.contentEquals(other.hybridCiphertext)
             }
+            /**
+             * Computes a content-based hash code from [rekeyEpoch] and [hybridCiphertext].
+             */
             override fun hashCode(): Int =
                 31 * rekeyEpoch.hashCode() + hybridCiphertext.contentHashCode()
         }
 
+        /**
+         * Decoded Type `0x05` chunked binary transfer fragment.
+         */
         data class ChunkData(
+            /**
+             * 16-byte unique identifier for the multi-chunk transfer.
+             */
             val transferId: ByteArray,
+            /**
+             * 0-based index of this chunk within the transfer.
+             */
             val chunkIndex: Int,
+            /**
+             * Total number of chunks expected for the complete transfer.
+             */
             val totalChunks: Int,
+            /**
+             * Raw slice bytes belonging to this chunk.
+             */
             val data: ByteArray,
+            /**
+             * Ephemeral burn-after-reading lifetime in seconds (`0` if persistent).
+             */
             val ephemeralTtlSeconds: Long = 0L
         ) : DecodedPayload() {
+            /**
+             * Compares two [ChunkData] payloads by metadata and byte-array content equality.
+             */
             override fun equals(other: Any?): Boolean {
                 if (this === other) return true
                 if (other !is ChunkData) return false
@@ -273,6 +688,9 @@ object BinaryFrameCodec {
                         data.contentEquals(other.data) &&
                         ephemeralTtlSeconds == other.ephemeralTtlSeconds
             }
+            /**
+             * Computes a content-based hash code across all chunk fields.
+             */
             override fun hashCode(): Int {
                 var result = transferId.contentHashCode()
                 result = 31 * result + chunkIndex
@@ -283,23 +701,53 @@ object BinaryFrameCodec {
             }
         }
 
+        /**
+         * Compact member descriptor embedded inside a group invite or control frame.
+         */
         data class GroupMemberSummary(
+            /**
+             * 16-byte unique member identifier within the group.
+             */
             val memberId: ByteArray,
+            /**
+             * Display name of the group member.
+             */
             val memberName: String
         ) {
+            /**
+             * Compares two [GroupMemberSummary] instances by [memberId] bytes and [memberName].
+             */
             override fun equals(other: Any?): Boolean {
                 if (this === other) return true
                 if (other !is GroupMemberSummary) return false
                 return memberId.contentEquals(other.memberId) && memberName == other.memberName
             }
+            /**
+             * Computes a content-based hash code from [memberId] and [memberName].
+             */
             override fun hashCode(): Int = 31 * memberId.contentHashCode() + memberName.hashCode()
         }
 
+        /**
+         * Per-member group ratchet chain state distributed in a [GROUP_SUBTYPE_KEY_BUNDLE] frame.
+         */
         data class GroupMemberKey(
+            /**
+             * 16-byte member identifier owning this sender chain key.
+             */
             val memberId: ByteArray,
+            /**
+             * Current ratchet message counter associated with [chainKey].
+             */
             val counter: Long,
+            /**
+             * 64-byte group sender chain key for the member.
+             */
             val chainKey: ByteArray
         ) {
+            /**
+             * Compares two [GroupMemberKey] instances by [memberId], [counter], and [chainKey] content equality.
+             */
             override fun equals(other: Any?): Boolean {
                 if (this === other) return true
                 if (other !is GroupMemberKey) return false
@@ -308,6 +756,9 @@ object BinaryFrameCodec {
                         chainKey.contentEquals(other.chainKey)
             }
 
+            /**
+             * Computes a content-based hash code across [memberId], [counter], and [chainKey].
+             */
             override fun hashCode(): Int {
                 var result = memberId.contentHashCode()
                 result = 31 * result + counter.hashCode()
@@ -316,17 +767,50 @@ object BinaryFrameCodec {
             }
         }
 
+        /**
+         * Decoded Type `0x06` group control plane payload (invite, rekey, leave, or key bundle).
+         */
         data class GroupControl(
+            /**
+             * Group control subtype constant (`GROUP_SUBTYPE_*`).
+             */
             val controlSubType: Byte,
+            /**
+             * 16-byte unique group identifier.
+             */
             val groupId: ByteArray,
+            /**
+             * Group cryptographic epoch associated with this control event.
+             */
             val groupEpoch: Long,
+            /**
+             * 16-byte member identifier of the sender issuing this control frame.
+             */
             val senderMemberId: ByteArray,
+            /**
+             * 64-byte sender group chain key for the announced epoch.
+             */
             val senderGroupChainKey: ByteArray,
+            /**
+             * Starting or current ratchet counter for [senderGroupChainKey].
+             */
             val currentCounter: Long,
+            /**
+             * Human-readable group title.
+             */
             val groupName: String,
+            /**
+             * Member roster summaries included in invite/roster control frames.
+             */
             val members: List<GroupMemberSummary> = emptyList(),
+            /**
+             * Peer member chain keys included when [controlSubType] is [GROUP_SUBTYPE_KEY_BUNDLE].
+             */
             val memberKeys: List<GroupMemberKey> = emptyList()
         ) : DecodedPayload() {
+            /**
+             * Compares two [GroupControl] payloads by all scalar, byte-array, and list fields.
+             */
             override fun equals(other: Any?): Boolean {
                 if (this === other) return true
                 if (other !is GroupControl) return false
@@ -340,6 +824,9 @@ object BinaryFrameCodec {
                         members == other.members &&
                         memberKeys == other.memberKeys
             }
+            /**
+             * Computes a content-based hash code across all [GroupControl] fields.
+             */
             override fun hashCode(): Int {
                 var result = controlSubType.toInt()
                 result = 31 * result + groupId.contentHashCode()
@@ -354,39 +841,114 @@ object BinaryFrameCodec {
             }
         }
 
+        /**
+         * Decoded Type `0x07` emoji reaction targeting a specific message epoch and sequence number.
+         */
         data class Reaction(
+            /**
+             * Encoded target epoch (high bit indicates whether the reaction target was authored by the sender).
+             */
             val targetSeqEpoch: Int,
+            /**
+             * Sequence number of the target message within the target epoch.
+             */
             val targetSeqNum: Int,
+            /**
+             * UTF-8 emoji string for the reaction (or empty string to clear a reaction).
+             */
             val emoji: String
         ) : DecodedPayload() {
+            /**
+             * Whether the target message in a 1-on-1 chat was originally authored by the reaction sender.
+             */
             val directTargetAuthoredBySender: Boolean
                 get() = targetSeqEpoch and DIRECT_REACTION_SENDER_TARGET != 0
 
+            /**
+             * Unmasked non-negative target epoch for 1-on-1 message lookup.
+             */
             val directTargetSeqEpoch: Int
                 get() = targetSeqEpoch and Int.MAX_VALUE
         }
 
+        /**
+         * Decoded Type `0x08` encrypted location pin payload.
+         */
         data class LocationPin(
+            /**
+             * WGS-84 latitude in decimal degrees.
+             */
             val latitude: Double,
+            /**
+             * WGS-84 longitude in decimal degrees.
+             */
             val longitude: Double,
+            /**
+             * Altitude in meters above sea level.
+             */
             val altitude: Double,
+            /**
+             * Horizontal accuracy radius in meters.
+             */
             val accuracy: Float,
+            /**
+             * Optional UTF-8 caption or address note attached to the pin.
+             */
             val note: String,
+            /**
+             * Ephemeral burn-after-reading lifetime in seconds (`0` if persistent).
+             */
             val ephemeralTtlSeconds: Long = 0L
         ) : DecodedPayload()
 
+        /**
+         * Decoded Type `0x09` segmented micro-voice note payload.
+         */
         data class VoiceNote(
+            /**
+             * 64-bit identifier grouping segments of the same voice clip.
+             */
             val voiceClipId: Long,
+            /**
+             * 0-based index of this segment (`0..2`).
+             */
             val segmentIndex: Int,
+            /**
+             * Total number of segments comprising the voice clip (`1..3`).
+             */
             val totalSegments: Int,
+            /**
+             * Audio duration of this segment in milliseconds.
+             */
             val durationMs: Int,
+            /**
+             * Voice codec mode byte identifier.
+             */
             val codecMode: Byte,
+            /**
+             * Compressed voice bitstream bytes for this segment.
+             */
             val voiceData: ByteArray,
+            /**
+             * Ephemeral burn-after-reading lifetime in seconds (`0` if persistent).
+             */
             val ephemeralTtlSeconds: Long = 0L,
+            /**
+             * Referenced message ratchet epoch when replying to a message, or `null`.
+             */
             val replyToSeqEpoch: Int? = null,
+            /**
+             * Referenced message sequence number when replying to a message, or `null`.
+             */
             val replyToSeqNum: Int? = null
         ) : DecodedPayload() {
+            /**
+             * Alias for [voiceData].
+             */
             val voiceBytes: ByteArray get() = voiceData
+            /**
+             * Compares two [VoiceNote] payloads by metadata and [voiceData] content equality.
+             */
             override fun equals(other: Any?): Boolean {
                 if (this === other) return true
                 if (other !is VoiceNote) return false
@@ -400,6 +962,9 @@ object BinaryFrameCodec {
                         replyToSeqEpoch == other.replyToSeqEpoch &&
                         replyToSeqNum == other.replyToSeqNum
             }
+            /**
+             * Computes a content-based hash code across all [VoiceNote] fields.
+             */
             override fun hashCode(): Int {
                 var result = voiceClipId.hashCode()
                 result = 31 * result + segmentIndex
@@ -414,16 +979,43 @@ object BinaryFrameCodec {
             }
         }
 
+        /**
+         * Decoded Type `0x0A` ([POLL_SUBTYPE_CREATE]) payload creating a new group poll.
+         */
         data class GroupPollCreate(
+            /**
+             * 16-byte poll UUID.
+             */
             val pollId: ByteArray, // 16 bytes UUID
+            /**
+             * UTC epoch millisecond timestamp when the poll expires (`0` if no expiration).
+             */
             val expirationTimestamp: Long,
+            /**
+             * Poll option bitflags (e.g., [POLL_FLAG_MULTI_CHOICE]).
+             */
             val flags: Byte,
+            /**
+             * Poll question prompt text.
+             */
             val question: String,
+            /**
+             * Ordered list of answer option strings (`2..8` options).
+             */
             val options: List<String>
         ) : DecodedPayload() {
+            /**
+             * Poll control subtype constant ([POLL_SUBTYPE_CREATE]).
+             */
             val pollSubType: Byte get() = POLL_SUBTYPE_CREATE
+            /**
+             * Whether multiple options may be selected in a single vote.
+             */
             val isMultiChoice: Boolean get() = (flags.toInt() and POLL_FLAG_MULTI_CHOICE.toInt()) != 0
 
+            /**
+             * Compares two [GroupPollCreate] payloads by poll UUID, flags, question, and options.
+             */
             override fun equals(other: Any?): Boolean {
                 if (this === other) return true
                 if (other !is GroupPollCreate) return false
@@ -434,6 +1026,9 @@ object BinaryFrameCodec {
                         options == other.options
             }
 
+            /**
+             * Computes a content-based hash code across all poll creation fields.
+             */
             override fun hashCode(): Int {
                 var result = pollId.contentHashCode()
                 result = 31 * result + expirationTimestamp.hashCode()
@@ -444,18 +1039,39 @@ object BinaryFrameCodec {
             }
         }
 
+        /**
+         * Decoded Type `0x0A` ([POLL_SUBTYPE_VOTE]) payload casting a vote on a group poll.
+         */
         data class GroupPollVote(
+            /**
+             * 16-byte poll UUID being voted on.
+             */
             val pollId: ByteArray, // 16 bytes UUID
+            /**
+             * 8-bit unsigned bitmask (`0..255`) indicating selected option indices `0..7`.
+             */
             val selectedOptionsBitmask: Int, // 1 byte unsigned 0..255
+            /**
+             * UTC epoch millisecond timestamp when the vote was cast.
+             */
             val voteTimestamp: Long
         ) : DecodedPayload() {
+            /**
+             * Poll control subtype constant ([POLL_SUBTYPE_VOTE]).
+             */
             val pollSubType: Byte get() = POLL_SUBTYPE_VOTE
 
+            /**
+             * Returns `true` if option [index] (`0..7`) is selected in [selectedOptionsBitmask].
+             */
             fun isOptionSelected(index: Int): Boolean {
                 if (index !in 0..7) return false
                 return (selectedOptionsBitmask and (1 shl index)) != 0
             }
 
+            /**
+             * Compares two [GroupPollVote] payloads by [pollId], [selectedOptionsBitmask], and [voteTimestamp].
+             */
             override fun equals(other: Any?): Boolean {
                 if (this === other) return true
                 if (other !is GroupPollVote) return false
@@ -464,6 +1080,9 @@ object BinaryFrameCodec {
                         voteTimestamp == other.voteTimestamp
             }
 
+            /**
+             * Computes a content-based hash code across all poll vote fields.
+             */
             override fun hashCode(): Int {
                 var result = pollId.contentHashCode()
                 result = 31 * result + selectedOptionsBitmask
@@ -472,12 +1091,27 @@ object BinaryFrameCodec {
             }
         }
 
+        /**
+         * Decoded Type `0x0A` ([POLL_SUBTYPE_CLOSE]) payload closing an existing group poll.
+         */
         data class GroupPollClose(
+            /**
+             * 16-byte poll UUID being closed.
+             */
             val pollId: ByteArray, // 16 bytes UUID
+            /**
+             * UTC epoch millisecond timestamp when the poll was closed.
+             */
             val closedTimestamp: Long
         ) : DecodedPayload() {
+            /**
+             * Poll control subtype constant ([POLL_SUBTYPE_CLOSE]).
+             */
             val pollSubType: Byte get() = POLL_SUBTYPE_CLOSE
 
+            /**
+             * Compares two [GroupPollClose] payloads by [pollId] and [closedTimestamp].
+             */
             override fun equals(other: Any?): Boolean {
                 if (this === other) return true
                 if (other !is GroupPollClose) return false
@@ -485,6 +1119,9 @@ object BinaryFrameCodec {
                         closedTimestamp == other.closedTimestamp
             }
 
+            /**
+             * Computes a content-based hash code from [pollId] and [closedTimestamp].
+             */
             override fun hashCode(): Int {
                 var result = pollId.contentHashCode()
                 result = 31 * result + closedTimestamp.hashCode()
@@ -492,14 +1129,38 @@ object BinaryFrameCodec {
             }
         }
 
+        /**
+         * Decoded Type `0x0B` Safety Canary emergency/duress alert payload.
+         */
         data class SafetyCanary(
+            /**
+             * Trigger reason code (`CANARY_REASON_*`).
+             */
             val triggerReason: Byte,
+            /**
+             * 16-byte unique UUID identifying this canary alert event.
+             */
             val canaryId: ByteArray, // 16 bytes UUID
+            /**
+             * UTC epoch millisecond timestamp when the canary alert was triggered.
+             */
             val triggerTimestamp: Long,
+            /**
+             * Last known WGS-84 latitude (`0.0` if unavailable).
+             */
             val latitude: Double,
+            /**
+             * Last known WGS-84 longitude (`0.0` if unavailable).
+             */
             val longitude: Double,
+            /**
+             * Optional short emergency message included in the alert.
+             */
             val note: String
         ) : DecodedPayload() {
+            /**
+             * Compares two [SafetyCanary] payloads by all fields and [canaryId] byte content.
+             */
             override fun equals(other: Any?): Boolean {
                 if (this === other) return true
                 if (other !is SafetyCanary) return false
@@ -511,6 +1172,9 @@ object BinaryFrameCodec {
                         note == other.note
             }
 
+            /**
+             * Computes a content-based hash code across all [SafetyCanary] fields.
+             */
             override fun hashCode(): Int {
                 var result = triggerReason.toInt()
                 result = 31 * result + canaryId.contentHashCode()
@@ -522,23 +1186,53 @@ object BinaryFrameCodec {
             }
         }
 
+        /**
+         * Decoded Type `0x0C` ([MICRO_DOC_SUBTYPE_MARKDOWN]) compressed Markdown micro-document payload.
+         */
         data class CompressedMicroDoc(
+            /**
+             * Document title string.
+             */
             val title: String,
+            /**
+             * Decompressed UTF-8 Markdown document body.
+             */
             val markdownBody: String,
+            /**
+             * Ephemeral burn-after-reading lifetime in seconds (`0` if persistent).
+             */
             val ephemeralTtlSeconds: Long = 0L,
+            /**
+             * Compression algorithm identifier used on the wire (`MICRO_DOC_COMPRESSION_*`).
+             */
             val compressionAlg: Byte = MICRO_DOC_COMPRESSION_DEFLATE
         ) : DecodedPayload()
 
+        /**
+         * Decoded Type `0x0C` ([MICRO_DOC_SUBTYPE_INTRODUCER]) Trusted Contact Introducer card payload.
+         */
         data class ContactIntroducer(
+            /**
+             * Display name of the introduced contact.
+             */
             val introducedName: String,
+            /**
+             * Unpacked 864-byte handshake QR payload (`800` B ML-KEM-512 pk + `32` B X25519 pk + `32` B `Seed_init`).
+             */
             val qrPayload: ByteArray
         ) : DecodedPayload() {
+            /**
+             * Compares two [ContactIntroducer] payloads by [introducedName] and [qrPayload] byte content.
+             */
             override fun equals(other: Any?): Boolean {
                 if (this === other) return true
                 if (other !is ContactIntroducer) return false
                 return introducedName == other.introducedName && qrPayload.contentEquals(other.qrPayload)
             }
 
+            /**
+             * Computes a content-based hash code from [introducedName] and [qrPayload].
+             */
             override fun hashCode(): Int = 31 * introducedName.hashCode() + qrPayload.contentHashCode()
         }
 
@@ -548,22 +1242,70 @@ object BinaryFrameCodec {
          * other group member list or public keys.
          */
         data class SealedGroupInvite(
+            /**
+             * Wire format version (`SEALED_GROUP_INVITE_VERSION`).
+             */
             val version: Byte,
+            /**
+             * Invite bitflags (e.g., [SEALED_INVITE_FLAG_ENCRYPTED_KEY]).
+             */
             val flags: Byte,
+            /**
+             * 16-byte unique group identifier.
+             */
             val groupId: ByteArray,
+            /**
+             * Group cryptographic epoch for this invitation.
+             */
             val groupEpoch: Long,
+            /**
+             * 16-byte member identifier of the inviting peer.
+             */
             val inviterMemberId: ByteArray,
+            /**
+             * 16-byte member identifier assigned to the invited recipient.
+             */
             val recipientMemberId: ByteArray,
+            /**
+             * Starting group chain counter associated with the sealed group key.
+             */
             val currentCounter: Long,
+            /**
+             * 16-byte DHT channel salt used for group slot derivation.
+             */
             val dhtChannelSalt: ByteArray,
+            /**
+             * Target DHT replication factor `k` (`1..64`) for group records.
+             */
             val dhtReplicationK: Int,
+            /**
+             * Requested DHT storage TTL in hours (`1..720`).
+             */
             val dhtTtlHours: Int,
+            /**
+             * Preferred DHT transport bitmask (`SEALED_INVITE_TRANSPORT_*`).
+             */
             val dhtTransportFlags: Byte,
+            /**
+             * 12-byte AES-GCM nonce used to seal [sealedGroupKey].
+             */
             val sealedKeyNonce: ByteArray,
+            /**
+             * AES-256-GCM ciphertext plus 16-byte tag wrapping the inviter's group chain key.
+             */
             val sealedGroupKey: ByteArray,
+            /**
+             * Human-readable group name.
+             */
             val groupName: String,
+            /**
+             * Optional multiaddress/bootstrap hint string for peer discovery.
+             */
             val dhtBootstrapHint: String = ""
         ) : DecodedPayload() {
+            /**
+             * Compares two [SealedGroupInvite] instances across all scalar, byte-array, and string fields.
+             */
             override fun equals(other: Any?): Boolean {
                 if (this === other) return true
                 if (other !is SealedGroupInvite) return false
@@ -584,6 +1326,9 @@ object BinaryFrameCodec {
                     dhtBootstrapHint == other.dhtBootstrapHint
             }
 
+            /**
+             * Computes a content-based hash code across all [SealedGroupInvite] fields.
+             */
             override fun hashCode(): Int {
                 var result = version.toInt()
                 result = 31 * result + flags.toInt()
@@ -611,13 +1356,34 @@ object BinaryFrameCodec {
          * Hybrid KEM rekey).
          */
         data class RatchetResync(
+            /**
+             * Wire format version ([RATCHET_RESYNC_VERSION]).
+             */
             val version: Byte = RATCHET_RESYNC_VERSION,
+            /**
+             * Resync beacon bitflags (e.g., [RESYNC_FLAG_HAS_HYBRID_PK]).
+             */
             val flags: Byte,
+            /**
+             * Sender's active ratchet epoch at the time of resync.
+             */
             val resyncEpoch: Long,
+            /**
+             * Sender's current outbound chain counter.
+             */
             val senderCounterOut: Int,
+            /**
+             * UTC epoch millisecond timestamp when the resync beacon was generated.
+             */
             val resyncTimestampUtc: Long,
+            /**
+             * Optional 832-byte hybrid KEM public key to initiate an immediate rekey, or `null`.
+             */
             val hybridPublicKey: ByteArray? = null
         ) : DecodedPayload() {
+            /**
+             * Compares two [RatchetResync] payloads across all fields and optional [hybridPublicKey] bytes.
+             */
             override fun equals(other: Any?): Boolean {
                 if (this === other) return true
                 if (other !is RatchetResync) return false
@@ -629,6 +1395,9 @@ object BinaryFrameCodec {
                     (hybridPublicKey?.contentEquals(other.hybridPublicKey) ?: (other.hybridPublicKey == null))
             }
 
+            /**
+             * Computes a content-based hash code across all [RatchetResync] fields.
+             */
             override fun hashCode(): Int {
                 var result = version.toInt()
                 result = 31 * result + flags.toInt()
@@ -644,24 +1413,66 @@ object BinaryFrameCodec {
          * Type `0x0F` Decentralized Key Revocation certificate payload signed by an Offline Master Key.
          */
         data class KeyRevocation(
+            /**
+             * Wire format version ([KEY_REVOCATION_VERSION]).
+             */
             val version: Byte,
+            /**
+             * Revocation bitflags (`KEY_REVOCATION_FLAG_*`).
+             */
             val flags: Byte,
+            /**
+             * Standardized revocation reason code (`REVOCATION_REASON_*`).
+             */
             val reasonCode: Byte,
+            /**
+             * Highest epoch invalidated by this revocation certificate.
+             */
             val revokedEpoch: Long,
+            /**
+             * UTC epoch millisecond timestamp when the revocation was issued.
+             */
             val revokedAtTimestampUtc: Long,
+            /**
+             * 16-byte target group UUID if group-scoped, or 16 zero bytes for global identity revocation.
+             */
             val groupId: ByteArray,
+            /**
+             * 32-byte SHA-256 hash of the compromised identity material being revoked.
+             */
             val compromisedIdentityHash: ByteArray,
+            /**
+             * 32-byte Ed25519 public key of the Offline Master Key signing this certificate.
+             */
             val offlineMasterPublicKey: ByteArray,
+            /**
+             * 64-byte Ed25519 signature over the canonical revocation transcript.
+             */
             val offlineMasterSignature: ByteArray,
+            /**
+             * Human-readable identifier string for the revoked key or device.
+             */
             val revokedIdentifier: String,
+            /**
+             * Optional explanatory note accompanying the revocation.
+             */
             val note: String
         ) : DecodedPayload() {
+            /**
+             * Whether peers must complete a fresh QR handshake before accepting new sessions.
+             */
             val requiresQrRehandshake: Boolean
                 get() = (flags.toInt() and KEY_REVOCATION_FLAG_REQUIRE_QR_REHANDSHAKE.toInt()) != 0
 
+            /**
+             * Whether this revocation is scoped to the group identified by [groupId].
+             */
             val isGroupScoped: Boolean
                 get() = (flags.toInt() and KEY_REVOCATION_FLAG_GROUP_SCOPED.toInt()) != 0
 
+            /**
+             * Compares two [KeyRevocation] certificates across all scalar, byte-array, and string fields.
+             */
             override fun equals(other: Any?): Boolean {
                 if (this === other) return true
                 if (other !is KeyRevocation) return false
@@ -679,6 +1490,9 @@ object BinaryFrameCodec {
                 return true
             }
 
+            /**
+             * Computes a content-based hash code across all [KeyRevocation] fields.
+             */
             override fun hashCode(): Int {
                 var result = version.toInt()
                 result = 31 * result + flags.toInt()
@@ -696,14 +1510,38 @@ object BinaryFrameCodec {
         }
     }
 
+    /**
+     * Decoded 13-byte inner frame header combined with its typed [DecodedPayload].
+     */
     data class FrameMessage(
+        /**
+         * Single-byte message type identifier (`TYPE_*`).
+         */
         val msgType: Byte,
+        /**
+         * Unsigned 16-bit sender ratchet sequence number (`0..65535`).
+         */
         val seqNum: Int,
+        /**
+         * Unsigned 16-bit cumulative acknowledgment sequence number (`0..65535`).
+         */
         val ackNum: Int,
+        /**
+         * Frame timestamp in UTC epoch milliseconds (possibly quantized/jittered).
+         */
         val timestampUTC: Long,
+        /**
+         * Decoded typed payload corresponding to [msgType].
+         */
         val payload: DecodedPayload
     ) {
+        /**
+         * Snake-case alias for [ackNum].
+         */
         val last_received_seq: Int get() = ackNum
+        /**
+         * Camel-case alias for [ackNum].
+         */
         val lastReceivedSeq: Int get() = ackNum
     }
 
@@ -711,6 +1549,9 @@ object BinaryFrameCodec {
     // ENCODING / PACKING
     // ==========================================
 
+    /**
+     * Encodes a Type `0x01` ([TYPE_HANDSHAKE_FINALIZE]) frame into an 872-byte padded AEAD plaintext.
+     */
     fun encodeHandshakeFinalize(
         seqNum: Int,
         ackNum: Int,
@@ -733,6 +1574,9 @@ object BinaryFrameCodec {
         return packPlaintext(TYPE_HANDSHAKE_FINALIZE, seqNum, ackNum, timestampUTC, buffer.array(), obfuscateTimestamp)
     }
 
+    /**
+     * Encodes a Type `0x02` ([TYPE_TEXT_MESSAGE]) UTF-8 text frame with optional micro-reply and ephemeral TTL headers.
+     */
     fun encodeTextMessage(
         seqNum: Int,
         ackNum: Int,
@@ -788,6 +1632,9 @@ object BinaryFrameCodec {
         return packPlaintext(TYPE_TEXT_MESSAGE, seqNum, ackNum, timestampUTC, buffer.array(), obfuscateTimestamp)
     }
 
+    /**
+     * Encodes a Type `0x03` ([TYPE_REKEY_OFFER]) frame carrying an 832-byte hybrid KEM public key for [rekeyEpoch].
+     */
     fun encodeRekeyOffer(
         seqNum: Int,
         ackNum: Int,
@@ -806,6 +1653,9 @@ object BinaryFrameCodec {
         return packPlaintext(TYPE_REKEY_OFFER, seqNum, ackNum, timestampUTC, buffer.array(), obfuscateTimestamp)
     }
 
+    /**
+     * Encodes a Type `0x04` ([TYPE_REKEY_RESPONSE]) frame carrying an 800-byte hybrid KEM ciphertext for [rekeyEpoch].
+     */
     fun encodeRekeyResponse(
         seqNum: Int,
         ackNum: Int,
@@ -824,6 +1674,9 @@ object BinaryFrameCodec {
         return packPlaintext(TYPE_REKEY_RESPONSE, seqNum, ackNum, timestampUTC, buffer.array(), obfuscateTimestamp)
     }
 
+    /**
+     * Encodes a Type `0x05` ([TYPE_CHUNK_DATA]) fragment frame for multi-chunk attachment transfer.
+     */
     fun encodeChunkData(
         seqNum: Int,
         ackNum: Int,
@@ -865,6 +1718,9 @@ object BinaryFrameCodec {
         return packPlaintext(TYPE_CHUNK_DATA, seqNum, ackNum, timestampUTC, buffer.array(), obfuscateTimestamp)
     }
 
+    /**
+     * Encodes a Type `0x06` ([TYPE_GROUP_CONTROL]) frame with the specified [controlSubType] and member summaries.
+     */
     fun encodeGroupControl(
         seqNum: Int,
         ackNum: Int,
@@ -959,6 +1815,9 @@ object BinaryFrameCodec {
         return input.substring(0, lastValidIndex).toByteArray(Charsets.UTF_8)
     }
 
+    /**
+     * Encodes a Type `0x06` ([GROUP_SUBTYPE_REKEY]) frame announcing a new sender group chain key and epoch.
+     */
     fun encodeGroupRekey(
         seqNum: Int,
         ackNum: Int,
@@ -985,6 +1844,9 @@ object BinaryFrameCodec {
         obfuscateTimestamp = obfuscateTimestamp
     )
 
+    /**
+     * Encodes a Type `0x06` ([GROUP_SUBTYPE_LEAVE]) frame signaling [senderMemberId]'s departure from [groupId].
+     */
     fun encodeGroupLeave(
         seqNum: Int,
         ackNum: Int,
@@ -1009,6 +1871,9 @@ object BinaryFrameCodec {
         obfuscateTimestamp = obfuscateTimestamp
     )
 
+    /**
+     * Encodes a Type `0x06` ([GROUP_SUBTYPE_KEY_BUNDLE]) frame distributing up to 9 [memberKeys].
+     */
     fun encodeGroupKeysBundle(
         seqNum: Int,
         ackNum: Int,
@@ -1053,6 +1918,9 @@ object BinaryFrameCodec {
         return packPlaintext(TYPE_GROUP_CONTROL, seqNum, ackNum, timestampUTC, buffer.array(), obfuscateTimestamp)
     }
 
+    /**
+     * Encodes a Type `0x07` ([TYPE_REACTION]) emoji reaction frame targeting [targetSeqEpoch] and [targetSeqNum].
+     */
     fun encodeReaction(
         seqNum: Int,
         ackNum: Int,
@@ -1087,6 +1955,9 @@ object BinaryFrameCodec {
         return packPlaintext(TYPE_REACTION, seqNum, ackNum, timestampUTC, buffer.array(), obfuscateTimestamp)
     }
 
+    /**
+     * Encodes a Type `0x08` ([TYPE_LOCATION_PIN]) coordinate and note frame with optional ephemeral TTL.
+     */
     fun encodeLocationPin(
         seqNum: Int,
         ackNum: Int,
@@ -1130,6 +2001,9 @@ object BinaryFrameCodec {
         return packPlaintext(TYPE_LOCATION_PIN, seqNum, ackNum, timestampUTC, buffer.array(), obfuscateTimestamp)
     }
 
+    /**
+     * Encodes a Type `0x09` ([TYPE_VOICE_NOTE]) voice segment frame with optional micro-reply and ephemeral TTL metadata.
+     */
     fun encodeVoiceNote(
         seqNum: Int,
         ackNum: Int,
@@ -1197,6 +2071,9 @@ object BinaryFrameCodec {
         return packPlaintext(TYPE_VOICE_NOTE, seqNum, ackNum, timestampUTC, buffer.array(), obfuscateTimestamp)
     }
 
+    /**
+     * Encodes a Type `0x0A` ([POLL_SUBTYPE_CREATE]) frame creating a decentralized group poll.
+     */
     fun encodeGroupPollCreate(
         seqNum: Int,
         ackNum: Int,
@@ -1242,6 +2119,9 @@ object BinaryFrameCodec {
         return packPlaintext(TYPE_GROUP_POLL, seqNum, ackNum, timestampUTC, buffer.array(), obfuscateTimestamp)
     }
 
+    /**
+     * Encodes a Type `0x0A` ([POLL_SUBTYPE_VOTE]) frame recording [selectedOptionsBitmask] for [pollId].
+     */
     fun encodeGroupPollVote(
         seqNum: Int,
         ackNum: Int,
@@ -1294,6 +2174,9 @@ object BinaryFrameCodec {
         return packPlaintext(TYPE_GROUP_POLL, seqNum, ackNum, timestampUTC, buffer.array(), obfuscateTimestamp)
     }
 
+    /**
+     * Encodes a Type `0x0B` ([TYPE_SAFETY_CANARY]) emergency alert frame for covert dispatch in Poisson slots.
+     */
     fun encodeSafetyCanary(
         seqNum: Int,
         ackNum: Int,
@@ -1947,6 +2830,9 @@ object BinaryFrameCodec {
     // AEAD ENVELOPE (Creates exactly MAX_FRAME_PAYLOAD_BYTES)
     // ==========================================
 
+    /**
+     * Builds 1-on-1 AEAD Additional Authenticated Data (AAD) by concatenating [target] and UTF-8 [direction].
+     */
     fun buildAad(target: ByteArray, direction: String): ByteArray {
         val dirBytes = direction.toByteArray(Charsets.UTF_8)
         val aad = ByteArray(target.size + dirBytes.size)
@@ -1955,6 +2841,9 @@ object BinaryFrameCodec {
         return aad
     }
 
+    /**
+     * Encrypts an 872-byte [plaintext] block under [key] and [aad] into an exact 900-byte wire frame.
+     */
     fun packAeadFrame(
         key: ByteArray,
         plaintext: ByteArray,
@@ -1973,6 +2862,9 @@ object BinaryFrameCodec {
         return frame
     }
 
+    /**
+     * Encrypts an 872-byte [plaintext] block using AAD derived from [target] and [direction].
+     */
     fun packAeadFrame(
         key: ByteArray,
         plaintext: ByteArray,
@@ -1983,6 +2875,9 @@ object BinaryFrameCodec {
         return packAeadFrame(key, plaintext, aad)
     }
 
+    /**
+     * Decrypts and authenticates a 900-byte [frame] under [key] and [aad], returning its decoded [FrameMessage].
+     */
     fun unpackAeadFrame(
         key: ByteArray,
         frame: ByteArray,
@@ -2572,6 +3467,9 @@ object BinaryFrameCodec {
         }
     }
 
+    /**
+     * Decrypts and decodes a 900-byte [frame] using AAD derived from [target] and [direction].
+     */
     fun unpackAeadFrame(
         key: ByteArray,
         frame: ByteArray,
@@ -2582,6 +3480,9 @@ object BinaryFrameCodec {
         return unpackAeadFrame(key, frame, aad)
     }
 
+    /**
+     * Builds group AEAD Additional Authenticated Data (AAD) by concatenating `target || groupId || senderMemberId`.
+     */
     fun buildGroupAad(target: ByteArray, groupId: ByteArray, senderMemberId: ByteArray): ByteArray {
         val aad = ByteArray(target.size + groupId.size + senderMemberId.size)
         System.arraycopy(target, 0, aad, 0, target.size)
@@ -2590,6 +3491,9 @@ object BinaryFrameCodec {
         return aad
     }
 
+    /**
+     * Encrypts an 872-byte group [plaintext] into an exact 900-byte frame bound to [target], [groupId], and [senderMemberId].
+     */
     fun packGroupAeadFrame(
         key: ByteArray,
         plaintext: ByteArray,
@@ -2601,6 +3505,9 @@ object BinaryFrameCodec {
         return packAeadFrame(key, plaintext, aad)
     }
 
+    /**
+     * Decrypts and decodes a 900-byte group [frame] bound to [target], [groupId], and [senderMemberId].
+     */
     fun unpackGroupAeadFrame(
         key: ByteArray,
         frame: ByteArray,

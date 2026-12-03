@@ -8,6 +8,7 @@ import android.provider.MediaStore
 import java.io.File
 import java.io.FileOutputStream
 
+/** Helper for persisting decrypted PNG images into the Android device's public photo gallery. */
 object ImageGallerySaver {
 
     /**

@@ -29,32 +29,66 @@ import java.util.concurrent.atomic.AtomicLong
  */
 object MessageDebugLogger {
 
+    /** Enables or disables structured debug logging and traffic timeline recording. */
     var isEnabled: Boolean = BuildConfig.DEBUG
+
+    /** Total number of structured log banners emitted since process start. */
     val emitCount = AtomicInteger(0)
 
+    /**
+     * Classification of DHT frame emissions displayed in the debug traffic timeline.
+     */
     enum class TrafficPacketCategory {
+        /** User-initiated encrypted message or media chunk frame. */
         REAL_MESSAGE,
+        /** Empty cover-traffic slot emitted to maintain uniform frame cadence. */
         COVER_TRAFFIC,
+        /** Dummy Poisson chaff packet sent to a disposable random target. */
         POISSON_NOISE,
+        /** Indistinguishable cover-traffic acknowledgment frame. */
         COVER_ACK,
+        /** Blind cooperative republication of a cached DHT record. */
         BLIND_REPUBLISH,
+        /** Protocol control frame such as handshake, rekey, or group control. */
         CONTROL_FRAME
     }
 
+    /**
+     * Single debug-only timeline entry representing a DHT frame transmission or receipt.
+     *
+     * @property id Monotonic event identifier.
+     * @property timestampMs UTC epoch timestamp in milliseconds.
+     * @property category Packet category for timeline coloring and filtering.
+     * @property direction Traffic direction (`"OUTGOING"` or `"INCOMING"`).
+     * @property frameSizeBytes Wire payload size in bytes (nominally 900 bytes).
+     * @property targetHashPrefix First 8 hex characters of the BEP-44 target hash.
+     * @property label Short human-readable frame type label.
+     * @property intervalSeconds Optional inter-arrival interval in seconds for Poisson shaping visualization.
+     */
     data class TrafficTimelineEvent(
+        /** Monotonic event identifier. */
         val id: Long,
+        /** UTC epoch timestamp in milliseconds. */
         val timestampMs: Long,
+        /** Packet category for timeline coloring and filtering. */
         val category: TrafficPacketCategory,
+        /** Traffic direction (`"OUTGOING"` or `"INCOMING"`). */
         val direction: String,
+        /** Wire payload size in bytes (nominally 900 bytes). */
         val frameSizeBytes: Int,
+        /** First 8 hex characters of the BEP-44 target hash. */
         val targetHashPrefix: String,
+        /** Short human-readable frame type label. */
         val label: String,
+        /** Optional inter-arrival interval in seconds for Poisson shaping visualization. */
         val intervalSeconds: Double? = null
     )
 
     private const val MAX_TRAFFIC_EVENTS = 120
     private val nextTrafficEventId = AtomicLong(0L)
     private val _trafficEvents = MutableStateFlow<List<TrafficTimelineEvent>>(emptyList())
+
+    /** Reactive ring buffer of recent debug-only [TrafficTimelineEvent] entries. */
     val trafficEvents: StateFlow<List<TrafficTimelineEvent>> = _trafficEvents.asStateFlow()
 
     private fun recordTrafficEvent(
@@ -110,6 +144,9 @@ object MessageDebugLogger {
         )
     }
 
+    /**
+     * Clears all recorded events from the [trafficEvents] debug timeline stream.
+     */
     fun clearTrafficEvents() {
         synchronized(this) {
             _trafficEvents.value = emptyList()
@@ -162,6 +199,16 @@ object MessageDebugLogger {
     // OUTGOING MESSAGES (SENT TO SERVER / DHT)
     // ==========================================
 
+    /**
+     * Logs metadata for an outgoing `TYPE_TEXT_MESSAGE` (`0x02`) frame without exposing plaintext or key material.
+     *
+     * @param contactId Contact identifier (hashed before emission).
+     * @param textLength UTF-8 byte length of the encrypted text payload.
+     * @param slot Ratchet slot parameters defining the DHT target and ephemeral Ed25519 key.
+     * @param seqNum Monotonic message sequence number.
+     * @param ackNum Latest acknowledged peer sequence number.
+     * @param frame Full encrypted 900-byte DHT frame.
+     */
     fun logOutgoingTextMessage(
         contactId: String,
         textLength: Int,
@@ -226,6 +273,17 @@ object MessageDebugLogger {
         emitLog("MESSAGE SENT TO DHT SERVER [TEXT]", jsonMap)
     }
 
+    /**
+     * Logs metadata for an outgoing `TYPE_REKEY_OFFER` (`0x03`) post-quantum key rotation offer.
+     *
+     * @param contactId Contact identifier (hashed before emission).
+     * @param epoch Target rekey epoch number.
+     * @param slot Ratchet slot parameters used for transmission.
+     * @param seqNum Monotonic message sequence number.
+     * @param ackNum Latest acknowledged peer sequence number.
+     * @param mlKemPublicKeySize Size in bytes of the embedded hybrid/ML-KEM public key.
+     * @param frame Full encrypted 900-byte DHT frame.
+     */
     fun logOutgoingRekeyOffer(
         contactId: String,
         epoch: Long,
@@ -293,6 +351,16 @@ object MessageDebugLogger {
         emitLog("SENT PQC KEY ROTATION OFFER (REKEY OFFER)", jsonMap)
     }
 
+    /**
+     * Logs metadata for an outgoing `TYPE_REKEY_RESPONSE` (`0x04`) hybrid KEM encapsulation response.
+     *
+     * @param contactId Contact identifier (hashed before emission).
+     * @param epoch Target rekey epoch number.
+     * @param slot Ratchet slot parameters used for transmission.
+     * @param seqNum Monotonic message sequence number.
+     * @param ackNum Latest acknowledged peer sequence number.
+     * @param frame Full encrypted 900-byte DHT frame.
+     */
     fun logOutgoingRekeyResponse(
         contactId: String,
         epoch: Long,
@@ -359,6 +427,18 @@ object MessageDebugLogger {
         emitLog("SENT PQC ROTATION RESPONSE (REKEY RESPONSE)", jsonMap)
     }
 
+    /**
+     * Logs metadata for an outgoing `TYPE_CHUNK_DATA` (`0x05`) binary media chunk frame.
+     *
+     * @param contactId Contact identifier (hashed before emission).
+     * @param transferId Unique multipart transfer identifier bytes.
+     * @param chunkIndex Zero-based index of this chunk.
+     * @param totalChunks Total number of chunks in the transfer.
+     * @param dataSize Payload byte count carried by this chunk.
+     * @param target 20-byte BEP-44 target hash.
+     * @param seq BEP-44 mutable item sequence number.
+     * @param frame Full encrypted 900-byte DHT frame.
+     */
     fun logOutgoingChunkData(
         contactId: String,
         transferId: ByteArray,
@@ -422,6 +502,12 @@ object MessageDebugLogger {
         emitLog("SENT BINARY CHUNK [CHUNK ${chunkIndex + 1}/$totalChunks]", jsonMap)
     }
 
+    /**
+     * Logs metadata for Bob's outgoing `TYPE_HANDSHAKE_FINALIZE` (`0x01`) post-quantum handshake frame.
+     *
+     * @param seq BEP-44 mutable item sequence number.
+     * @param frameSize Size in bytes of the serialized handshake frame.
+     */
     fun logOutgoingBobHandshake(
         seq: Long,
         frameSize: Int
@@ -449,6 +535,17 @@ object MessageDebugLogger {
     // INCOMING MESSAGES (RECEIVED FROM SERVER / DHT)
     // ==========================================
 
+    /**
+     * Logs protocol and cryptographic structure metadata for a decrypted incoming DHT frame.
+     *
+     * @param contactId Optional contact identifier (hashed before emission).
+     * @param target 20-byte BEP-44 target hash where the frame was retrieved.
+     * @param seq BEP-44 mutable item sequence number.
+     * @param senderEdPublicKey Optional sender Ed25519 public key (hashed before emission).
+     * @param senderSignature Optional Ed25519 signature bytes used to record signature presence.
+     * @param frame Raw encrypted 900-byte frame fetched from the DHT.
+     * @param frameMsg Decoded frame header and typed payload.
+     */
     fun logIncomingMessage(
         contactId: String?,
         target: ByteArray,
@@ -726,6 +823,13 @@ object MessageDebugLogger {
         emitLog("RECEIVED MESSAGE FROM DHT SERVER [$typeLabel]", jsonMap)
     }
 
+    /**
+     * Logs Alice's receipt and decapsulation status for an incoming `TYPE_HANDSHAKE_FINALIZE` (`0x01`) frame.
+     *
+     * @param seq BEP-44 mutable item sequence number.
+     * @param frameSize Size in bytes of the received handshake frame.
+     * @param decapsulationSuccess Whether hybrid KEM decapsulation succeeded.
+     */
     fun logIncomingAliceHandshakeFinalize(
         seq: Long,
         frameSize: Int,
@@ -838,6 +942,13 @@ object MessageDebugLogger {
         }
     }
 
+    /**
+     * Formats an arbitrary Kotlin value (maps, collections, arrays, scalars) into pretty-printed JSON.
+     *
+     * @param value Value to serialize.
+     * @param indentLevel Current indentation depth in 2-space increments.
+     * @return Formatted JSON representation.
+     */
     fun toJsonString(value: Any?, indentLevel: Int = 0): String {
         return when (value) {
             null -> "null"

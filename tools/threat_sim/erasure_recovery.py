@@ -10,10 +10,15 @@ from pathlib import Path
 import numpy as np
 
 
+#: Total number of virtual DHT nodes per simulated topology.
 NODE_COUNT = 150
+#: Number of closest DHT replicas storing each record.
 REPLICAS_PER_RECORD = 8
+#: Number of shared-fate XOR neighborhoods partitioning the node ID space.
 NEIGHBORHOOD_COUNT = 16
+#: Reed-Solomon (data_shards, total_shards) coding profiles evaluated.
 CODING_OPTIONS = ((2, 3), (3, 4), (3, 5), (4, 6), (6, 9), (8, 12))
+#: Correlated loss scenarios as (independent_mortality, neighborhood_outage) pairs.
 LOSS_SCENARIOS = ((0.10, 0.05), (0.35, 0.15), (0.60, 0.25), (0.85, 0.40))
 
 
@@ -21,20 +26,35 @@ LOSS_SCENARIOS = ((0.10, 0.05), (0.35, 0.15), (0.60, 0.25), (0.85, 0.40))
 class RecoveryMetrics:
     """Paired Monte Carlo outcomes for one coding option and loss scenario."""
 
+    #: Provenance label indicating simulated model output.
     data_source: str
+    #: Number of paired Monte Carlo trials executed.
     trials: int
+    #: Per-node independent failure probability in the scenario.
     independent_mortality: float
+    #: Shared XOR-neighborhood correlated outage probability in the scenario.
     neighborhood_outage: float
+    #: Effective marginal per-node loss probability combining both failure modes.
     marginal_node_loss: float
+    #: Number of uncoded data shards k required for Reed-Solomon recovery.
     data_shards: int
+    #: Total coded shards n emitted per Reed-Solomon stripe.
     total_shards: int
+    #: Number of uncoded payload records evaluated per trial.
     payload_records: int
+    #: Total coded records stored across all stripes per trial.
     coded_records: int
+    #: Total initial replica PUT budget matched across erasure coding and replication.
     replica_put_budget: int
+    #: Empirical recovery rate achieved by Reed-Solomon erasure coding.
     erasure_recovery_rate: float
+    #: Empirical recovery rate of replication matched to the same PUT budget.
     same_budget_replication_rate: float
+    #: Empirical recovery rate of ordinary K-replica replication without budget matching.
     standard_replication_rate: float
+    #: Paired recovery advantage of erasure coding minus same-budget replication.
     paired_gain: float
+    #: Half-width of the 95% confidence interval for paired_gain.
     paired_gain_ci95_half: float
 
 

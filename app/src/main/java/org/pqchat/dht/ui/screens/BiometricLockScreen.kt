@@ -33,6 +33,17 @@ import androidx.compose.ui.unit.sp
 import org.pqchat.dht.data.settings.PinAuthResult
 import org.pqchat.dht.ui.theme.LocalAppColors
 
+/**
+ * Full-screen lock gate supporting numeric PIN entry (including Duress PIN detection)
+ * and optional Android BiometricPrompt authentication.
+ *
+ * @param onUnlockRequested Callback invoked to trigger the system biometric authentication prompt.
+ * @param onPinSubmitted Optional validator returning [PinAuthResult] for a submitted PIN string.
+ * @param onUnlockSuccess Callback invoked when normal PIN or biometric authentication succeeds.
+ * @param onDuressTriggered Callback invoked when the entered PIN matches the configured Duress PIN.
+ * @param isPinConfigured `true` when either an app lock PIN or Duress PIN is configured.
+ * @param isBiometricAvailable `true` when biometric unlock is enabled and available.
+ */
 @Composable
 fun BiometricLockScreen(
     onUnlockRequested: () -> Unit,

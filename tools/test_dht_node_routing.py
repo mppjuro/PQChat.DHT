@@ -4,6 +4,7 @@ from pathlib import Path
 import sys
 import unittest
 
+#: Path to the ``tools/`` directory added to ``sys.path`` for testbed imports.
 TOOLS_DIR = Path(__file__).resolve().parent
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
@@ -16,6 +17,7 @@ class DhtNodeRoutingTest(unittest.TestCase):
     """Verify read-only and pinned testbed nodes do not pollute routing tables."""
 
     def _make_node(self, allow_dynamic_peers: bool = True) -> DhtNode:
+        """Construct a deterministic local ``DhtNode`` instance for routing tests."""
         return DhtNode(
             node_id=b"\x11" * 20,
             ip="10.0.2.2",
@@ -24,6 +26,7 @@ class DhtNodeRoutingTest(unittest.TestCase):
         )
 
     def test_ignores_read_only_bep43_leaf_nodes(self):
+        """Verify BEP 43 read-only queries (``ro=1``) are not added to the routing table."""
         node = self._make_node(allow_dynamic_peers=True)
         leaf_id = b"\x22" * 20
         target = b"\x33" * 20
@@ -43,6 +46,7 @@ class DhtNodeRoutingTest(unittest.TestCase):
         self.assertEqual(resp["r"]["nodes"], b"")
 
     def test_ignores_external_senders_when_dynamic_peers_disabled(self):
+        """Verify non-cluster senders are excluded when ``allow_dynamic_peers`` is false."""
         node = self._make_node(allow_dynamic_peers=False)
         cluster_peer_id = b"\x44" * 20
         node.add_peer(cluster_peer_id, "10.0.2.2", 30001)

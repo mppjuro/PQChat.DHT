@@ -34,19 +34,30 @@ class DhtCluster:
         host: str = "127.0.0.1",
         seed: int = 42
     ):
+        """Initializes an isolated DHT cluster and populates Kademlia routing tables."""
         if num_nodes < 10 or num_nodes > 500:
             raise ValueError(f"num_nodes should be between 10 and 500, got {num_nodes}")
 
+        #: Total number of virtual DHT nodes in the cluster.
         self.num_nodes = num_nodes
+        #: Fraction of cluster nodes flagged as malicious Sybil observers.
         self.sybil_fraction = sybil_fraction
+        #: Starting UDP port assigned to Node 0.
         self.base_port = base_port
+        #: Host IPv4 address advertised by cluster nodes.
         self.host = host
+        #: Deterministic RNG seed used for node IDs and Sybil selection.
         self.seed = seed
+        #: Seeded random number generator for cluster topology setup.
         self.rng = random.Random(seed)
 
+        #: Shared telemetry logger capturing KRPC queries across nodes.
         self.logger = TelemetryLogger()
+        #: Ordered list of virtual DhtNode instances in the cluster.
         self.nodes: List[DhtNode] = []
+        #: Lookup map from UDP port number to DhtNode instance.
         self.node_by_port: Dict[int, DhtNode] = {}
+        #: Lookup map from 20-byte Node ID to DhtNode instance.
         self.node_by_id: Dict[bytes, DhtNode] = {}
 
         self._build_cluster()
@@ -137,14 +148,20 @@ class DhtCluster:
 class UdpClusterServerProtocol(asyncio.DatagramProtocol):
     """Asyncio UDP protocol for running the DHT cluster as a real network service."""
     def __init__(self, cluster: DhtCluster, port: int):
+        """Binds the UDP protocol handler to a cluster instance and listening port."""
+        #: Backing DhtCluster that processes incoming KRPC packets.
         self.cluster = cluster
+        #: Local UDP port represented by this virtual DHT node socket.
         self.port = port
+        #: Active asyncio datagram transport assigned upon connection_made.
         self.transport = None
 
     def connection_made(self, transport):
+        """Stores the asyncio datagram transport when the UDP endpoint opens."""
         self.transport = transport
 
     def datagram_received(self, data, addr):
+        """Routes incoming KRPC datagrams to the target cluster node and sends any reply."""
         import time
         now_ms = int(time.time() * 1000)
         sender_ip, sender_port = addr
@@ -160,6 +177,7 @@ class UdpClusterServerProtocol(asyncio.DatagramProtocol):
 
 
 async def run_cluster_server(host: str = "0.0.0.0", base_port: int = 30000, num_nodes: int = 50, advertised_ip: str = "10.0.2.2"):
+    """Starts an asyncio UDP server exposing all virtual DHT cluster nodes on consecutive ports."""
     cluster = DhtCluster(num_nodes=num_nodes, base_port=base_port, host=advertised_ip)
     # Disable unbounded in-memory query logging in long-running standalone daemon mode
     # and keep cluster routing tables pinned to advertised cluster endpoints (ignore NATed leaf ports)

@@ -20,33 +20,51 @@ import java.util.concurrent.atomic.AtomicBoolean
 class HistoricalTtlSampler(
     private val dhtClient: DhtClient,
     private val onSampleRecorded: (TtlSampleEvent) -> Unit,
+    /** Interval in milliseconds between consecutive DHT retention probe passes. */
     @Volatile var probeIntervalMs: Long = DEFAULT_PROBE_INTERVAL_MS,
     private val probeIntervalFlow: kotlinx.coroutines.flow.StateFlow<Long>? = null,
     private val resourceProfiler: org.pqchat.dht.debug.AndroidResourceProfiler? = null,
     private val networkTypeProvider: (() -> String)? = null
 ) {
+    /** Default interval and retention tracking bounds for [HistoricalTtlSampler]. */
     companion object {
+        /** Default interval between DHT retention sampling passes (15 minutes). */
         const val DEFAULT_PROBE_INTERVAL_MS = 15 * 60 * 1000L // 15 minutes
+        /** Maximum packet age tracked before sampling stops (72 hours). */
         const val MAX_TRACKED_AGE_MS = 72 * 60 * 60 * 1000L   // 72 hours
     }
 
+    /**
+     * Mutable tracking record for a single DHT target monitored for historical TTL expiration.
+     */
     data class TrackedPacket(
+        /** Full 20-byte SHA-1 DHT target identifier being probed. */
         val target: ByteArray,
+        /** Truncated 8-character hexadecimal prefix of [target] used for privacy-preserving logging. */
         val targetPrefix: String, // 8 hex chars
+        /** Epoch timestamp in milliseconds when the packet was first published to the DHT. */
         val initialPutEpochMs: Long,
+        /** Whether periodic republishing is enabled for this tracked packet. */
         val republishActive: Boolean,
+        /** Most recent epoch timestamp in milliseconds when at least one replica responded. */
         var lastSeenAliveMs: Long = initialPutEpochMs,
+        /** Whether this packet has been declared expired after consecutive probe misses or timeout. */
         var isExpired: Boolean = false,
+        /** Number of consecutive sampling passes that failed to observe any live replica. */
         var consecutiveMisses: Int = 0,
+        /** Republishing mode associated with this tracked packet. */
         var republishMode: RepublishMode = if (republishActive) RepublishMode.OWN_REPUBLISH else RepublishMode.NO_REPUBLISH,
+        /** Transport backend identifier where the record resides (for example `MAINLINE_BEP44` or `LIBP2P_KADEMLIA`). */
         val transportBackend: String = "MAINLINE_BEP44"
     ) {
+        /** Compares two [TrackedPacket] instances by [target] byte content and [transportBackend]. */
         override fun equals(other: Any?): Boolean {
             if (this === other) return true
             if (other !is TrackedPacket) return false
             return target.contentEquals(other.target) && transportBackend == other.transportBackend
         }
 
+        /** Computes a hash code from [target] content and [transportBackend]. */
         override fun hashCode(): Int = 31 * target.contentHashCode() + transportBackend.hashCode()
     }
 
@@ -55,6 +73,7 @@ class HistoricalTtlSampler(
     private var samplerJob: Job? = null
     private val isRunning = AtomicBoolean(false)
 
+    /** Returns the total number of packets registered for tracking, including expired entries. */
     fun trackedCount(): Int = trackedPackets.size
 
     private fun trackingKey(prefix: String, backend: String): String = "${backend}_${prefix}"
@@ -283,6 +302,7 @@ class HistoricalTtlSampler(
         return@withContext samplesCount
     }
 
+    /** Starts the background retention sampling loop using [sessionIdProvider] for emitted samples. */
     fun start(sessionIdProvider: () -> String) {
         if (isRunning.compareAndSet(false, true)) {
             samplerJob = scope.launch {
@@ -310,11 +330,15 @@ class HistoricalTtlSampler(
         }
     }
 
+    /** Stops the background retention sampling loop and cancels any active probe coroutine. */
     fun stop() {
         isRunning.set(false)
         samplerJob?.cancel()
     }
 
+    /** Returns the total number of tracked packet records, including expired targets. */
     fun getTrackedCount(): Int = trackedPackets.size
+
+    /** Returns the number of tracked packet targets that have not yet expired. */
     fun getActiveTrackingCount(): Int = trackedPackets.values.count { !it.isExpired }
 }

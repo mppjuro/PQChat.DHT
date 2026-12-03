@@ -21,6 +21,7 @@ import java.util.concurrent.ConcurrentLinkedQueue
 
 /** Adds redundancy to a complete logical BEP 44 value without changing its inner framing. */
 object WholeRecordCoding {
+    /** Maximum total shards supported for whole-record redundancy encoding. */
     const val MAX_SHARDS = 8
     private const val LOGICAL_BYTES = BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES
     private const val MAGIC = 0x50514352
@@ -29,44 +30,75 @@ object WholeRecordCoding {
     private const val BUCKET_SHIFT = 5
     private const val ADDRESS_ATTEMPTS = 256
 
+    /**
+     * Pre-encoded and ready-to-sign physical BEP-44 shard prepared for publication or tombstone replacement.
+     */
     data class WriteShard(
+        /** Zero-based shard index (`0` corresponds to the base rendezvous slot). */
         val index: Int,
+        /** 20-byte BEP-44 SHA-1 target address for this shard. */
         val target: ByteArray,
+        /** 900-byte encrypted shard payload (or random tombstone payload). */
         val value: ByteArray,
+        /** Monotonic BEP-44 sequence number used when publishing this shard. */
         val seq: Long,
+        /** 32-byte Ed25519 private signing seed for [target]. */
         val signingSeed: ByteArray
     ) : AutoCloseable {
+        /** Zeroes the ephemeral [signingSeed] buffer in memory. */
         override fun close() { signingSeed.fill(0) }
     }
 
+    /**
+     * Verified and decrypted whole-record shard recovered from an inbound BEP-44 [DhtLeafNode.MutableItem].
+     */
     class AuthenticatedShard internal constructor(
+        /** Zero-based shard index verified against the shard header and target. */
         val index: Int,
+        /** Number of systematic data shards required for recovery. */
         val dataShards: Int,
+        /** Total number of data and parity shards in this coded publication. */
         val totalShards: Int,
+        /** BEP-44 sequence number authenticated inside the shard header. */
         val seq: Long,
         internal val commitment: ByteArray,
         internal val bytes: ByteArray,
         internal val item: DhtLeafNode.MutableItem
     ) : AutoCloseable {
+        /** Zeroes decrypted shard bytes and SHA-256 commitment material in memory. */
         override fun close() {
             bytes.fill(0)
             commitment.fill(0)
         }
     }
 
+    /**
+     * Reconstructed 900-byte logical BEP-44 record along with transport lookup and parity telemetry.
+     */
     data class LogicalRecord(
+        /** Reconstructed 900-byte logical BEP-44 frame payload. */
         val v: ByteArray,
+        /** BEP-44 sequence number of the recovered publication. */
         val seq: Long,
+        /** Maximum peer query count observed across recovered shards. */
         val nodesQueried: Int,
+        /** Maximum responder count observed across recovered shards. */
         val nodesResponded: Int,
+        /** Maximum iterative lookup hop count observed across recovered shards. */
         val lookupHops: Int,
+        /** Original uncoded DHT item when the slot held a plain single-record publication, or null for coded recovery. */
         val originalItem: DhtLeafNode.MutableItem? = null,
+        /** Number of data shards configured for this publication (`1` when uncoded). */
         val dataShards: Int = 1,
+        /** Total number of shards configured for this publication (`1` when uncoded). */
         val totalShards: Int = 1,
+        /** Number of distinct shards received and authenticated during recovery. */
         val receivedShards: Int = 1,
+        /** True if parity shards were required because at least one systematic data shard was missing. */
         val usedParity: Boolean = false
     )
 
+    /** Returns true if `(dataShards, totalShards)` represents either uncoded `(1, 1)` or a valid `(k, n)` profile within [MAX_SHARDS]. */
     fun validProfile(dataShards: Int, totalShards: Int): Boolean =
         (dataShards == 1 && totalShards == 1) || (dataShards in 2 until totalShards && totalShards <= MAX_SHARDS)
 
