@@ -56,6 +56,43 @@ class ResearchTelemetryManager(
     companion object {
         const val DEFAULT_MAX_CSV_FILE_BYTES = 1_500_000L
         const val DEFAULT_MAX_CHUNK_ZIP_BYTES = 550_000L
+        const val BLINDED_EXPERIMENT_ZIP_FILENAME = "blinded_private_dht_experiment.zip"
+        const val DHT_RETENTION_STATS_FILENAME = "dht_retention_stats.json"
+        const val LIBP2P_CORRELATION_LOGS_FILENAME = "libp2p_correlation_logs.json"
+        const val SESSION_MANIFEST_FILENAME = "session_manifest.json"
+        const val MIN_EXPORT_PASSPHRASE_LENGTH = 12
+        const val MAX_LIBP2P_CORRELATION_LOG_ENTRIES = 2_000
+
+        val CORE_RESEARCH_CSV_FILENAMES: List<String> = listOf(
+            "research_telemetry_master.csv",
+            "research_packet_events.csv",
+            "research_ttl_samples.csv",
+            "research_republish_analysis.csv",
+            "research_resource_profile.csv",
+            "research_group_events.csv",
+            "research_traffic_intervals.csv",
+            "research_kademlia_convergence.csv",
+            "research_adversarial_events.csv"
+        )
+
+        private const val PASSPHRASE_ALPHABET =
+            "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
+
+        /** Generates a high-entropy 23-character passphrase for AES-256 experiment archive export. */
+        fun generateStrongExportPassphrase(): CharArray {
+            val rng = java.security.SecureRandom()
+            val chars = CharArray(23)
+            var idx = 0
+            for (group in 0 until 4) {
+                if (group > 0) {
+                    chars[idx++] = '-'
+                }
+                for (c in 0 until 5) {
+                    chars[idx++] = PASSPHRASE_ALPHABET[rng.nextInt(PASSPHRASE_ALPHABET.length)]
+                }
+            }
+            return chars
+        }
 
         private val STUDENT_T_95_TABLE = doubleArrayOf(
             12.7062, 4.3027, 3.1824, 2.7764, 2.5706, 2.4469, 2.3646, 2.3060, 2.2622, 2.2281,
@@ -258,6 +295,7 @@ class ResearchTelemetryManager(
         settingsManager?.transportMode?.value?.name ?: "AUTO_FALLBACK"
     )
     private val transportRecoveryCount = AtomicInteger(0)
+    private val libp2pCorrelationLogs = ConcurrentLinkedQueue<Libp2pCorrelationLogEntry>()
 
     private val telemetryDir: File by lazy {
         val base = baseDir
@@ -349,9 +387,13 @@ class ResearchTelemetryManager(
     val isRemoteUploadEnabled: Boolean
         get() = settingsManager?.isAnonymousStatsEnabled?.value == true
 
-    /** Backward-compatible alias for remote upload consent. Default FALSE. */
+    /** Offline closed-group experiment consent (full local CSVs, DHT retention, libp2p logs; zero Firebase). Default FALSE. */
+    val isOfflineExperimentEnabled: Boolean
+        get() = settingsManager?.offlineExperimentEnabled?.value == true
+
+    /** True when full telemetry recording is active (offline closed-group experiment or optional remote upload). */
     val isEnabled: Boolean
-        get() = isRemoteUploadEnabled
+        get() = isOfflineExperimentEnabled || isRemoteUploadEnabled
 
     /** Passive local measurement consent (device-only traces & local export). Default FALSE. */
     val isLocalMeasurementEnabled: Boolean
@@ -363,9 +405,9 @@ class ResearchTelemetryManager(
     val isActiveProbesEnabled: Boolean
         get() = settingsManager?.activeProbesEnabled?.value == true
 
-    /** True only when passive local measurement or remote upload consent is explicitly enabled. */
+    /** True only when passive local measurement, offline closed-group experiment, or remote upload consent is enabled. */
     val isSamplingNetwork: Boolean
-        get() = isLocalMeasurementEnabled || isRemoteUploadEnabled
+        get() = isLocalMeasurementEnabled || isOfflineExperimentEnabled || isRemoteUploadEnabled
 
     /** Records an offline/disconnected wait interval (ms) for coarse bucketed export. */
     fun recordOfflineDuration(durationMs: Long) {
@@ -1075,6 +1117,32 @@ class ResearchTelemetryManager(
             alsoMaster = true,
             masterRow = event.toMasterCsvRow()
         )
+        val correlationEntry = Libp2pCorrelationLogEntry(
+            eventId = event.eventId,
+            sessionId = sessionId,
+            timestampEpochMs = sample.timestampEpochMs,
+            isoTimestamp = event.isoTimestamp,
+            transportBackend = backendName,
+            configuredMode = sample.configuredMode.name,
+            operation = sample.operation,
+            targetPrefix = sample.targetPrefix.take(8),
+            rttMs = sample.rttMs,
+            success = sample.success,
+            wasFallback = sample.wasFallback,
+            raceWinner = sample.raceWinner,
+            nodesQueried = sample.nodesQueried,
+            nodesResponded = sample.nodesResponded,
+            lookupHops = sample.lookupHops,
+            autoNatStatus = sample.autoNatStatus.name,
+            usedCircuitRelay = sample.usedCircuitRelay,
+            torActive = sample.torActive,
+            networkType = netType,
+            errorBucket = if (sample.success) null else classifyTransportError(sample.errorCode)
+        )
+        libp2pCorrelationLogs.add(correlationEntry)
+        while (libp2pCorrelationLogs.size > MAX_LIBP2P_CORRELATION_LOG_ENTRIES) {
+            libp2pCorrelationLogs.poll()
+        }
         refreshLiveTransportFlows()
     }
 
@@ -1389,6 +1457,20 @@ class ResearchTelemetryManager(
         }
     }
 
+    fun getCoreResearchCsvFiles(): List<File> {
+        return listOf(
+            masterCsvFile,
+            packetEventsCsvFile,
+            ttlSamplesCsvFile,
+            republishSummaryCsvFile,
+            resourceProfileCsvFile,
+            groupEventsCsvFile,
+            trafficIntervalsCsvFile,
+            kademliaConvergenceCsvFile,
+            adversarialEventsCsvFile
+        )
+    }
+
     fun getRotatedCsvFiles(): List<File> {
         return telemetryDir.listFiles { f ->
             f.isFile && f.name.contains(".rot_") && f.name.endsWith(".csv")
@@ -1396,16 +1478,7 @@ class ResearchTelemetryManager(
     }
 
     fun getAllTelemetryCsvFiles(): List<File> {
-        val active = listOf(
-            masterCsvFile,
-            ttlSamplesCsvFile,
-            republishSummaryCsvFile,
-            resourceProfileCsvFile,
-            packetEventsCsvFile,
-            groupEventsCsvFile,
-            trafficIntervalsCsvFile,
-            kademliaConvergenceCsvFile,
-            adversarialEventsCsvFile,
+        val active = getCoreResearchCsvFiles() + listOf(
             transportComparisonCsvFile,
             transportRepublishCalibrationCsvFile
         )
@@ -2889,6 +2962,328 @@ class ResearchTelemetryManager(
             putExtra(Intent.EXTRA_SUBJECT, "PQChat Research Telemetry Bundle ($sessionId)")
             putExtra(Intent.EXTRA_TEXT, "PQChat DHT Research Telemetry Bundle (session: $sessionId)")
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+    }
+
+    private fun countCsvDataRows(file: File): Int {
+        if (!file.exists() || file.length() == 0L) return 0
+        return try {
+            var lines = 0
+            file.bufferedReader(Charsets.UTF_8).use { reader ->
+                while (true) {
+                    val line = reader.readLine() ?: break
+                    if (line.isNotBlank()) lines++
+                }
+            }
+            (lines - 1).coerceAtLeast(0)
+        } catch (_: Exception) {
+            0
+        }
+    }
+
+    /**
+     * Returns an offline readiness summary across the 9 core CSV files, DHT retention statistics,
+     * and libp2p correlation logs without contacting any external service.
+     */
+    fun getResearchExportSummary(): ResearchExportSummary {
+        initCsvFiles()
+        return synchronized(csvLock) {
+            val coreStatuses = getCoreResearchCsvFiles().map { file ->
+                ResearchCsvFileStatus(
+                    fileName = file.name,
+                    exists = file.exists() && file.length() > 0L,
+                    sizeBytes = if (file.exists()) file.length() else 0L,
+                    dataRowCount = countCsvDataRows(file)
+                )
+            }
+            val transportStatuses = listOf(
+                transportComparisonCsvFile,
+                transportRepublishCalibrationCsvFile
+            ).map { file ->
+                ResearchCsvFileStatus(
+                    fileName = file.name,
+                    exists = file.exists() && file.length() > 0L,
+                    sizeBytes = if (file.exists()) file.length() else 0L,
+                    dataRowCount = countCsvDataRows(file)
+                )
+            }
+            val rotated = getRotatedCsvFiles()
+            val totalBytes = coreStatuses.sumOf { it.sizeBytes } +
+                transportStatuses.sumOf { it.sizeBytes } +
+                rotated.sumOf { it.length() }
+            val ttlStats = computeTtlStats()
+            val survivalRate = (ttlStats["survivalRatePercent"] as? Number)?.toDouble() ?: 0.0
+            ResearchExportSummary(
+                sessionId = sessionId,
+                archiveFilename = BLINDED_EXPERIMENT_ZIP_FILENAME,
+                coreCsvFiles = coreStatuses,
+                transportCsvFiles = transportStatuses,
+                rotatedCsvCount = rotated.size,
+                totalCsvBytes = totalBytes,
+                totalEvents = eventsCount.value,
+                ttlSamplesCount = ttlSamplesCount.value,
+                ttlSurvivalRatePercent = survivalRate,
+                mainlineOpsCount = mainlineOpsCount.value,
+                libp2pOpsCount = libp2pOpsCount.value,
+                libp2pCorrelationEntriesCount = libp2pCorrelationLogs.size,
+                transportFailoverCount = transportFailoverCount.value,
+                isOfflineExperimentEnabled = isOfflineExperimentEnabled,
+                isActiveProbesEnabled = isActiveProbesEnabled,
+                isRemoteUploadEnabled = isRemoteUploadEnabled
+            )
+        }
+    }
+
+    /** Builds deterministic JSON for DHT retention statistics and survival curves. */
+    fun buildDhtRetentionStatsJson(): String {
+        val now = clockProvider()
+        val payload = linkedMapOf<String, Any?>(
+            "schemaVersion" to 2,
+            "sessionId" to sessionId,
+            "generatedEpochMs" to now,
+            "isoGeneratedAt" to formatEpochIso(now),
+            "offlineOnly" to !isRemoteUploadEnabled,
+            "ttlSummary" to computeTtlStats(),
+            "republishSummary" to computeRepublishStats(),
+            "dhtRetentionAndConvergence" to computeDhtConvergenceStats().toMap(),
+            "retentionCurve" to computeRetentionCurveStats().map { it.toMap() },
+            "replicaSurvivalByMode" to computeReplicaSurvivalByMode().map { it.toMap() },
+            "ed25519SignatureStats" to computeEd25519SignatureStats()
+        )
+        return toJsonString(payload, indent = 0)
+    }
+
+    /** Builds deterministic JSON for Mainline BEP-44 vs libp2p correlation logs and comparison stats. */
+    fun buildLibp2pCorrelationLogsJson(): String {
+        val now = clockProvider()
+        val entries = libp2pCorrelationLogs.toList()
+        val payload = linkedMapOf<String, Any?>(
+            "schemaVersion" to 2,
+            "sessionId" to sessionId,
+            "generatedEpochMs" to now,
+            "isoGeneratedAt" to formatEpochIso(now),
+            "offlineOnly" to !isRemoteUploadEnabled,
+            "transportComparison" to computeTransportComparisonStats().toMap(),
+            "correlationEntriesCount" to entries.size,
+            "correlationLogs" to entries.map { it.toMap() }
+        )
+        return toJsonString(payload, indent = 0)
+    }
+
+    /**
+     * Packages all 9 core telemetry CSVs, transport CSVs, rotated CSV segments, DHT retention stats,
+     * libp2p correlation logs, and SHA-256 integrity manifest into an AES-256 password-encrypted
+     * `blinded_private_dht_experiment.zip` archive strictly offline without staging plaintext ZIPs.
+     */
+    fun buildEncryptedBlindedExperimentBundle(
+        password: CharArray,
+        outputDir: File = File(telemetryDir, "exports"),
+        testerTag: String? = null
+    ): EncryptedExperimentBundleResult {
+        require(password.size >= MIN_EXPORT_PASSPHRASE_LENGTH && password.any { !it.isWhitespace() }) {
+            "Archive passphrase must be at least $MIN_EXPORT_PASSPHRASE_LENGTH non-whitespace characters."
+        }
+        try {
+            resourceProfiler?.exportToCsvFile(telemetryDir, "research_resource_profile.csv")
+        } catch (_: Exception) {}
+        initCsvFiles()
+
+        val entries = LinkedHashMap<String, ByteArray>()
+        synchronized(csvLock) {
+            val allCsv = (getCoreResearchCsvFiles() +
+                listOf(transportComparisonCsvFile, transportRepublishCalibrationCsvFile) +
+                getRotatedCsvFiles()).distinctBy { it.name }
+            for (csvFile in allCsv) {
+                if (csvFile.exists()) {
+                    entries[csvFile.name] = csvFile.readBytes()
+                }
+            }
+        }
+
+        entries[DHT_RETENTION_STATS_FILENAME] = buildDhtRetentionStatsJson().toByteArray(Charsets.UTF_8)
+        entries[LIBP2P_CORRELATION_LOGS_FILENAME] = buildLibp2pCorrelationLogsJson().toByteArray(Charsets.UTF_8)
+
+        val entryChecksums = LinkedHashMap<String, String>()
+        for ((name, data) in entries) {
+            entryChecksums[name] = computeSha256(data)
+        }
+
+        val now = clockProvider()
+        val manifest = SessionManifest(
+            sessionId = sessionId,
+            appVersion = try { BuildConfig.VERSION_NAME } catch (_: Throwable) { "1.0.0" },
+            versionCode = try { BuildConfig.VERSION_CODE } catch (_: Throwable) { 1 },
+            deviceModel = Build.MODEL ?: "GenericAndroid",
+            androidVersion = Build.VERSION.SDK_INT,
+            createdEpochMs = now,
+            isoCreatedAt = formatEpochIso(now),
+            totalEvents = eventsCount.value,
+            firstSendCount = firstSendCount.value,
+            ownRepublishCount = ownRepublishCount.value,
+            crowdRepublishCount = crowdRepublishCount.value,
+            packetsReceivedCount = packetsReceivedCount.value,
+            ttlSamplesCount = ttlSamplesCount.value,
+            fileChecksums = entryChecksums
+        )
+        manifest.manifestSha256 = computeSha256(manifest.toJsonString())
+
+        val sanitizedTag = testerTag
+            ?.replace(Regex("[^A-Za-z0-9_-]"), "")
+            ?.take(32)
+            ?.takeIf { it.isNotEmpty() }
+
+        val manifestPayload = linkedMapOf<String, Any?>(
+            "sessionId" to manifest.sessionId,
+            "appVersion" to manifest.appVersion,
+            "versionCode" to manifest.versionCode,
+            "deviceModel" to manifest.deviceModel,
+            "androidVersion" to manifest.androidVersion,
+            "createdEpochMs" to manifest.createdEpochMs,
+            "isoCreatedAt" to manifest.isoCreatedAt,
+            "totalEvents" to manifest.totalEvents,
+            "firstSendCount" to manifest.firstSendCount,
+            "ownRepublishCount" to manifest.ownRepublishCount,
+            "crowdRepublishCount" to manifest.crowdRepublishCount,
+            "packetsReceivedCount" to manifest.packetsReceivedCount,
+            "ttlSamplesCount" to manifest.ttlSamplesCount,
+            "archiveFilename" to BLINDED_EXPERIMENT_ZIP_FILENAME,
+            "encryption" to "ZIP_AES_256",
+            "offlineOnly" to !isRemoteUploadEnabled,
+            "fileChecksums" to entryChecksums,
+            "manifestSha256" to manifest.manifestSha256
+        )
+        if (sanitizedTag != null) {
+            manifestPayload["cohortTag"] = sanitizedTag
+        }
+        entries[SESSION_MANIFEST_FILENAME] = toJsonString(manifestPayload, indent = 0).toByteArray(Charsets.UTF_8)
+
+        outputDir.mkdirs()
+        val targetFile = File(outputDir, BLINDED_EXPERIMENT_ZIP_FILENAME)
+        val tmpFile = File.createTempFile("blinded_exp_", ".zip.tmp", outputDir)
+        try {
+            net.lingala.zip4j.io.outputstream.ZipOutputStream(tmpFile.outputStream().buffered(), password).use { zos ->
+                for ((name, data) in entries) {
+                    val params = net.lingala.zip4j.model.ZipParameters().apply {
+                        fileNameInZip = name
+                        isEncryptFiles = true
+                        encryptionMethod = net.lingala.zip4j.model.enums.EncryptionMethod.AES
+                        aesKeyStrength = net.lingala.zip4j.model.enums.AesKeyStrength.KEY_STRENGTH_256
+                    }
+                    zos.putNextEntry(params)
+                    zos.write(data)
+                    zos.closeEntry()
+                }
+            }
+            if (targetFile.exists()) {
+                targetFile.delete()
+            }
+            if (!tmpFile.renameTo(targetFile)) {
+                tmpFile.copyTo(targetFile, overwrite = true)
+                tmpFile.delete()
+            }
+            return EncryptedExperimentBundleResult(
+                archiveFile = targetFile,
+                sizeBytes = targetFile.length(),
+                entryCount = entries.size,
+                entryChecksums = entryChecksums,
+                manifestSha256 = manifest.manifestSha256,
+                encryptionSpec = "ZIP_AES_256"
+            )
+        } catch (error: Throwable) {
+            tmpFile.delete()
+            throw error
+        }
+    }
+
+    /**
+     * Generates the AES-256 encrypted `blinded_private_dht_experiment.zip` inside `cacheDir/research_exports`
+     * and builds a FileProvider-backed Android Sharesheet `ACTION_SEND` Intent without any Google/Firebase services.
+     */
+    suspend fun createEncryptedExperimentShareIntent(
+        context: Context,
+        password: CharArray,
+        testerTag: String? = null,
+        fileUriProvider: (Context, File) -> Uri = { ctx, file ->
+            FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", file)
+        }
+    ): Pair<Intent, EncryptedExperimentBundleResult> = withContext(Dispatchers.IO) {
+        val exportsDir = File(context.cacheDir, "research_exports").apply { mkdirs() }
+        val result = buildEncryptedBlindedExperimentBundle(
+            password = password,
+            outputDir = exportsDir,
+            testerTag = testerTag
+        )
+        val uri = fileUriProvider(context, result.archiveFile)
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "application/zip"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(Intent.EXTRA_TITLE, BLINDED_EXPERIMENT_ZIP_FILENAME)
+            putExtra(Intent.EXTRA_SUBJECT, "PQChat Blinded DHT Experiment ($sessionId)")
+            putExtra(
+                Intent.EXTRA_TEXT,
+                "Encrypted AES-256 research archive ($BLINDED_EXPERIMENT_ZIP_FILENAME, ${result.entryCount} files)."
+            )
+            clipData = android.content.ClipData.newRawUri(BLINDED_EXPERIMENT_ZIP_FILENAME, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        intent to result
+    }
+
+    private fun escapeJson(value: String): String {
+        val sb = StringBuilder(value.length + 8)
+        for (ch in value) {
+            when (ch) {
+                '\\' -> sb.append("\\\\")
+                '"' -> sb.append("\\\"")
+                '\b' -> sb.append("\\b")
+                '\u000C' -> sb.append("\\f")
+                '\n' -> sb.append("\\n")
+                '\r' -> sb.append("\\r")
+                '\t' -> sb.append("\\t")
+                else -> {
+                    if (ch.code < 0x20) {
+                        sb.append(String.format(java.util.Locale.US, "\\u%04x", ch.code))
+                    } else {
+                        sb.append(ch)
+                    }
+                }
+            }
+        }
+        return sb.toString()
+    }
+
+    private fun toJsonString(value: Any?, indent: Int): String {
+        val pad = "  ".repeat(indent)
+        val childPad = "  ".repeat(indent + 1)
+        return when (value) {
+            null -> "null"
+            is Boolean -> value.toString()
+            is Int, is Long, is Short, is Byte -> value.toString()
+            is Double -> if (value.isFinite()) String.format(java.util.Locale.US, "%.6f", value) else "0.0"
+            is Float -> if (value.isFinite()) String.format(java.util.Locale.US, "%.6f", value.toDouble()) else "0.0"
+            is Number -> value.toString()
+            is String -> "\"${escapeJson(value)}\""
+            is Map<*, *> -> {
+                if (value.isEmpty()) "{}"
+                else value.entries.joinToString(
+                    prefix = "{\n",
+                    postfix = "\n$pad}",
+                    separator = ",\n"
+                ) { (k, v) ->
+                    "$childPad\"${escapeJson(k.toString())}\": ${toJsonString(v, indent + 1)}"
+                }
+            }
+            is Collection<*> -> {
+                if (value.isEmpty()) "[]"
+                else value.joinToString(
+                    prefix = "[\n",
+                    postfix = "\n$pad]",
+                    separator = ",\n"
+                ) { item ->
+                    "$childPad${toJsonString(item, indent + 1)}"
+                }
+            }
+            else -> "\"${escapeJson(value.toString())}\""
         }
     }
 

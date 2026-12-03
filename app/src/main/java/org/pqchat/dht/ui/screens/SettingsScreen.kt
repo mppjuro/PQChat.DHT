@@ -58,7 +58,8 @@ import org.pqchat.dht.ui.viewmodel.ChatViewModel
 fun SettingsScreen(
     viewModel: ChatViewModel,
     onBack: () -> Unit,
-    onOpenSelfNotes: () -> Unit
+    onOpenSelfNotes: () -> Unit,
+    onOpenExportResearchData: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val appColors = LocalAppColors.current
@@ -116,6 +117,7 @@ fun SettingsScreen(
     val autoNatStatus by viewModel.autoNatStatus.collectAsState()
 
     val isAnonymousStatsEnabled by viewModel.isAnonymousStatsEnabled.collectAsState()
+    val isOfflineExperimentEnabled by viewModel.isOfflineExperimentEnabled.collectAsState()
     val statsProbeIntervalMs by viewModel.statsProbeIntervalMs.collectAsState()
     val researchEventsCount by viewModel.researchEventsCount.collectAsState()
     val researchFirstSendCount by viewModel.researchFirstSendCount.collectAsState()
@@ -1800,6 +1802,50 @@ fun SettingsScreen(
                     .border(1.dp, appColors.border, RoundedCornerShape(16.dp))
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
+                    Text(
+                        text = "Closed-Group Offline Experiment Export",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = appColors.textPrimary,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = if (isOfflineExperimentEnabled) {
+                            "Offline experiment recording: Active • Exports AES-256 blinded_private_dht_experiment.zip without Google or Firebase."
+                        } else {
+                            "Offline experiment recording: Inactive • Package 9 CSVs, DHT retention stats, and libp2p logs into an AES-256 ZIP without Google or Firebase."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (isOfflineExperimentEnabled) appColors.primary else appColors.textSecondary,
+                        modifier = Modifier.padding(top = 4.dp, bottom = 12.dp)
+                    )
+                    Button(
+                        onClick = onOpenExportResearchData,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = appColors.primary,
+                            contentColor = Color.Black
+                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("settings_open_export_research_data_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Lock,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Export Research Data",
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+
+                    HorizontalDivider(
+                        color = appColors.border,
+                        modifier = Modifier.padding(vertical = 16.dp)
+                    )
+
                     Text(
                         text = "🔬 Anonymous Telemetry & Retention Analysis",
                         style = MaterialTheme.typography.titleSmall,

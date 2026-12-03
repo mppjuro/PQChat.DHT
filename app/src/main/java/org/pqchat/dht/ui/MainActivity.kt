@@ -182,6 +182,9 @@ fun MainAppNavigation(
                 }
                 currentScreen = Screen.ContactList
             }
+            is Screen.ExportResearchData -> {
+                currentScreen = Screen.Settings
+            }
             is Screen.Handshake -> {
                 viewModel.resetHandshakeState()
                 currentScreen = Screen.ContactList
@@ -228,7 +231,17 @@ fun MainAppNavigation(
                 onOpenSelfNotes = {
                     viewModel.openSelfNotes()
                     currentScreen = Screen.Chat(ChatRepository.SELF_CONTACT_ID)
+                },
+                onOpenExportResearchData = {
+                    currentScreen = Screen.ExportResearchData
                 }
+            )
+        }
+
+        is Screen.ExportResearchData -> {
+            ExportResearchDataScreen(
+                viewModel = viewModel,
+                onBack = { currentScreen = Screen.Settings }
             )
         }
 
@@ -274,6 +287,7 @@ fun MainAppNavigation(
 sealed class Screen {
     object ContactList : Screen()
     object Settings : Screen()
+    object ExportResearchData : Screen()
     data class Handshake(val isBob: Boolean) : Screen()
     data class Chat(val contactId: String) : Screen()
     object Diagnostics : Screen()
@@ -284,6 +298,7 @@ sealed class Screen {
                 when (screen) {
                     is ContactList -> listOf("ContactList")
                     is Settings -> listOf("Settings")
+                    is ExportResearchData -> listOf("ExportResearchData")
                     is Handshake -> listOf("Handshake", screen.isBob.toString())
                     is Chat -> listOf("Chat", screen.contactId)
                     is Diagnostics -> listOf("Diagnostics")
@@ -292,6 +307,7 @@ sealed class Screen {
             restore = { saved ->
                 when (saved.firstOrNull()) {
                     "Settings" -> Settings
+                    "ExportResearchData" -> ExportResearchData
                     "Handshake" -> Handshake(isBob = saved.getOrNull(1)?.toBooleanStrictOrNull() ?: false)
                     "Chat" -> saved.getOrNull(1)?.let { Chat(it) } ?: ContactList
                     "Diagnostics" -> Diagnostics

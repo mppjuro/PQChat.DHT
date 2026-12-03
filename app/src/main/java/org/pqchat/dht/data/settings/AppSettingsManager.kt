@@ -244,6 +244,12 @@ class AppSettingsManager(
     private val _activeProbesEnabled = MutableStateFlow(prefs?.getBoolean(KEY_ACTIVE_PROBES, false) ?: false)
     val activeProbesEnabled: StateFlow<Boolean> = _activeProbesEnabled.asStateFlow()
 
+    // 4. Closed-group offline experiment telemetry consent (full local CSVs, DHT retention, libp2p logs; zero Firebase)
+    private val _offlineExperimentEnabled = MutableStateFlow(
+        prefs?.getBoolean(KEY_OFFLINE_EXPERIMENT, false) ?: false
+    )
+    val offlineExperimentEnabled: StateFlow<Boolean> = _offlineExperimentEnabled.asStateFlow()
+
     // Bounded retention window for local raw traces (default 7 days, clamped 1h..30d)
     private val _localTraceRetentionMs = MutableStateFlow(
         prefs?.getLong(KEY_LOCAL_TRACE_RETENTION_MS, DEFAULT_LOCAL_TRACE_RETENTION_MS)
@@ -261,6 +267,11 @@ class AppSettingsManager(
         _activeProbesEnabled.value = enabled
     }
 
+    fun setOfflineExperimentEnabled(enabled: Boolean) {
+        prefs?.edit()?.putBoolean(KEY_OFFLINE_EXPERIMENT, enabled)?.apply()
+        _offlineExperimentEnabled.value = enabled
+    }
+
     fun setLocalTraceRetentionMs(millis: Long) {
         val bounded = millis.coerceIn(MIN_LOCAL_TRACE_RETENTION_MS, MAX_LOCAL_TRACE_RETENTION_MS)
         prefs?.edit()?.putLong(KEY_LOCAL_TRACE_RETENTION_MS, bounded)?.apply()
@@ -271,6 +282,7 @@ class AppSettingsManager(
         setAnonymousStatsEnabled(false)
         setActiveProbesEnabled(false)
         setLocalResearchEnabled(false)
+        setOfflineExperimentEnabled(false)
     }
 
     private val _statsProbeIntervalMs = MutableStateFlow(
@@ -919,6 +931,7 @@ class AppSettingsManager(
         private const val KEY_ANONYMOUS_STATS = "anonymous_stats_enabled"
         private const val KEY_LOCAL_RESEARCH = "local_research_enabled"
         private const val KEY_ACTIVE_PROBES = "research_active_probes_enabled"
+        private const val KEY_OFFLINE_EXPERIMENT = "research_offline_experiment_enabled"
         private const val KEY_LOCAL_TRACE_RETENTION_MS = "research_local_trace_retention_ms"
         private const val KEY_STATS_PROBE_INTERVAL = "stats_probe_interval"
         const val MIN_LOCAL_TRACE_RETENTION_MS = 60L * 60L * 1000L // 1 hour

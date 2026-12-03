@@ -546,8 +546,10 @@ class ChatViewModel @JvmOverloads constructor(
         }
     }
 
-    // Master's Thesis Research Telemetry & Firebase Sync
+    // Master's Thesis Research Telemetry & Offline Experiment Export
     val isAnonymousStatsEnabled: StateFlow<Boolean> = settingsManager.isAnonymousStatsEnabled
+    val isOfflineExperimentEnabled: StateFlow<Boolean> = settingsManager.offlineExperimentEnabled
+    val isActiveProbesEnabled: StateFlow<Boolean> = settingsManager.activeProbesEnabled
     val statsProbeIntervalMs: StateFlow<Long> = settingsManager.statsProbeIntervalMs
 
     val researchTelemetry: org.pqchat.dht.research.ResearchTelemetryManager?
@@ -602,8 +604,38 @@ class ChatViewModel @JvmOverloads constructor(
         settingsManager.setAnonymousStatsEnabled(enabled)
     }
 
+    fun setOfflineExperimentEnabled(enabled: Boolean) {
+        settingsManager.setOfflineExperimentEnabled(enabled)
+    }
+
+    fun setActiveProbesEnabled(enabled: Boolean) {
+        settingsManager.setActiveProbesEnabled(enabled)
+    }
+
     fun setStatsProbeIntervalMs(millis: Long) {
         settingsManager.setStatsProbeIntervalMs(millis)
+    }
+
+    fun getResearchExportSummary(): org.pqchat.dht.research.ResearchExportSummary? {
+        return researchTelemetry?.getResearchExportSummary()
+    }
+
+    suspend fun createEncryptedExperimentShareIntent(
+        context: android.content.Context,
+        password: CharArray,
+        testerTag: String? = null
+    ): Pair<android.content.Intent, org.pqchat.dht.research.EncryptedExperimentBundleResult>? {
+        return researchTelemetry?.createEncryptedExperimentShareIntent(context, password, testerTag)
+    }
+
+    suspend fun buildEncryptedExperimentArchive(
+        outputDir: java.io.File,
+        password: CharArray,
+        testerTag: String? = null
+    ): org.pqchat.dht.research.EncryptedExperimentBundleResult? {
+        return kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            researchTelemetry?.buildEncryptedBlindedExperimentBundle(password, outputDir, testerTag)
+        }
     }
 
     fun triggerFirebaseSyncNow() {

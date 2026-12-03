@@ -1075,3 +1075,97 @@ data class DualStackComparisonSummary(
     )
 }
 
+/**
+ * Correlation log entry capturing Mainline BEP-44 vs libp2p Kademlia routing, failover,
+ * AutoNAT, Circuit Relay v2, and Tor transport correlation metadata without PII or keys.
+ */
+data class Libp2pCorrelationLogEntry(
+    val eventId: String = UUID.randomUUID().toString(),
+    val sessionId: String,
+    val timestampEpochMs: Long,
+    val isoTimestamp: String = formatEpochIso(timestampEpochMs),
+    val transportBackend: String,
+    val configuredMode: String,
+    val operation: String,
+    val targetPrefix: String,
+    val rttMs: Long,
+    val success: Boolean,
+    val wasFallback: Boolean,
+    val raceWinner: Boolean,
+    val nodesQueried: Int,
+    val nodesResponded: Int,
+    val lookupHops: Int,
+    val autoNatStatus: String,
+    val usedCircuitRelay: Boolean,
+    val torActive: Boolean,
+    val networkType: String,
+    val errorBucket: String?
+) {
+    fun toMap(): Map<String, Any?> = mapOf(
+        "eventId" to eventId,
+        "sessionId" to sessionId,
+        "timestampEpochMs" to timestampEpochMs,
+        "isoTimestamp" to isoTimestamp,
+        "transportBackend" to transportBackend,
+        "configuredMode" to configuredMode,
+        "operation" to operation,
+        "targetPrefix" to targetPrefix.take(8),
+        "rttMs" to rttMs,
+        "success" to success,
+        "wasFallback" to wasFallback,
+        "raceWinner" to raceWinner,
+        "nodesQueried" to nodesQueried,
+        "nodesResponded" to nodesResponded,
+        "lookupHops" to lookupHops,
+        "autoNatStatus" to autoNatStatus,
+        "usedCircuitRelay" to usedCircuitRelay,
+        "torActive" to torActive,
+        "networkType" to networkType,
+        "errorBucket" to errorBucket
+    )
+}
+
+/**
+ * Readiness status for a single telemetry CSV file included in the offline export archive.
+ */
+data class ResearchCsvFileStatus(
+    val fileName: String,
+    val exists: Boolean,
+    val sizeBytes: Long,
+    val dataRowCount: Int
+)
+
+/**
+ * Aggregated readiness summary shown on the offline Export Research Data settings screen.
+ */
+data class ResearchExportSummary(
+    val sessionId: String,
+    val archiveFilename: String,
+    val coreCsvFiles: List<ResearchCsvFileStatus>,
+    val transportCsvFiles: List<ResearchCsvFileStatus>,
+    val rotatedCsvCount: Int,
+    val totalCsvBytes: Long,
+    val totalEvents: Int,
+    val ttlSamplesCount: Int,
+    val ttlSurvivalRatePercent: Double,
+    val mainlineOpsCount: Int,
+    val libp2pOpsCount: Int,
+    val libp2pCorrelationEntriesCount: Int,
+    val transportFailoverCount: Int,
+    val isOfflineExperimentEnabled: Boolean,
+    val isActiveProbesEnabled: Boolean,
+    val isRemoteUploadEnabled: Boolean
+)
+
+/**
+ * Metadata for an AES-256 encrypted blinded experiment archive generated completely offline.
+ */
+data class EncryptedExperimentBundleResult(
+    val archiveFile: java.io.File,
+    val sizeBytes: Long,
+    val entryCount: Int,
+    val entryChecksums: Map<String, String>,
+    val manifestSha256: String,
+    val encryptionSpec: String = "ZIP_AES_256"
+)
+
