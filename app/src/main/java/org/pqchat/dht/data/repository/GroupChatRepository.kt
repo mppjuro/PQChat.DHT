@@ -3571,7 +3571,6 @@ internal class GroupChatRepository(
         val oldEpochDeferMs = if (ctx.isFastTestMode) 15_000L else 60_000L
         ctx.database?.dhtOutboxDao()?.deferByIdPrefix(
             idPrefix = "group-data/${group.groupId}/${group.groupEpoch}/%",
-            now = deferNow,
             nextAttemptAt = deferNow + oldEpochDeferMs
         )
 

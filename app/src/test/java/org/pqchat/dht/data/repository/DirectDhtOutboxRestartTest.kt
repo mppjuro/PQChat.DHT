@@ -277,13 +277,18 @@ class DirectDhtOutboxRestartTest {
                     seq = DhtClient.DEFAULT_MUTABLE_SEQ,
                     seed = seed,
                     packetClass = PacketClass.GROUP_MESSAGE.name,
-                    nextAttemptAt = now - 1_000L,
+                    nextAttemptAt = if (i % 2 == 0) now - 1_000L else now + 2_000L,
                     deadline = now + 60_000L,
                     remainingAttempts = 4
                 )
             }
             db.dhtOutboxDao().insertAll(epoch1Records)
-            db.dhtOutboxDao().deferByIdPrefix("group-data/g1/1/%", now, now + 15_000L)
+            db.dhtOutboxDao().deferByIdPrefix("group-data/g1/1/%", now + 15_000L)
+            val deferredEpoch1 = db.dhtOutboxDao().getDue(now + 10_000L, 200)
+            assertTrue(
+                "Rotation must defer in-flight old-epoch records with a future retry time",
+                deferredEpoch1.none { it.id.startsWith("group-data/g1/1/") }
+            )
 
             val epoch2Targets = mutableSetOf<String>()
             val epoch2Records = (0 until 3).map { i ->
