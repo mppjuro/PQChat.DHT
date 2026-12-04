@@ -91,8 +91,12 @@ data class OutboundPoissonFrame(
     val transportPacketType: TransportPacketType = TransportPacketType.fromPacketClass(packetClass),
     val forceDhtFallback: Boolean = false,
     val beforeSend: (suspend () -> Boolean)? = null,
-    val onSent: (suspend (success: Boolean) -> Unit)? = null
+    val onSent: (suspend (success: Boolean) -> Unit)? = null,
+    val onDhtFallbackStarted: (() -> org.pqchat.dht.network.transport.TransportFallbackTiming?)? = null,
+    val onDhtFallbackCompleted: ((org.pqchat.dht.network.transport.TransportFallbackTiming) -> Unit)? = null
 ) {
+    internal var enqueuedAtNanos: Long? = null
+
     /** Overwrites the private key seed [sk] and [payload] buffers with zeros. */
     fun zeroSensitiveMemory() {
         sk.fill(0)
@@ -135,7 +139,8 @@ internal suspend fun DhtClient.putScheduledFrame(frame: OutboundPoissonFrame): B
     val signature = frame.preSignedSig
     return if (this is DualStackDhtClient) {
         if (frame.forceDhtFallback && publicKey != null && signature != null) {
-            putFallbackChunkToDht(
+            val timing = frame.onDhtFallbackStarted?.invoke()
+            val result = putFallbackChunkToDht(
                 target = frame.target,
                 v = frame.payload,
                 seq = frame.seq,
@@ -144,7 +149,9 @@ internal suspend fun DhtClient.putScheduledFrame(frame: OutboundPoissonFrame): B
                 sig = signature,
                 skipLocalStore = frame.skipLocalStore,
                 packetType = frame.transportPacketType
-            ).success
+            )
+            timing?.let { frame.onDhtFallbackCompleted?.invoke(it) }
+            result.success
         } else if (publicKey != null && signature != null) {
             putMutablePreSignedForPacketType(
                 target = frame.target,
@@ -246,6 +253,7 @@ class OutboundPoissonQueue {
      */
     fun enqueue(frame: OutboundPoissonFrame) {
         synchronized(this) {
+            frame.enqueuedAtNanos = System.nanoTime()
             classQueues[frame.packetClass]!!.addLast(frame)
         }
         _enqueueCount.update { it + 1 }
@@ -262,11 +270,15 @@ class OutboundPoissonQueue {
         if (frames.isEmpty()) return
         val effectiveDummyFactory = if (isFastMode) null else dummyFactory
         synchronized(this) {
+            val enqueuedAtNanos = System.nanoTime()
             val isUrgent = frames.all { it.packetClass == PacketClass.URGENT_CONTROL }
             val targetClass = if (isUrgent) PacketClass.URGENT_CONTROL else PacketClass.GROUP_MESSAGE
             val targetQueue = classQueues[targetClass]!!
+            fun forQueue(frame: OutboundPoissonFrame) = frame.copy(packetClass = targetClass).also {
+                it.enqueuedAtNanos = enqueuedAtNanos
+            }
             if (frames.size == 1 && effectiveDummyFactory == null) {
-                targetQueue.addLast(frames[0].copy(packetClass = targetClass))
+                targetQueue.addLast(forQueue(frames[0]))
                 return@synchronized
             }
 
@@ -284,7 +296,7 @@ class OutboundPoissonQueue {
                     if (i > 0 && effectiveDummyFactory != null) {
                         interleaved.add(effectiveDummyFactory.invoke())
                     }
-                    interleaved.add(frames[i].copy(packetClass = targetClass))
+                    interleaved.add(forQueue(frames[i]))
                 }
             } else {
                 // Interleave frames across existing queue items with deterministic stride
@@ -302,7 +314,7 @@ class OutboundPoissonQueue {
                         if (effectiveDummyFactory != null && lastWasGroupFrame) {
                             interleaved.add(effectiveDummyFactory.invoke())
                         }
-                        interleaved.add(frames[frameIdx++].copy(packetClass = targetClass))
+                        interleaved.add(forQueue(frames[frameIdx++]))
                         lastWasGroupFrame = true
                     } else if (existingIdx < existing.size) {
                         interleaved.add(existing[existingIdx++])
@@ -314,7 +326,7 @@ class OutboundPoissonQueue {
                     if (effectiveDummyFactory != null && lastWasGroupFrame) {
                         interleaved.add(effectiveDummyFactory.invoke())
                     }
-                    interleaved.add(frames[frameIdx++].copy(packetClass = targetClass))
+                    interleaved.add(forQueue(frames[frameIdx++]))
                     lastWasGroupFrame = true
                 }
 
@@ -336,6 +348,7 @@ class OutboundPoissonQueue {
      */
     fun pushFront(frame: OutboundPoissonFrame) {
         synchronized(this) {
+            if (frame.enqueuedAtNanos == null) frame.enqueuedAtNanos = System.nanoTime()
             classQueues[frame.packetClass]!!.addFirst(frame)
         }
         _enqueueCount.update { it + 1 }

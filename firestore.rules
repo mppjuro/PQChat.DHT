@@ -32,6 +32,9 @@ service cloud.firestore {
                     && request.resource.data.metrics.crowdRepublishCount is int
                     && request.resource.data.metrics.packetsReceivedCount is int
                     && request.resource.data.metrics.ttlSamplesCount is int
+                    && (!('exactTransportMetricsV1' in request.resource.data.metrics) ||
+                        (request.resource.data.metrics.exactTransportMetricsV1 is map &&
+                         request.resource.data.metrics.exactTransportMetricsV1.size() <= 128))
                     // Payload size constraints (protects against oversized uploads / resource exhaustion)
                     && (!('bundleZipSizeBytes' in request.resource.data.metrics) || (request.resource.data.metrics.bundleZipSizeBytes is int && request.resource.data.metrics.bundleZipSizeBytes <= 700000))
                     && (!('bundleZipBase64' in request.resource.data.metrics) || (request.resource.data.metrics.bundleZipBase64 is string && request.resource.data.metrics.bundleZipBase64.size() <= 950000));

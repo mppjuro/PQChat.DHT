@@ -141,7 +141,12 @@ class PQChatApplication : Application() {
                 if (::researchTelemetryManager.isInitialized) {
                     researchTelemetryManager.recordTransportOperation(sample)
                 }
-            }
+            },
+            onFallbackTiming = { sample: org.pqchat.dht.network.transport.TransportFallbackTiming ->
+                if (::researchTelemetryManager.isInitialized) {
+                    researchTelemetryManager.recordFallbackTiming(sample)
+                }
+            }.takeIf { BuildConfig.EXACT_RESEARCH_METRICS }
         )
 
         // 1 & 2: Fail-Closed Tor configuration across both stacks prior to any network start or worker queues

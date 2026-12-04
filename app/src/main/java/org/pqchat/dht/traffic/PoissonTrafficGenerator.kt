@@ -298,6 +298,7 @@ class PoissonTrafficGenerator(
         }
 
         val queuedFrame = if (strictShapingEnabled()) outboundPoissonQueue.poll(coverProvider) else null
+        val queueDelayNanos = queuedFrame?.enqueuedAtNanos?.let { System.nanoTime() - it }
         val outboundFrame = queuedFrame ?: coverProvider()
         val event = if (outboundFrame != null) {
             val tStart = System.currentTimeMillis()
@@ -319,6 +320,9 @@ class PoissonTrafficGenerator(
             val isAck = outboundFrame.isCoverAck
             val isRepublish = outboundFrame.isBlindRepublish
             val isFirstSend = !isDummy && !isAck && !isRepublish
+            if (isFirstSend && queueDelayNanos != null) {
+                researchTelemetryProvider?.invoke()?.recordCoverQueueDelay(outboundFrame.transportPacketType, queueDelayNanos)
+            }
             val rttMs = System.currentTimeMillis() - tStart
             val telemetryRole = when {
                 isAck -> org.pqchat.dht.research.PacketRole.COVER_ACK_SENT

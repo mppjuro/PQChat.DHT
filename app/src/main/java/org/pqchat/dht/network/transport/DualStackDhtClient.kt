@@ -37,7 +37,8 @@ class DualStackDhtClient(
     /** Optional telemetry callback invoked after each transport read or write attempt. */
     var onTransportOperation: ((TransportOperationSample) -> Unit)? = null,
     private val clockProvider: () -> Long = { System.currentTimeMillis() },
-    initialPriorityPolicy: TransportPriorityPolicy = TransportPriorityPolicy.DEFAULT
+    initialPriorityPolicy: TransportPriorityPolicy = TransportPriorityPolicy.DEFAULT,
+    private val onFallbackTiming: ((TransportFallbackTiming) -> Unit)? = null
 ) : DhtClient {
 
     /**
@@ -832,6 +833,7 @@ class DualStackDhtClient(
         if (preference == TransportPathPreference.LIBP2P_DIRECT_PRIMARY_DHT_FALLBACK ||
             preference == TransportPathPreference.LIBP2P_ONLY
         ) {
+            val routeStarted = System.nanoTime()
             val directRes = putDirectMediaOnly(
                 target = target,
                 encryptedMediaPayload = encryptedMediaPayload,
@@ -850,6 +852,7 @@ class DualStackDhtClient(
                 return directRes
             }
 
+            val primaryFinished = System.nanoTime()
             val chunks = buildDhtFallbackChunks()
             if (chunks.isEmpty()) {
                 val emptyChunks = TransportSendResult(
@@ -866,6 +869,9 @@ class DualStackDhtClient(
             }
 
             val policy = _priorityPolicy.value
+            val timing = fallbackTiming(
+                packetType, TransportBackend.LIBP2P_KADEMLIA, routeStarted, primaryFinished, true
+            )
             val (dhtOk, dhtDelivered, dhtErr) = executeBatchOnClient(
                 client = primaryDht,
                 backend = TransportBackend.MAINLINE_BEP44,
@@ -877,6 +883,7 @@ class DualStackDhtClient(
                 timeoutPerFrameMs = policy.dhtAttemptTimeoutMs,
                 operationName = "FRAGMENTED_DHT_PUT"
             )
+            timing?.let { onFallbackTiming?.invoke(it) }
             if (dhtOk) {
                 lastSuccessfulBackend = TransportBackend.MAINLINE_BEP44
                 _activeBackend.value = TransportBackend.MAINLINE_BEP44
@@ -1361,6 +1368,7 @@ class DualStackDhtClient(
         skipLocalStore: Boolean,
         preferredDirectPeer: Libp2pKademliaTransport.Libp2pPeer?
     ): TransportSendResult {
+        val routeStarted = System.nanoTime()
         val policy = _priorityPolicy.value
         val primaryReady = isPrimaryDhtAvailable()
         val secondaryReady = isSecondaryAvailable() || preferredDirectPeer != null
@@ -1370,6 +1378,7 @@ class DualStackDhtClient(
             secondaryAvailable = secondaryReady
         )
         var triedPrimary = false
+        var primaryFinished = routeStarted
         var primaryFailureReason = TransportFailureReason.NONE
 
         val primaryTimeoutMs = if (secondaryReady) policy.dhtAttemptTimeoutMs else 0L
@@ -1389,6 +1398,7 @@ class DualStackDhtClient(
                 wasFallback = false,
                 timeoutPerFrameMs = primaryTimeoutMs
             )
+            primaryFinished = System.nanoTime()
             if (primaryOk) {
                 recordPrimaryRecovery()
                 return TransportSendResult(
@@ -1444,6 +1454,9 @@ class DualStackDhtClient(
 
         // Fallback to libp2p: prioritize direct streams (/pqchat/direct/1.0.0) first, then Kademlia PUT_VALUE
         val libp2p = secondaryLibp2p as? Libp2pKademliaTransport
+        val timing = fallbackTiming(
+            packetType, TransportBackend.MAINLINE_BEP44, routeStarted, primaryFinished, triedPrimary
+        )
         if (libp2p != null && libp2p.directStreamEnabled) {
             val (directOk, directCount, _) = tryDirectLibp2pStreamBatch(
                 mode = mode,
@@ -1455,6 +1468,7 @@ class DualStackDhtClient(
                 timeoutMs = policy.directAttemptTimeoutMs
             )
             if (directOk) {
+                timing?.let { onFallbackTiming?.invoke(it) }
                 lastSuccessfulBackend = TransportBackend.LIBP2P_KADEMLIA
                 _activeBackend.value = TransportBackend.LIBP2P_KADEMLIA
                 return TransportSendResult(
@@ -1481,6 +1495,7 @@ class DualStackDhtClient(
             wasFallback = true,
             timeoutPerFrameMs = 0L
         )
+        timing?.let { onFallbackTiming?.invoke(it) }
         if (secOk) {
             lastSuccessfulBackend = TransportBackend.LIBP2P_KADEMLIA
             _activeBackend.value = TransportBackend.LIBP2P_KADEMLIA
@@ -1547,6 +1562,7 @@ class DualStackDhtClient(
         skipLocalStore: Boolean,
         preferredDirectPeer: Libp2pKademliaTransport.Libp2pPeer?
     ): TransportSendResult {
+        val routeStarted = System.nanoTime()
         val policy = _priorityPolicy.value
         val dhtReady = isPrimaryDhtAvailable()
         val libp2pAvailable = when (val lib = secondaryLibp2p) {
@@ -1560,6 +1576,7 @@ class DualStackDhtClient(
             dhtAvailable = dhtReady
         )
         var triedLibp2p = false
+        var primaryFinished = routeStarted
         var primaryFailureReason = TransportFailureReason.NONE
 
         if (plan.tryPrimaryFirst) {
@@ -1576,6 +1593,7 @@ class DualStackDhtClient(
                 wasFallback = false,
                 timeoutMs = policy.directAttemptTimeoutMs
             )
+            primaryFinished = System.nanoTime()
             if (directOk) {
                 recordLibp2pRecovery()
                 return TransportSendResult(
@@ -1635,6 +1653,9 @@ class DualStackDhtClient(
         }
 
         // Transparent fallback to fragmented Mainline BEP-44 DHT transfer (each 900B fragment stored in DHT)
+        val timing = fallbackTiming(
+            packetType, TransportBackend.LIBP2P_KADEMLIA, routeStarted, primaryFinished, triedLibp2p
+        )
         val (dhtOk, dhtDelivered, dhtErr) = executeBatchOnClient(
             client = primaryDht,
             backend = TransportBackend.MAINLINE_BEP44,
@@ -1646,6 +1667,7 @@ class DualStackDhtClient(
             timeoutPerFrameMs = policy.dhtAttemptTimeoutMs,
             operationName = "FRAGMENTED_DHT_PUT"
         )
+        timing?.let { onFallbackTiming?.invoke(it) }
         if (dhtOk) {
             lastSuccessfulBackend = TransportBackend.MAINLINE_BEP44
             _activeBackend.value = TransportBackend.MAINLINE_BEP44
@@ -2125,6 +2147,26 @@ class DualStackDhtClient(
         fallbackCoordinator.recordLibp2pRecovery()
         lastSuccessfulBackend = TransportBackend.LIBP2P_KADEMLIA
         _activeBackend.value = TransportBackend.LIBP2P_KADEMLIA
+    }
+
+    private fun fallbackTiming(
+        packetType: TransportPacketType,
+        from: TransportBackend,
+        routeStarted: Long,
+        primaryFinished: Long,
+        primaryAttempted: Boolean
+    ): TransportFallbackTiming? {
+        if (onFallbackTiming == null) return null
+        val alternateStarted = System.nanoTime()
+        val to = when (from) {
+            TransportBackend.MAINLINE_BEP44 -> TransportBackend.LIBP2P_KADEMLIA
+            TransportBackend.LIBP2P_KADEMLIA -> TransportBackend.MAINLINE_BEP44
+        }
+        return TransportFallbackTiming(
+            packetType, from, to, primaryAttempted,
+            alternateStarted - routeStarted,
+            alternateStarted - primaryFinished
+        )
     }
 
     private fun emitSample(

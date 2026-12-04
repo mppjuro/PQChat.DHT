@@ -102,6 +102,40 @@ class ResearchTelemetryManagerTest {
     }
 
     @Test
+    fun `exact metrics require lab build and local consent and only attach to manual payloads`() {
+        val manager = ResearchTelemetryManager(
+            settingsManager = settingsManager, baseDir = tempDir, exactResearchBuild = true
+        )
+        val type = org.pqchat.dht.network.transport.TransportPacketType.SMALL_TEXT
+        try {
+            manager.recordCoverQueueDelay(type, 99)
+            settingsManager.setLocalResearchEnabled(true)
+            manager.recordCoverQueueDelay(type, 250)
+            manager.recordCoverQueueDelay(type, 750)
+            settingsManager.setAnonymousStatsEnabled(true)
+
+            val key = TransportMeasurement.FIREBASE_KEY
+            assertFalse(key in manager.computeChunkedSessionPayloads().first().second)
+            val result = manager.computeChunkedSessionPayloads(includeExactMeasurements = true).first().second
+            assertEquals(
+                mapOf("COVER_QUEUE.SMALL_TEXT.NONE.NONE" to mapOf(
+                    "count" to 2L, "outcomes" to 0L, "successes" to 0L, "durationNs" to 1000L, "handoffNs" to 0L
+                )),
+                result[key]
+            )
+            settingsManager.setLocalResearchEnabled(false)
+            assertFalse(key in manager.computeChunkedSessionPayloads(includeExactMeasurements = true).first().second)
+        } finally {
+            manager.stop()
+        }
+        val rows = File(tempDir, "exact_research/research_exact_transport_v1.csv").readLines()
+        assertEquals(listOf(
+            TransportMeasurement.CSV_HEADER, "COVER_QUEUE.SMALL_TEXT.NONE.NONE,,250,0",
+            "COVER_QUEUE.SMALL_TEXT.NONE.NONE,,750,0"
+        ), rows)
+    }
+
+    @Test
     fun `local consent records shareable samples independently of Firebase`(): Unit = runBlocking {
         val manager = ResearchTelemetryManager(settingsManager = settingsManager, baseDir = tempDir)
         val store = LocalEncryptedResearchStore(File(tempDir, "local_research"))

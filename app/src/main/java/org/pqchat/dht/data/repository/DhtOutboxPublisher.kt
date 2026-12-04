@@ -35,6 +35,8 @@ internal class DhtOutboxPublisher(private val ctx: ChatRepositoryContext) {
         val retryGapMs = if (ctx.isFastTestMode) FAST_RETRY_GAP_MS else RETRY_GAP_MS
         val packetClass = PacketClass.valueOf(record.packetClass)
         val isDhtFallback = record.id.contains("/dht-fallback/")
+        val telemetry = ctx.researchTelemetry
+        val messageId = record.messageId
         val inferredPacketType = when {
             record.id.contains("/vector") || record.id.startsWith("out/") -> TransportPacketType.VECTOR_GRAPHIC
             record.id.contains("/voice") -> TransportPacketType.VOICE_NOTE_LPC10
@@ -53,6 +55,10 @@ internal class DhtOutboxPublisher(private val ctx: ChatRepositoryContext) {
             preSignedSig = record.signature,
             transportPacketType = inferredPacketType,
             forceDhtFallback = isDhtFallback,
+            onDhtFallbackStarted = if (isDhtFallback && messageId != null && telemetry?.isExactMeasurementEnabled == true) {
+                { telemetry.mediaFallbackTiming(messageId, System.nanoTime()) }
+            } else null,
+            onDhtFallbackCompleted = telemetry?.let { it::recordFallbackTiming },
             beforeSend = if (skipBeforeSendClaim) null else ({
                 suspend fun claimRecord(): Boolean {
                     val attemptAt = System.currentTimeMillis()

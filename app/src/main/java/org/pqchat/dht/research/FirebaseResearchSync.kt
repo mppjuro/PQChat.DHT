@@ -355,7 +355,29 @@ class FirebaseResearchSync(
                 }
             }
 
+            if (TransportMeasurement.FIREBASE_KEY in metrics &&
+                !validateExactTransportMetrics(metrics[TransportMeasurement.FIREBASE_KEY])
+            ) {
+                return false to "Invalid exact transport metrics"
+            }
+
             return true to null
+        }
+
+        private fun validateExactTransportMetrics(value: Any?): Boolean {
+            val series = value as? Map<*, *> ?: return false
+            if (series.isEmpty()) return false
+            return series.all { (key, rawTotals) ->
+                if (key !in TransportMeasurement.firebaseSeriesKeys) return@all false
+                val totals = rawTotals as? Map<*, *> ?: return@all false
+                if (totals.keys != setOf("count", "outcomes", "successes", "durationNs", "handoffNs")) return@all false
+                val count = asIntegralLong(totals["count"]) ?: return@all false
+                val outcomes = asIntegralLong(totals["outcomes"]) ?: return@all false
+                val successes = asIntegralLong(totals["successes"]) ?: return@all false
+                val duration = asIntegralLong(totals["durationNs"]) ?: return@all false
+                val handoff = asIntegralLong(totals["handoffNs"]) ?: return@all false
+                count > 0L && outcomes in 0..count && successes in 0..outcomes && duration >= 0L && handoff in 0..duration
+            }
         }
 
         /**
@@ -399,8 +421,12 @@ class FirebaseResearchSync(
         sessionId: String,
         deviceInfo: Map<String, Any>,
         metrics: Map<String, Any>,
-        isManual: Boolean = false
+        isManual: Boolean = false,
+        isConsentStillValid: () -> Boolean = { true }
     ): Boolean = withContext(Dispatchers.IO) {
+        if (!isConsentStillValid() || (!isManual && TransportMeasurement.FIREBASE_KEY in metrics)) {
+            return@withContext false
+        }
         if (!isFirebaseConfigured()) {
             _syncStatus.value = "Local storage active (Firebase not configured)"
             return@withContext false
@@ -434,7 +460,7 @@ class FirebaseResearchSync(
             return@withContext false
         }
 
-        if (!ensureAuthenticated()) {
+        if (!isConsentStillValid() || !ensureAuthenticated() || !isConsentStillValid()) {
             return@withContext false
         }
 
@@ -463,7 +489,9 @@ class FirebaseResearchSync(
             _syncStatus.value = "Upload cancelled: consent revoked"
             return@withContext false
         }
-        if (payloads.isEmpty()) return@withContext false
+        if (payloads.isEmpty() || (!isManual && payloads.any { TransportMeasurement.FIREBASE_KEY in it.second })) {
+            return@withContext false
+        }
         if (payloads.size == 1) {
             if (!isConsentStillValid()) {
                 _syncStatus.value = "Upload cancelled: consent revoked"
@@ -473,7 +501,8 @@ class FirebaseResearchSync(
                 sessionId = sessionId,
                 deviceInfo = payloads[0].first,
                 metrics = payloads[0].second,
-                isManual = isManual
+                isManual = isManual,
+                isConsentStillValid = isConsentStillValid
             )
         }
 

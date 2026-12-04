@@ -512,11 +512,14 @@ internal class MediaTransferRepository(
 
             if (ctx.database != null && !isSelf) {
                 if (canTryDirectMedia) {
+                    val routeStarted = System.nanoTime()
                     when (trySendDirectPersistedImage(checkNotNull(dualClient), contact, rawBytes)) {
                         DirectMediaOutcome.SENT -> return@withLock true
                         DirectMediaOutcome.ABORT_TOR_BLOCKED -> return@withLock false
                         DirectMediaOutcome.FALLBACK_TO_DHT -> {
-                            val accepted = reservePersistedImage(contact, rawBytes, plan = plan, dhtFallbackOnly = true)
+                            val accepted = reservePersistedImage(
+                                contact, rawBytes, plan = plan, dhtFallbackTiming = routeStarted to System.nanoTime()
+                            )
                             if (accepted) {
                                 if (plan != null) {
                                     ctx.repositoryScope.launch { ctx.outboxPublisher.pushDue() }
@@ -990,7 +993,7 @@ internal class MediaTransferRepository(
         bytes: ByteArray,
         plan: AttachmentCodingPlan?,
         existing: MessageEntity? = null,
-        dhtFallbackOnly: Boolean = false
+        dhtFallbackTiming: Pair<Long, Long>? = null
     ): Boolean {
         val database = checkNotNull(ctx.database)
         if (bytes.isEmpty() || bytes.size > ChunkingEngine.MAX_LEGACY_ATTACHMENT_BYTES) return false
@@ -1040,7 +1043,7 @@ internal class MediaTransferRepository(
                 val records = try {
                     shards.flatMap { shard ->
                         List(AttachmentCodingPlan.PUBLISH_ROUNDS) { round ->
-                            val recordId = if (dhtFallbackOnly) {
+                            val recordId = if (dhtFallbackTiming != null) {
                                 "$reservationId/dht-fallback/${shard.chunkIndex}/$round"
                             } else {
                                 "$reservationId/${shard.chunkIndex}/$round"
@@ -1066,6 +1069,9 @@ internal class MediaTransferRepository(
                     reservationId, contactId, true, reserved, deadline + AttachmentCodingPlan.BUDGET_WINDOW_MS
                 ))
                 ctx.contactDao.updateOutgoingState(contactId, seq + 1, slot.nextChainKey)
+                dhtFallbackTiming?.let { (started, failed) ->
+                    ctx.researchTelemetry?.trackMediaFallback(id, started, failed)
+                }
                 true
             }
         } finally {
@@ -1092,11 +1098,15 @@ internal class MediaTransferRepository(
 
         if (ctx.database != null && !isSelf) {
             if (canTryDirectMedia) {
+                val routeStarted = System.nanoTime()
                 when (trySendDirectPersistedImage(checkNotNull(dualClient), currentContact, rawBytes, existing = msg)) {
                     DirectMediaOutcome.SENT -> return true
                     DirectMediaOutcome.ABORT_TOR_BLOCKED -> return false
                     DirectMediaOutcome.FALLBACK_TO_DHT -> {
-                        val accepted = reservePersistedImage(currentContact, rawBytes, plan = null, existing = msg, dhtFallbackOnly = true)
+                        val accepted = reservePersistedImage(
+                            currentContact, rawBytes, plan = null, existing = msg,
+                            dhtFallbackTiming = routeStarted to System.nanoTime()
+                        )
                         if (accepted) ctx.outboxPublisher.pushDue()
                         return accepted
                     }

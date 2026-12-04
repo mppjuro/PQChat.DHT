@@ -6,6 +6,7 @@ import android.net.Uri
 import android.os.Build
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
@@ -15,6 +16,9 @@ import org.pqchat.dht.BuildConfig
 import org.pqchat.dht.crypto.CryptoUtils
 import org.pqchat.dht.data.settings.AppSettingsManager
 import org.pqchat.dht.dht.leaf.DhtClient
+import org.pqchat.dht.network.transport.TransportBackend
+import org.pqchat.dht.network.transport.TransportFallbackTiming
+import org.pqchat.dht.network.transport.TransportPacketType
 import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -54,7 +58,8 @@ class ResearchTelemetryManager(
     customTtlSampler: HistoricalTtlSampler? = null,
     private val maxCsvFileBytes: Long = DEFAULT_MAX_CSV_FILE_BYTES,
     private val maxChunkZipBytes: Long = DEFAULT_MAX_CHUNK_ZIP_BYTES,
-    private val clockProvider: () -> Long = { System.currentTimeMillis() }
+    private val clockProvider: () -> Long = { System.currentTimeMillis() },
+    private val exactResearchBuild: Boolean = BuildConfig.EXACT_RESEARCH_METRICS
 ) {
     /** Export constants, CSV file manifests, and statistical helpers for [ResearchTelemetryManager]. */
     companion object {
@@ -358,6 +363,15 @@ class ResearchTelemetryManager(
     val transportComparisonCsvFile: File by lazy { File(telemetryDir, "research_transport_comparison.csv") }
     /** CSV file recording per-transport republish calibration and delivery outcomes. */
     val transportRepublishCalibrationCsvFile: File by lazy { File(telemetryDir, "research_transport_republish_calibration.csv") }
+    private val exactMetricsDir by lazy {
+        File(baseDir ?: context?.noBackupFilesDir ?: telemetryDir, "exact_research")
+    }
+    private val exactMetricsFile by lazy { File(exactMetricsDir, "research_exact_transport_v1.csv") }
+    private val exactLock = Any()
+    private val exactTotals = LinkedHashMap<String, TransportMeasurementTotals>()
+    private val exactRows = ConcurrentLinkedQueue<TransportMeasurement>()
+    private val exactRowsReady = Channel<Unit>(Channel.CONFLATED)
+    private val pendingMediaFallbacks = LinkedHashMap<Long, Pair<Long, Long>>()
 
     private val csvLock = Any()
     private val csvRotationSequence = AtomicInteger(0)
@@ -379,6 +393,11 @@ class ResearchTelemetryManager(
     private val offlineDurationsMs = ConcurrentLinkedQueue<Long>()
 
     init {
+        if (exactResearchBuild) {
+            scope.launch {
+                for (signal in exactRowsReady) flushExactRows()
+            }
+        }
         initCsvFiles()
         purgeExpiredLocalTraces()
 
@@ -440,6 +459,73 @@ class ResearchTelemetryManager(
     val isLocalMeasurementEnabled: Boolean
         get() = settingsManager?.localResearchEnabled?.value == true
 
+    /** Exact measurements require an explicitly configured lab build and local research consent. */
+    internal val isExactMeasurementEnabled: Boolean
+        get() = exactResearchBuild && isLocalMeasurementEnabled
+
+    private fun recordMeasurement(sample: TransportMeasurement) {
+        if (!isExactMeasurementEnabled) return
+        synchronized(exactLock) {
+            exactTotals.getOrPut(sample.key) { TransportMeasurementTotals() }.add(sample)
+            exactRows.add(sample)
+        }
+        exactRowsReady.trySend(Unit)
+    }
+
+    private fun flushExactRows() {
+        synchronized(csvLock) {
+            if (exactRows.isEmpty() || (!exactMetricsDir.isDirectory && !exactMetricsDir.mkdirs())) return
+            while (true) {
+                val sample = exactRows.poll() ?: break
+                appendCsvRow(exactMetricsFile, TransportMeasurement.CSV_HEADER, sample.toCsvRow())
+            }
+        }
+    }
+
+    internal fun recordFallbackTiming(sample: TransportFallbackTiming) {
+        recordMeasurement(TransportMeasurement(
+            if (sample.primaryAttempted) MeasurementKind.FALLBACK else MeasurementKind.CIRCUIT_BYPASS,
+            sample.packetType, sample.from, sample.to,
+            durationNanos = sample.durationNanos,
+            handoffNanos = sample.handoffNanos
+        ))
+    }
+
+    internal fun trackMediaFallback(messageId: Long, startedNanos: Long, failedNanos: Long) {
+        if (!isExactMeasurementEnabled) return
+        synchronized(exactLock) {
+            if (pendingMediaFallbacks.size >= 4096) {
+                pendingMediaFallbacks.remove(pendingMediaFallbacks.keys.first())
+            }
+            pendingMediaFallbacks[messageId] = startedNanos to failedNanos
+        }
+    }
+
+    internal fun mediaFallbackTiming(messageId: Long, startedDhtNanos: Long): TransportFallbackTiming? {
+        val (started, failed) = synchronized(exactLock) { pendingMediaFallbacks.remove(messageId) } ?: return null
+        if (!isExactMeasurementEnabled) return null
+        return TransportFallbackTiming(
+            TransportPacketType.VECTOR_GRAPHIC,
+            TransportBackend.LIBP2P_KADEMLIA,
+            TransportBackend.MAINLINE_BEP44,
+            true,
+            startedDhtNanos - started,
+            startedDhtNanos - failed
+        )
+    }
+
+    internal fun recordCoverQueueDelay(packetType: TransportPacketType, durationNanos: Long) {
+        recordMeasurement(TransportMeasurement(MeasurementKind.COVER_QUEUE, packetType, durationNanos = durationNanos))
+    }
+
+    private fun exactUploadMetrics(): Map<String, Any> {
+        if (!isExactMeasurementEnabled || !isRemoteUploadEnabled) return emptyMap()
+        return synchronized(exactLock) {
+            if (exactTotals.isEmpty()) emptyMap()
+            else mapOf(TransportMeasurement.FIREBASE_KEY to exactTotals.mapValues { it.value.toMap() })
+        }
+    }
+
     private val localEnabled get() = isLocalMeasurementEnabled
 
     /** Active DHT retention probe consent (separate from passive measurement & upload). Default FALSE. */
@@ -484,6 +570,10 @@ class ResearchTelemetryManager(
                         }
                 }
             }
+            exactMetricsDir.listFiles { f -> f.isFile && f.extension == "csv" }
+                ?.forEach { file ->
+                    if (file.lastModified() in 1L..cutoffMs && file.delete()) purged++
+                }
         }
         val localDir = File(baseDir ?: context?.noBackupFilesDir ?: return purged, "local_research")
         if (localDir.exists()) {
@@ -1070,6 +1160,21 @@ class ResearchTelemetryManager(
     fun recordTransportOperation(
         sample: org.pqchat.dht.network.transport.TransportOperationSample
     ) {
+        if (isExactMeasurementEnabled && sample.republishAttempt == 0 &&
+            sample.packetType != TransportPacketType.COVER_AND_BACKGROUND
+        ) {
+            val kind = when (sample.operation) {
+                "PUT", "PUT_PRESIGNED", "FRAGMENTED_DHT_PUT" -> MeasurementKind.PACKET_WRITE
+                "DIRECT_PUT", "DIRECT_MEDIA_PUT" -> MeasurementKind.DIRECT_ACK
+                else -> null
+            }
+            if (kind != null && sample.rttMs >= 0L) {
+                recordMeasurement(TransportMeasurement(
+                    kind, sample.packetType, to = sample.backend, success = sample.success,
+                    durationNanos = java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(sample.rttMs)
+                ))
+            }
+        }
         if (!isEnabled) return
         val backendName = sample.backend.wireName
         lastObservedTransportMode.set(sample.configuredMode.name)
@@ -1216,6 +1321,12 @@ class ResearchTelemetryManager(
         finalKAlive: Int = 0,
         finalStatus: String = if (delivered) "DELIVERED" else "EXPIRED"
     ) {
+        if (isExactMeasurementEnabled && e2eLatencyMs >= 0L) {
+            recordMeasurement(TransportMeasurement(
+                MeasurementKind.DELIVERY_OUTCOME, to = backend, success = delivered,
+                durationNanos = java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(e2eLatencyMs)
+            ))
+        }
         if (!isEnabled) return
         val now = clockProvider()
         val prefix = CryptoUtils.toHex(target).take(8)
@@ -1485,7 +1596,7 @@ class ResearchTelemetryManager(
             val baseName = file.nameWithoutExtension
             val seq = csvRotationSequence.incrementAndGet()
             val rotatedName = String.format(java.util.Locale.US, "%s.rot_%04d_%d.csv", baseName, seq, clockProvider())
-            val rotatedFile = File(telemetryDir, rotatedName)
+            val rotatedFile = File(file.parentFile, rotatedName)
             if (file.renameTo(rotatedFile)) {
                 file.writeText(header + "\n", Charsets.UTF_8)
             }
@@ -2576,7 +2687,8 @@ class ResearchTelemetryManager(
      * `OMITTED_EXCEEDS_600KB`.
      */
     fun computeChunkedSessionPayloads(
-        maxChunkBytes: Long = maxChunkZipBytes
+        maxChunkBytes: Long = maxChunkZipBytes,
+        includeExactMeasurements: Boolean = false
     ): List<Pair<Map<String, Any>, Map<String, Any>>> {
         val manifest = generateManifestData()
         val chunkFiles = buildChunkedResearchBundles(maxChunkBytes = maxChunkBytes)
@@ -2616,7 +2728,7 @@ class ResearchTelemetryManager(
             "transportComparisonStats" to computeTransportComparisonStats().toMap(),
             "fileChecksums" to manifest.fileChecksums,
             "manifestSha256" to manifest.manifestSha256
-        )
+        ) + if (includeExactMeasurements) exactUploadMetrics() else emptyMap()
 
         if (chunkFiles.isEmpty()) {
             val emptyMetrics = baseMetrics + mapOf(
@@ -3161,6 +3273,7 @@ class ResearchTelemetryManager(
         initCsvFiles()
 
         val entries = LinkedHashMap<String, ByteArray>()
+        if (isExactMeasurementEnabled) flushExactRows()
         synchronized(csvLock) {
             val allCsv = (getCoreResearchCsvFiles() +
                 listOf(transportComparisonCsvFile, transportRepublishCalibrationCsvFile) +
@@ -3169,6 +3282,11 @@ class ResearchTelemetryManager(
                 if (csvFile.exists()) {
                     entries[csvFile.name] = csvFile.readBytes()
                 }
+            }
+            if (isExactMeasurementEnabled) {
+                exactMetricsDir.listFiles { f -> f.isFile && f.extension == "csv" }
+                    ?.sortedBy { it.name }
+                    ?.forEach { entries[it.name] = it.readBytes() }
             }
         }
 
@@ -3371,13 +3489,16 @@ class ResearchTelemetryManager(
         val currentJob = coroutineContext[Job]
         activeUploadJob.set(currentJob)
         try {
-            val payloads = computeChunkedSessionPayloads()
+            val payloads = computeChunkedSessionPayloads(includeExactMeasurements = true)
             if (!isRemoteUploadEnabled) return@withContext false
             firebaseSync.syncResearchSessionChunks(
                 sessionId = sessionId,
                 payloads = payloads,
                 isManual = true,
-                isConsentStillValid = { isRemoteUploadEnabled }
+                isConsentStillValid = {
+                    isRemoteUploadEnabled && (payloads.none { TransportMeasurement.FIREBASE_KEY in it.second } ||
+                        isExactMeasurementEnabled)
+                }
             )
         } finally {
             activeUploadJob.compareAndSet(currentJob, null)
@@ -3386,6 +3507,8 @@ class ResearchTelemetryManager(
 
     /** Cancels background telemetry coroutines and stops the TTL sampler and remote sync receiver. */
     fun stop() {
+        exactRowsReady.close()
+        flushExactRows()
         scope.cancel()
         ttlSampler?.stop()
         firebaseSync.stop()
