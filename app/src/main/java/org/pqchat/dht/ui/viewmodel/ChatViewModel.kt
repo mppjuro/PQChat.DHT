@@ -1847,7 +1847,7 @@ class ChatViewModel @JvmOverloads constructor(
                     setBobHandshakeStatus(BobHandshakeStatus.SENDING_DHT)
                     val coding = settingsManager.attachmentCoding.value
                     val tStart = System.currentTimeMillis()
-                    val success = WholeRecordCoding.put(
+                    val publication = WholeRecordCoding.publish(
                         dht = transportClient,
                         frame = bobResult.frame,
                         baseTarget = bobResult.target0,
@@ -1857,6 +1857,7 @@ class ChatViewModel @JvmOverloads constructor(
                         totalShards = coding.totalShards,
                         packetType = org.pqchat.dht.network.transport.TransportPacketType.HANDSHAKE
                     )
+                    val success = publication.success
                     val rttMs = System.currentTimeMillis() - tStart
                     org.pqchat.dht.debug.SecureLog.i("BobHandshake", "PUT success=$success rtt=${rttMs}ms")
                     researchTelemetry?.recordPacketEvent(
@@ -1876,7 +1877,8 @@ class ChatViewModel @JvmOverloads constructor(
                     val putAck = transportClient.lastPutNodesSucceeded
                     val nodesResponded = transportClient.lastNodesResponded
                     val lookupHops = transportClient.lastLookupHops
-                    val isWeakPut = isLive && (putAck <= 1 || nodesResponded <= 2 || lookupHops <= 1)
+                    val isWeakPut = !publication.directDeliveryConfirmed && isLive &&
+                        (putAck <= 1 || nodesResponded <= 2 || lookupHops <= 1)
                     if (isWeakPut) {
                         org.pqchat.dht.debug.SecureLog.w("BobHandshake", "Initial PUT weakly replicated: putAck=$putAck, responded=$nodesResponded, hops=$lookupHops. Refreshing routing table...")
                         transportClient.rebootstrap(force = true)
@@ -1911,7 +1913,7 @@ class ChatViewModel @JvmOverloads constructor(
                     )
 
                     val isGetLive = transportClient.isLastOperationOnLiveNetwork
-                    val isShallowFalsePositive = isGetLive &&
+                    val isShallowFalsePositive = !publication.directDeliveryConfirmed && isGetLive &&
                         verified != null &&
                         (verified.lookupHops <= 1 || transportClient.lastLookupHops <= 1) &&
                         (verified.nodesResponded <= 1 || transportClient.lastNodesResponded <= 1) &&
@@ -2046,7 +2048,7 @@ class ChatViewModel @JvmOverloads constructor(
                     }
                     val tRepubStart = System.currentTimeMillis()
                     val repSeq = DhtClient.DEFAULT_MUTABLE_SEQ + republishCount.toLong()
-                    val repOk = WholeRecordCoding.put(
+                    val publication = WholeRecordCoding.publish(
                         dht = transportClient,
                         frame = bobResult.frame,
                         baseTarget = bobResult.target0,
@@ -2056,6 +2058,7 @@ class ChatViewModel @JvmOverloads constructor(
                         totalShards = coding.totalShards,
                         packetType = org.pqchat.dht.network.transport.TransportPacketType.HANDSHAKE
                     )
+                    val repOk = publication.success
                     val repRtt = System.currentTimeMillis() - tRepubStart
                     researchTelemetry?.recordPacketEvent(
                         role = org.pqchat.dht.research.PacketRole.OWN_REPUBLISH,
@@ -2081,7 +2084,7 @@ class ChatViewModel @JvmOverloads constructor(
                     org.pqchat.dht.debug.SecureLog.i("BobHandshake", "attempt=$republishCount put=$repOk visibleInNetwork=${visible != null}")
 
                     val isRepubGetLive = transportClient.isLastOperationOnLiveNetwork
-                    val isRepubShallow = isRepubGetLive &&
+                    val isRepubShallow = !publication.directDeliveryConfirmed && isRepubGetLive &&
                         visible != null &&
                         (visible.lookupHops <= 1 || transportClient.lastLookupHops <= 1) &&
                         (visible.nodesResponded <= 1 || transportClient.lastNodesResponded <= 1) &&

@@ -316,6 +316,9 @@ object WholeRecordCoding {
         }
     }
 
+    /** Outcome of publishing a whole value or enough authenticated fragments to reconstruct it. */
+    data class Publication(val success: Boolean, val directDeliveryConfirmed: Boolean = false)
+
     /** Publishes one round. The caller budgets each physical shard attempt. */
     suspend fun put(
         dht: DhtClient,
@@ -327,35 +330,54 @@ object WholeRecordCoding {
         totalShards: Int,
         skipLocalStore: Boolean = true,
         packetType: TransportPacketType = TransportPacketType.SMALL_TEXT
-    ): Boolean {
+    ): Boolean = publish(dht, frame, baseTarget, baseSeed, seq, dataShards, totalShards, skipLocalStore, packetType).success
+
+    /** Publishes one round and retains direct-stream acknowledgments from this operation. */
+    suspend fun publish(
+        dht: DhtClient,
+        frame: ByteArray,
+        baseTarget: ByteArray,
+        baseSeed: ByteArray,
+        seq: Long,
+        dataShards: Int,
+        totalShards: Int,
+        skipLocalStore: Boolean = true,
+        packetType: TransportPacketType = TransportPacketType.SMALL_TEXT
+    ): Publication {
         require(frame.size == LOGICAL_BYTES && seq >= 0 && validProfile(dataShards, totalShards))
         validateAddress(baseTarget, baseSeed)
-        if (dht.torTransportMode == TorTransportMode.BLOCKED_ERROR) return false
-        if (dataShards == 1 && totalShards == 1) {
+        if (dht.torTransportMode == TorTransportMode.BLOCKED_ERROR) return Publication(false)
+
+        suspend fun write(target: ByteArray, value: ByteArray, sequence: Long, seed: ByteArray): Publication {
             return if (dht is DualStackDhtClient) {
-                dht.putMutableForPacketType(baseTarget, frame, seq, sk = baseSeed, skipLocalStore = skipLocalStore, packetType = packetType).success
+                val result = dht.putMutableForPacketType(
+                    target, value, sequence, sk = seed, skipLocalStore = skipLocalStore, packetType = packetType
+                )
+                Publication(result.success, result.success && result.usedDirectLibp2p)
             } else {
-                dht.putMutable(baseTarget, frame, seq, sk = baseSeed, skipLocalStore = skipLocalStore)
+                Publication(dht.putMutable(target, value, sequence, sk = seed, skipLocalStore = skipLocalStore))
             }
         }
+
+        if (dataShards == 1 && totalShards == 1) return write(baseTarget, frame, seq, baseSeed)
         val shards = encode(frame, baseTarget, baseSeed, seq, dataShards, totalShards)
         return try {
             coroutineScope {
-                shards.map { shard ->
+                val results = shards.map { shard ->
                     async {
                         try {
-                            if (dht is DualStackDhtClient) {
-                                dht.putMutableForPacketType(shard.target, shard.value, shard.seq, sk = shard.signingSeed, skipLocalStore = skipLocalStore, packetType = packetType).success
-                            } else {
-                                dht.putMutable(shard.target, shard.value, shard.seq, sk = shard.signingSeed, skipLocalStore = skipLocalStore)
-                            }
+                            write(shard.target, shard.value, shard.seq, shard.signingSeed)
                         } catch (error: CancellationException) {
                             throw error
                         } catch (_: Exception) {
-                            false
+                            Publication(false)
                         }
                     }
-                }.awaitAll().count { it } >= dataShards
+                }.awaitAll()
+                Publication(
+                    success = results.count { it.success } >= dataShards,
+                    directDeliveryConfirmed = results.count { it.directDeliveryConfirmed } >= dataShards
+                )
             }
         } finally {
             shards.forEach { it.close() }

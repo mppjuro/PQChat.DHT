@@ -93,6 +93,36 @@ class CodedAttachmentReceiveIntegrationTest {
         assertEquals(0, repo.pendingAckQueue.size)
     }
 
+    @Test
+    fun `scheduled polling reconstructs legacy DHT chunks within the same eight query budget`() = runBlocking {
+        repo.pollBatchRandom = java.util.Random(51)
+        val payload = Random(87).nextBytes(3_200)
+        val slot = RatchetChain.deriveSlot(contact.chainKeyIn, contact.counterIn)
+        val chunks = ChunkingEngine.splitData(payload, slot.edPrivateKeySeed, slot.msgKey, 0, 0, contact.inboundDirection)
+        try {
+            for (chunk in chunks) {
+                assertTrue(dht.putMutable(chunk.target, chunk.frame, DhtClient.DEFAULT_MUTABLE_SEQ, sk = chunk.edPrivateKeySeed))
+            }
+        } finally {
+            chunks.forEach { it.edPrivateKeySeed.fill(0) }
+            slot.edPrivateKeySeed.fill(0)
+            slot.msgKey.fill(0)
+            slot.nextChainKey.fill(0)
+        }
+
+        repeat(12) {
+            val before = dht.getCalls.get()
+            repo.pollConstantBatch(contact.id, batchSize = 8, intraBatchJitterMinMs = 0, intraBatchJitterMaxMs = 0)
+            assertEquals(8, dht.getCalls.get() - before)
+        }
+
+        val message = db.messageDao().getMessagesForContactFlow(contact.id).first().single()
+        assertArrayEquals(payload, message.imageBytes?.raw)
+        assertEquals(1, db.contactDao().getContactById(contact.id)?.counterIn)
+        assertTrue(db.chunkDao().getPendingTransfersForContact(contact.id).isEmpty())
+        assertTrue(repo.imageDownloadProgress.value.isEmpty())
+    }
+
     private suspend fun publishShards(
         payload: ByteArray,
         dropped: Set<Int> = emptySet(),

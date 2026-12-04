@@ -558,6 +558,11 @@ jobs:
             nodes: "2"
             fast_mode: false
             manual_sync: false
+          - label: "Transport Port Faults and Physical Touch (2 Nodes)"
+            mode: transport
+            nodes: "2"
+            fast_mode: true
+            manual_sync: false
 
     steps:
       - name: Checkout repository
@@ -863,7 +868,7 @@ jobs:
             --packet-loss 30 --skip-debloat --emulator-logs-dir /tmp --output-dir build/e2e-chaos
 
       - name: Run Multi-Emulator E2E
-        if: matrix.mode != 'chaos'
+        if: matrix.mode != 'chaos' && matrix.mode != 'transport'
         run: |
           export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           export PATH="$ANDROID_HOME/platform-tools:$PATH"
@@ -900,12 +905,21 @@ jobs:
             --emulator-logs-dir /tmp \
             --skip-debloat
 
+      - name: Verify bidirectional fallback and coordinate touch injection
+        if: matrix.mode == 'transport'
+        run: |
+          python3 -m pip install -r tools/requirements-e2e.txt
+          python3 -m unittest discover -s tools -p 'test_e2e_transport_faults.py'
+          python3 tools/e2e_emulator_orchestrator.py --nodes 2 --transport-faults \
+            --skip-debloat --emulator-logs-dir /tmp --output-dir build/e2e-transport-faults
+
       - name: Check pairing audit before publication
         id: pairing_audit
         if: always()
         run: |
           case "${{ matrix.mode }}" in
             chaos) output_dir="build/e2e-chaos" ;;
+            transport) output_dir="build/e2e-transport-faults" ;;
             real) output_dir="build/e2e-screenshots-real-dht-${{ matrix.nodes }}nodes" ;;
             production) output_dir="build/e2e-screenshots-production-${{ matrix.nodes }}nodes" ;;
             testbed) output_dir="build/e2e-screenshots-dht-testbed-${{ matrix.nodes }}nodes" ;;
@@ -918,6 +932,7 @@ jobs:
         run: |
           case "${{ matrix.mode }}" in
             chaos) audit_dir="build/e2e-chaos" ;;
+            transport) audit_dir="build/e2e-transport-faults" ;;
             real) audit_dir="build/e2e-screenshots-real-dht-${{ matrix.nodes }}nodes" ;;
             production) audit_dir="build/e2e-screenshots-production-${{ matrix.nodes }}nodes" ;;
             testbed) audit_dir="build/e2e-screenshots-dht-testbed-${{ matrix.nodes }}nodes" ;;

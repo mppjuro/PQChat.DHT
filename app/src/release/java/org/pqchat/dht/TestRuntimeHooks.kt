@@ -3,6 +3,7 @@ package org.pqchat.dht
 import android.content.Context
 import android.content.Intent
 import kotlinx.coroutines.CoroutineScope
+import org.pqchat.dht.network.transport.TransportOperationSample
 import org.pqchat.dht.ui.MainActivity
 
 /**
@@ -15,6 +16,12 @@ import org.pqchat.dht.ui.MainActivity
 internal object TestRuntimeHooks {
     /** No-op DHT bootstrap override in release builds. */
     fun configureDht() = Unit
+
+    fun transportProbeListenPort(context: Context): Int = -1
+
+    fun configureTransportProbe(app: PQChatApplication) = Unit
+
+    fun recordTransportProbe(sample: TransportOperationSample) = Unit
 
     /** Returns the production Poisson cover-traffic rate (`1/480 s^-1`) in release builds. */
     fun poissonLambda(context: Context): Double = 1.0 / 480.0

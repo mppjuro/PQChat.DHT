@@ -127,15 +127,17 @@ class PQChatApplication : Application() {
 
         dhtLeafNode = DhtLeafNode(port = DhtLeafNode.DEFAULT_DHT_PORT, nodeCacheDao = database.dhtNodeCacheDao())
         libp2pTransport = org.pqchat.dht.network.transport.Libp2pKademliaTransport(
-            listenPort = -1,
+            listenPort = TestRuntimeHooks.transportProbeListenPort(this),
             autoBootstrap = !DhtLeafNode.isLocalTestbedMode
         )
+        TestRuntimeHooks.configureTransportProbe(this)
         dualStackClient = org.pqchat.dht.network.transport.DualStackDhtClient(
             primaryDht = dhtLeafNode,
             secondaryLibp2p = libp2pTransport,
             initialMode = settingsManager.transportMode.value,
             initialPriorityPolicy = settingsManager.transportPriorityPolicy.value,
             onTransportOperation = { sample ->
+                TestRuntimeHooks.recordTransportProbe(sample)
                 if (::researchTelemetryManager.isInitialized) {
                     researchTelemetryManager.recordTransportOperation(sample)
                 }

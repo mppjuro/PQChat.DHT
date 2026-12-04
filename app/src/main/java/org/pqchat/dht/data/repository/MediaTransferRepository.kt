@@ -1350,6 +1350,74 @@ internal class MediaTransferRepository(
         }
     }
 
+    internal data class LegacyChunkProbe(
+        val target: ByteArray,
+        val counter: Int,
+        val epoch: Long,
+        val index: Int,
+        val transferId: String?
+    )
+
+    /** Selects discovery or missing chunk targets within the scheduled attachment quota. */
+    internal suspend fun legacyChunkProbes(
+        contact: ContactEntity,
+        slot: RatchetChain.SlotParameters,
+        quota: Int
+    ): List<LegacyChunkProbe> {
+        if (ctx.database == null || contact.id == ChatRepository.SELF_CONTACT_ID) return emptyList()
+        val transfers = ctx.chunkDao.getPendingTransfersForContact(contact.id)
+        try {
+            val now = System.currentTimeMillis()
+            val pending = transfers.firstOrNull {
+                it.seqNum == slot.counter && it.expiresAt > now &&
+                    it.totalChunks in 1..ChunkingEngine.MAX_LEGACY_CHUNKS &&
+                    it.rawMissingIndices.length <= ChunkingEngine.MAX_LEGACY_CHUNKS * 4
+            }
+            val indices = if (pending == null) {
+                listOf(ctx.pollBatchRandom.nextInt(2))
+            } else {
+                pending.parseMissingIndices().filter { it in 0 until pending.totalChunks }
+                    .shuffled(ctx.pollBatchRandom).take(quota)
+            }
+            return indices.map { index ->
+                LegacyChunkProbe(
+                    ChunkingEngine.deriveChunkTarget(slot.edPrivateKeySeed, index),
+                    slot.counter, contact.rekeyEpoch, index, pending?.transferId
+                )
+            }
+        } finally {
+            transfers.forEach { it.zeroSensitiveMemory() }
+        }
+    }
+
+    /** Commits a scheduled chunk without starting additional GETs outside the poll budget. */
+    internal suspend fun acceptLegacyChunkProbe(
+        contactId: String,
+        probe: LegacyChunkProbe,
+        item: DhtLeafNode.MutableItem
+    ): Boolean = ctx.getContactMutex(contactId).withLock {
+        val contact = ctx.contactDao.getContactById(contactId) ?: return@withLock false
+        if (contact.counterIn != probe.counter || contact.rekeyEpoch != probe.epoch) return@withLock false
+        val slot = RatchetChain.deriveSlot(contact.chainKeyIn, contact.counterIn)
+        val key = ChunkingEngine.deriveChunkMsgKey(slot.msgKey, probe.index)
+        try {
+            val frame = BinaryFrameCodec.unpackAeadFrame(key, item.v, probe.target, contact.inboundDirection)
+            val chunk = frame.payload as? BinaryFrameCodec.DecodedPayload.ChunkData ?: return@withLock false
+            if (frame.seqNum != (slot.counter and 0xFFFF) || chunk.chunkIndex != probe.index ||
+                chunk.totalChunks !in 1..ChunkingEngine.MAX_LEGACY_CHUNKS ||
+                chunk.chunkIndex !in 0 until chunk.totalChunks ||
+                (probe.transferId != null && probe.transferId != CryptoUtils.toHex(chunk.transferId))
+            ) return@withLock false
+            processIncomingChunkTransfer(contactId, slot, chunk, probe.index, frame, false, contact, fetchRemaining = false)
+            true
+        } finally {
+            key.fill(0)
+            slot.msgKey.fill(0)
+            slot.edPrivateKeySeed.fill(0)
+            slot.nextChainKey.fill(0)
+        }
+    }
+
     internal suspend fun processIncomingChunkTransfer(
         contactId: String,
         slot: RatchetChain.SlotParameters,
@@ -1357,7 +1425,8 @@ internal class MediaTransferRepository(
         initialChunkIndex: Int,
         frameMsg: BinaryFrameCodec.FrameMessage,
         isSelf: Boolean,
-        contact: ContactEntity
+        contact: ContactEntity,
+        fetchRemaining: Boolean = true
     ): Boolean {
         if (chunkPayload.totalChunks !in 1..ChunkingEngine.MAX_LEGACY_CHUNKS ||
             chunkPayload.chunkIndex !in 0 until chunkPayload.totalChunks ||
@@ -1373,7 +1442,8 @@ internal class MediaTransferRepository(
             data = chunkPayload.data
         )
 
-        for (j in 0 until chunkPayload.totalChunks) {
+        val remaining = if (fetchRemaining) 0 until chunkPayload.totalChunks else IntRange.EMPTY
+        for (j in remaining) {
             if (j == initialChunkIndex) continue
             val subTarget = ChunkingEngine.deriveChunkTarget(slot.edPrivateKeySeed, j)
             val subMsgKey = ChunkingEngine.deriveChunkMsgKey(slot.msgKey, j)
@@ -1482,7 +1552,7 @@ internal class MediaTransferRepository(
                     PendingAck(
                         contactId = contactId,
                         messageId = "${slot.counter}",
-                        ratchetKey = slot.msgKey,
+                        ratchetKey = slot.msgKey.copyOf(),
                         seqNum = slot.counter
                     )
                 )

@@ -28,6 +28,7 @@ import datetime
 import io
 import json
 import os
+import random
 import re
 import shutil
 import socket
@@ -38,7 +39,7 @@ import time
 import uuid
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, NamedTuple, Optional, Tuple
 
 if __package__:
     from .e2e_pairing_audit import AUDIT_MARKER, PairingAudit, pairing_payloads
@@ -56,6 +57,108 @@ if hasattr(sys.stdout, "reconfigure"):
 #: Emulator console speed preset and one-way latency in milliseconds.
 NETWORK_PROFILES = {"3g": ("umts", "150"), "edge": ("edge", "350"),
                     "wifi": ("full", "0"), "roaming": ("umts", "250")}
+
+TRANSPORT_FAULT_ASSERTIONS = [
+    "SAS 8-Digit Match (alice_bob)",
+    "Handshake fallback to libp2p",
+    "Text fallback to libp2p",
+    "Cover ACK fallback to libp2p",
+    "Voice fallback to DHT",
+    "Image fallback to DHT chunks",
+    "Coordinate touch chaos",
+    "Primary transports recovered",
+]
+
+
+class TransportAttempt(NamedTuple):
+    """Redacted debug telemetry for one write attempt on a real backend."""
+
+    operation: str
+    packet_type: str
+    backend: str
+    slot: str
+    sequence: int
+    size: int
+    success: bool
+    fallback: bool
+    direct: bool
+
+    @classmethod
+    def parse(cls, output: str) -> List["TransportAttempt"]:
+        attempts = []
+        pattern = re.compile(
+            r"\battempt ([A-Z_]+) ([A-Z0-9_]+) ([A-Z0-9_]+) ([a-f0-9]{16}) "
+            r"(\d+) (\d+) (true|false) (true|false) (true|false)$"
+        )
+        for line in output.splitlines():
+            match = pattern.search(line)
+            if match:
+                operation, kind, backend, slot, seq, size, success, fallback, direct = match.groups()
+                attempts.append(cls(operation, kind, backend, slot, int(seq), int(size),
+                                    success == "true", fallback == "true", direct == "true"))
+        return attempts
+
+
+def has_slot_fallback(attempts: List[TransportAttempt], packet_type: str, to_libp2p: bool) -> bool:
+    """Match an ordered primary failure and fallback for the same record or segment batch."""
+    primary = "MAINLINE_BEP44" if to_libp2p else "LIBP2P_KADEMLIA"
+    secondary = "LIBP2P_KADEMLIA" if to_libp2p else "MAINLINE_BEP44"
+    primary_operation = "PUT" if to_libp2p else "DIRECT_PUT"
+    fallback_operation = "DIRECT_PUT" if to_libp2p else "FRAGMENTED_DHT_PUT"
+    failed_sizes = {}
+    remaining = 0
+    recovered = set()
+    for attempt in attempts:
+        if attempt.packet_type != packet_type:
+            continue
+        slot = attempt.slot, attempt.sequence
+        if (attempt.backend == primary and attempt.operation == primary_operation
+                and not attempt.success and not attempt.fallback and attempt.size > 0 and attempt.size % 900 == 0):
+            failed_sizes[slot] = attempt.size // 900
+            remaining = 0
+            recovered.clear()
+        if (attempt.backend == secondary and attempt.operation == fallback_operation and attempt.size == 900
+                and attempt.success and attempt.fallback and attempt.direct == to_libp2p):
+            if not remaining:
+                remaining = failed_sizes.get(slot, 0)
+            if remaining and slot not in recovered:
+                recovered.add(slot)
+                remaining -= 1
+                if remaining == 0:
+                    return True
+    return False
+
+
+def image_fallback_chunks(attempts: List[TransportAttempt]) -> set[str]:
+    """Collect distinct successful DHT chunks after an unchunked direct image failure."""
+    failed = False
+    chunks = set()
+    for attempt in attempts:
+        if attempt.packet_type != "VECTOR_GRAPHIC":
+            continue
+        if (attempt.operation == "DIRECT_MEDIA_PUT" and attempt.backend == "LIBP2P_KADEMLIA"
+                and not attempt.success and not attempt.fallback and attempt.size > 900):
+            failed = True
+        if (failed and attempt.operation == "FRAGMENTED_DHT_PUT" and attempt.backend == "MAINLINE_BEP44"
+                and attempt.success and attempt.fallback and attempt.size == 900):
+            chunks.add(attempt.slot)
+    return chunks
+
+
+def composer_points(width: int, height: int, density: int, navigation_top: int) -> Dict[str, Tuple[int, int]]:
+    """Compute portrait chat hit points from display metrics and the bottom system inset."""
+    dp = density / 160
+    # The composer has 8dp outer padding, a 56dp input, and a 44dp rightmost action.
+    y = round(navigation_top - 36 * dp)
+    text_left = round(196 * dp)
+    text_right = width - round(100 * dp)
+    if not (0 < text_left < text_right < width < height and height / 2 < y < navigation_top <= height):
+        raise RuntimeError("Display geometry cannot fit the portrait composer")
+    return {
+        "draft": ((text_left + text_right) // 2, y),
+        "action": (width - round(30 * dp), y),
+        "message_area": (width // 2, height // 2),
+    }
 
 
 def tc(*args: str) -> str:
@@ -274,6 +377,58 @@ class AdbDevice:
         if code or any(line.startswith("KO") for line in (out + err).splitlines()):
             raise RuntimeError(f"{self.name}: ADB {args[0]} failed (exit code {code})")
         return out
+
+    def start_transport_probe(self, *extras: str):
+        """Deliver debug-only peer or reset options to the emulator's running app."""
+        self.checked("shell", "am", "start", "-W", "-n", "org.pqchat.dht/.ui.MainActivity", *extras)
+
+    def transport_attempts(self) -> List[TransportAttempt]:
+        """Read only the stable transport outcome records emitted by a debug probe."""
+        return TransportAttempt.parse(self.checked("logcat", "-d", "-v", "brief", "-s", "TransportE2E:I", "*:S"))
+
+    def reject_transport_port(self, cleanup: ExitStack, protocol: str, port: str) -> Callable[[], int]:
+        """Reject TCP or UDP to a test port on the emulator host and return its packet counter."""
+        label = f"pqchat-e2e-{uuid.uuid4().hex[:12]}"
+        command = ("shell", "iptables", "-w", "5")
+        rule = ("-d", "10.0.2.2/32", "-p", protocol, "--dport", port,
+                "-m", "comment", "--comment", label, "-j", "REJECT")
+        self.checked(*command, "-I", "OUTPUT", "1", *rule)
+        cleanup.callback(self.checked, *command, "-D", "OUTPUT", *rule)
+        self.checked(*command, "-C", "OUTPUT", *rule)
+
+        def hits() -> int:
+            rules = self.checked(*command, "-n", "-v", "-x", "-L", "OUTPUT")
+            for line in rules.splitlines():
+                if label in line:
+                    return int(line.split()[0])
+            raise RuntimeError(f"{self.name}: missing {protocol} port fault rule")
+
+        return hits
+
+    def touch_points(self) -> Dict[str, Tuple[int, int]]:
+        """Read screen size, density and navigation insets without reading the view hierarchy."""
+        size = re.findall(r"(\d+)x(\d+)", self.checked("shell", "wm", "size"))
+        density = re.findall(r"density: (\d+)", self.checked("shell", "wm", "density"))
+        if not size or not density:
+            raise RuntimeError(f"{self.name}: missing Android display metrics")
+        width, height = map(int, size[-1])
+        insets = self.checked("shell", "dumpsys", "window", "displays")
+        nav = re.search(r"type=navigationBars frame=\[0,(\d+)\]\[(\d+),(\d+)\] visible=true", insets)
+        if not nav or tuple(map(int, nav.groups()[1:])) != (width, height):
+            raise RuntimeError(f"{self.name}: missing bottom navigation bar geometry")
+        ime = re.search(r"type=ime frame=\[0,(\d+)\]\[\d+,\d+\].*?\bvisible=true", insets)
+        bottom = min(int(nav[1]), int(ime[1])) if ime else int(nav[1])
+        return composer_points(width, height, int(density[-1]), bottom)
+
+    def inject_touch(self, point: Tuple[int, int], end: Optional[Tuple[int, int]] = None, duration_ms: int = 0):
+        """Inject Android touchscreen MotionEvents through InputManager at physical coordinates."""
+        x, y = map(str, point)
+        if end is None:
+            self.checked("shell", "input", "touchscreen", "tap", x, y)
+        else:
+            end_x, end_y = map(str, end)
+            self.checked("shell", "input", "touchscreen", "swipe", x, y, end_x, end_y, str(duration_ms))
+        self.invalidate_ui_cache()
 
     def apply_network_profile(self, profile: str, cleanup: ExitStack):
         """Configure emulator radio speed, latency, Wi-Fi, and roaming settings with cleanup."""
@@ -510,20 +665,20 @@ logcat -c
 
     def is_keyboard_open(self) -> bool:
         """Check whether the Android soft input keyboard is currently visible."""
-        code, out, _ = self.shell("dumpsys input_method")
-        return "mInputShown=true" in out or "mIsInputViewShown=true" in out
+        _, insets, _ = self.shell("dumpsys window displays")
+        ime = re.search(r"InsetsSource id=\S+ type=ime frame=[^\n]*?\bvisible=(true|false)", insets)
+        if ime:
+            return ime[1] == "true"
+        _, out, _ = self.shell("dumpsys input_method")
+        # The IME can keep a previously attached view marked shown after its window closed.
+        current = re.search(r"\bmInputShown=(true|false)\b", out)
+        return current[1] == "true" if current else "mIsInputViewShown=true" in out
 
     def close_keyboard(self):
-        """Safely requests InputMethodManagerService to hide soft input without injecting back KeyEvents."""
-        if self.dry_run:
-            return
-        self.shell("cmd input_method hide-soft-input")
-        if self.is_keyboard_open():
-            # KEYCODE_ESCAPE (111) safely dismisses soft keyboard without popping back activity/screen
-            self.shell("input keyevent 111")
-        if self.is_keyboard_open():
-            # Fallback to KEYCODE_BACK (4) if keyboard remains visible
+        """Dismiss a visible IME with one Back event, without leaving the current screen."""
+        if not self.dry_run and self.is_keyboard_open():
             self.shell("input keyevent 4")
+            self.sleep(0.25)
         self.invalidate_ui_cache()
 
     #: Standard 8-byte PNG file signature header.
@@ -1560,6 +1715,8 @@ class MultiEmulatorOrchestrator:
 
     def get_required_assertions(self) -> List[str]:
         """Returns the list of mandatory assertions that must PASS for this E2E profile."""
+        if getattr(self.args, "transport_faults", False):
+            return TRANSPORT_FAULT_ASSERTIONS
         if getattr(self.args, "network_profile", None):
             return ["SAS 8-Digit Match (alice_bob)", "Network chaos"]
         required = [
@@ -1731,6 +1888,14 @@ class MultiEmulatorOrchestrator:
 
     def run_scenario(self) -> bool:
         """Run the selected test phases before the common report and audit step."""
+        if getattr(self.args, "transport_faults", False):
+            try:
+                self.run_transport_faults()
+            except RuntimeError as error:
+                self.log_step("Transport fault scenario", "FAIL", str(error))
+                return False
+            required, _ = self.evaluate_required_assertions()
+            return required
         if getattr(self.args, "network_profile", None):
             passed = self.run_network_chaos()
             required, _ = self.evaluate_required_assertions()
@@ -1762,6 +1927,221 @@ class MultiEmulatorOrchestrator:
         if missing:
             print(f"[Orchestrator] Missing required assertions: {missing}", flush=True)
         return required and all(entry["status"] in ("PASS", "WARN") for entry in self.report_entries)
+
+    def run_transport_faults(self):
+        """Check each packet category across isolated UDP/TCP faults and verify UI delivery."""
+        alice, bob = self.alice, self.bob
+        ports = {alice: 31954, bob: 31956}
+        dht_ports = f"{self.dht_cluster.base_port}:{self.dht_cluster.base_port + self.dht_cluster.num_nodes - 1}"
+        if not self.dht_cluster.is_healthy():
+            raise RuntimeError("The isolated DHT cluster is not answering KRPC")
+        with ExitStack() as cleanup:
+            for device, port in ports.items():
+                device.checked("root")
+                device.checked("wait-for-device")
+                if device.checked("shell", "id", "-u").strip() != "0":
+                    raise RuntimeError(f"{device.name}: port faults require a rootable emulator image")
+                device.checked("shell", "settings", "put", "secure", "show_ime_with_hard_keyboard", "0")
+                device.checked("forward", "--no-rebind", f"tcp:{port}", "tcp:19554")
+                cleanup.callback(device.checked, "forward", "--remove", f"tcp:{port}")
+
+            self._phase_0_init_and_health_check()
+            for device in ports:
+                cleanup.callback(device.checked, "shell", "am", "force-stop", "org.pqchat.dht")
+                cleanup.callback(device.checked, "shell", "run-as", "org.pqchat.dht", "rm", "-f",
+                                 "files/transport-e2e", "files/transport-e2e-node")
+            for device, peer in ((alice, bob), (bob, alice)):
+                peer_id = peer.checked("shell", "run-as", "org.pqchat.dht", "cat", "files/transport-e2e-node").strip()
+                if not re.fullmatch(r"[a-f0-9]{40}", peer_id):
+                    raise RuntimeError(f"{peer.name}: missing debug libp2p identity")
+                device.start_transport_probe("--ei", "e2e_transport_peer_port", str(ports[peer]),
+                                             "--es", "e2e_transport_peer_id", peer_id)
+                if device.wait_for_dht_peers(min_peers=2, timeout=30) < 2:
+                    raise RuntimeError(f"{device.name}: isolated DHT routing table did not warm up")
+
+            start = len(bob.transport_attempts())
+            with ExitStack() as fault:
+                hits = None
+
+                def cut_handshake_port():
+                    nonlocal hits
+                    if hits is None:
+                        hits = bob.reject_transport_port(fault, "udp", dht_ports)
+
+                if not self._phase_1_handshakes(before_encapsulate=cut_handshake_port) or hits is None:
+                    raise RuntimeError("SAS pairing failed during the DHT port cut")
+                self.require_direct_fallback(bob, start, "HANDSHAKE")
+                self.require_fault_hits(hits, "handshake UDP")
+            self.log_step("Handshake fallback to libp2p", "PASS", "Both peers confirmed SAS after the handshake write over TCP during the UDP cut")
+
+            for device, peer_name in ((alice, "Bob"), (bob, "Alice")):
+                if not device.click_element(test_tag=f"contact_item_{peer_name}", text=peer_name):
+                    raise RuntimeError(f"{device.name}: could not open the paired conversation")
+                if not device.wait_for_element(test_tag="chat_message_input", timeout=15):
+                    raise RuntimeError(f"{device.name}: chat composer did not appear")
+                device.start_transport_probe("--ez", "e2e_transport_reset", "true")
+
+            alice_start, bob_start = len(alice.transport_attempts()), len(bob.transport_attempts())
+            with ExitStack() as fault:
+                hits = {}
+
+                def cut_text_ports():
+                    for device in (alice, bob):
+                        hits[device] = device.reject_transport_port(fault, "udp", dht_ports)
+
+                self.send_coordinate_text("E2E_port_cut_text", chaos=True, before_send=cut_text_ports)
+                self.require_slot_fallback(alice, alice_start, "SMALL_TEXT", to_libp2p=True)
+                self.require_direct_fallback(bob, bob_start, "COVER_AND_BACKGROUND")
+                self.require_fault_hits(hits[alice], "text UDP")
+                self.require_fault_hits(hits[bob], "cover ACK UDP")
+                deadline = time.monotonic() + 30
+                while time.monotonic() < deadline:
+                    if (alice.find_node(text="DELIVERED", allow_substring=False)
+                            or alice.find_node(test_tag_prefix="message_status_read_")):
+                        break
+                    self.sleep(0.5)
+                else:
+                    raise RuntimeError("Alice did not observe delivery of the text while DHT was cut")
+
+            self.log_step("Text fallback to libp2p", "PASS", "Bob displayed the unique text after paired write attempts")
+            self.log_step("Cover ACK fallback to libp2p", "PASS", "Bob used TCP for the ACK and Alice displayed a delivery confirmation")
+            self.log_step("Coordinate touch chaos", "PASS", "Jittered taps and short swipes preserved the draft until its coordinate send")
+
+            alice.start_transport_probe("--ez", "e2e_transport_reset", "true")
+            start = len(alice.transport_attempts())
+            with ExitStack() as fault:
+                hits = alice.reject_transport_port(fault, "tcp", str(ports[bob]))
+                self.send_fault_voice()
+                self.require_slot_fallback(alice, start, "VOICE_NOTE_LPC10", to_libp2p=False)
+                self.require_fault_hits(hits, "voice TCP")
+                if not bob.wait_for_element(test_tag_prefix="voice_note_bubble_", timeout=75):
+                    raise RuntimeError("Bob did not render the voice note from DHT")
+            self.log_step("Voice fallback to DHT", "PASS", "The matching TCP batch failed, its segments reached DHT, and Bob rendered the note")
+
+            alice.start_transport_probe("--ez", "e2e_transport_reset", "true")
+            start = len(alice.transport_attempts())
+            with ExitStack() as fault:
+                hits = alice.reject_transport_port(fault, "tcp", str(ports[bob]))
+                self.send_fault_image(314)
+                if not bob.wait_for_element(content_desc="PNG Attachment", timeout=180):
+                    raise RuntimeError("Bob did not render the reassembled PNG")
+                chunks = image_fallback_chunks(alice.transport_attempts()[start:])
+                if len(chunks) < 2:
+                    raise RuntimeError("Image delivery lacked an unchunked TCP failure followed by distinct DHT chunks")
+                self.require_fault_hits(hits, "image TCP")
+            self.log_step("Image fallback to DHT chunks", "PASS", f"Bob decoded the image after {len(chunks)} distinct DHT chunk writes")
+
+            alice.start_transport_probe("--ez", "e2e_transport_reset", "true")
+            start = len(alice.transport_attempts())
+            self.send_coordinate_text("E2E_ports_restored_text")
+            self.send_fault_image(271)
+            self.wait_for_transport_attempts(alice, start, lambda attempts: (
+                any(a.packet_type == "SMALL_TEXT" and a.backend == "MAINLINE_BEP44"
+                    and a.success and not a.fallback for a in attempts)
+                and any(a.operation == "DIRECT_MEDIA_PUT" and a.backend == "LIBP2P_KADEMLIA"
+                        and a.success and a.direct and not a.fallback and a.size > 900 for a in attempts)
+            ), "Primary DHT text and direct libp2p image writes did not recover")
+            self.log_step("Primary transports recovered", "PASS", "DHT accepted text and libp2p accepted an unchunked PNG after rule removal")
+
+    @staticmethod
+    def require_fault_hits(hits: Callable[[], int], description: str):
+        if hits() < 1:
+            raise RuntimeError(f"No blocked packets for the {description} port cut")
+
+    def wait_for_transport_attempts(self, device: AdbDevice, start: int,
+                                    predicate: Callable[[List[TransportAttempt]], bool], error: str):
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            if predicate(device.transport_attempts()[start:]):
+                return
+            self.sleep(0.5)
+        raise RuntimeError(f"{device.name}: {error}")
+
+    def require_slot_fallback(self, device: AdbDevice, start: int, packet_type: str, to_libp2p: bool):
+        self.wait_for_transport_attempts(
+            device, start, lambda attempts: has_slot_fallback(attempts, packet_type, to_libp2p),
+            f"No ordered {packet_type} failure and fallback for the same slot"
+        )
+
+    def require_direct_fallback(self, device: AdbDevice, start: int, packet_type: str):
+        """Check direct delivery when the primary port is already known to be unavailable."""
+        self.wait_for_transport_attempts(device, start, lambda attempts: any(
+            a.operation == "DIRECT_PUT" and a.packet_type == packet_type
+            and a.backend == "LIBP2P_KADEMLIA" and a.direct and a.success
+            and a.fallback and a.size == 900 for a in attempts
+        ), f"No successful {packet_type} direct fallback")
+
+    def send_coordinate_text(self, text: str, chaos: bool = False, before_send: Optional[Callable[[], None]] = None):
+        """Use screen coordinates for gestures and verify effects through rendered UI state."""
+        alice, bob = self.alice, self.bob
+        jitter = random.Random(529)
+        for action in ("draft", "action"):
+            points = alice.touch_points()
+            x, y = points[action]
+            if chaos:
+                x += jitter.randint(-8, 8)
+                y += jitter.randint(-8, 8)
+            if action == "draft":
+                alice.inject_touch((x, y))
+                alice.checked("shell", "input", "text", text)
+                if not alice.wait_for_element(test_tag="chat_send_button", timeout=10):
+                    raise RuntimeError("Coordinate focus did not produce a draft")
+                if chaos:
+                    mx, my = points["message_area"]
+                    alice.inject_touch((mx, my))
+                    for offset in (140, -140):
+                        alice.inject_touch((mx, my), (mx, my + offset), 220)
+                    if bob.find_node(text=text, allow_substring=False):
+                        raise RuntimeError("An off-target touch sent the draft")
+            else:
+                if before_send:
+                    before_send()
+                alice.inject_touch((x, y))
+        if not bob.wait_for_element(text=text, allow_substring=False, timeout=60):
+            raise RuntimeError("The coordinate send did not produce the expected incoming text")
+
+    def send_fault_voice(self):
+        alice = self.alice
+        if not alice.click_element(test_tag="chat_voice_record_button", auto_scroll=False):
+            raise RuntimeError("Could not start the synthetic voice recording")
+        if not alice.wait_for_element(test_tag="chat_voice_send_button", timeout=10):
+            raise RuntimeError("Voice controls did not react to recording")
+        self.sleep(1.0)
+        if not alice.click_element(test_tag="chat_voice_send_button", auto_scroll=False):
+            raise RuntimeError("Could not send the voice note")
+
+    def send_fault_image(self, seed: int):
+        """Stage a deterministic multichunk PNG, then send it through Android's image picker."""
+        from PIL import Image
+
+        alice = self.alice
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source = Path(temp_dir) / f"pqchat-transport-{seed}.png"
+            rng = random.Random(seed)
+            Image.frombytes("RGB", (56, 56), rng.randbytes(56 * 56 * 3)).save(source)
+            remote = f"/sdcard/Pictures/{source.name}"
+            try:
+                alice.checked("shell", "mkdir", "-p", "/sdcard/Pictures")
+                alice.push_file(source, remote)
+                alice.broadcast_media_scan(remote)
+                if not alice.click_element(content_desc="Attach Image", auto_scroll=False):
+                    raise RuntimeError("Could not open the attachment picker")
+                deadline = time.monotonic() + 25
+                while time.monotonic() < deadline:
+                    if bounds := alice._find_gallery_image_node(source.name):
+                        left, top, right, bottom = bounds
+                        alice.inject_touch(((left + right) // 2, (top + bottom) // 2))
+                        break
+                    self.sleep(0.5)
+                else:
+                    raise RuntimeError("The generated PNG did not appear in the attachment picker")
+                if not alice.wait_for_element(text="Send image?", timeout=15):
+                    raise RuntimeError("The attachment picker did not hand the PNG to PQChat")
+                if not alice.click_element(text="Send", allow_substring=False, auto_scroll=False):
+                    raise RuntimeError("Could not confirm the PNG send")
+            finally:
+                alice.checked("shell", "rm", "-f", remote)
+                alice.broadcast_media_scan(remote)
 
     def run_network_chaos(self) -> bool:
         """Run the two-emulator mobile network chaos probe with emulated packet loss and latency."""
@@ -1849,9 +2229,10 @@ class MultiEmulatorOrchestrator:
                     print(f"[{dev.name}] Installing APK: {apk_path}", flush=True)
                     dev.run_cmd(["install", "-r", "-t", str(apk_path)], timeout=60)
             dev.clear_data()
-            if getattr(self.args, "network_profile", None):
+            if getattr(self.args, "network_profile", None) or getattr(self.args, "transport_faults", False):
                 dev.checked("shell", "run-as org.pqchat.dht mkdir -p files")
-                dev.checked("shell", "run-as org.pqchat.dht touch files/network-chaos")
+                marker = "transport-e2e" if getattr(self.args, "transport_faults", False) else "network-chaos"
+                dev.checked("shell", "run-as", "org.pqchat.dht", "touch", f"files/{marker}")
             dev.grant_app_permissions()
             dev.start_app()
             self.sleep(2.0 if self.args.real_dht else 1.0)
@@ -1879,7 +2260,8 @@ class MultiEmulatorOrchestrator:
             else:
                 self.log_step(f"Init {dev.name}", "WARN", f"{dev.name} launch timed out waiting for ContactListScreen{peer_info}", sc)
 
-    def _perform_pair_handshake(self, initiator: AdbDevice, responder: AdbDevice, pair_label: str, is_retryable: bool = False) -> bool:
+    def _perform_pair_handshake(self, initiator: AdbDevice, responder: AdbDevice, pair_label: str,
+                                is_retryable: bool = False, before_encapsulate: Optional[Callable[[], None]] = None) -> bool:
         """Execute a full pairwise PQC handshake and 8-digit SAS verification between two devices."""
         print(f"\n--- PAIR HANDSHAKE: {initiator.name} & {responder.name} ({pair_label}) ---", flush=True)
         fail_status = "WARN" if is_retryable else "FAIL"
@@ -1975,6 +2357,8 @@ class MultiEmulatorOrchestrator:
             self.sleep(0.5)
 
             # Responder: Tap "Encapsulate & Put to DHT"
+            if before_encapsulate:
+                before_encapsulate()
             encapsulate_clicked = responder.click_element(test_tag="handshake_encapsulate_button", text="Encapsulate & Put to DHT")
             if not encapsulate_clicked:
                 responder.scroll_down()
@@ -2079,20 +2463,24 @@ class MultiEmulatorOrchestrator:
             self.pairing_audit.register_invitation(payloads[0])
             return responder.scan_pairing_image(image_path)
 
-    def _phase_1_handshakes(self) -> bool:
+    def _phase_1_handshakes(self, before_encapsulate: Optional[Callable[[], None]] = None) -> bool:
         """Run pairwise PQC handshakes from Alice to every active participant with one retry each."""
         print("\n--- PHASE 1: PAIRWISE HANDSHAKES ---", flush=True)
         for dev in self.active_devices:
             dev.allow_artifact_screenshots = False
 
         # 1. Alice <-> Bob (with 1 retry attempt if initial attempt fails)
-        ok_ab = self._perform_pair_handshake(self.alice, self.bob, "alice_bob", is_retryable=True)
+        ok_ab = self._perform_pair_handshake(
+            self.alice, self.bob, "alice_bob", is_retryable=True, before_encapsulate=before_encapsulate
+        )
         if not ok_ab:
             print("[Orchestrator] Alice-Bob handshake attempt 1 failed. Resetting screens to ContactListScreen and retrying (attempt 2)...", flush=True)
             self.alice.navigate_to_contact_list()
             self.bob.navigate_to_contact_list()
             self.sleep(2.0)
-            ok_ab = self._perform_pair_handshake(self.alice, self.bob, "alice_bob_retry", is_retryable=False)
+            ok_ab = self._perform_pair_handshake(
+                self.alice, self.bob, "alice_bob_retry", before_encapsulate=before_encapsulate
+            )
 
         if not ok_ab:
             print("[Orchestrator] ERROR: Alice-Bob handshake failed after retry. Stopping pairwise handshakes.", flush=True)
@@ -3432,8 +3820,18 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--no-thesis-screenshots", action="store_false", dest="capture_thesis_screenshots", help="Disable thesis_screenshots/ capture")
     parser.add_argument("--network-profile", choices=NETWORK_PROFILES,
                         help="Run the Linux mobile chaos scenario on two disposable emulators")
+    parser.add_argument("--transport-faults", action="store_true",
+                        help="Cut transport ports and inject coordinate gestures on two disposable rootable emulators")
     parser.add_argument("--packet-loss", type=int, default=30, help="Percentage of testbed replies to drop")
     args = parser.parse_args(argv)
+    if args.transport_faults:
+        if (args.nodes != 2 or args.real_dht or args.network_profile or args.dry_run
+                or args.alice == args.bob
+                or not all(re.fullmatch(r"emulator-\d+", serial) for serial in (args.alice, args.bob))):
+            parser.error("Transport faults require two distinct live emulators and the isolated DHT testbed")
+        args.e2e_fast_mode = True
+        args.no_manual_sync = True
+        args.capture_thesis_screenshots = False
     if args.network_profile:
         if args.nodes != 2 or args.real_dht or args.dry_run or not 0 <= args.packet_loss <= 100:
             parser.error("Chaos requires two live emulators, the local testbed and 0..100 percent loss")

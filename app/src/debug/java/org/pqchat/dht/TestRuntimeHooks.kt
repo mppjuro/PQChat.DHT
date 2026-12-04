@@ -5,10 +5,14 @@ import android.content.Intent
 import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
+import org.pqchat.dht.crypto.CryptoUtils
 import org.pqchat.dht.debug.SecureLog
 import org.pqchat.dht.dht.leaf.DhtLeafNode
 import org.pqchat.dht.media.voice.VoicePlayer
 import org.pqchat.dht.media.voice.VoiceRecorder
+import org.pqchat.dht.network.transport.Libp2pKademliaTransport
+import org.pqchat.dht.network.transport.TransportMode
+import org.pqchat.dht.network.transport.TransportOperationSample
 import org.pqchat.dht.ui.MainActivity
 import org.pqchat.dht.ui.util.SecureScreenConfig
 
@@ -25,6 +29,13 @@ internal object TestRuntimeHooks {
     private const val QR_IMAGE_CAPTURE = "e2e_qr_image_capture"
     private const val LOCAL_HOST = "10.0.2.2"
     private const val LOCAL_PORT = 30000
+    private const val TRANSPORT_PROBE = "transport-e2e"
+    private const val TRANSPORT_PROBE_TAG = "TransportE2E"
+    private const val TRANSPORT_PEER_PORT = "e2e_transport_peer_port"
+    private const val TRANSPORT_PEER_ID = "e2e_transport_peer_id"
+    private const val TRANSPORT_RESET = "e2e_transport_reset"
+    private const val PROBE_LISTEN_PORT = 19554
+    private var transportProbeEnabled = false
 
     /** Configures emulator runs to target the host-forwarded local DHT cluster by default. */
     fun configureDht() {
@@ -33,6 +44,29 @@ internal object TestRuntimeHooks {
         if (DhtLeafNode.customBootstrapEndpoints.isEmpty()) {
             DhtLeafNode.customBootstrapEndpoints = listOf(LOCAL_HOST to LOCAL_PORT)
         }
+    }
+
+    /** Opens a TCP listener only on a debug emulator explicitly configured by the orchestrator. */
+    fun transportProbeListenPort(context: Context): Int =
+        if (DhtLeafNode.isEmulator() && File(context.filesDir, TRANSPORT_PROBE).isFile) PROBE_LISTEN_PORT else -1
+
+    /** Publishes the local peer ID through app-private storage for the other emulator. */
+    fun configureTransportProbe(app: PQChatApplication) {
+        transportProbeEnabled = transportProbeListenPort(app) > 0
+        if (!transportProbeEnabled) return
+        app.settingsManager.setTransportMode(TransportMode.PRIORITY_ROUTED)
+        File(app.filesDir, "$TRANSPORT_PROBE-node").writeText(CryptoUtils.toHex(app.libp2pTransport.myNodeId))
+    }
+
+    /** Records backend outcomes and a slot correlation token without serializing payloads. */
+    fun recordTransportProbe(sample: TransportOperationSample) {
+        if (!transportProbeEnabled || !sample.operation.endsWith("PUT")) return
+        val slot = SecureLog.sha256Token(sample.targetPrefix).substringAfter(':').substringBefore('(')
+        SecureLog.i(
+            TRANSPORT_PROBE_TAG,
+            "attempt ${sample.operation} ${sample.packetType} ${sample.backend} $slot ${sample.seqNum} " +
+                "${sample.payloadBytes} ${sample.success} ${sample.wasFallback} ${sample.usedDirectStream}"
+        )
     }
 
     /** Returns the accelerated Poisson rate (`0.2 Hz`) when chaos probing is active, otherwise `1/480 Hz`. */
@@ -82,13 +116,26 @@ internal object TestRuntimeHooks {
         if (DhtLeafNode.isEmulator() && intent.getBooleanExtra(QR_IMAGE_CAPTURE, false)) {
             SecureScreenConfig.isEnabled = false
         }
+        if (transportProbeEnabled) {
+            val peerPort = intent.getIntExtra(TRANSPORT_PEER_PORT, -1)
+            val peerId = intent.getStringExtra(TRANSPORT_PEER_ID)
+            if (peerPort in 1024..65535 && peerId != null && peerId.matches(Regex("[0-9a-f]{40}"))) {
+                val peer = Libp2pKademliaTransport.Libp2pPeer(CryptoUtils.fromHex(peerId), LOCAL_HOST, peerPort)
+                app.libp2pTransport.addPeer(peer)
+                app.libp2pTransport.registerDirectPeer(peer)
+            }
+            if (intent.getBooleanExtra(TRANSPORT_RESET, false)) {
+                app.dualStackClient.fallbackCoordinator.reset()
+            }
+        }
         return true
     }
 
     private fun hasLaunchOptions(intent: Intent): Boolean =
         intent.hasExtra(USE_REAL_DHT) || intent.hasExtra(IS_LOCAL_TESTBED) ||
             intent.hasExtra(BOOTSTRAP_PORT) || intent.hasExtra(BOOTSTRAP_HOST) || intent.hasExtra(FAST_MODE) ||
-            intent.hasExtra(QR_IMAGE_CAPTURE)
+            intent.hasExtra(QR_IMAGE_CAPTURE) || intent.hasExtra(TRANSPORT_PEER_PORT) ||
+            intent.hasExtra(TRANSPORT_RESET)
 
     private fun isNetworkProbeEnabled(context: Context): Boolean =
         DhtLeafNode.isEmulator() && File(context.filesDir, "network-chaos").isFile

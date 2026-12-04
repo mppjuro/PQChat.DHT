@@ -25,6 +25,7 @@ import org.pqchat.dht.debug.MessageDebugLogger
 import org.pqchat.dht.dht.leaf.DhtClient
 import org.pqchat.dht.dht.leaf.DhtLeafNode
 import org.pqchat.dht.dht.leaf.TorTransportMode
+import org.pqchat.dht.network.transport.DualStackDhtClient
 import org.pqchat.dht.network.transport.TransportPacketType
 import org.pqchat.dht.protocol.CompressedMicroDocData
 import org.pqchat.dht.protocol.ContactIntroducerData
@@ -645,6 +646,7 @@ internal class RepublishAndPollingCoordinator(
         val entityId: String
         val isFocused: Boolean
         val priorityWeight: Double
+        val packetType: TransportPacketType get() = TransportPacketType.SMALL_TEXT
         val signingSeed: ByteArray? get() = null
         fun deriveSigningSeed(): ByteArray? = signingSeed?.copyOf()
         suspend fun execute(item: DhtLeafNode.MutableItem?): Boolean
@@ -679,6 +681,21 @@ internal class RepublishAndPollingCoordinator(
 
         override suspend fun execute(item: DhtLeafNode.MutableItem?): Boolean =
             item != null && ctx.codedAttachmentReceiver.acceptProbe(contactId, probe, item) != CodedAttachmentReceiver.Result.NONE
+    }
+
+    private inner class LegacyAttachmentPollTask(
+        override val entityId: String,
+        private val probe: MediaTransferRepository.LegacyChunkProbe,
+        override val isFocused: Boolean
+    ) : PollTask {
+        override val target: ByteArray get() = probe.target
+        override val isSelf: Boolean = false
+        override val seqNum: Long get() = probe.counter.toLong()
+        override val priorityWeight: Double get() = if (probe.transferId == null) 1.0 else 4.0
+        override val packetType: TransportPacketType = TransportPacketType.VECTOR_GRAPHIC
+
+        override suspend fun execute(item: DhtLeafNode.MutableItem?): Boolean =
+            item != null && ctx.mediaTransferRepo.acceptLegacyChunkProbe(entityId, probe, item)
     }
 
     private inner class ContactSlotPollTask(
@@ -1538,7 +1555,8 @@ internal class RepublishAndPollingCoordinator(
         }
         try {
             val tasks = mutableListOf<PollTask>()
-            val codedTasks = mutableListOf<PollTask>()
+            val attachmentTasks = mutableListOf<PollTask>()
+            val attachmentBudget = maxOf(1, batchSize / 4)
             if (ctx.database != null) ctx.repositoryScope.launch { ctx.outboxPublisher.pushDue() }
 
             val contacts = ctx.contactDao.getAllContactsFlow().firstOrNull() ?: emptyList()
@@ -1578,7 +1596,10 @@ internal class RepublishAndPollingCoordinator(
                 val currentSlot = RatchetChain.deriveSlot(contact.chainKeyIn, contact.counterIn)
                 if (batchSize > 1) {
                     ctx.codedAttachmentReceiver.nextProbe(contact, currentSlot, skipped)?.let { probe ->
-                        codedTasks.add(CodedAttachmentPollTask(contact.id, probe, isFocusedContact))
+                        attachmentTasks.add(CodedAttachmentPollTask(contact.id, probe, isFocusedContact))
+                    }
+                    for (probe in ctx.mediaTransferRepo.legacyChunkProbes(contact, currentSlot, attachmentBudget)) {
+                        attachmentTasks.add(LegacyAttachmentPollTask(contact.id, probe, isFocusedContact))
                     }
                 }
                 tasks.add(
@@ -1734,9 +1755,9 @@ internal class RepublishAndPollingCoordinator(
                 )
             }
 
-            val codedQuota = if (codedTasks.isEmpty()) 0 else minOf(codedTasks.size, maxOf(1, batchSize / 4))
-            val sampledTasks = sampleWeightedFairStratified(tasks, batchSize - codedQuota, focusContactId).toMutableList()
-            sampledTasks += sampleWeightedFairStratified(codedTasks, codedQuota, focusContactId)
+            val attachmentQuota = minOf(attachmentTasks.size, attachmentBudget)
+            val sampledTasks = sampleWeightedFairStratified(tasks, batchSize - attachmentQuota, focusContactId).toMutableList()
+            sampledTasks += sampleWeightedFairStratified(attachmentTasks, attachmentQuota, focusContactId)
 
             val countNeeded = if (ctx.isFastTestMode) 0 else (batchSize - sampledTasks.size)
             if (countNeeded > 0) {
@@ -1769,12 +1790,16 @@ internal class RepublishAndPollingCoordinator(
                     val taskTargetHex = CryptoUtils.toHex(task.target)
                     val minExpectedSeq = ctx.targetLastSeenSeq[taskTargetHex] ?: -1L
                     val seed = task.deriveSigningSeed()
+                    val dht = ctx.dhtLeafNode
                     val item = try {
                         withTimeoutOrNull(taskTimeout) {
                             if (seed != null && seed.size == 32) {
                                 ctx.getCodedRecord(task.target, seed, skipLocalStore = task.isSelf, minSeq = minExpectedSeq)
+                            } else if (dht is DualStackDhtClient) {
+                                dht.getMutableForPacketType(task.target, skipLocalStore = task.isSelf,
+                                    minSeq = minExpectedSeq, packetType = task.packetType)
                             } else {
-                                ctx.dhtLeafNode.getMutable(task.target, skipLocalStore = task.isSelf, minSeq = minExpectedSeq)
+                                dht.getMutable(task.target, skipLocalStore = task.isSelf, minSeq = minExpectedSeq)
                             }
                         }
                     } finally {
