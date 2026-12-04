@@ -1,6 +1,8 @@
 # BitTorrent Mainline DHT (BEP 44) Telemetry Measurement Methodology and Conditions
 
-This directory contains raw telemetry data in CSV format and documentation of measurement methodology for record latency and retention across the public BitTorrent Mainline DHT, collected via the `LoopbackMeasurementHarness` module and the `RealDhtLoopbackMeasurementTest` integration suite.
+[Overview](../../README.md) · [Research](../research.md) · [Retention report](../dht_retention_report.md)
+
+This page describes the latency and retention measurements produced by `LoopbackMeasurementHarness` and `RealDhtLoopbackMeasurementTest`. The table and chart interpretations are maintained in the retention report. The following file names refer to measurement outputs.
 
 ---
 

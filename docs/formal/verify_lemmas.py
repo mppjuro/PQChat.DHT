@@ -21,19 +21,22 @@ from typing import Any, Dict, List, Optional, Tuple
 #: Traceability metadata mapping each ProVerif model filename to its Kotlin functions, JVM tests, and scope.
 MODEL_TRACEABILITY: Dict[str, Dict[str, Any]] = {
     "pqchat_protocol.pv": {
-        "title": "Unified Protocol (Hybrid KEM, SAS, CoverAckProtocol, Introducer 0x0C, Resync 0x0E)",
+        "title": "Unified Protocol (Hybrid KEM, SAS, Cover ACKs, Resync, SQIsign)",
         "kotlin_functions": [
             "HybridKemEngine.kt::encapsulate/decapsulate",
-            "HandshakeManager.kt::deriveSasCode",
+            "HandshakeManager.kt::computeSas",
             "CoverAckProtocol.kt::createAckPayload/parseAckPayload",
             "BinaryFrameCodec.kt::packIntroducerQrPayload/unpackIntroducerQrPayload",
-            "ChatRepository.kt::handleResyncBeacon0x0E",
+            "HandshakeRepository.kt::pollRatchetResyncFallbackInternal",
+            "BinaryFrameCodec.kt::encodeTextMessage/readTextSignature",
+            "DurableDirectDelivery.kt::storeIncomingText",
         ],
         "jvm_tests": [
             "HandshakeVerificationTest",
             "CryptoEngineTest",
             "CoverTrafficAckTest",
             "ChatRepositoryRekeyIntegrationTest",
+            "SqiSignEngineTest",
         ],
         "observer_assumptions": "Active Dolev-Yao network adversary on public DHT; out-of-band SAS and Bob<->Charlie QR channels; symbolic timing abstraction.",
         "timing_experiment": "docs/measurements/blinded_private_dht_experiment.md",
@@ -41,8 +44,8 @@ MODEL_TRACEABILITY: Dict[str, Dict[str, Any]] = {
     "pqchat_secrecy.pv": {
         "title": "Secrecy & Key Confirmation (Dual Ratchet Chains)",
         "kotlin_functions": [
-            "RatchetChain.kt::deriveStep",
-            "HandshakeManager.kt::deriveInitialChains",
+            "RatchetChain.kt::deriveSlot",
+            "HandshakeManager.kt::bobProcessQr/aliceFinalize",
         ],
         "jvm_tests": ["CryptoEngineTest", "MlKemKatAndUniquenessTest"],
         "observer_assumptions": "Dolev-Yao passive/active network observer; uncompromised endpoint key material.",
@@ -51,8 +54,7 @@ MODEL_TRACEABILITY: Dict[str, Dict[str, Any]] = {
     "pqchat_forward_secrecy.pv": {
         "title": "Forward Secrecy upon Chain Compromise",
         "kotlin_functions": [
-            "RatchetChain.kt::advanceChainAndZeroize",
-            "CryptoUtils.kt::wipe",
+            "RatchetChain.kt::deriveSlot/fastForwardChain",
         ],
         "jvm_tests": ["CryptoEngineTest", "ChatRepositoryRekeyIntegrationTest"],
         "observer_assumptions": "Adversary compromises future chain state after step 0 memory zeroization.",
@@ -61,7 +63,7 @@ MODEL_TRACEABILITY: Dict[str, Dict[str, Any]] = {
     "pqchat_post_compromise.pv": {
         "title": "Post-Compromise Security (PCS) via 50-Message Hybrid KEM Rekey",
         "kotlin_functions": [
-            "RekeyCoordinator.kt::initiateRekey/processRekeyOffer",
+            "RekeyCoordinator.kt::createRekeyOffer/processOfferAndCreateResponse/processResponse",
             "HybridKemEngine.kt::encapsulate",
         ],
         "jvm_tests": ["ChatRepositoryRekeyIntegrationTest"],
@@ -71,8 +73,8 @@ MODEL_TRACEABILITY: Dict[str, Dict[str, Any]] = {
     "pqchat_replay.pv": {
         "title": "Anti-Replay Injective Agreement",
         "kotlin_functions": [
-            "SlidingWindowBitmap.kt::markAndCheck",
-            "DhtLeafNode.kt::verifySequenceMonotonicity",
+            "SlidingWindowBitmap.kt::markReceived",
+            "Bep44MutableStorage.kt::updateHighestVerifiedSeq",
         ],
         "jvm_tests": ["ChunkTransferResumptionTest", "AdversarialDhtSecurityTest"],
         "observer_assumptions": "Active Dolev-Yao adversary replaying or reordering BEP-44 records.",
@@ -81,10 +83,9 @@ MODEL_TRACEABILITY: Dict[str, Dict[str, Any]] = {
     "pqchat_unlinkability.pv": {
         "title": "Target Unlinkability & 900B Real/Cover/Blind-Republish/Tombstone Indistinguishability",
         "kotlin_functions": [
-            "RatchetChain.kt::deriveEphemeralEd25519Target",
-            "BinaryFrameCodec.kt::padTo900Bytes",
+            "RatchetChain.kt::deriveSlot",
+            "BinaryFrameCodec.kt::packAeadFrame/createTombstonePayload",
             "BlindRepublishPool.kt::verifyAndAdd/sampleRandomEntry",
-            "DhtLeafNode.kt::writeTombstone",
         ],
         "jvm_tests": [
             "StrictPoissonTrafficShapingTest",
@@ -102,9 +103,9 @@ MODEL_TRACEABILITY: Dict[str, Dict[str, Any]] = {
     "pqchat_group_protocol.pv": {
         "title": "Group Chat Protocol (0x06), AAD Binding & Key Rotation",
         "kotlin_functions": [
-            "BinaryFrameCodec.kt::encodeGroupFrame",
-            "ChatRepository.kt::deriveGroupRecipientSlot",
-            "ChatRepository.kt::rotateGroupSenderKey",
+            "BinaryFrameCodec.kt::packGroupAeadFrame",
+            "RatchetChain.kt::deriveGroupRecipientSlot",
+            "GroupChatRepository.kt::rotateGroupSenderKey",
         ],
         "jvm_tests": ["ThreeNodeGroupTest", "GroupChatRepositoryTest", "GroupChatCryptoTest"],
         "observer_assumptions": "Active DHT adversary plus revoked/departed group member after epoch rotation.",
@@ -113,7 +114,7 @@ MODEL_TRACEABILITY: Dict[str, Dict[str, Any]] = {
     "pqchat_duress_wipe.pv": {
         "title": "Duress Wipe & Row-Bound V2 Storage Integrity",
         "kotlin_functions": [
-            "KeystoreCrypto.kt::encryptRowBoundV2",
+            "KeystoreCrypto.kt::encrypt/decryptRowBoundV2",
             "KeystoreCrypto.kt::deleteMasterKey",
         ],
         "jvm_tests": ["DuressPinKeystoreTest"],
@@ -124,8 +125,8 @@ MODEL_TRACEABILITY: Dict[str, Dict[str, Any]] = {
         "title": "Public BEP-44 GET/PUT, Target/Value/Seq Equality, Groups, Resync 0x0E & Reachability",
         "kotlin_functions": [
             "DhtLeafNode.kt::putMutable/getMutable",
-            "BinaryFrameCodec.kt::encodeGroupFrame",
-            "ChatRepository.kt::handleResyncBeacon0x0E",
+            "BinaryFrameCodec.kt::packGroupAeadFrame",
+            "HandshakeRepository.kt::pollRatchetResyncFallbackInternal",
         ],
         "jvm_tests": [
             "DhtLeafNodePutLookupTest",
@@ -138,7 +139,7 @@ MODEL_TRACEABILITY: Dict[str, Dict[str, Any]] = {
     "pqchat_control_weakened_assumption.pv": {
         "title": "Negative Control Model (Weakened pk Equality Check -> Expected Falsification)",
         "kotlin_functions": [
-            "DhtLeafNode.kt::verifyBep44SignatureAndKey",
+            "Bep44MutableStorage.kt::parseAndVerifyGetResult",
             "dht_retention_cli.py::verify_bep44_probe_response",
         ],
         "jvm_tests": ["AdversarialDhtSecurityTest", "tests/test_dht_retention_cli.py"],
@@ -323,7 +324,8 @@ def render_markdown_summary(evaluation: Dict[str, Any]) -> str:
         f"({evaluation['passed_lemmas']}/{evaluation['total_lemmas']} queries verified across {evaluation['models_count']} models).",
         "",
         "> **Timing & Traffic-Analysis Boundary:** ProVerif verifies symbolic cryptographic properties under the Dolev-Yao model and abstracts away wall-clock timing. "
-        "Empirical timing, burstiness, group-size (2-10), and Android Doze resistance are evaluated separately in `docs/measurements/blinded_private_dht_experiment.md`.",
+        "Empirical timing, burstiness, group size (2–10), and Android Doze are evaluated separately in the "
+        "[blinded private-DHT experiment](../measurements/blinded_private_dht_experiment.md).",
         "",
     ])
     return "\n".join(lines)

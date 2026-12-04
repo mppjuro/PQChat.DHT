@@ -17,10 +17,13 @@ internal object TestRuntimeHooks {
     /** No-op DHT bootstrap override in release builds. */
     fun configureDht() = Unit
 
+    /** Disables the emulator probe's dedicated libp2p listener in release builds. */
     fun transportProbeListenPort(context: Context): Int = -1
 
+    /** Skips emulator peer and probe configuration in release builds. */
     fun configureTransportProbe(app: PQChatApplication) = Unit
 
+    /** Discards emulator transport observations in release builds. */
     fun recordTransportProbe(sample: TransportOperationSample) = Unit
 
     /** Returns the production Poisson cover-traffic rate (`1/480 s^-1`) in release builds. */

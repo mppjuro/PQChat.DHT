@@ -1,5 +1,7 @@
 # Exact transport measurements
 
+[Overview](../README.md) · [Research](research.md) · [Verification](verification.md)
+
 Build a dedicated test APK with `./gradlew assembleDebug -PpqchatExactResearchMetrics=true`. Enable local research measurements on the test device. Run the measurement workload with remote upload disabled to avoid competing network traffic.
 
 The encrypted offline experiment export contains `research_exact_transport_v1.csv` and any rotated segments. Extract those files and run:

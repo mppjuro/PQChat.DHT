@@ -58,6 +58,7 @@ if hasattr(sys.stdout, "reconfigure"):
 NETWORK_PROFILES = {"3g": ("umts", "150"), "edge": ("edge", "350"),
                     "wifi": ("full", "0"), "roaming": ("umts", "250")}
 
+#: Scenario checkpoint names required in the transport-fault report.
 TRANSPORT_FAULT_ASSERTIONS = [
     "SAS 8-Digit Match (alice_bob)",
     "Handshake fallback to libp2p",
@@ -73,18 +74,28 @@ TRANSPORT_FAULT_ASSERTIONS = [
 class TransportAttempt(NamedTuple):
     """Redacted debug telemetry for one write attempt on a real backend."""
 
+    #: Operation reported by the backend, such as PUT or DIRECT_PUT.
     operation: str
+    #: Packet classification selected by the application's routing policy.
     packet_type: str
+    #: Backend on which the operation was attempted.
     backend: str
+    #: Redacted slot digest used to correlate attempts in the same scenario.
     slot: str
+    #: Mutable-record sequence number.
     sequence: int
+    #: Attempted payload size in bytes.
     size: int
+    #: Whether the selected backend accepted the operation.
     success: bool
+    #: Whether the attempt was routed through a fallback path.
     fallback: bool
+    #: Whether the write used a direct libp2p stream.
     direct: bool
 
     @classmethod
     def parse(cls, output: str) -> List["TransportAttempt"]:
+        """Decode well-formed probe lines in log order, ignoring other output."""
         attempts = []
         pattern = re.compile(
             r"\battempt ([A-Z_]+) ([A-Z0-9_]+) ([A-Z0-9_]+) ([a-f0-9]{16}) "
@@ -2045,11 +2056,13 @@ class MultiEmulatorOrchestrator:
 
     @staticmethod
     def require_fault_hits(hits: Callable[[], int], description: str):
+        """Fail the scenario unless the selected firewall rule intercepted traffic."""
         if hits() < 1:
             raise RuntimeError(f"No blocked packets for the {description} port cut")
 
     def wait_for_transport_attempts(self, device: AdbDevice, start: int,
                                     predicate: Callable[[List[TransportAttempt]], bool], error: str):
+        """Wait up to 30 seconds for the predicate to match attempts logged after start."""
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             if predicate(device.transport_attempts()[start:]):
@@ -2058,6 +2071,7 @@ class MultiEmulatorOrchestrator:
         raise RuntimeError(f"{device.name}: {error}")
 
     def require_slot_fallback(self, device: AdbDevice, start: int, packet_type: str, to_libp2p: bool):
+        """Require a primary failure followed by the expected fallback for the same slot."""
         self.wait_for_transport_attempts(
             device, start, lambda attempts: has_slot_fallback(attempts, packet_type, to_libp2p),
             f"No ordered {packet_type} failure and fallback for the same slot"
@@ -2101,6 +2115,7 @@ class MultiEmulatorOrchestrator:
             raise RuntimeError("The coordinate send did not produce the expected incoming text")
 
     def send_fault_voice(self):
+        """Record and submit a synthetic voice note through the emulator chat controls."""
         alice = self.alice
         if not alice.click_element(test_tag="chat_voice_record_button", auto_scroll=False):
             raise RuntimeError("Could not start the synthetic voice recording")

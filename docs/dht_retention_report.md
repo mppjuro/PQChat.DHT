@@ -1,5 +1,7 @@
 # Research Report on BEP 44 Record Retention and Latency in BitTorrent DHT
 
+[Overview](../README.md) · [Research](research.md) · [Measurement methodology](measurements/README.md)
+
 This document presents experimental research findings obtained using an automated measurement harness (`LoopbackMeasurementHarness`, `RealDhtLoopbackMeasurementTest`, `RealBep44RemoteIntegrationTest`, and `tools/dht_harness/dht_loopback_harness.py`). Measurements were conducted in a loopback architecture (*self-notes*) skipping the local RAM cache (`skipLocalStore = true`), forcing live interaction with BitTorrent Mainline DHT nodes.
 
 All telemetry data, CSV files, and charts maintain a strict distinction between empirical measurements (**MEASURED**) and synthetic modeling (**SIMULATED**).
@@ -12,7 +14,7 @@ All telemetry data, CSV files, and charts maintain a strict distinction between 
 * **Reference Active Peer Count:** `140–180` Kademlia nodes
 * **Test Payload:** Exactly 900 bytes of random cryptographic noise (`BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES`), Bencode 904 bytes (compliant with BEP 44 limit $\le 1000$ B)
 * **Local Storage:** Disabled (`skipLocalStore = true`) – every `getMutable` query retrieves data from external public network nodes
-* **Reference Trials per Environment:** 500 iterations (total 1500 complete PUT $\to$ GET cycles). For the report's input data, see the trial counts in the table.
+* **Reported sample size:** 100 PUT/GET trials per profile in the table below.
 
 ### 1.1. Latency and Delivery Success Results Table (MEASURED)
 
@@ -86,7 +88,7 @@ Measurements were conducted across three representative mobile and stationary co
 
 ## 4. Latency and Delivery Success Results: SIMULATED vs MEASURED
 
-The reference simulation used **1000 iterations** per network environment (total 3000 complete PUT $\to$ GET cycles). The reference live Mainline DHT benchmark used **500 iterations** per environment. The table shows the sample count for each dataset used in this report:
+The table gives the sample counts for the model and live Mainline DHT measurements shown here.
 
 | Network Environment (Profile) | Data Source | Trials | Delivery Success Rate | Retransmissions (Average) | Total RTT $p_{50}$ (Median) | Total RTT $p_{90}$ | Total RTT $p_{99}$ (Tail) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -123,7 +125,7 @@ The 4-panel chart below (generated via `tools/dht_harness/dht_loopback_harness.p
 ### 6.1. Impact of Node Churn and BEP 44 Eviction
 The BitTorrent BEP 44 specification dictates that mutable records expire on storing nodes after approximately 2 hours (7200 seconds). Empirical testing demonstrates:
 1. **Without Republishing (`republish = false`):** Records decay rapidly due to Kademlia node churn and cache eviction after 2 hours (falling to $64.0\%$ at 2h, $2.0\%$ at 6h, and $0.0\%$ at 24h).
-2. **With Active Republishing (`republish = true`):** A calibrated republishing interval (Tier 3: 1.5 h / 90 minutes) effectively prevents record expiration before the 2-hour window, ensuring high message availability for 24–48 hours ($83.0\%$ at 24h).
+2. **With active republishing.** The reference trials with refreshes measured 83.0% availability at 24 hours. Peer churn and failed refreshes can still make a record unavailable.
 3. **Conclusion:** The DHT **does not provide passive store-and-forward buffering for 24–72 hours**. Long-term buffering in PQChat is achieved **exclusively through active periodic republishing (*RepublishPolicy* and *Blind Cooperative Republishing*)**, which periodically re-seeds the record to current closest nodes in Kademlia XOR space.
 
 ---
@@ -135,11 +137,11 @@ In the initial `RepublishPolicy` configuration:
 - **Tier 3 (12–48 h): 6-hour interval** (`TIER3_INTERVAL = 6 * 60 * 60 * 1000L`)
 
 **Defect Analysis and Recalibration:**
-When a message awaited acknowledgment for over 12 hours, Tier 3 triggered every 6 hours. However, because Mainline DHT nodes evict unrefreshed records after ~2 hours, the record vanished entirely between hours 2 and 6, resulting in a $100\%$ delivery failure!
+The original six-hour Tier 3 interval exceeded the reference two-hour lifetime. In those conditions, a record could expire before the next refresh and become temporarily unavailable.
 
 Consequently, Tier 3 was **recalibrated**:
 - New default setting: **`TIER3_INTERVAL = 90 * 60 * 1000L` (1.5 hours / 90 minutes)**.
-- This ensures every unacknowledged Tier 3 record is refreshed with a 30-minute safety margin prior to BEP 44 eviction, maintaining continuous availability in the DHT up to the maximum TTL (48 h).
+- The 90-minute interval leaves a nominal 30-minute margin against the two-hour reference lifetime. Public peers can evict records earlier, and each scheduled refresh has to succeed.
 
 ---
 
@@ -217,12 +219,12 @@ For automated continuous telemetry collection over 24–48 hours and regression 
   - `schedule` (`cron: '0 * * * *'`): Automated query execution every hour.
 - **Persistent State Relay:**
   - Because each GitHub Actions runner is an ephemeral virtual machine destroyed after job completion, state is relayed via a dedicated metrics branch: **`metrics-retention`**.
-  - This branch persists `dht_state.json` (storing session keys, target identifiers, and start timestamps) alongside `metrics_dht_retention_measured.csv`.
+  - This branch persists seed-free `dht_state.json` with public verification metadata for probe records alongside `metrics_dht_retention_measured.csv`. The workflow uses its configured seed secret separately.
   - The `publish` step generates $N \ge 300$ records of 900 B each, publishes them to the Mainline DHT, and commits `dht_state.json` to `metrics-retention`.
   - Hourly `retrieve` runs pull the state, query the Mainline DHT, republish records where enabled, and append rows with `data_source=MEASURED` to the CSV.
-- **Zero-Leakage Privacy Guarantee:**
+- **Public metrics and state:**
   - Public CSV telemetry files (`metrics_dht_retention_measured.csv`) store strictly aggregated statistics and latency/delivery metrics (`measurement_id, timestamp_epoch_ms, data_source, network_environment, operation, rtt_get_ms, delivery_success, retention_hours, republish_enabled`).
-  - No private keys, public keys, target hashes, or message payloads are ever committed.
+  - The metrics CSV omits keys, target hashes and payloads. The separate public state file uses probe targets and public verification metadata. Private seeds are excluded from both files.
 
 ### 8.2. Integration with Nightly CI (`.github/workflows/nightly.yml`)
 - The `real-dht-measurements` job runs 50 PUT $\to$ GET iterations per profile (WIFI, LTE, RESTRICTIVE_NAT) as a JVM integration test on the GitHub Actions runner.

@@ -70,6 +70,8 @@ enum class PacketClass(val priority: Int, val weight: Int) {
  * @property forceDhtFallback When `true`, routes pre-signed chunk records directly to Mainline BEP-44 DHT without retrying direct libp2p streams.
  * @property beforeSend Optional suspending guard invoked immediately before transmission; returning `false` aborts send.
  * @property onSent Optional suspending callback invoked with transmission success status.
+ * @property onDhtFallbackStarted Optional measurement callback invoked before the first fallback chunk attempt.
+ * @property onDhtFallbackCompleted Optional consumer of the timing sample after the chunk attempt returns.
  */
 data class OutboundPoissonFrame(
     val target: ByteArray,

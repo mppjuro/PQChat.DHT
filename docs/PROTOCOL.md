@@ -1,17 +1,19 @@
 # PQChat.DHT Protocol Specification (v2.0)
 
-This document provides the complete technical specification of the **PQChat.DHT** communication protocol — a decentralized, post-quantum, asynchronous mobile messaging system for Android, leveraging the public BitTorrent Mainline DHT (BEP 44) as an ephemeral *Store-and-Forward* buffer.
+[Overview](../README.md) · [Architecture](architecture.md) · **Protocol** · [Message flows](message_flows.md) · [Development](development.md) · [Verification](verification.md) · [Research](research.md) · [License](../LICENSE)
+
+This specification describes PQChat.DHT pairing, framing and delivery across Mainline BEP-44 and libp2p. The [threat model](threat_model.md) describes the scope of its security claims.
 
 ---
 
 ## 1. System Architecture and Threat Model
 
 ### 1.1. Core Architectural Pillars
-1. **Serverless & Zero Metadata:** Complete absence of centralized servers, push notification brokers (FCM/APNs), and static user identifiers or accounts.
-2. **Client-Only Leaf Node Mode:** Mobile devices never route third-party KRPC packets and never buffer data for other nodes in RAM. They function exclusively as initiators of UDP `put` / `get` queries (BEP 44).
-3. **Ephemeral DHT Buffer (Store-and-Forward):** Messages are stored as mutable BEP 44 records with a retention lifespan of 24–72 hours.
-4. **Post-Quantum Cryptography (PQC):** Protection against *Harvest Now, Decrypt Later* attacks using the NIST-standardized **ML-KEM-512** algorithm (FIPS 203 / Kyber-512) paired with classical **X25519 ECDH** (RFC 7748) in a dual-defense hybrid model.
-5. **Anti-Traffic Analysis:** Constant-Budget Stratified Polling and Poisson-distributed cover traffic with Weighted Fair Queueing (WFQ) to eliminate temporal and statistical correlation.
+1. **Account-free messaging.** The app exchanges messages without a central directory, user accounts or push notification brokers.
+2. **Mainline leaf node.** The app issues read-only KRPC queries and uses Mainline nodes to store mutable values. The separately configured libp2p backend supports direct streams and relayed connections.
+3. **Ephemeral buffer.** Storage lifetime depends on the network and republishing. The app's pending-message deadline does not guarantee availability at a public DHT node.
+4. **Hybrid cryptography.** ML-KEM-512 and X25519 are combined during pairing and rekeying.
+5. **Traffic shaping.** Constant-budget stratified polling and optional Poisson scheduling with weighted queueing reduce timing and volume signals. Observed traffic remains subject to correlation.
 
 ### 1.2. Cryptographic Assumptions & Security Model (Security Assumptions)
 
@@ -37,7 +39,7 @@ This document provides the complete technical specification of the **PQChat.DHT*
 
 ## 2. Rendezvous Phase and Handshake
 
-The pairing workflow consists of 3 steps: QR/steganographic image generation by Alice, processing and publishing by Bob, and retrieval and verification by Alice. For visual end-to-end architecture and per-feature protocol flow diagrams (delivery/read receipts, dual-stack libp2p fallback, groups, polls, reactions, voice notes, erasure coding, canary, revocation, and offline backups), see [Protocol Flow in README.md](../README.md#-protocol-flow).
+Alice presents a pairing QR code or PNG. Bob encapsulates the shared secret and publishes the rendezvous record. Alice retrieves it, verifies it, and both contacts compare the SAS. See [pairing and authenticated text](message_flows.md#pairing-and-authenticated-text) for the sequence diagram.
 
 ```
        Alice                                                  Bob
@@ -186,7 +188,7 @@ Consequently, address $Target_i$ is pseudorandom to outside observers and known 
 
 ## 6. Post-Quantum Rotation (Rekeying every 50 messages)
 
-To guarantee **Post-Compromise Security (PCS)** (self-healing after potential RAM key compromise), the protocol enforces asymmetric KEM key renegotiation every 50 messages sent.
+The direct ratchet schedules a fresh hybrid KEM rekey every 50 messages sent. Post-compromise recovery assumes the attacker no longer controls the endpoint and the fresh key exchange completes.
 
 ```
        Sender (Counter_out == 50k)                        Receiver
@@ -250,22 +252,15 @@ Ordinary direct-message rows also retain the original frame AES key as `ackRatch
 
 Each binary record ('v') published in the DHT has a **strict, fixed size of exactly 900 bytes** (`BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES = 900`).
 
-### 7.1. 900 B Payload Size Justification and BEP 44 Compliance
-According to BitTorrent BEP 44, the total size of the value field `'v'` after Bencode encoding **must not exceed 1000 bytes**:
-* In Bencode format, a byte string is encoded with a length prefix: `<length>:<data>`.
-* For a raw 900-byte payload, the encoded string is `"900:"` (4 bytes prefix) + 900 bytes of data = **exactly 904 bytes**, strictly complying with the BEP 44 limit ($\le 1000$ B).
-* **Critical Note:** If the raw payload were 1000 bytes, its Bencode representation would be `"1000:"` (5 bytes prefix) + 1000 bytes of data = **1005 bytes**, which **exceeds the BEP 44 limit** and triggers immediate packet rejection by public BitTorrent DHT nodes!
+### 7.1. 900 B payload and BEP 44 value limit
 
-```
-+─────────────────────────────────────────────────────────────────────────────+
-|                   BEP 44 VALUE RECORD (FIXED 900 BYTES)                     |
-+────────────┬─────────────┬──────────────────────────────────────────────────+
-| IV (Nonce) |  AEAD Tag   |              ENCRYPTED PAYLOAD                   |
-|  12 bytes  |  16 bytes   |                 872 bytes                        |
-+────────────┴─────────────┴─────────────────┬──────────────────┬─────────────+
-                           | Header (13 B)   |   Type Data      | CSPRNG Noise|
-                           +─────────────────┴──────────────────┴─────────────+
-```
+[BEP 44](https://www.bittorrent.org/beps/bep_0044.html) allows peers to reject a put whose bencoded `v` exceeds 1000 bytes. The cap applies to the encoded value field. PQChat.DHT sends the four-byte prefix `900:` followed by 900 bytes, for 904 bytes total. The surrounding KRPC fields, including `k` and `sig`, are outside `v`.
+
+| Byte offsets within an AEAD frame | Length | Field |
+| --- | ---: | --- |
+| 0–11 | 12 B | AES-GCM IV |
+| 12–27 | 16 B | Authentication tag |
+| 28–899 | 872 B | Ciphertext of the 13-byte header and 859-byte type-specific body |
 
 ### 7.2. AEAD and AAD Authentication
 * **Cipher:** AES-256-GCM.
@@ -275,22 +270,16 @@ According to BitTorrent BEP 44, the total size of the value field `'v'` after Be
   $$\text{AAD} = Target \ (20\text{ B}) \parallel GroupID \ (16\text{ B}) \parallel SenderMemberID \ (16\text{ B})$$
   AAD binding prevents reflection attacks, target slot swapping, and cross-group replay tampering.
 
-### 7.3. Internal Plaintext Payload Header (13 bytes)
-```
- 0                   1                   2                   3
- 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|    MsgType    |            SeqNum             |    AckNum     |
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|    (cont.)    |                                               |
-+-+-+-+-+-+-+-+-+                 TimestampUTC                  |
-|                                                               |
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-```
-1. `MsgType` (1 B, UInt8): Message type identifier (`0x01`–`0x0F`).
-2. `SeqNum` (2 B, UInt16 Big-Endian): Sender monotonic sequence counter $Counter_{out}$.
-3. `AckNum` (2 B, UInt16 Big-Endian): Last acknowledged recipient sequence number.
-4. `TimestampUTC` (8 B, Int64 Big-Endian): Unix epoch transmission timestamp in milliseconds. When timestamp obfuscation is enabled (`obfuscateTimestamp = true`, `BinaryFrameCodec.obfuscateTimestamp`), the timestamp is quantized to 1-second boundaries (`TIMESTAMP_QUANTUM_MS = 1000`) and shifted by symmetric uniform random jitter in `[-2s, +2s]` (`DEFAULT_TIMESTAMP_JITTER_SECONDS = 2`) to strip sub-second clock-skew fingerprints.
+### 7.3. Internal plaintext payload header (13 bytes)
+
+| Byte offsets | Field | Encoding |
+| --- | --- | --- |
+| 0 | `MsgType` | Unsigned byte identifying the message type. |
+| 1–2 | `SeqNum` | Low 16 bits of the sender's sequence counter, big-endian. |
+| 3–4 | `AckNum` | Acknowledgment sequence, unsigned 16-bit big-endian. |
+| 5–12 | `TimestampUTC` | Signed 64-bit Unix timestamp in milliseconds, big-endian. |
+
+With timestamp obfuscation enabled, the encoder rounds to a one-second boundary and adds a bounded jitter of up to two seconds. The type-specific payload begins at offset 13.
 
 ### 7.4. Complete Bit and Byte Specification for Types 0x01 to 0x0F
 
@@ -308,23 +297,30 @@ Total available space after the 13-byte header is $872 - 13 = 859\text{ bytes}$.
 * `Key Confirmation Tag` (32 B): HKDF expansion tag confirming transcript consistency.
 * `CSPRNG Noise` (3 B): Random noise padding up to 859 bytes ($859 - 856 = 3\text{ B}$).
 
-#### Type 0x02: Standard Text Message (`TYPE_TEXT_MESSAGE`)
+#### Type 0x02: Standard text message (`TYPE_TEXT_MESSAGE`)
+
+```text
+[Reply: 0 or 8 B] [TextLength: 2 B] [UTF-8 text: L B] [TTL: 0 or 12 B]
+[SQIsign extension: 0 or 329 B] [CSPRNG padding to 859 B]
 ```
-+-----------------------------------+---------------+------------------+-----------------------------------------+---------------+
-| Optional Micro-Reply Header (8 B) |  TextLength   | UTF-8 Text       | Optional Ephemeral Trailer (12 B)       | CSPRNG Noise  |
-| MAGIC_REPLY (2B) + Epoch(2) + Seq | 2 bytes (BE)  | L bytes          | MAGIC_EPHEMERAL (8B) + TTL_Sec (4B BE)  | Padding       |
-+-----------------------------------+---------------+------------------+-----------------------------------------+---------------+
-```
-* `Optional Micro-Reply Header` (8 bytes, present only when replying inline):
-  * `MAGIC_REPLY` (2 B, Int16 Big-Endian): Constant `0x5250` (`"RP"`).
-  * `ReplyToSeqEpoch` (2 B, UInt16 Big-Endian): Sequence epoch of the referenced message.
-  * `ReplyToSeqNum` (4 B, Int32 Big-Endian): Non-negative sequence number of the referenced message.
-* `TextLength` ($L$, 2 B, UInt16 Big-Endian): Length of UTF-8 encoded string. Maximum $L$ is `T2_MAX_TEXT_SIZE = 857` (or `T2_MAX_TEXT_WITH_REPLY_SIZE = 849` with reply header; reduced by a further `12` bytes to `845` or `837` when `MAGIC_EPHEMERAL` is appended).
-* `UTF-8 Text Payload` ($L$ B): Message string content. Backwards-compatible single-frame vector sketches (`VectorSketchCodec`) use the prefix `"[Vector Sketch]\npqsketch:v1:<base64url>"` (`<= 828` B) inside this text payload.
-* `Optional Ephemeral Header` (12 bytes total, present only when $TTL > 0$):
-  * `MAGIC_EPHEMERAL` (8 B, Int64 Big-Endian): Constant `0x5051435F4550484DL` (`"PQC_EPHM"`).
-  * `EphemeralTtlSeconds` (4 B, UInt32 Big-Endian): Expiration time-to-live in seconds.
-* `CSPRNG Noise` ($859 - \text{used}$ B): Pure cryptographic noise padding to exactly 859 bytes.
+
+| Field | Encoding |
+| --- | --- |
+| Reply | Optional `0x5250` magic (2 B), reply sequence epoch (unsigned 16-bit) and reply sequence number (non-negative signed 32-bit), all big-endian. |
+| Text length and body | Big-endian unsigned 16-bit UTF-8 byte length followed by that many bytes. Single-frame vector sketches use the `[Vector Sketch]\npqsketch:v1:<base64url>` text representation. |
+| TTL | Optional `PQC_EPHM` magic (8 B) followed by the lifetime in seconds (unsigned 32-bit, big-endian). |
+| SQIsign | Optional `PQSQIS01` magic (8 B), 97-byte encoded SQIsign Level 3 public key and 224-byte detached signature. |
+
+| Metadata | Maximum unsigned text | Maximum signed text |
+| --- | ---: | ---: |
+| Neither reply nor TTL | 857 B | 528 B |
+| Reply | 849 B | 520 B |
+| TTL | 845 B | 516 B |
+| Reply and TTL | 837 B | 508 B |
+
+The signature covers the bencoded list `["PQChat/direct-text/SQIsign/v1", aad, plaintextPrefix]`. The prefix includes the 13-byte header, reply and text fields, optional TTL, extension magic, and public key. The signature and random padding follow the signed prefix. The complete plaintext is then encrypted as usual, and the outer BEP-44 mutable record retains its separate Ed25519 signature.
+
+On reception the codec validates the signature. For a contact verified by SAS, the repository pins the first valid SQIsign public key and records verified status for the message. It rejects a conflicting pinned key. A valid signature from a contact without SAS verification produces no verified badge. Unsigned direct text remains supported.
 
 #### Type 0x03: PQC Rekey Offer (`TYPE_REKEY_OFFER`)
 ```
@@ -490,7 +486,7 @@ Encrypted using AEAD with Group AAD ($\text{AAD} = \text{Target} \parallel Group
 * `CSPRNG Noise Padding` (834 B): Random padding to 859 bytes.
 
 #### Type 0x0B: Safety Canary / Dead Man's Switch (`TYPE_SAFETY_CANARY`)
-Covert emergency alert packet dispatched strictly within normal background `PoissonTrafficGenerator` intervals by substituting a dummy CSPRNG cover traffic frame (`emitDummyCover`). Produces zero additional UDP packets and zero traffic analysis signature.
+An emergency alert can replace a dummy frame in a scheduled `PoissonTrafficGenerator` opportunity. The substitution preserves the logical slot count. The backend, retries and routing conditions can still affect observed traffic.
 
 ```
 +---------------+----------+------------------+--------------+---------------+---------+-------------+------------------+
@@ -533,8 +529,11 @@ Covert emergency alert packet dispatched strictly within normal background `Pois
   $$\text{AesKey}_{ACK} = \text{HMAC-SHA256}(ratchetKey, \text{"ACK\_AES\_"} \parallel messageId), \quad \text{AAD} = \text{Target}_{ACK} \parallel \text{"ACK"}$$
 * **872-Byte Inner Plaintext Layout:** `ACK_MAGIC ("PQAC", 4B) | SeqNum (4B BE) | TimestampUTC (8B BE) | MsgIdLen (2B BE) | MsgId (<=64B) | Optional Read-Receipt Block (16B: READ_RECEIPT_MAGIC "PQRR" 4B + readBaseSeq 4B BE + readSeqBitmap 8B BE 64-bit window) | CSPRNG Noise`, AEAD-wrapped to **900 bytes**.
 
-### 7.6. Dual-Stack Transport (`DualStackDhtClient`) & libp2p Fallback
-`DualStackDhtClient` coordinates BitTorrent Mainline BEP-44 (`primaryDht`) and `Libp2pKademliaTransport` (`secondaryLibp2p`, speaking `/ipfs/kad/1.0.0`, `/pqchat/direct/1.0.0`, Circuit Relay v2, and AutoNAT) across 5 `TransportMode` policies (`MAINLINE_BEP44_ONLY`, `LIBP2P_ONLY`, `DUAL_STACK_RACE`, `AUTO_FALLBACK` default with 3-failure circuit breaker, and `PRIORITY_ROUTED` using `TransportPriorityPolicy` so handshakes/small text prefer Mainline DHT with libp2p fallback while vector sketches and LPC-10 voice notes prefer direct libp2p streams with fragmented DHT fallback). When Tor is enabled, both stacks operate fail-closed through `EmbeddedTorManager` (`SOCKS5` / `TorTcpTunnelClient`).
+### 7.6. Dual-stack transport and fallback
+
+`DualStackDhtClient` coordinates Mainline BEP-44 and libp2p. It supports `MAINLINE_BEP44_ONLY`, `LIBP2P_ONLY`, `DUAL_STACK_RACE`, `AUTO_FALLBACK`, and `PRIORITY_ROUTED`. The latter exposes configurable preferences per packet type. The default priority policy favors Mainline DHT for pairing, small text and cover traffic, and direct libp2p for graphics and voice. On an eligible direct-media failure, the app can publish DHT chunks. The [routing diagrams](message_flows.md#routing-and-fallback) illustrate both directions.
+
+When Tor is enabled both backends fail closed. libp2p uses TCP through SOCKS5. The shipped bridge modes use TCP KRPC framing through SOCKS5 for Mainline traffic, which requires a compatible peer. Select standard Tor, obfs4 or Snowflake as described in the [Tor bridge guide](tor_bridges.md).
 
 ### 7.7. Offline Master Seed Backup (`ShamirSecretSharing` & `StegoIdentityBackup`)
 * **Threshold QR Shares (`PQSS`):** Splits the 32-byte Master Identity Seed over $\text{GF}(256)$ (AES polynomial `0x11B`, constant-time arithmetic, default $k=2, n=3$). Binary share layout: `"PQSS"(4B) | Ver(1B) | k(1B) | n(1B) | Idx(1B) | SecretId(4B) | Len(2B) | ShareData | CRC32(4B)`, QR prefix `"PQCHAT-SSS-V1:"`.
@@ -619,10 +618,10 @@ Variable query frequencies in DHT polling leak the number of active contacts and
   Active slots are partitioned into stratified priority tiers (`FOREGROUND_CHAT` contacts, lookahead window slots, background idle contacts). Target selection employs Weighted Fair Sampling based on contact activity timestamps.
 * **Decoy Target Padding when Targets $< 8$:**
   If the client has fewer than 8 active targets (e.g. only 2 active contacts), the remaining $8 - K$ queries are drawn from `DecoyTargetPool`. These decoys query valid, live DHT addresses generated by Poisson dummy writes, preventing 0-PUT statistical filtering.
-* **Anonymity Guarantee:** An observer monitoring the smartphone's UDP emission sees a completely invariant rate of 8 queries per interval, leaking zero information about contact count or chat activity.
+* **Observable traffic:** Eight logical slots bound the scheduling budget. Lookup fan-out, retries, wake windows and the chosen transport can still change the number and timing of observed packets.
 
 ### 10.2. Outbound Poisson WFQ Queue (`OutboundPoissonQueue`)
-All outbound DHT packets pass through `OutboundPoissonQueue`, which enforces **strict priority** for `URGENT_CONTROL` ahead of an **8-slot cyclic Weighted Fair Queueing (WFQ)** scheduler across the remaining 4 traffic classes (`WFQ_CYCLE`):
+When strict shaping is enabled, scheduled sends use `OutboundPoissonQueue`. It gives `URGENT_CONTROL` priority before an eight-slot weighted cycle for the other four traffic classes.
 ```text
 Strict Priority (preempts cycle):
   URGENT_CONTROL   (Priority 1, weight 8) -> Handshakes (0x01), Rekeys (0x03/0x04), Group Control (0x06),
@@ -639,46 +638,16 @@ Ratio:        50%             25%            50%           12.5%           50%  
   3. `GROUP_MESSAGE` (Priority 3, weight 2): Group chat messages (`0x02`/`0x07`/`0x08`/`0x09` when `isGroup = true`) and group polls (`0x0A`).
   4. `IMAGE_CHUNK` (Priority 4, weight 1): Chunked binary / PNG-8 / RS-coded transfers (`0x05`).
   5. `BACKGROUND_COVER` (Priority 5, weight 1): Cover ACKs, Blind Republish frames, and CSPRNG dummy cover traffic.
-* **Anti-Starvation Guarantee:** Even under heavy user texting or image uploads, slot 7 (`BACKGROUND_COVER`) executes every 8th cycle (invoking the cover provider if empty), maintaining continuous Poisson background traffic and preventing metadata leakage.
+* **Cover allocation:** The eighth weighted position is allocated to `BACKGROUND_COVER`. The scheduler can invoke the cover provider at that position. Urgent work preempts this cycle, and connectivity and lifecycle state affect when opportunities occur.
 
 ---
 
 ## 11. Formal Security Verification (docs/formal/)
 
-All fundamental protocol security guarantees have been symbolically verified using **ProVerif 2.05** under `docs/formal/` (**62/62 queries across 10 models**, see `docs/formal/verification_summary.md`):
+The ten [ProVerif models](formal/README.md) cover symbolic pairing, secrecy, replay protection, authenticated frame fields, group rekeying, selected at-rest properties and the direct text SQIsign correspondence. The [generated summary](formal/verification_summary.md) records 63 expected outcomes, including the deliberately falsified negative control.
 
-| Security Property | Model File | Verified Cryptographic Guarantees | ProVerif Outcome |
-| :--- | :--- | :--- | :--- |
-| **Unified Protocol** | `pqchat_protocol.pv` | MasterKey, tracks $A \to B$ and $B \to A$, AAD payloads, SAS transcript, `0x07`/`0x08`/`0x0C`/`0x0E`, Cover-ACK `PQRR`, Micro-Reply `0x5250`, anti-replay | `RESULT: True` (25/25) |
-| **Secrecy and Confirmation** | `pqchat_secrecy.pv` | Payload confidentiality and injective authentication in Hybrid KEM (ML-KEM-512 + X25519) | `RESULT: True` (5/5) |
-| **Forward Secrecy (FS)** | `pqchat_forward_secrecy.pv` | Past message protection upon chain state compromise in RAM | `RESULT: True` (2/2) |
-| **Self-Healing (PCS)** | `pqchat_post_compromise.pv` | Secrecy restoration after key compromise via asymmetric KEM rotation | `RESULT: True` (2/2) |
-| **Anti-Replay Protection** | `pqchat_replay.pv` | Injective packet acceptance and monotonic slot invalidation via tombstones | `RESULT: True` (2/2) |
-| **Unlinkability & Tombstones** | `pqchat_unlinkability.pv` | Observational equivalence of target addresses, rotated NodeIDs, real/cover/blind-republish packets, and 900-byte tombstones | `RESULT: True` (1/1) |
-| **Group Protocol and PCS/FS** | `pqchat_group_protocol.pv` | Sender key distribution, AAD binding, and group PCS/FS on member leave | `RESULT: True` (4/4) |
-| **Duress Wipe & Row-Bound V2**| `pqchat_duress_wipe.pv` | Hardware master key erasure irreversibility, decoy screen activation, and SQLite row/column swap resistance (`messages`, `polls`, `poll_votes`) | `RESULT: True` (12/12) |
-| **Public BEP-44 & Reachability** | `pqchat_dht_public_ops_and_reachability.pv` | Public BEP-44 `get`/`put`, group & `0x0E` resync, plus non-vacuity reachability checks | `RESULT: True` (8/8) |
-| **Negative Control Model** | `pqchat_control_weakened_assumption.pv` | Weakened `pk == expected_pk` falsification proving model soundness | `RESULT: True` (1/1) |
+The [verification guide](verification.md) describes how to rerun the model and application checks. Real-world retention, platform scheduling and traffic correlation are examined separately in the [research guide](research.md).
 
-To run the automated formal verification suite:
-```bash
-bash docs/formal/run_verification.sh
-```
+## 12. Implementation checks
 
----
-
-## 12. Testing Strategy
-
-In accordance with project guidelines, tests are structured into two categories:
-
-1. **Fast Unit Tests (Per-Commit):**
-   * Executed via: `.\gradlew.bat testDebugUnitTest`
-   * Completes in under two minutes, automatically skipping tests annotated with `@Tag("slow")`.
-2. **Slow Integration & Statistical Tests (Nightly CI):**
-   * Repository tests (`org.pqchat.dht.data.repository.*`), Monte Carlo statistical tests (`TrafficThreatModelStatisticalTest`), and loopback measurements (`LoopbackMeasurementHarnessTest`) are tagged with `@Tag("slow")`.
-   * Executed in a dedicated GitHub Actions nightly workflow (`.github/workflows/nightly.yml`) at **22:00 UTC** daily or on-demand locally:
-     ```bash
-     .\gradlew.bat testDebugUnitTest -DrunSlowTests=true
-     # or
-     .\gradlew.bat slowTest
-     ```
+The [verification guide](verification.md) lists the JVM, lint and emulator commands, including port-fault injection and coordinate-based touch tests. The [subsystem index](../AGENTS.md) maps protocol components to targeted JVM suites.

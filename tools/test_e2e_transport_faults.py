@@ -13,7 +13,10 @@ from tools.e2e_emulator_orchestrator import (
 
 
 class TransportFaultAssertionsTest(unittest.TestCase):
+    """Checks that transport evidence and screen geometry reject false positives."""
+
     def test_text_fallback_requires_the_same_slot_and_sequence_after_failure(self):
+        """Reject a successful send unless it follows a failure for the same record."""
         primary, fallback = TransportAttempt.parse(
             "I/TransportE2E: attempt PUT SMALL_TEXT MAINLINE_BEP44 0123456789abcdef 1 900 false false false\n"
             "I/TransportE2E: attempt DIRECT_PUT SMALL_TEXT LIBP2P_KADEMLIA 0123456789abcdef 1 900 true true true"
@@ -25,6 +28,7 @@ class TransportFaultAssertionsTest(unittest.TestCase):
             self.assertFalse(has_slot_fallback(attempts, "SMALL_TEXT", to_libp2p=True))
 
     def test_image_requires_a_direct_failure_before_distinct_chunk_writes(self):
+        """Require a direct media failure before accepted writes for distinct DHT chunks."""
         primary = TransportAttempt("DIRECT_MEDIA_PUT", "VECTOR_GRAPHIC", "LIBP2P_KADEMLIA",
                                    "aaaaaaaaaaaaaaaa", 1, 2000, False, False, False)
         chunk = TransportAttempt("FRAGMENTED_DHT_PUT", "VECTOR_GRAPHIC", "MAINLINE_BEP44",
@@ -34,6 +38,7 @@ class TransportFaultAssertionsTest(unittest.TestCase):
         self.assertEqual(image_fallback_chunks([chunk, other, primary]), set())
 
     def test_voice_requires_every_segment_from_the_failed_batch(self):
+        """Reject fallback evidence missing a segment from the failed voice batch."""
         primary = TransportAttempt("DIRECT_PUT", "VOICE_NOTE_LPC10", "LIBP2P_KADEMLIA",
                                    "aaaaaaaaaaaaaaaa", 1, 1800, False, False, False)
         first = TransportAttempt("FRAGMENTED_DHT_PUT", "VOICE_NOTE_LPC10", "MAINLINE_BEP44",
@@ -44,6 +49,7 @@ class TransportFaultAssertionsTest(unittest.TestCase):
             self.assertFalse(has_slot_fallback(attempts, "VOICE_NOTE_LPC10", to_libp2p=False))
 
     def test_composer_coordinates_follow_density_and_navigation_insets(self):
+        """Check that the touch coordinates scale with density and system bar insets."""
         expected = composer_points(1080, 2400, 420, 2337)
         self.assertEqual(expected["action"], (1001, 2242))
         self.assertLess(expected["draft"][0], expected["action"][0])
@@ -52,6 +58,7 @@ class TransportFaultAssertionsTest(unittest.TestCase):
             composer_points(2400, 1080, 420, 1017)
 
     def test_closed_keyboard_overrides_a_stale_ime_view(self):
+        """Ignore stale keyboard bounds after Android reports the IME hidden."""
         device = AdbDevice.__new__(AdbDevice)
         with patch.object(device, "shell", return_value=(0, "mInputShown=false mIsInputViewShown=true", "")):
             self.assertFalse(device.is_keyboard_open())

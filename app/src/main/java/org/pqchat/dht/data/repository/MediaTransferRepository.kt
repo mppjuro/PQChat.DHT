@@ -1360,6 +1360,15 @@ internal class MediaTransferRepository(
         }
     }
 
+    /**
+     * A legacy attachment GET scheduled within the normal inbound poll budget.
+     *
+     * @property target DHT slot derived for this chunk.
+     * @property counter Inbound ratchet counter at scheduling time.
+     * @property epoch Contact rekey epoch at scheduling time.
+     * @property index Zero-based chunk index expected in the authenticated response.
+     * @property transferId Pending transfer row to resume, or null for a discovery probe.
+     */
     internal data class LegacyChunkProbe(
         val target: ByteArray,
         val counter: Int,

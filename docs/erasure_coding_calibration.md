@@ -1,5 +1,7 @@
 # Erasure coding under correlated DHT loss
 
+[Overview](../README.md) · [Research](research.md) · [Attachments and voice](message_flows.md#attachments-and-voice)
+
 ## Equal-budget comparison
 
 The calibration is **SIMULATED**. Each of 30,000 paired trials draws 150 uniformly distributed node IDs and independent record targets. Every coded shard is placed at its eight nearest XOR neighbors. Independently failing nodes model churn. A second failure process takes down an entire neighborhood defined by the leading four bits of the node ID. Both policies see the same topology and failed nodes, including across all stripes of an attachment.

@@ -10,7 +10,9 @@ import org.bouncycastle.pqc.crypto.sqisign.SQIsignSigner
 
 /** Detached SQIsign Level 3 signatures for direct text frames. */
 object SqiSignEngine {
+    /** Size of the encoded SQIsign Level 3 public key in bytes. */
     const val PUBLIC_KEY_SIZE = 97
+    /** Size of a detached SQIsign Level 3 signature in bytes. */
     const val SIGNATURE_SIZE = 224
     private const val PRIVATE_KEY_SIZE = 529
     private val parameters = SQIsignParameters.sqisign_lvl3

@@ -1,5 +1,7 @@
 # Polling Lifecycle and Background Execution on Android (PQChat DHT)
 
+[Overview](../README.md) · [Architecture](architecture.md) · [Message flows](message_flows.md) · [Verification](verification.md)
+
 This document describes the architecture of the polling lifecycle state machine, resilience against process freezing under Android 12+ (Cached App Freezer), Foreground Service `dataSync` limits under Android 15 (targetSdk 35), and background task restoration following device reboots (`BOOT_COMPLETED` + WorkManager).
 
 ---
@@ -37,7 +39,7 @@ $$\text{PollingState} = f(\text{isScreenInteractive}, \text{isAppForeground}, \t
 
 ### Constant-Budget Stratified Polling ($N_{\text{poll}} = 8$):
 To prevent network adversaries from correlating query burst volumes with user conversation count:
-* Every polling tick queries a rigid budget of exactly $N_{\text{poll}} = \text{N\_POLL\_TARGETS} = 8$ DHT target hashes.
+* The active scheduler allocates $N_{\text{poll}} = 8$ logical target slots per standard polling cycle. Lookups and transport operations can produce multiple packets per slot.
 * **Stratified Priority Sampling:** When active conversation tracks exceed 8, targets are selected via Weighted Fair Stratified Sampling:
   1. High priority: Currently selected contact window (`activeChatContactId`).
   2. Medium priority: Unacknowledged incoming tracks and pending lookahead slots.
@@ -54,7 +56,7 @@ Outbound transmission in `OutboundPoissonQueue` integrates a 5-class Weighted Fa
 
 * **Scheduling Frame:** Whenever `URGENT_CONTROL` is empty, packets are dequeued according to the 8-slot `WFQ_CYCLE`:
   `[DIRECT_MESSAGE, GROUP_MESSAGE, DIRECT_MESSAGE, IMAGE_CHUNK, DIRECT_MESSAGE, GROUP_MESSAGE, DIRECT_MESSAGE, BACKGROUND_COVER]`
-  guaranteeing 50% bandwidth for direct messages, 25% for group messages, 12.5% for image chunks, and 12.5% for background cover traffic.
+  reserving four of the eight scheduling positions for direct messages, two for group messages, one for image chunks and one for background cover. Network bandwidth also depends on queue occupancy and the transport.
 * **Poisson Intervals & Keepalives:** Delays between outbound packet transmissions follow an exponential distribution $\Delta t = -\frac{1}{\lambda} \ln(U)$. `AdaptivePollingManager` also runs a Poisson NAT keepalive ping loop (mean 20 s, clamped to `[1s, 28s]`, paused in `DOZE_SLEEP`) decoupled from chat screen open/close transitions, and invokes `onIdlePreWarm` between polling cycles.
 * **Adaptive K & Dead Man's Switch:** `PollingScheduler.updateNetworkAdaptiveK()` adjusts `replicationK` between `8` (Wi-Fi/wired) and `16` (cellular/CGNAT), and each polling pass evaluates `checkAndTriggerDeadManSwitch()`.
 
@@ -63,9 +65,7 @@ Outbound transmission in `OutboundPoissonQueue` integrates a 5-class Weighted Fa
 ## 2. Behavior under Android 12+ (API 31+) — Cached App Freezer (CAF)
 
 ### Cached App Freezer Mechanism:
-Beginning with Android 11 (experimental) and Android 12+ (default standard), the Linux kernel **cgroup v2 freezer** (`/sys/fs/cgroup/uid_.../cgroup.freeze`) is enforced by Android.
-
-When an application process moves to the cached state (`CACHED_APP` — no visible activities, no active Foreground Service with WakeLock), the OS freezes all process threads within 10–60 seconds:
+Android can freeze cached application processes on supported devices. The exact timing depends on the platform and device configuration. While the process is frozen, the application cannot rely on its in-process coroutine timer.
 * JVM threads and Kotlin coroutines (`delay()`) cease receiving CPU time.
 * UDP and TCP sockets stop processing incoming socket buffers.
 * A standard `delay(300_000L)` coroutine loop in `BACKGROUND_IDLE` **will not fire on schedule** until unfrozen by an external system event.
@@ -73,11 +73,11 @@ When an application process moves to the cached state (`CACHED_APP` — no visib
 ### Thawing Architecture in PQChat:
 1. **Unfreezing via `AlarmManager.setAndAllowWhileIdle` (`DhtAlarmReceiver`):**
    * When transitioning into `BACKGROUND_IDLE` or `DOZE_SLEEP`, a `DhtAlarmReceiver` alarm is registered.
-   * Alarms with `RTC_WAKEUP` and `setAndAllowWhileIdle` wake the process from frozen cgroups even during deep Doze.
+   * `RTC_WAKEUP` with `setAndAllowWhileIdle` lets the system deliver an inexact wakeup alarm during Doze, subject to system quotas and scheduling. [Android Doze guidance](https://developer.android.com/training/monitoring-device-state/doze-standby)
    * `DhtAlarmReceiver` acquires a `PARTIAL_WAKE_LOCK` (up to 30 s), polls `pollConstantBatch`, and **coalesces a single Poisson cover/outbound tick** (`processCoverTrafficTick`) into the same radio wake window (suppressed when Tor is `BLOCKED_ERROR`).
 2. **Periodic WorkManager Maintenance (`PollingWorker` & `RepublishWorker`):**
    * Every 15 minutes (minimum allowable WorkManager interval), Android runs `PollingWorker` with `NetworkType.CONNECTED` constraints. Guided by `BatteryOptimizationHelper.evaluatePowerProfile`, `PollingWorker` promotes itself to `FOREGROUND_SERVICE_TYPE_DATA_SYNC` via `getForegroundInfo()`/`setForeground()` (gracefully catching Android 12–15 `IllegalStateException` start restrictions), enforces `MAX_DATASYNC_WORKER_DURATION_MS = 180_000L` (3 min), and runs `executeDozePoissonPass` (1–2 coalesced Poisson ticks) inside the same wake window.
-   * Independently, `RepublishWorker` (`WORK_NAME = "PQChatRepublishPeriodicWorker"`, `DEFAULT_INTERVAL_MINUTES = 75L` ± 15 m flex -> 60–90 m tiers, `ExistingPeriodicWorkPolicy.UPDATE`) refreshes unacknowledged BEP-44 items and unconfirmed group controls, cancelling itself when no pending messages remain.
+   * Independently, `RepublishWorker` registers unique periodic work with a 75-minute interval and a 15-minute flex window. WorkManager can defer execution according to constraints and OS policy. The worker refreshes eligible unacknowledged records and cancels its schedule when none remain.
 3. **Immediate User Event Thawing:**
    * Turning on the screen (`ACTION_SCREEN_ON`) or reopening the app (`ProcessLifecycleOwner.ON_START`) immediately unfreezes the process, synchronously re-evaluating state in `PollingLifecycleCoordinator`.
 
@@ -87,7 +87,7 @@ When an application process moves to the cached state (`CACHED_APP` — no visib
 
 ### Android 15 (API 35) System Restrictions:
 In Android 15 (API 35), Google introduced strict execution quotas for `dataSync` Foreground Services (`FOREGROUND_SERVICE_TYPE_DATA_SYNC`):
-1. **Execution Budget:** Maximum **6 hours cumulative runtime in any rolling 24-hour window**.
+1. **Execution budget:** The app's `dataSync` foreground services share six hours of background execution in a 24-hour period. Bringing the app to the foreground resets the budget. [Android foreground-service timeouts](https://developer.android.com/develop/background-work/services/fgs/timeout)
 2. **Timeout Handling (`onTimeout`):**
    * When the 6-hour budget expires, the OS invokes:
      ```kotlin
@@ -104,7 +104,7 @@ In Android 15 (API 35), Google introduced strict execution quotas for `dataSync`
    * Calls `stopSelf(startId)`, ensuring a clean shutdown without ANR or crash.
 2. **Architectural Separation of Concerns:**
    * `ChatHeadService` is strictly an **optional convenience feature** for users wanting a persistent visual P2P connectivity indicator.
-   * Fundamental background messaging **does not rely on a persistent Foreground Service**, but on `AlarmManager.setAndAllowWhileIdle` and `WorkManager`. This guarantees 100% compliance with Android 15 quotas and Google Play policies.
+   * Periodic background messaging uses `AlarmManager` and WorkManager. Actual execution remains subject to Android scheduling and foreground-service limits.
 
 ---
 
@@ -131,7 +131,7 @@ In Android 15 (API 35), Google introduced strict execution quotas for `dataSync`
 
 1. **`BootReceiver` (`android.intent.action.BOOT_COMPLETED` & `ACTION_MY_PACKAGE_REPLACED`):**
    * Declared statically in `AndroidManifest.xml` with `RECEIVE_BOOT_COMPLETED`.
-   * Upon boot, invokes `goAsync()` on `Dispatchers.IO`:
+   * On boot or package replacement it calls `goAsync()` and schedules recovery work on `Dispatchers.IO`. On Android 15, the receiver cannot start a `dataSync` foreground service directly from `BOOT_COMPLETED`. [Android 15 behavior changes](https://developer.android.com/about/versions/15/behavior-changes-15)
      - Restores Doze alarm via `PollingScheduler.scheduleNextDozeAlarm()`.
      - Validates and resumes pending Room outbox republish schedules (`applyRepublishSchedule()`).
      - Re-enqueues `PollingWorker.enqueuePeriodicWork(context)`.

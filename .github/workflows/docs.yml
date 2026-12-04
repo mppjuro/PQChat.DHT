@@ -5,6 +5,9 @@ on:
     branches: [ "main" ]
     paths:
       - 'app/src/main/**'
+      - 'app/src/release/**'
+      - 'README.md'
+      - 'docs/**/*.md'
       - 'app/build.gradle.kts'
       - 'build.gradle.kts'
       - 'gradle.properties'
@@ -18,6 +21,9 @@ on:
     branches: [ "main" ]
     paths:
       - 'app/src/main/**'
+      - 'app/src/release/**'
+      - 'README.md'
+      - 'docs/**/*.md'
       - 'app/build.gradle.kts'
       - 'build.gradle.kts'
       - 'gradle.properties'
@@ -79,10 +85,27 @@ jobs:
           pip install -r scripts/requirements-docs.txt
 
       - name: Generate Kotlin API Documentation (Dokka)
-        run: ./gradlew :app:dokkaGenerateHtml --stacktrace
+        run: |
+          set -o pipefail
+          ./gradlew :app:dokkaGenerateHtml --console=plain --stacktrace 2>&1 | tee "$RUNNER_TEMP/dokka-docs.log"
+          if grep -Fq 'Undocumented:' "$RUNNER_TEMP/dokka-docs.log"; then
+            echo "Dokka found undocumented Kotlin API declarations."
+            exit 1
+          fi
 
       - name: Generate Python API Documentation (pydoctor)
         run: python -m pydoctor
+
+      - name: Check Python API documentation coverage
+        run: |
+          python - <<'PY'
+          import re
+          from pathlib import Path
+
+          summary = Path("build/docs/python/undoccedSummary.html").read_text(encoding="utf-8")
+          if not re.search(r'<ul id="summary-tree">\s*</ul>', summary):
+              raise SystemExit("See build/docs/python/undoccedSummary.html for undocumented objects.")
+          PY
 
       - name: Verify Documentation Output & Build Portal Index
         run: |

@@ -316,7 +316,12 @@ object WholeRecordCoding {
         }
     }
 
-    /** Outcome of publishing a whole value or enough authenticated fragments to reconstruct it. */
+    /**
+     * Outcome of publishing a whole value or enough authenticated fragments to reconstruct it.
+     *
+     * @property success Whether the configured publication threshold was met.
+     * @property directDeliveryConfirmed Whether enough successful writes had a direct-stream peer acknowledgment.
+     */
     data class Publication(val success: Boolean, val directDeliveryConfirmed: Boolean = false)
 
     /** Publishes one round. The caller budgets each physical shard attempt. */

@@ -1,5 +1,7 @@
 # Threat Model and Anonymity Analysis (Traffic Correlation & Threat Model)
 
+[Overview](../README.md) · [Architecture](architecture.md) · [Protocol](PROTOCOL.md) · [Research](research.md)
+
 This document constitutes the formal threat model for the **PQChat.DHT** mobile messenger, focusing specifically on time-address correlation vectors, lookahead window pre-polling (*Lookahead Window*), decoy query distinguishability (*Decoy GETs*), multi-session statistical disclosure attacks (*Statistical Disclosure / Intersection Attack*), and Sybil/Eclipse attacks in the public **BitTorrent Mainline DHT (BEP 44)** network.
 
 It defines the adversary profile, mathematical metadata leakage mechanisms, implemented defense countermeasures, and empirical results from probabilistic simulations based on $N \ge 100$ Monte Carlo repetitions with random seeds, 95% confidence intervals, and strict benchmarking against the theoretical random guessing baseline ($1/N$).
@@ -8,13 +10,13 @@ It defines the adversary profile, mathematical metadata leakage mechanisms, impl
 
 ## 1. Introduction and Transport Architecture
 
-PQChat.DHT is a fully decentralized (*serverless*), post-quantum mobile messenger for the Android platform, leveraging the BitTorrent Mainline DHT (Kademlia KRPC UDP) as an ephemeral *Store-and-Forward* buffer for 24–72 hours:
+PQChat.DHT uses the public Mainline DHT as an ephemeral store-and-forward buffer and supports libp2p as an alternate transport. Public-node retention depends on peer churn, expiration and successful refreshes. The [retention report](dht_retention_report.md) distinguishes these observations from the simulated model.
 - **Asymmetric Layer (Hybrid KEM):** Hybrid **ML-KEM-512 + X25519** (FIPS 203 + RFC 7748; $pk = 832\text{ B}$, $ct = 800\text{ B}$) for shared secret agreement during QR pairing and periodic key rotation (*Rekeying* every 50 messages).
 - **Symmetric Layer (AEAD):** AES-256-GCM with a 256-bit key, 12-byte IV, 16-byte authentication tag, and AAD bound to `Target || Direction` for 1-on-1 frames or `Target || GroupID || SenderMemberID` for group frames (while `msgType`, `seqNum`, `ackNum`, and `timestampUTC` sit inside the authenticated 13-byte encrypted header).
-- **BEP 44 Transport:** Messages are published as mutable records at target address $\text{Target} = \text{SHA-1}(pk_{\text{Ed25519}})$, with a strict fixed payload size of exactly 900 bytes (`MAX_FRAME_PAYLOAD_BYTES = 900`). Encoded in Bencode format (`900:...`), the record is exactly 904 bytes, strictly satisfying the BEP 44 limit ($\le 1000$ B; a raw 1000 B payload encoded in Bencode would produce 1005 B and be rejected by DHT nodes). Unused payload space is padded with CSPRNG cryptographic noise (`SecureRandom` padding).
+- **BEP-44 transport.** The app publishes 900-byte mutable values at $\text{Target} = \text{SHA-1}(pk_{\text{Ed25519}})$ for the unsalted slots used here. Bencoding the value takes 904 bytes. Unused payload space is padded with random bytes. The fixed value size does not describe the size of every network packet.
 - **Deterministic Track Separation (Dual Unidirectional Chains):** Independent tracks $A \to B$ and $B \to A$ driven by separate sequence counters ($Counter_{\text{out}}$, $Counter_{\text{in}}$).
-- **Key Hopping (Ephemeral Address Hopping):** Each message $i$ is published at a unique target address:
-  $$\text{Target}_i = \text{SHA-1}(pk_i), \quad pk_i \leftarrow \text{HKDF-Expand}(ChainKey^i, \text{"step"} \parallel i, 128)$$
+- **Key hopping.** HKDF-SHA512 expands the current chain key to 128 bytes using `"step" || i`, with the counter encoded as a 32-bit big-endian integer. Bytes 32–63 form the Ed25519 seed. The public key derived from that seed gives $\text{Target}_i = \text{SHA-1}(pk_i)$.
+- **First-hop visibility.** Tor can conceal application peers from a local access-network observer when the selected route is available. obfs4 and Snowflake change the first-hop transport. An observer can still use timing, packet volume and other network-level signals. See the [Tor bridge guide](tor_bridges.md).
 - **Lookahead Window:** To handle network latency and packet reordering asynchronously, the receiver computes $W$ future slots in advance ($W = 5$ for `windowSize = 4`, i.e., indices $n \dots n+4$) via `RatchetChain.computeLookaheadSlots` and queries the DHT for these addresses in parallel.
 
 ---
@@ -56,8 +58,8 @@ PQChat.DHT is a fully decentralized (*serverless*), post-quantum mobile messenge
   $$P_{\text{compromise}} = 1 - (1 - f_{\text{sybil}})^K$$
 
 #### F. Global ISP / AS Network Observer ($\mathcal{A}_{\text{net}}$)
-- **Capabilities:** Analyzes UDP packet volume and timing distributions at the telecom provider boundary.
-- **Mitigation:** Poisson-distributed cover traffic decorrelates packet emission from user messaging activity.
+- **Capabilities:** Observes IP endpoints, timing and traffic volume at the network boundary, including encrypted TCP and WebRTC as well as UDP KRPC.
+- **Mitigations and limits:** Poisson scheduling reduces some correlations between user actions and sends. Bridged Tor changes first-hop observables. A multi-vantage observer can still compare traffic patterns.
 
 ---
 
@@ -89,17 +91,13 @@ When Alice sends a sequence of $M$ messages to Bob:
 - For a single message ($M=1$), the candidate receiver set is $\approx 4$ entities thanks to decoy queries, yielding correlation accuracy of $\approx 47-50\%$.
 - After $M$ messages, the adversary accumulates a log-likelihood product:
   $$\mathcal{L}_M(r) = \sum_{m=1}^M \ln P(R = \text{Bob}_r \mid \text{Target}_m)$$
-- Without continuous cover traffic, Bob is the only recipient present in all $M$ observation windows, leading to near-certain de-anonymization ($100\%$) for $M \ge 5$.
+- In the reference scenario without continuous cover traffic, Bob is the only recipient present in all $M$ observation windows. This produces high identification accuracy for that modeled setting.
 - Deploying the full defense suite (*Full Defense* with Poisson traffic and delayed PUTs) significantly retards this convergence.
 
 #### Same-Target Vulnerability in Group Chats (Group Follower Correlation)
 In group messaging, a **Same-Target** design (using a single target address for all members) represents a critical vulnerability vector:
-- **Attack Mechanism:** Using the same target for all members allows a DHT observer to correlate $N$ recipients through parallel GET queries on the identical DHT slot, breaking group communication destination secrecy. A storing node observer in Kademlia XOR metric registers concurrent `GET` queries for the exact same 160-bit key from $N$ different IP addresses within a tight time window. Consequently, the adversary immediately reconstructs the entire group membership and conversation timing.
-- **Implemented Defense (Unique Recipient Target):**
-  In `ChatRepository.sendGroupMessage`, instead of a single slot, the sender derives an individual target for each member:
-  $$\text{memberTarget} = \text{HKDF-Expand}(myChainKeyOut, \text{"group\_target:"} \parallel groupId \parallel counterOut \parallel memberId, 32)$$
-  and then derives slot parameters (`RatchetChain.deriveGroupRecipientSlot`) and performs separate `putMutable` operations under each unique target ($N$ targets for $N$ members).
-  In `pollGroupIncoming`, each member queries **only their unique target, never a shared one** (no vulnerable fallback to a shared slot). As a result, GET operations are dispersed across the entire DHT address space, preventing group members from being linked to one another.
+- **Attack mechanism.** Simultaneous GETs from several addresses for the same key give a storing node a candidate list of related readers.
+- **Implemented mitigation.** `RatchetChain.deriveGroupRecipientSlot` binds group and recipient information into slot derivation. The sender publishes distinct values under recipient-specific targets. This removes the shared-target signal for those records. Correlation using fan-out timing or a wider view of the network remains possible.
 
 ### 3.4. Sybil, Eclipse, and Sequence Rollback Attacks on Malicious DHT Nodes
 An adversary controlling botnet or cloud resources may deploy nodes close to target hashes in the Kademlia XOR metric, attempting to eclipse target slots or manipulate record sequences:
@@ -139,9 +137,8 @@ In BEP 44-compliant distributed DHT stores, after a message is received and ackn
   2. **Delivery Timing and Fact Leakage:** The storing node and passive eavesdroppers immediately observe the slot transition from 900 B to 0 B. This leaks the exact moment the receiver retrieved the message, proving delivery success and allowing the adversary to compute precise round-trip times (RTT).
 * **Implemented Defense (Uniform 900 B Tombstone):**
   In PQChat.DHT, tombstones are published with a payload of **identical, fixed size of exactly 900 bytes** (`BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES`) of pure CSPRNG noise under an incremented sequence number (`seq = DEFAULT_MUTABLE_SEQ + 1`, following BEP 44 overwrite rules).
-  - DHT nodes irrevocably overwrite the original ciphertext, replacing it with noise under a higher sequence number.
-  - To nodes and network observers, the write is completely indistinguishable from regular message publishing, rekeying, or cover traffic.
-  - This completely eliminates metadata leakage regarding message delivery.
+  - A replica that accepts the update can replace its current value with the noise record.
+  - The equal length removes the empty-value marker. Replica retention, the sequence increment and time of the write remain observable.
 
 ### 3.7. Device Compromise & Decentralized Key Revocation (Frame 0x0F)
 
@@ -176,7 +173,7 @@ In a serverless, zero-account messaging architecture without central PKI or revo
 │ 3. Polling Jitter         │ Randomized interval dispersion (±30%)      │
 │ 4. Delayed PUT & Decoys   │ Delayed emissions and parallel decoy slots │
 │ 5. Poisson Cover Traffic  │ 900 B CSPRNG records via lambda rate       │
-│ 6. Uniform Tombstones     │ 900 B CSPRNG at seq+1 (zero ACK leakage)   │
+│ 6. Uniform Tombstones     │ 900 B CSPRNG at seq+1 (fixed value size)   │
 │ 7. Stratified Polling     │ Constant-budget (N_poll = 8) target sample │
 │ 8. WFQ Poisson Queue      │ Preemptive URGENT_CONTROL + 8-slot WFQ   │
 │ 9. Lifecycle Adaptation   │ Coroutine loop paused in Doze; coalesced │
@@ -208,7 +205,7 @@ Simulations were conducted using the script `tools/threat_sim/threat_simulator.p
 | **Full Defense (+ Poisson $\lambda=1/480\text{s}$)** | **9.7% ± 0.3%** | **+5.7%** | **45.8% ± 0.1%** | 200.2 KB/h | 522.8 mWh |
 
 > [!IMPORTANT]
-> When deploying delayed publishing (`Delayed PUT`), decoy slots, and `Decoy GETs`, adversary correlation accuracy drops to **5.2% ± 0.2%**, virtually identical to **theoretical random guessing ($1/25 = 4.0\%$)** — the adversary's advantage is merely **+1.3%**!
+> In this simulated configuration, the full defense measured **5.2% ± 0.2%** adversary accuracy. The point estimate is 1.2 percentage points above the theoretical random baseline of $1/25 = 4.0\%$.
 
 ---
 
@@ -341,10 +338,9 @@ To guarantee continuous verification of correlation resistance without prolongin
 
 1. **Intersection Attacks in Long Conversations:**
    - In extended conversations, an adversary accumulating data across dozens of messages may eventually isolate the recipient.
-   - *Mitigation:* The implemented **PQC Rekeying every 50 messages** and recommending periodic session renewal via QR code to clear address history.
+   - Ratchet rekeying changes future cryptographic state. It cannot remove network observations that the adversary has already collected.
 2. **Local ISP-Level Correlation:**
-   - The telecom operator observes UDP packets exiting the device.
-   - *Recommendation:* Users with elevated threat profiles should tunnel KRPC traffic through Tor, Orbot, or a trusted VPN.
+   - The access provider can observe unproxied KRPC or libp2p traffic. With the embedded Tor route enabled, observable traffic instead includes the first-hop Tor or bridge connection. The [Tor guide](tor_bridges.md) describes the scope of that protection.
 
 ---
 
@@ -354,7 +350,7 @@ To protect user data from local attacks (physical extraction, on-device spyware,
 
 ### 7.1. Room Encryption Architecture: V2 Row/Column Binding and Swap Attack Mitigation
 
-Room database (SQLite, schema **v21** across **14 entities**) implements a hybrid security architecture combining hardware-backed AES-256-GCM and cryptographic context binding:
+Room schema **22**, with **15 entities**, applies authenticated encryption to sensitive fields. The per-contact SQIsign key table uses the same row-bound storage scheme.
 1. **Encrypted Sensitive Payloads, Metadata, and Keys (Zero Sensitive Plaintext at Rest):**
    - All sensitive columns are wrapped in `EncryptedBlob`, `EncryptedText`, or `EncryptedLong` and encrypted under the hardware AES-256-GCM master key from **Android Keystore**:
      - `contacts` (`ContactEntity`): `name`, `chainKeyOut`, `chainKeyIn`, `sas`, `fingerprint`, `resyncRootKeyOut`, `resyncRootKeyIn`.
@@ -380,7 +376,7 @@ Room database (SQLite, schema **v21** across **14 entities**) implements a hybri
      - *Elimination of Native C/C++ Libraries:* Full page-level database encryption (e.g., SQLCipher) requires bundling compiled native binaries (`.so`), which violates the core architectural rule of the project (`AGENTS.md §1`: 100% pure Kotlin, zero C++/JNI).
    - **Residual Risk Assessment:**
      - Metadata exposure under root/offline flash extraction is strictly limited to opaque contact/group UUIDs, message counts, sequence numbers, and timestamps; **contact names, group names, SAS codes, fingerprints, ephemeral TTLs, reactions, poll questions/votes, message plaintexts, and all session keys remain encrypted under `MAGIC_ROW_BOUND_V2`**.
-     - Ephemerality of DHT targets: addresses `slotTarget` and `ackTarget` undergo *Key Hopping* (changing every message) and expire in the public DHT network after 24–72 hours, preventing long-term external correlation.
+     - `slotTarget` and `ackTarget` are derived per message. DHT values are temporary and can be evicted at different times by different peers. An observer can retain a separate history of previously seen targets.
 4. **Privacy-Preserving Research Telemetry Export (`PrivacyPreservingResearchExport`):**
    - Optional research exports enforce `FORBIDDEN_EXPORT_FIELDS`, stripping all target prefixes, group IDs/prefixes, message prefixes, and exact wall-clock timestamps and exporting only coarse latency/offline histograms and aggregate counts.
 
@@ -440,6 +436,6 @@ Per `AGENTS.md §1`:
 
 ## 8. Summary
 
-The implemented multi-layered metadata defense architecture (*Ephemeral Key Hopping*, *Lookahead Window Dispersion*, *Decoy GETs* to active slot pools, uncoordinated *Poisson Cover Traffic* records filled with CSPRNG cryptographic noise, and *Delayed PUTs*) reduces time-address correlation effectiveness by malicious BitTorrent DHT nodes from **100.0%** down to a level approximating **random guessing ($5.2\% - 9.7\%$ compared to theoretical baseline $1/N = 4.0\%$)**.
+The combined defenses reduced modeled correlation accuracy in the reported configurations. The stated range of 5.2–9.7% reflects those configurations and their observer assumptions. The comparison baseline was 4.0%.
 
-Additional local hardening measures (hardware Keystore StrongBox, `setUnlockedDeviceRequired`, biometric locking, `FLAG_SECURE`, strict `ro=1` per BEP 43, and log hygiene) provide end-to-end security both at the transport network tier and on the local mobile device.
+Local controls cover storage encryption, key erasure and screen capture restrictions where supported by the device. Active device compromise and cross-network correlation remain separate threats.

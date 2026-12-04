@@ -2,14 +2,24 @@ package org.pqchat.dht.network.tor
 
 import java.io.File
 
-/** Transport used for the connection from the embedded Tor client to its first hop. */
+/**
+ * Transport used for the connection from the embedded Tor client to its first hop.
+ *
+ * @property label Display name shown in the Tor settings.
+ * @property transport Managed Lyrebird transport name, or null for a standard Tor connection.
+ */
 enum class TorBridgeMode(val label: String, internal val transport: String?) {
     DIRECT("Standard Tor", null),
     OBFS4("obfs4", "obfs4"),
     SNOWFLAKE("Snowflake", "snowflake")
 }
 
-/** Bridge preferences. Bridge addresses stay local and are omitted from diagnostic exports. */
+/**
+ * Bridge preferences stored on the device.
+ *
+ * @property mode First-hop transport selected by the user.
+ * @property obfs4Bridge Locally saved BridgeDB line used when [mode] is [TorBridgeMode.OBFS4].
+ */
 data class TorBridgeSettings(
     val mode: TorBridgeMode = TorBridgeMode.DIRECT,
     val obfs4Bridge: String = ""
@@ -33,8 +43,10 @@ data class TorBridgeSettings(
         )
     }
 
+    /** Describes the selected mode without including the configured bridge address. */
     override fun toString(): String = "TorBridgeSettings(mode=$mode)"
 
+    /** Parses bridge input and supplies the built-in Snowflake configuration. */
     companion object {
         private val obfs4Format = Regex(
             """obfs4 ([0-9]{1,3}(?:\.[0-9]{1,3}){3}|\[[0-9A-Fa-f:.]+]):([0-9]{1,5}) [0-9A-Fa-f]{40} cert=[A-Za-z0-9+/]{70}(?:==)? iat-mode=[012]"""

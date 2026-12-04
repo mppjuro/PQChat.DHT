@@ -183,6 +183,7 @@ class AppSettingsManager(
     /** Whether newly composed direct text messages request SQIsign authentication. */
     val signDirectText: StateFlow<Boolean> = _signDirectText.asStateFlow()
 
+    /** Persists the local preference to sign eligible outgoing direct text messages with SQIsign. */
     fun setSignDirectText(enabled: Boolean) {
         prefs?.edit()?.putBoolean(KEY_SIGN_DIRECT_TEXT, enabled)?.apply()
         _signDirectText.value = enabled
@@ -287,11 +288,13 @@ class AppSettingsManager(
     /** Local first-hop Tor transport configuration. */
     val torBridgeSettings: StateFlow<TorBridgeSettings> = _torBridgeSettings.asStateFlow()
 
+    /** Persists the first-hop method used when embedded Tor routing is enabled. */
     fun setTorBridgeMode(mode: TorBridgeMode) {
         prefs?.edit()?.putString(KEY_TOR_BRIDGE_MODE, mode.name)?.apply()
         _torBridgeSettings.value = _torBridgeSettings.value.copy(mode = mode)
     }
 
+    /** Validates and stores a BridgeDB line. Returns false if the input cannot be used. */
     fun setTorObfs4Bridge(value: String): Boolean {
         val line = TorBridgeSettings.normalizeObfs4(value) ?: return false
         prefs?.edit()?.putString(KEY_TOR_OBFS4_BRIDGE, line)?.apply()

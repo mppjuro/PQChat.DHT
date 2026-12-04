@@ -18,11 +18,16 @@ data class TorConfig(
     val torrcFile: File = File(dataDir, "torrc"),
     /** Additional raw `torrc` lines appended after the standard client-only directives. */
     val customDirectives: List<String> = emptyList(),
+    /** First-hop preferences applied after the base client options. */
     val bridges: TorBridgeSettings = TorBridgeSettings()
 ) {
     internal val usesBridges: Boolean get() = bridges.mode != TorBridgeMode.DIRECT
     /**
      * Generates standard torrc content with strict client-only and metadata-protection directives.
+     *
+     * @param actualSocksPort Allocated loopback SOCKS port.
+     * @param actualControlPort Allocated loopback control port, or zero to omit it.
+     * @param lyrebird Managed transport executable required in obfs4 and Snowflake modes.
      */
     fun generateTorrc(actualSocksPort: Int, actualControlPort: Int, lyrebird: File? = null): String {
         return buildString {
