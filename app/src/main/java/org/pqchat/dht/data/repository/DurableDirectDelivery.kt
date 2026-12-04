@@ -4,8 +4,10 @@ import androidx.room.withTransaction
 import kotlinx.coroutines.launch
 import org.pqchat.dht.crypto.BinaryFrameCodec
 import org.pqchat.dht.data.db.ContactEntity
+import org.pqchat.dht.data.db.DirectSignatureKey
 import org.pqchat.dht.data.db.DhtOutboxRecord
 import org.pqchat.dht.data.db.MessageEntity
+import org.pqchat.dht.data.settings.AttachmentCoding
 import org.pqchat.dht.dht.leaf.DhtClient
 import org.pqchat.dht.media.VectorSketchCodec
 import org.pqchat.dht.protocol.CoverAckProtocol
@@ -31,6 +33,7 @@ internal class DurableDirectDelivery(private val ctx: ChatRepositoryContext) {
         ephemeralTtlSeconds: Long,
         replyToSeqEpoch: Int?,
         replyToSeqNum: Int?,
+        signed: Boolean,
         existing: MessageEntity? = null
     ) {
         val database = checkNotNull(ctx.database)
@@ -55,10 +58,12 @@ internal class DurableDirectDelivery(private val ctx: ChatRepositoryContext) {
                 ephemeralTtlSeconds = ephemeralTtlSeconds,
                 expiresAtTimestamp = expiresAt,
                 replyToSeqEpoch = replyToSeqEpoch,
-                replyToSeqNum = replyToSeqNum
+                replyToSeqNum = replyToSeqNum,
+                sqiSignRequested = signed
             ))
             val isVector = VectorSketchCodec.isVectorSketchWireText(text)
             val baseId = if (isVector) "direct-message/$contactId/$seq/vector" else "direct-message/$contactId/$seq"
+            if (signed && existing != null) database.dhtOutboxDao().deleteForMessage(id)
             database.dhtOutboxDao().insertAll(
                 ctx.buildCodedOutboxRecords(
                     baseId = baseId,
@@ -70,7 +75,8 @@ internal class DurableDirectDelivery(private val ctx: ChatRepositoryContext) {
                     packetClass = PacketClass.DIRECT_MESSAGE.name,
                     nextAttemptAt = now,
                     deadline = minOf(expiresAt ?: Long.MAX_VALUE, now + DELIVERY_WINDOW_MS),
-                    remainingAttempts = MAX_ATTEMPTS
+                    remainingAttempts = MAX_ATTEMPTS,
+                    coding = if (signed) AttachmentCoding.OFF else ctx.currentRecordCoding()
                 )
             )
             ctx.contactDao.updateOutgoingState(contactId, seq + 1, slot.nextChainKey)
@@ -100,6 +106,17 @@ internal class DurableDirectDelivery(private val ctx: ChatRepositoryContext) {
         val seqEpoch = counter / 65536
         val contactId = contact.id
         val inserted = database.withTransaction {
+            val publicKey = decoded.sqiSignPublicKey
+            var signatureVerified = false
+            if (publicKey != null) {
+                val dao = database.directSignatureKeyDao()
+                val pinned = dao.get(contactId, inbound = true)
+                if (pinned != null && !pinned.keyBytes.raw.contentEquals(publicKey)) return@withTransaction null
+                signatureVerified = dao.isContactVerified(contactId) == true
+                if (signatureVerified && pinned == null) {
+                    check(dao.insert(DirectSignatureKey.bind(contactId, inbound = true, publicKey)) != -1L)
+                }
+            }
             val newMessage = !ctx.messageDao.existsMessageWithEpoch(contactId, seqEpoch, counter, false)
             if (newMessage) {
                 val targetAck = CoverAckProtocol.computeAckTarget(key, counter)
@@ -118,7 +135,8 @@ internal class DurableDirectDelivery(private val ctx: ChatRepositoryContext) {
                     slotEdSeed = signingSeed,
                     ephemeralTtlSeconds = decoded.ephemeralTtlSeconds,
                     replyToSeqEpoch = decoded.replyToSeqEpoch,
-                    replyToSeqNum = decoded.replyToSeqNum
+                    replyToSeqNum = decoded.replyToSeqNum,
+                    sqiSignVerified = signatureVerified
                 ))
                 val now = System.currentTimeMillis()
                 val ackSeed = CoverAckProtocol.deriveAckSeed(key, counter.toString())
@@ -153,7 +171,7 @@ internal class DurableDirectDelivery(private val ctx: ChatRepositoryContext) {
             )
             if (skipped) ctx.skippedKeyDao?.deleteSkippedKey(contactId, counter)
             newMessage
-        }
+        } ?: return false
         if (inserted) {
             ctx.onIncomingMessageDelivered?.invoke(contactId, decoded.text, false)
             ctx.repositoryScope.launch { ctx.outboxPublisher.pushDue() }

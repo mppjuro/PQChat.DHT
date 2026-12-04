@@ -81,6 +81,7 @@ import java.util.*
 import androidx.compose.animation.core.*
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import org.pqchat.dht.crypto.BinaryFrameCodec
 import org.pqchat.dht.data.repository.ChatRepository
 import org.pqchat.dht.data.settings.AttachmentCoding
 import org.pqchat.dht.protocol.AttachmentCodingPlan
@@ -151,9 +152,23 @@ fun ChatScreen(
     var showVectorSketchDialog by remember { mutableStateOf(false) }
     var zoomVectorSketch by remember { mutableStateOf<VectorSketchCodec.VectorSketch?>(null) }
 
+    val ephemeralTtlSeconds by viewModel.ephemeralTtlSeconds.collectAsState()
+    val replyingToMessage by viewModel.replyingToMessage.collectAsState()
+    val signDirectText by viewModel.settingsManager.signDirectText.collectAsState()
     var textInput by remember { mutableStateOf("") }
     fun submitMessage() {
         if (textInput.isBlank()) return
+        if (signDirectText && !isGroup && contactId != ChatRepository.SELF_CONTACT_ID) {
+            val limit = BinaryFrameCodec.maxTextBytes(
+                hasReply = replyingToMessage != null,
+                hasTtl = ephemeralTtlSeconds > 0,
+                signed = true
+            )
+            if (textInput.toByteArray(Charsets.UTF_8).size > limit) {
+                Toast.makeText(context, "Signed messages can contain up to $limit UTF-8 bytes", Toast.LENGTH_SHORT).show()
+                return
+            }
+        }
         viewModel.sendMessage(textInput, targetContactId = contactId)
         textInput = ""
         focusManager.clearFocus()
@@ -166,8 +181,6 @@ fun ChatScreen(
     var fullscreenImageBytes by remember { mutableStateOf<ByteArray?>(null) }
     val attachmentScope = rememberCoroutineScope()
     var pendingImage by remember(contactId) { mutableStateOf<ChatViewModel.PreparedImage?>(null) }
-    val ephemeralTtlSeconds by viewModel.ephemeralTtlSeconds.collectAsState()
-    val replyingToMessage by viewModel.replyingToMessage.collectAsState()
     var showEphemeralMenu by remember { mutableStateOf(false) }
     var showLocationPinDialog by remember { mutableStateOf(false) }
     var showMicroDocDialog by remember { mutableStateOf(false) }
@@ -2416,6 +2429,14 @@ fun MessageBubble(
                     }
 
                     Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (!message.isOutgoing && message.sqiSignVerified) {
+                            Icon(
+                                imageVector = Icons.Default.VerifiedUser,
+                                contentDescription = "Verified signature",
+                                tint = appColors.primary,
+                                modifier = Modifier.padding(end = 4.dp).size(16.dp)
+                            )
+                        }
                         val rawTtl = message.rawEphemeralTtlSeconds
                         if (rawTtl > 0L) {
                             val ttlLabel = when (rawTtl) {

@@ -18,7 +18,10 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import org.pqchat.dht.crypto.BinaryFrameCodec
 import org.pqchat.dht.crypto.CryptoUtils
+import org.pqchat.dht.crypto.SqiSignEngine
 import org.pqchat.dht.data.db.AppDatabase
+import org.pqchat.dht.data.db.ContactEntity
+import org.pqchat.dht.data.db.DirectSignatureKey
 import org.pqchat.dht.data.db.DhtOutboxRecord
 import org.pqchat.dht.data.db.EncryptedBlob
 import org.pqchat.dht.data.db.EncryptedLong
@@ -446,12 +449,21 @@ internal class DirectMessageRepository(
                 return@withLock true
             }
 
-            val contact = ctx.contactDao.getContactById(contactId) ?: return@withLock false
+            val signed = ctx.database != null && ctx.settingsManager?.signDirectText?.value == true &&
+                !VectorSketchCodec.isVectorSketchWireText(text)
+            if (signed && text.toByteArray(Charsets.UTF_8).size > BinaryFrameCodec.maxTextBytes(
+                    hasReply = replyToSeqNum != null,
+                    hasTtl = ephemeralTtlSeconds > 0,
+                    signed = true
+                )
+            ) return@withLock false
 
+            var contact = ctx.contactDao.getContactById(contactId) ?: return@withLock false
             // 1. Drain existing outbox if any messages are queued
             val queued = ctx.messageDao.getQueuedMessagesForContact(contactId)
             if (queued.isNotEmpty()) {
                 drainOutboxInternal(contactId, force = false)
+                contact = ctx.contactDao.getContactById(contactId) ?: return@withLock false
                 val remaining = ctx.messageDao.getQueuedMessagesForContact(contactId)
                 if (remaining.isNotEmpty()) {
                     val fullSeq = contact.counterOut + remaining.size
@@ -468,7 +480,8 @@ internal class DirectMessageRepository(
                             ephemeralTtlSeconds = ephemeralTtlSeconds,
                             expiresAtTimestamp = expiresAt,
                             replyToSeqEpoch = replyToSeqEpoch,
-                            replyToSeqNum = replyToSeqNum
+                            replyToSeqNum = replyToSeqNum,
+                            sqiSignRequested = signed
                         )
                     )
                     return@withLock false
@@ -490,7 +503,8 @@ internal class DirectMessageRepository(
                         ephemeralTtlSeconds = ephemeralTtlSeconds,
                         expiresAtTimestamp = expiresAt,
                         replyToSeqEpoch = replyToSeqEpoch,
-                        replyToSeqNum = replyToSeqNum
+                        replyToSeqNum = replyToSeqNum,
+                        sqiSignRequested = signed
                     )
                 )
                 return@withLock false
@@ -513,7 +527,8 @@ internal class DirectMessageRepository(
                         ephemeralTtlSeconds = ephemeralTtlSeconds,
                         expiresAtTimestamp = expiresAt,
                         replyToSeqEpoch = replyToSeqEpoch,
-                        replyToSeqNum = replyToSeqNum
+                        replyToSeqNum = replyToSeqNum,
+                        sqiSignRequested = signed
                     )
                 )
                 return@withLock false
@@ -522,31 +537,16 @@ internal class DirectMessageRepository(
             // 4. Derive slot parameters for current counter
             val slot = RatchetChain.deriveSlot(contact.chainKeyOut, contact.counterOut)
 
-            // 5. Encode Type 0x02 message (wire seqNum is 16-bit)
-            val plaintext = BinaryFrameCodec.encodeTextMessage(
-                seqNum = contact.counterOut and 0xFFFF,
-                ackNum = contact.counterIn and 0xFFFF,
-                timestampUTC = System.currentTimeMillis(),
-                text = text,
-                ephemeralTtlSeconds = ephemeralTtlSeconds,
-                obfuscateTimestamp = true,
-                replyToSeqEpoch = replyToSeqEpoch,
-                replyToSeqNum = replyToSeqNum
-            )
-            val frame = BinaryFrameCodec.packAeadFrame(
-                key = slot.msgKey,
-                plaintext = plaintext,
-                target = slot.target,
-                direction = contact.outboundDirection
-            )
-
             if (ctx.database != null) {
                 try {
+                    val frame = encodeTextFrame(
+                        contact, slot, text, ephemeralTtlSeconds, replyToSeqEpoch, replyToSeqNum, signed
+                    )
                     ctx.durableDirectDelivery.reserveText(
-                        contact, slot, frame, text, expiresAt, ephemeralTtlSeconds, replyToSeqEpoch, replyToSeqNum
+                        contact, slot, frame, text, expiresAt, ephemeralTtlSeconds, replyToSeqEpoch, replyToSeqNum,
+                        signed = signed
                     )
                 } finally {
-                    plaintext.fill(0)
                     slot.msgKey.fill(0)
                     slot.edPrivateKeySeed.fill(0)
                     slot.nextChainKey.fill(0)
@@ -563,6 +563,9 @@ internal class DirectMessageRepository(
                 return@withLock true
             }
 
+            val frame = encodeTextFrame(
+                contact, slot, text, ephemeralTtlSeconds, replyToSeqEpoch, replyToSeqNum, signed = false
+            )
             MessageDebugLogger.logOutgoingTextMessage(
                 contactId = contactId,
                 textLength = text.toByteArray(Charsets.UTF_8).size,
@@ -1269,30 +1272,18 @@ internal class DirectMessageRepository(
                 }
             } else if (msg.textContent != null) {
                 val slot = RatchetChain.deriveSlot(currentContact.chainKeyOut, currentContact.counterOut)
-                val plaintext = BinaryFrameCodec.encodeTextMessage(
-                    seqNum = currentContact.counterOut and 0xFFFF,
-                    ackNum = currentContact.counterIn and 0xFFFF,
-                    timestampUTC = System.currentTimeMillis(),
-                    text = msg.textContent.raw,
-                    ephemeralTtlSeconds = msg.rawEphemeralTtlSeconds,
-                    obfuscateTimestamp = true,
-                    replyToSeqEpoch = msg.rawReplyToSeqEpoch,
-                    replyToSeqNum = msg.rawReplyToSeqNum
-                )
-                val frame = BinaryFrameCodec.packAeadFrame(
-                    key = slot.msgKey,
-                    plaintext = plaintext,
-                    target = slot.target,
-                    direction = currentContact.outboundDirection
-                )
                 if (ctx.database != null && !isSelf) {
                     try {
+                        val frame = encodeTextFrame(
+                            currentContact, slot, msg.textContent.raw, msg.rawEphemeralTtlSeconds,
+                            msg.rawReplyToSeqEpoch, msg.rawReplyToSeqNum, msg.sqiSignRequested
+                        )
                         ctx.durableDirectDelivery.reserveText(
                             currentContact, slot, frame, msg.textContent.raw, msg.rawExpiresAtTimestamp,
-                            msg.rawEphemeralTtlSeconds, msg.rawReplyToSeqEpoch, msg.rawReplyToSeqNum, msg
+                            msg.rawEphemeralTtlSeconds, msg.rawReplyToSeqEpoch, msg.rawReplyToSeqNum,
+                            signed = msg.sqiSignRequested, existing = msg
                         )
                     } finally {
-                        plaintext.fill(0)
                         slot.msgKey.fill(0)
                         slot.edPrivateKeySeed.fill(0)
                         slot.nextChainKey.fill(0)
@@ -1301,6 +1292,10 @@ internal class DirectMessageRepository(
                     sentCount++
                     continue
                 }
+                val frame = encodeTextFrame(
+                    currentContact, slot, msg.textContent.raw, msg.rawEphemeralTtlSeconds,
+                    msg.rawReplyToSeqEpoch, msg.rawReplyToSeqNum, signed = false
+                )
                 if (ctx.isStrictPoissonShaping()) {
                     ctx.messageDao.updateMessageStatusAndSeq(msg.id, "QUEUED_POISSON", currentContact.counterOut)
                     ctx.pendingAckQueue.removeForContact(contactId, currentContact.counterIn)
@@ -2082,7 +2077,8 @@ internal class DirectMessageRepository(
                 direction = contact.inboundDirection
             )
 
-            ctx.pollingCoordinator.processPiggybackedAck(contactId, frameMsg.last_received_seq)
+            val signedText = (frameMsg.payload as? BinaryFrameCodec.DecodedPayload.TextMessage)?.sqiSignPublicKey != null
+            if (!signedText) ctx.pollingCoordinator.processPiggybackedAck(contactId, frameMsg.last_received_seq)
 
             MessageDebugLogger.logIncomingMessage(
                 contactId = contactId,
@@ -2126,7 +2122,10 @@ internal class DirectMessageRepository(
                             contact, slot.counter, slot.target, slot.msgKey, slot.edPrivateKeySeed,
                             frameMsg, bitmap, nextChainKey = slot.nextChainKey, skipped = false
                         )
-                        if (processed) ctx.preWarmNextIncomingTarget(slot.nextChainKey, slot.counter + 1)
+                        if (processed) {
+                            if (signedText) ctx.pollingCoordinator.processPiggybackedAck(contactId, frameMsg.last_received_seq)
+                            ctx.preWarmNextIncomingTarget(slot.nextChainKey, slot.counter + 1)
+                        }
                         return@withContext processed
                     }
                     val textPayload = frameMsg.payload as BinaryFrameCodec.DecodedPayload.TextMessage
@@ -2606,21 +2605,28 @@ internal class DirectMessageRepository(
             val text = msg.textContent?.raw
             val image = msg.imageBytes?.raw
 
+            if (text != null && msg.sqiSignRequested && ctx.database != null) {
+                try {
+                    val frame = encodeTextFrame(
+                        contact, slot, text, msg.rawEphemeralTtlSeconds,
+                        msg.rawReplyToSeqEpoch, msg.rawReplyToSeqNum, signed = true
+                    )
+                    ctx.durableDirectDelivery.reserveText(
+                        contact, slot, frame, text, msg.rawExpiresAtTimestamp, msg.rawEphemeralTtlSeconds,
+                        msg.rawReplyToSeqEpoch, msg.rawReplyToSeqNum, signed = true, existing = msg
+                    )
+                } finally {
+                    slot.msgKey.fill(0)
+                    slot.edPrivateKeySeed.fill(0)
+                    slot.nextChainKey.fill(0)
+                }
+                ctx.outboxPublisher.pushDue()
+                return@withLock true
+            }
+
             val frame = if (text != null) {
-                val plaintext = BinaryFrameCodec.encodeTextMessage(
-                    seqNum = contact.counterOut and 0xFFFF,
-                    ackNum = contact.counterIn and 0xFFFF,
-                    timestampUTC = System.currentTimeMillis(),
-                    text = text,
-                    obfuscateTimestamp = true,
-                    replyToSeqEpoch = msg.rawReplyToSeqEpoch,
-                    replyToSeqNum = msg.rawReplyToSeqNum
-                )
-                BinaryFrameCodec.packAeadFrame(
-                    key = slot.msgKey,
-                    plaintext = plaintext,
-                    target = slot.target,
-                    direction = contact.outboundDirection
+                encodeTextFrame(
+                    contact, slot, text, 0L, msg.rawReplyToSeqEpoch, msg.rawReplyToSeqNum, signed = false
                 )
             } else if (image != null) {
                 val plaintext = BinaryFrameCodec.encodeChunkData(
@@ -2771,6 +2777,55 @@ internal class DirectMessageRepository(
                 false
             }
         }
+    }
+
+    private suspend fun encodeTextFrame(
+        contact: ContactEntity,
+        slot: RatchetChain.SlotParameters,
+        text: String,
+        ttl: Long,
+        replyEpoch: Int?,
+        replySeq: Int?,
+        signed: Boolean
+    ): ByteArray {
+        val aad = BinaryFrameCodec.buildAad(slot.target, contact.outboundDirection)
+        val keyPair = if (signed) loadSigningKey(contact.id) else null
+        val plaintext = try {
+            BinaryFrameCodec.encodeTextMessage(
+                seqNum = slot.counter and 0xFFFF,
+                ackNum = contact.counterIn and 0xFFFF,
+                timestampUTC = System.currentTimeMillis(),
+                text = text,
+                ephemeralTtlSeconds = ttl,
+                obfuscateTimestamp = true,
+                replyToSeqEpoch = replyEpoch,
+                replyToSeqNum = replySeq,
+                signatureKeyPair = keyPair,
+                signatureAad = aad.takeIf { signed }
+            )
+        } finally {
+            keyPair?.fill(0)
+        }
+        return try {
+            BinaryFrameCodec.packAeadFrame(slot.msgKey, plaintext, aad)
+        } finally {
+            plaintext.fill(0)
+        }
+    }
+
+    private suspend fun loadSigningKey(contactId: String): ByteArray {
+        val dao = checkNotNull(ctx.database).directSignatureKeyDao()
+        val existing = dao.get(contactId, inbound = false)
+        if (existing != null) return existing.keyBytes.raw
+        val fresh = SqiSignEngine.generateKeyPair()
+        try {
+            if (dao.insert(DirectSignatureKey.bind(contactId, inbound = false, fresh)) != -1L) {
+                return fresh.copyOf()
+            }
+        } finally {
+            fresh.fill(0)
+        }
+        return checkNotNull(dao.get(contactId, inbound = false)).keyBytes.raw
     }
 
     /**

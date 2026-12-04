@@ -19,6 +19,7 @@
 (* - AES-256-GCM AEAD Authenticated Encryption with AAD Binding                   *)
 (* - SHA-256 Anti-Grinding Commitment & 8-Digit SAS Derivation                   *)
 (* - Ed25519 (BEP 44 Transport & Ephemeral Key Hopping Target Derivation)          *)
+(* - Optional SQIsign Level 3 (direct text authentication inside AEAD)             *)
 (* - 900-byte CSPRNG noise tombstone slot invalidation                            *)
 (* ============================================================================== *)
 
@@ -29,6 +30,8 @@ type x_skey.
 type x_pkey.
 type ed_skey.
 type ed_pkey.
+type sqi_skey.
+type sqi_pkey.
 
 (* --- ML-KEM-512 Key Encapsulation Mechanism --- *)
 fun kem_pk(kem_skey): kem_pkey.
@@ -49,6 +52,12 @@ fun ed_pk(ed_skey): ed_pkey.
 fun ed_derive_sk(bitstring): ed_skey.
 fun ed_sign(ed_skey, bitstring): bitstring.
 reduc forall sk: ed_skey, m: bitstring; ed_verify(ed_pk(sk), m, ed_sign(sk, m)) = true.
+
+(* Detached SQIsign over the bencoded frame domain, AAD, header, body and public key. *)
+fun sqi_pk(sqi_skey): sqi_pkey.
+fun sqi_sign(sqi_skey, bitstring): bitstring.
+reduc forall sk: sqi_skey, m: bitstring; sqi_verify(sqi_pk(sk), m, sqi_sign(sk, m)) = true.
+fun sqi_transcript(bitstring, bitstring, bitstring, bitstring, sqi_pkey): bitstring.
 
 (* --- Hash, HMAC, HKDF & Anti-Grinding Commitment --- *)
 fun sha1(ed_pkey): bitstring.
@@ -106,6 +115,8 @@ const TAG_ACK_AES: bitstring.
 const ACK_MAGIC: bitstring.
 const READ_RECEIPT_MAGIC: bitstring.
 const MICRO_DOC_SUBTYPE_INTRODUCER: bitstring.
+const TAG_SQISIGN_FIRST: bitstring.
+const TAG_SQISIGN_NEXT: bitstring.
 
 (* One direction of the persisted contact row: local ID, direction, counter,
    epoch, and separately bound chain/root blobs with their nonces. *)
@@ -162,6 +173,8 @@ event AliceSentResyncBeacon(bitstring, bitstring, bitstring).
 event BobRecvResyncBeacon(bitstring, bitstring, bitstring).
 event AliceSentMicroReply(bitstring, bitstring, bitstring, bitstring).
 event BobRecvMicroReply(bitstring, bitstring, bitstring, bitstring).
+event AliceSignedText(bitstring, bitstring, bitstring, bitstring, sqi_pkey).
+event BobVerifiedText(bitstring, bitstring, bitstring, bitstring, sqi_pkey).
 
 (* ============================================================================== *)
 (* SECURITY QUERIES                                                               *)
@@ -222,9 +235,61 @@ query rTarget: bitstring, epoch: bitstring, cnt: bitstring;
 query target: bitstring, seq: bitstring, rref: bitstring, msg: bitstring;
   inj-event(BobRecvMicroReply(target, seq, rref, msg)) ==> inj-event(AliceSentMicroReply(target, seq, rref, msg)).
 
+(* A verified badge asserts agreement on the contact key, DHT target, header and body. *)
+query target: bitstring, seq: bitstring, header: bitstring, msg: bitstring, pk: sqi_pkey;
+  inj-event(BobVerifiedText(target, seq, header, msg, pk)) ==>
+  inj-event(AliceSignedText(target, seq, header, msg, pk)).
+
 (* ============================================================================== *)
 (* PROTOCOL ROLES                                                                 *)
 (* ============================================================================== *)
+
+(* Signed and legacy text use the same BEP-44 envelope. Here the two signed slots
+   are abstracted as distinct ratchet steps. The AEAD body contains the 13-byte
+   header, text/reply/TTL, an 8-byte extension marker, 97-byte key and 224-byte
+   detached signature. Padding, frame sizes and bencoding are abstracted.
+   The first verified message pins the peer key over the SAS-authenticated
+   ratchet. The model assumes SAS was confirmed and the first slot keys have
+   stayed secret until the pin. The second slot leaks its AES and Ed25519 keys
+   to check that the pin still authenticates the signer. That slot carries
+   a separate message without an AEAD secrecy claim. *)
+let sendSignedText(chain: bitstring, step: bitstring, sk: sqi_skey, msg: bitstring) =
+  let slot = hkdf_expand(chain, step) in
+  let ed_sk = ed_derive_sk(get_ed_seed(slot)) in
+  let target = sha1(ed_pk(ed_sk)) in
+  let aad = (target, TAG_A2B) in
+  let pk = sqi_pk(sk) in
+  new metadata: bitstring;
+  let header = (MSG_TYPE_TXT, step, metadata) in
+  let signature = sqi_sign(sk, sqi_transcript(aad, step, header, msg, pk)) in
+  new iv: bitstring;
+  let ct = aead_enc(get_msg_key(slot), iv, (header, msg, pk, signature), aad) in
+  event AliceSignedText(target, step, header, msg, pk);
+  out(c_dht, (target, ct, iv, ed_sign(ed_sk, (target, ct)))).
+
+let receiveSignedTexts(chain: bitstring) =
+  let slot1 = hkdf_expand(chain, TAG_SQISIGN_FIRST) in
+  let ed_pk1 = ed_pk(ed_derive_sk(get_ed_seed(slot1))) in
+  let target1 = sha1(ed_pk1) in
+  let aad1 = (target1, TAG_A2B) in
+  in(c_dht, (=target1, ct1: bitstring, iv1: bitstring, sig1: bitstring));
+  if ed_verify(ed_pk1, (target1, ct1), sig1) = true then
+  let (header1: bitstring, msg1: bitstring, pinned: sqi_pkey, sqi1: bitstring) =
+    aead_dec(get_msg_key(slot1), iv1, ct1, aad1) in
+  if sqi_verify(pinned, sqi_transcript(aad1, TAG_SQISIGN_FIRST, header1, msg1, pinned), sqi1) = true then
+  event BobVerifiedText(target1, TAG_SQISIGN_FIRST, header1, msg1, pinned);
+  let slot2 = hkdf_expand(chain, TAG_SQISIGN_NEXT) in
+  let ed_sk2 = ed_derive_sk(get_ed_seed(slot2)) in
+  let ed_pk2 = ed_pk(ed_sk2) in
+  let target2 = sha1(ed_pk2) in
+  let aad2 = (target2, TAG_A2B) in
+  out(c_dht, (get_msg_key(slot2), ed_sk2));
+  in(c_dht, (=target2, ct2: bitstring, iv2: bitstring, sig2: bitstring));
+  if ed_verify(ed_pk2, (target2, ct2), sig2) = true then
+  let (header2: bitstring, msg2: bitstring, =pinned, sqi2: bitstring) =
+     aead_dec(get_msg_key(slot2), iv2, ct2, aad2) in
+  if sqi_verify(pinned, sqi_transcript(aad2, TAG_SQISIGN_NEXT, header2, msg2, pinned), sqi2) = true then
+  event BobVerifiedText(target2, TAG_SQISIGN_NEXT, header2, msg2, pinned).
 
 let processAlice =
   (* 1. Alice generates Hybrid keypair (ML-KEM-512 + X25519) and Seed_init *)
@@ -406,6 +471,11 @@ let processAlice =
     let sig_3 = ed_sign(ed_sk_3, (target_4, ct_3)) in
     event AliceSentMicroReply(target_4, TAG_STEP_3, secret_reply_ref, secret_msg_A2B);
     out(c_dht, (target_4, ct_3, iv_3, sig_3))
+  ) | (
+    new sqi_sk: sqi_skey;
+    new post_pin_msg: bitstring;
+    (sendSignedText(chain_key_A2B, TAG_SQISIGN_FIRST, sqi_sk, secret_msg_A2B) |
+     sendSignedText(chain_key_A2B, TAG_SQISIGN_NEXT, sqi_sk, post_pin_msg))
   ).
 
 let processBob =
@@ -577,6 +647,8 @@ let processBob =
     if ed_verify(ed_pk_3, (target_4, ct_3), sig_3) = true then
     let (=MAGIC_REPLY, recv_reply_ref: bitstring, recv_reply_msg: bitstring) = aead_dec(msg_key_3, iv_3, ct_3, (target_4, TAG_A2B)) in
     event BobRecvMicroReply(target_4, TAG_STEP_3, recv_reply_ref, recv_reply_msg)
+  ) | (
+    receiveSignedTexts(chain_key_A2B)
   ).
 
 let processCharlieIntro =

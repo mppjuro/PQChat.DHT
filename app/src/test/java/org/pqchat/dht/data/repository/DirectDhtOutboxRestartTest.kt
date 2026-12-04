@@ -22,9 +22,14 @@ import org.pqchat.dht.crypto.BinaryFrameCodec
 import org.pqchat.dht.crypto.CryptoUtils
 import org.pqchat.dht.crypto.Ed25519Engine
 import org.pqchat.dht.crypto.KeystoreCrypto
+import org.pqchat.dht.crypto.SqiSignEngine
 import org.pqchat.dht.data.db.AppDatabase
 import org.pqchat.dht.data.db.ContactEntity
+import org.pqchat.dht.data.db.DirectSignatureKey
 import org.pqchat.dht.data.db.DhtOutboxRecord
+import org.pqchat.dht.data.settings.AppSettingsManager
+import org.pqchat.dht.data.settings.AttachmentCoding
+import org.pqchat.dht.dht.bencode.Bencode
 import org.pqchat.dht.dht.FakeDht
 import org.pqchat.dht.dht.leaf.DhtClient
 import org.pqchat.dht.traffic.PacketClass
@@ -104,14 +109,20 @@ class DirectDhtOutboxRestartTest {
     }
 
     @Test
-    fun `signed direct text and ACK survive restarts before and after the network PUT`() = runBlocking {
+    fun `SQIsign text and ACK survive restarts before and after the network PUT`() = runBlocking {
         val aToB = Random(21).nextBytes(64)
         val bToA = Random(39).nextBytes(64)
         alice.repository.addContact(ContactEntity("bob", "Bob", aToB, bToA, 0, 0))
-        bob.repository.addContact(ContactEntity("alice", "Alice", bToA, aToB, 0, 0, isInitiator = false))
+        bob.repository.addContact(ContactEntity("alice", "Alice", bToA, aToB, 0, 0, isInitiator = false, isVerified = true))
+        alice.repository.settingsManager = AppSettingsManager().apply {
+            setSignDirectText(true)
+            setStrictPoissonShapingEnabled(true)
+            setAttachmentCoding(AttachmentCoding.THREE_OF_FIVE)
+        }
 
         assertTrue(alice.repository.sendTextMessage("bob", "A single durable message"))
         val original = checkNotNull(outboxRecord(alice, "direct-message/bob/0"))
+        assertEquals(904, Bencode.encode(original.value.raw).size)
         assertEquals(1, alice.repository.getContact("bob")?.counterOut)
         assertTrue(dht.storage.isEmpty())
         alice = restart(alice)
@@ -146,6 +157,48 @@ class DirectDhtOutboxRestartTest {
         assertEquals(0, sent.seqNum)
         assertEquals("DELIVERED", sent.status)
         assertEquals(1, alice.repository.getContact("bob")?.counterOut)
+    }
+
+    @Test
+    fun `SAS gates the badge and a changed signing key cannot replace the persisted pin`() = runBlocking {
+        val aToB = Random(21).nextBytes(64)
+        val bToA = Random(39).nextBytes(64)
+        alice.repository.addContact(ContactEntity("bob", "Bob", aToB, bToA, 0, 0))
+        bob.repository.addContact(ContactEntity("alice", "Alice", bToA, aToB, 0, 0, isInitiator = false))
+        alice.repository.settingsManager = AppSettingsManager().apply {
+            setSignDirectText(true)
+            setStrictPoissonShapingEnabled(true)
+        }
+
+        assertTrue(alice.repository.sendTextMessage("bob", "Before SAS"))
+        tick(alice)
+        assertTrue(bob.repository.pollContactIncoming("alice"))
+        assertFalse(bob.db.messageDao().getMessagesForContactFlow("alice").first().single().sqiSignVerified)
+        assertNull(bob.db.directSignatureKeyDao().get("alice", inbound = true))
+
+        bob.repository.setContactVerified("alice", true)
+        assertTrue(alice.repository.sendTextMessage("bob", "After SAS"))
+        tick(alice)
+        assertTrue(bob.repository.pollContactIncoming("alice"))
+        val pin = checkNotNull(bob.db.directSignatureKeyDao().get("alice", inbound = true)).keyBytes.raw
+        bob = restart(bob)
+        assertTrue(bob.db.messageDao().getMessagesForContactFlow("alice").first()
+            .single { it.seqNum == 1 }.sqiSignVerified)
+
+        // Simulate the peer installing a different local signing key for the same ratchet.
+        alice.db.openHelper.writableDatabase.execSQL("DELETE FROM direct_signature_keys WHERE contactId = 'bob' AND inbound = 0")
+        val replacement = SqiSignEngine.generateKeyPair()
+        try {
+            assertNotEquals(-1L, alice.db.directSignatureKeyDao().insert(DirectSignatureKey.bind("bob", false, replacement)))
+        } finally {
+            replacement.fill(0)
+        }
+        assertTrue(alice.repository.sendTextMessage("bob", "Different signer"))
+        tick(alice)
+        assertFalse(bob.repository.pollContactIncoming("alice"))
+        assertEquals(2, bob.repository.getContact("alice")?.counterIn)
+        assertEquals(2, bob.db.messageDao().getMessagesForContactFlow("alice").first().size)
+        assertArrayEquals(pin, checkNotNull(bob.db.directSignatureKeyDao().get("alice", inbound = true)).keyBytes.raw)
     }
 
     @Test
@@ -398,6 +451,7 @@ class DirectDhtOutboxRestartTest {
     private suspend fun assertSingleDelivery() {
         val received = bob.db.messageDao().getMessagesForContactFlow("alice").first().single()
         assertEquals("A single durable message", received.rawTextContent)
+        assertTrue(received.sqiSignVerified)
         assertEquals(0, received.seqNum)
         assertEquals(1, bob.repository.getContact("alice")?.counterIn)
     }

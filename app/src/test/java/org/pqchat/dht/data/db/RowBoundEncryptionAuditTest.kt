@@ -83,7 +83,8 @@ class RowBoundEncryptionAuditTest {
             "poll_votes",
             "dht_outbox",
             "attachment_budgets",
-            "restored_peers"
+            "restored_peers",
+            "direct_signature_keys"
         )
         assertEquals("Every AppDatabase table must be covered by the forensic audit", expectedTables, discoveredTables)
 
@@ -150,12 +151,15 @@ class RowBoundEncryptionAuditTest {
             ),
             RestoredPeer::class.java to mapOf(
                 "name" to EncryptedText::class.java
+            ),
+            DirectSignatureKey::class.java to mapOf(
+                "keyBytes" to EncryptedBlob::class.java
             )
         )
 
         val unencryptedStructuralColumnsByClass = mapOf(
             ContactEntity::class.java to setOf("id", "counterOut", "counterIn", "rekeyEpoch", "receivedBitmapBase", "receivedBitmap", "lastActive", "isInitiator", "isVerified"),
-            MessageEntity::class.java to setOf("id", "contactId", "isOutgoing", "seqEpoch", "seqNum", "ackNum", "timestamp", "status", "retryCount", "lastAttemptTimestamp", "ackTarget", "slotTarget", "voiceDurationMs", "pollId"),
+            MessageEntity::class.java to setOf("id", "contactId", "isOutgoing", "seqEpoch", "seqNum", "ackNum", "timestamp", "status", "retryCount", "lastAttemptTimestamp", "ackTarget", "slotTarget", "voiceDurationMs", "pollId", "sqiSignRequested", "sqiSignVerified"),
             SkippedKeyEntity::class.java to setOf("contactId", "slotIndex", "target", "createdAt", "expiresAt"),
             PendingRekeyOfferEntity::class.java to setOf("contactId", "epoch", "pkNew", "offerSeqNum", "createdAt"),
             ChunkEntity::class.java to setOf("transferId", "chunkIndex", "totalChunks"),
@@ -165,7 +169,8 @@ class RowBoundEncryptionAuditTest {
             PollEntity::class.java to setOf("pollId", "groupId", "isMultiChoice", "expirationTimestamp", "createdAt", "isClosed"),
             PollVoteEntity::class.java to setOf("pollId", "memberId"),
             DhtOutboxRecord::class.java to setOf("id", "messageId", "target", "seq", "publicKey", "signature", "packetClass", "nextAttemptAt", "deadline", "remainingAttempts"),
-            RestoredPeer::class.java to setOf("backupContactId")
+            RestoredPeer::class.java to setOf("backupContactId"),
+            DirectSignatureKey::class.java to setOf("contactId", "inbound")
         )
 
         val wrapperTypes = setOf(EncryptedBlob::class.java, EncryptedText::class.java, EncryptedLong::class.java)
@@ -246,6 +251,7 @@ class RowBoundEncryptionAuditTest {
         val canaryPendingKey = "CANARY_PENDING_CHUNK_MSG_KEY_32B".toByteArray(Charsets.US_ASCII)
         val canaryGroupChainOut = "CANARY_GROUP_OUT_CHAIN_KEY_32B!!".toByteArray(Charsets.US_ASCII)
         val canaryGroupChainIn = "CANARY_GROUP_IN_CHAIN_KEY_32B!!!".toByteArray(Charsets.US_ASCII)
+        val canarySignatureKey = "CANARY_SQISIGN_PRIVATE_KEY".toByteArray(Charsets.US_ASCII)
 
         db.contactDao().insertOrUpdate(
             ContactEntity(
@@ -261,6 +267,7 @@ class RowBoundEncryptionAuditTest {
                 resyncRootKeyIn = canaryChainIn
             )
         )
+        db.directSignatureKeyDao().insert(DirectSignatureKey.bind("contact_audit_1", false, canarySignatureKey))
         db.messageDao().insertMessage(
             MessageEntity(
                 contactId = "contact_audit_1",
@@ -418,6 +425,8 @@ class RowBoundEncryptionAuditTest {
         assertRawHexTextColumnV2("contacts", "id = 'contact_audit_1'", "fingerprint", "contact_audit_1", canaryFp)
         assertRawBlobColumnV2("contacts", "id = 'contact_audit_1'", "chainKeyOut", "contact_audit_1", canaryChainOut)
         assertRawBlobColumnV2("contacts", "id = 'contact_audit_1'", "chainKeyIn", "contact_audit_1", canaryChainIn)
+        assertRawBlobColumnV2("direct_signature_keys", "contactId = 'contact_audit_1' AND inbound = 0",
+            "keyBytes", "contact_audit_1_false", canarySignatureKey)
 
         val msgRowId = MessageEntity.computeMessageRowId("contact_audit_1", 0, 9, true)
         assertRawHexTextColumnV2("messages", "seqNum = 9", "textContent", msgRowId, canaryMsgText)
@@ -485,7 +494,8 @@ class RowBoundEncryptionAuditTest {
         val forbiddenByteArrays = listOf(
             canaryChainOut, canaryChainIn, canaryImageBytes, canaryVoiceBytes, canaryAckKey,
             canaryEdSeed, canarySkippedKey, canarySkippedSeed, canaryRekeySk,
-            canaryChunkBytes, canaryPendingSeed, canaryPendingKey, canaryGroupChainOut, canaryGroupChainIn
+            canaryChunkBytes, canaryPendingSeed, canaryPendingKey, canaryGroupChainOut, canaryGroupChainIn,
+            canarySignatureKey
         )
         for (secretBytes in forbiddenByteArrays) {
             assertFalse(
@@ -733,14 +743,15 @@ class RowBoundEncryptionAuditTest {
             helper.writableDatabase.close()
             helper.close()
 
-            // Open with Room v21 and MIGRATION_16_17..MIGRATION_20_21
+            // Upgrade the database through the current Room schema.
             val migratedDb = Room.databaseBuilder(context, AppDatabase::class.java, migDbFile.absolutePath)
                 .addMigrations(
                     AppDatabase.MIGRATION_16_17,
                     AppDatabase.MIGRATION_17_18,
                     AppDatabase.MIGRATION_18_19,
                     MigrationResyncKeys,
-                    AppDatabase.MIGRATION_20_21
+                    AppDatabase.MIGRATION_20_21,
+                    AppDatabase.MIGRATION_21_22
                 )
                 .allowMainThreadQueries()
                 .build()

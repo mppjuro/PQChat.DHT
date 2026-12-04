@@ -283,7 +283,11 @@ data class MessageEntity(
     /** Optional encrypted epoch of the target message being replied to. */
     val replyToSeqEpoch: EncryptedLong? = null,
     /** Optional encrypted sequence number of the target message being replied to. */
-    val replyToSeqNum: EncryptedLong? = null
+    val replyToSeqNum: EncryptedLong? = null,
+    /** Whether an outgoing direct text must be signed when sent or retried. */
+    @ColumnInfo(defaultValue = "0") val sqiSignRequested: Boolean = false,
+    /** Whether an incoming direct text passed SQIsign verification with its contact key. */
+    @ColumnInfo(defaultValue = "0") val sqiSignVerified: Boolean = false
 ) {
     /** Row-ID helpers for binding encrypted `messages` columns. */
     companion object {
@@ -327,7 +331,9 @@ data class MessageEntity(
         voiceDurationMs: Int = 0,
         pollId: String? = null,
         replyToSeqEpoch: Int? = null,
-        replyToSeqNum: Int? = null
+        replyToSeqNum: Int? = null,
+        sqiSignRequested: Boolean = false,
+        sqiSignVerified: Boolean = false
     ) : this(
         id = id,
         contactId = contactId,
@@ -376,7 +382,9 @@ data class MessageEntity(
         },
         replyToSeqNum = replyToSeqNum?.let {
             EncryptedLong(it.toLong(), "messages", computeMessageRowId(contactId, seqEpoch, seqNum, isOutgoing), "replyToSeqNum")
-        }
+        },
+        sqiSignRequested = sqiSignRequested,
+        sqiSignVerified = sqiSignVerified
     )
 
     /**

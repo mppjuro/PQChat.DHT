@@ -121,6 +121,7 @@ fun SettingsScreen(
 
     val isStrictPoissonShapingEnabled by viewModel.isStrictPoissonShapingEnabled.collectAsState()
     val isReadReceiptsEnabled by viewModel.isReadReceiptsEnabled.collectAsState()
+    val signDirectText by viewModel.settingsManager.signDirectText.collectAsState()
     val torState by viewModel.torState.collectAsState()
     val transportMode by viewModel.transportMode.collectAsState()
     val transportPriorityPolicy by viewModel.transportPriorityPolicy.collectAsState()
@@ -1411,6 +1412,36 @@ fun SettingsScreen(
                             checked = isReadReceiptsEnabled,
                             onCheckedChange = { viewModel.setReadReceiptsEnabled(it) },
                             modifier = Modifier.testTag("settings_read_receipts_switch")
+                        )
+                    }
+
+                    HorizontalDivider(
+                        color = appColors.border,
+                        modifier = Modifier.padding(vertical = 12.dp)
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 16.dp)) {
+                            Text(
+                                text = "Sign direct messages with SQIsign",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = appColors.textPrimary,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = "Adds post-quantum signatures to new direct texts. Signature badges require SAS verification.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = appColors.textSecondary,
+                                modifier = Modifier.padding(top = 2.dp)
+                            )
+                        }
+                        Switch(
+                            checked = signDirectText,
+                            onCheckedChange = viewModel.settingsManager::setSignDirectText
                         )
                     }
 

@@ -1,5 +1,6 @@
 package org.pqchat.dht.crypto
 
+import org.pqchat.dht.dht.bencode.Bencode
 import java.io.ByteArrayOutputStream
 import java.math.BigInteger
 import java.nio.ByteBuffer
@@ -436,6 +437,17 @@ object BinaryFrameCodec {
      */
     const val T2_MAX_TEXT_WITH_REPLY_SIZE = T2_MAX_TEXT_SIZE - REPLY_HEADER_SIZE // 849
 
+    private const val MAGIC_SQISIGN_V1 = 0x5051535149533031L // PQSQIS01
+    private const val T2_SQISIGN_SIZE = Long.SIZE_BYTES + SqiSignEngine.PUBLIC_KEY_SIZE + SqiSignEngine.SIGNATURE_SIZE
+
+    /** Maximum UTF-8 bytes in a text frame with the selected metadata and signature. */
+    fun maxTextBytes(hasReply: Boolean, hasTtl: Boolean, signed: Boolean): Int {
+        val base = if (hasReply) T2_MAX_TEXT_WITH_REPLY_SIZE else T2_MAX_TEXT_SIZE
+        val ttlBytes = if (hasTtl) EPHEMERAL_HEADER_SIZE else 0
+        val signatureBytes = if (signed) T2_SQISIGN_SIZE else 0
+        return base - ttlBytes - signatureBytes
+    }
+
     // Type 0x03 limits: Combined pk (832 B: 800 B ML-KEM + 32 B X25519) + RekeyEpoch (4 B) = 836 <= 859
     /**
      * Hybrid KEM public key size in Type `0x03` rekey offer frames (`832` bytes).
@@ -578,7 +590,9 @@ object BinaryFrameCodec {
             /**
              * Referenced message sequence number when this message is a micro-reply, or `null`.
              */
-            val replyToSeqNum: Int? = null
+            val replyToSeqNum: Int? = null,
+            /** Public key of a valid SQIsign signature. The repository separately checks the contact binding. */
+            val sqiSignPublicKey: ByteArray? = null
         ) : DecodedPayload()
 
         /**
@@ -1585,8 +1599,11 @@ object BinaryFrameCodec {
         ephemeralTtlSeconds: Long = 0L,
         obfuscateTimestamp: Boolean = false,
         replyToSeqEpoch: Int? = null,
-        replyToSeqNum: Int? = null
+        replyToSeqNum: Int? = null,
+        signatureKeyPair: ByteArray? = null,
+        signatureAad: ByteArray? = null
     ): ByteArray {
+        require((signatureKeyPair == null) == (signatureAad == null))
         require((replyToSeqEpoch == null) == (replyToSeqNum == null)) {
             "replyToSeqEpoch and replyToSeqNum must both be set or both null"
         }
@@ -1600,12 +1617,7 @@ object BinaryFrameCodec {
             }
         }
         val textBytes = text.toByteArray(Charsets.UTF_8)
-        val baseMax = if (hasReply) T2_MAX_TEXT_WITH_REPLY_SIZE else T2_MAX_TEXT_SIZE
-        val maxText = if (ephemeralTtlSeconds > 0) {
-            baseMax - EPHEMERAL_HEADER_SIZE
-        } else {
-            baseMax
-        }
+        val maxText = maxTextBytes(hasReply, ephemeralTtlSeconds > 0, signatureKeyPair != null)
         require(textBytes.size <= maxText) {
             "Text exceeds maximum size of $maxText bytes (was ${textBytes.size})"
         }
@@ -1624,12 +1636,57 @@ object BinaryFrameCodec {
             buffer.putInt(ephemeralTtlSeconds.toInt())
         }
 
-        val paddingNeeded = INNER_PAYLOAD_SIZE - buffer.position()
-        if (paddingNeeded > 0) {
-            buffer.put(CryptoUtils.secureRandomBytes(paddingNeeded))
-        }
+        val signatureStart = if (signatureKeyPair != null) {
+            buffer.putLong(MAGIC_SQISIGN_V1)
+            buffer.put(SqiSignEngine.publicKey(signatureKeyPair))
+            buffer.position().also { buffer.position(it + SqiSignEngine.SIGNATURE_SIZE) }
+        } else null
+        buffer.put(CryptoUtils.secureRandomBytes(buffer.remaining()))
 
-        return packPlaintext(TYPE_TEXT_MESSAGE, seqNum, ackNum, timestampUTC, buffer.array(), obfuscateTimestamp)
+        val plaintext = packPlaintext(TYPE_TEXT_MESSAGE, seqNum, ackNum, timestampUTC, buffer.array(), obfuscateTimestamp)
+        textBytes.fill(0)
+        buffer.array().fill(0)
+        if (signatureStart == null || signatureKeyPair == null || signatureAad == null) return plaintext
+
+        val end = CIPHERTEXT_SIZE - INNER_PAYLOAD_SIZE + signatureStart
+        try {
+            val transcript = sqiSignTranscript(plaintext, end, signatureAad)
+            try {
+                SqiSignEngine.sign(signatureKeyPair, transcript).copyInto(plaintext, end)
+            } finally {
+                transcript.fill(0)
+            }
+            return plaintext
+        } catch (error: Exception) {
+            plaintext.fill(0)
+            throw error
+        }
+    }
+
+    private fun sqiSignTranscript(plaintext: ByteArray, end: Int, aad: ByteArray): ByteArray {
+        val prefix = plaintext.copyOf(end)
+        return try {
+            Bencode.encode(listOf("PQChat/direct-text/SQIsign/v1", aad, prefix))
+        } finally {
+            prefix.fill(0)
+        }
+    }
+
+    private fun readTextSignature(buffer: ByteBuffer, plaintext: ByteArray, aad: ByteArray): ByteArray? {
+        if (buffer.remaining() < Long.SIZE_BYTES || buffer.long != MAGIC_SQISIGN_V1) return null
+        require(buffer.remaining() >= T2_SQISIGN_SIZE - Long.SIZE_BYTES) { "Truncated SQIsign extension" }
+        val publicKey = ByteArray(SqiSignEngine.PUBLIC_KEY_SIZE)
+        buffer.get(publicKey)
+        val end = buffer.position()
+        val signature = ByteArray(SqiSignEngine.SIGNATURE_SIZE)
+        buffer.get(signature)
+        val transcript = sqiSignTranscript(plaintext, end, aad)
+        try {
+            require(SqiSignEngine.verify(publicKey, transcript, signature)) { "Invalid SQIsign signature" }
+        } finally {
+            transcript.fill(0)
+        }
+        return publicKey
     }
 
     /**
@@ -2957,7 +3014,8 @@ object BinaryFrameCodec {
                         text = String(textBytes, Charsets.UTF_8),
                         ephemeralTtlSeconds = ttl,
                         replyToSeqEpoch = replyToSeqEpoch,
-                        replyToSeqNum = replyToSeqNum
+                        replyToSeqNum = replyToSeqNum,
+                        sqiSignPublicKey = readTextSignature(buffer, plaintext, aad)
                     )
                 }
                 TYPE_REKEY_OFFER -> {
