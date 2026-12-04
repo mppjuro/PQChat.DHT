@@ -541,7 +541,7 @@ PQChat.DHT/
 
 ### Prerequisites
 
-* **JDK 17** or **JDK 21**
+* **JDK 17** installed for the build toolchain. Gradle can also run on JDK 21 when it can detect the JDK 17 installation.
 * **Android SDK** (`compileSdk 37` with minor API level 2, `targetSdk 35`, `minSdk 26`)
 * **Android Studio Ladybug** (2024.2+) or CLI Gradle
 * **Python 3.11+** (for verification scripts and `pydoctor` API docs)
