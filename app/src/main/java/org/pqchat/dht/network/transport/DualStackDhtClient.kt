@@ -205,8 +205,8 @@ class DualStackDhtClient(
 
     override fun setTorProxy(config: TorProxyConfig?) {
         torConfig = config
-        primaryDht.setTorProxy(config)
         secondaryLibp2p.setTorProxy(config)
+        primaryDht.setTorProxy(config)
     }
 
     override val isTorRoutingActive: Boolean

@@ -6,6 +6,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import org.pqchat.dht.crypto.CryptoUtils
+import org.pqchat.dht.network.tor.TorBridgeMode
+import org.pqchat.dht.network.tor.TorBridgeSettings
 import org.pqchat.dht.network.transport.TransportMode
 import org.pqchat.dht.network.transport.TransportPacketType
 import org.pqchat.dht.network.transport.TransportPathPreference
@@ -276,6 +278,26 @@ class AppSettingsManager(
     )
     /** Whether fail-closed Tor circuit routing is enabled for DHT transport. */
     val isTorEnabled: StateFlow<Boolean> = _isTorEnabled.asStateFlow()
+
+    private val _torBridgeSettings = MutableStateFlow(TorBridgeSettings(
+        mode = TorBridgeMode.entries.firstOrNull { it.name == prefs?.getString(KEY_TOR_BRIDGE_MODE, null) }
+            ?: TorBridgeMode.DIRECT,
+        obfs4Bridge = prefs?.getString(KEY_TOR_OBFS4_BRIDGE, "").orEmpty()
+    ))
+    /** Local first-hop Tor transport configuration. */
+    val torBridgeSettings: StateFlow<TorBridgeSettings> = _torBridgeSettings.asStateFlow()
+
+    fun setTorBridgeMode(mode: TorBridgeMode) {
+        prefs?.edit()?.putString(KEY_TOR_BRIDGE_MODE, mode.name)?.apply()
+        _torBridgeSettings.value = _torBridgeSettings.value.copy(mode = mode)
+    }
+
+    fun setTorObfs4Bridge(value: String): Boolean {
+        val line = TorBridgeSettings.normalizeObfs4(value) ?: return false
+        prefs?.edit()?.putString(KEY_TOR_OBFS4_BRIDGE, line)?.apply()
+        _torBridgeSettings.value = _torBridgeSettings.value.copy(obfs4Bridge = line)
+        return true
+    }
 
     private val _isBiometricLockEnabled = MutableStateFlow(
         prefs?.getBoolean(KEY_BIOMETRIC_LOCK, false) ?: false
@@ -1080,6 +1102,8 @@ class AppSettingsManager(
         private const val KEY_ATTACHMENT_CODING = "attachment_coding"
         private const val KEY_CROWDSOURCED_REPUBLISH = "crowdsourced_republish_enabled"
         private const val KEY_TOR_ENABLED = "tor_enabled"
+        private const val KEY_TOR_BRIDGE_MODE = "tor_bridge_mode"
+        private const val KEY_TOR_OBFS4_BRIDGE = "tor_obfs4_bridge"
         private const val KEY_BIOMETRIC_LOCK = "biometric_lock_enabled"
         private const val KEY_APP_LOCK_PIN_HASH = "app_lock_pin_hash"
         private const val KEY_APP_LOCK_PIN_SALT = "app_lock_pin_salt"

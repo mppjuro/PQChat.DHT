@@ -5,12 +5,14 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.BufferedReader
 import java.io.File
+import java.io.IOException
 import java.io.InputStreamReader
 import java.net.DatagramPacket
 import java.net.DatagramSocket
@@ -38,12 +40,14 @@ class DefaultTorProcessRunner(
     /** Forces the embedded local SOCKS5 simulator instead of probing or launching a native Tor binary (non-Android tests only). */
     val forceSimulation: Boolean = false,
     /** Optional test override specifying whether the caller is running inside an Android runtime. */
-    val isAndroidRuntimeOverride: Boolean? = null
+    val isAndroidRuntimeOverride: Boolean? = null,
+    private val customLyrebird: File? = null
 ) : TorProcessRunner {
 
     private val running = AtomicBoolean(false)
     private var process: Process? = null
-    private var runnerScope: CoroutineScope? = null
+    @Volatile private var runnerScope: CoroutineScope? = null
+    @Volatile private var previousProcess: Process? = null
     private var runnerJob: Job? = null
 
     // Simulation server references
@@ -81,19 +85,23 @@ class DefaultTorProcessRunner(
         onReady: (socksPort: Int, controlPort: Int) -> Unit,
         onError: (message: String, cause: Throwable?) -> Unit
     ) = withContext(Dispatchers.IO) {
-        if (running.get()) {
-            return@withContext
+        val scope = synchronized(this@DefaultTorProcessRunner) {
+            if (!running.compareAndSet(false, true)) return@withContext
+            CoroutineScope(Dispatchers.IO).also { runnerScope = it }
         }
-        running.set(true)
-
-        val scope = CoroutineScope(Dispatchers.IO)
-        runnerScope = scope
 
         val isAndroid = isAndroidRuntimeOverride ?: (isAndroidRuntime() || context != null)
         val binary = findTorBinary()
 
-        if (binary != null && !forceSimulation) {
-            startNativeProcess(binary, config, onBootstrapUpdate, onReady, onError, scope)
+        if (config.usesBridges) {
+            val lyrebird = customLyrebird ?: context?.applicationInfo?.nativeLibraryDir?.let { File(it, "liblyrebird.so") }
+            if (binary == null || forceSimulation || lyrebird?.isFile != true || !lyrebird.canExecute()) {
+                onError("Tor bridge mode requires the bundled Tor and Lyrebird executables", null)
+                return@withContext
+            }
+            startNativeProcess(binary, config, lyrebird, onBootstrapUpdate, onReady, onError, scope)
+        } else if (binary != null && !forceSimulation) {
+            startNativeProcess(binary, config, null, onBootstrapUpdate, onReady, onError, scope)
         } else if (forceSimulation && !isAndroid) {
             // Simulation is strictly restricted to JVM unit tests (forceSimulation=true on non-Android runtime)
             startSimulation(config, onBootstrapUpdate, onReady, onError, scope)
@@ -195,19 +203,27 @@ class DefaultTorProcessRunner(
     private suspend fun startNativeProcess(
         binary: File,
         config: TorConfig,
+        lyrebird: File?,
         onBootstrapUpdate: (progress: Int, summary: String) -> Unit,
         onReady: (socksPort: Int, controlPort: Int) -> Unit,
         onError: (message: String, cause: Throwable?) -> Unit,
         scope: CoroutineScope
     ) {
         try {
+            previousProcess?.let { previous ->
+                if (!previous.waitFor(3, java.util.concurrent.TimeUnit.SECONDS)) {
+                    previous.destroyForcibly()
+                    if (!previous.waitFor(3, java.util.concurrent.TimeUnit.SECONDS)) {
+                        throw IOException("Previous Tor process did not stop")
+                    }
+                }
+            }
             config.dataDir.mkdirs()
 
             val actualSocksPort = if (config.socksPort > 0) config.socksPort else findFreePort()
             val actualControlPort = if (config.controlPort > 0) config.controlPort else findFreePort()
 
-            val torrcContent = config.generateTorrc(actualSocksPort, actualControlPort)
-            config.torrcFile.writeText(torrcContent)
+            val torrcContent = config.generateTorrc(actualSocksPort, actualControlPort, lyrebird)
 
             val pb = ProcessBuilder(
                 binary.absolutePath,
@@ -218,8 +234,11 @@ class DefaultTorProcessRunner(
                 directory(config.dataDir)
             }
 
-            val proc = pb.start()
-            process = proc
+            val proc = synchronized(this) {
+                if (runnerScope !== scope || !running.get()) return
+                config.torrcFile.writeText(torrcContent)
+                pb.start().also { process = it }
+            }
 
             val bootstrapRegex = Regex(".*Bootstrapped\\s+(\\d+)%(?:\\s*\\((.*?)\\))?:\\s*(.*)")
             var isReadyFired = false
@@ -227,7 +246,7 @@ class DefaultTorProcessRunner(
             runnerJob = scope.launch {
                 val reader = BufferedReader(InputStreamReader(proc.inputStream))
                 try {
-                    while (isActive && running.get()) {
+                    while (isActive && runnerScope === scope && running.get()) {
                         val line = reader.readLine() ?: break
                         val match = bootstrapRegex.find(line)
                         if (match != null) {
@@ -243,7 +262,7 @@ class DefaultTorProcessRunner(
                         }
                     }
                 } catch (e: Exception) {
-                    if (running.get() && e !is CancellationException) {
+                    if (runnerScope === scope && running.get() && e !is CancellationException) {
                         onError("Error reading Tor process output: ${e.message}", e)
                     }
                 } finally {
@@ -253,7 +272,7 @@ class DefaultTorProcessRunner(
 
             scope.launch {
                 val exitCode = proc.waitFor()
-                if (running.get() && exitCode != 0) {
+                if (runnerScope === scope && running.get()) {
                     onError("Tor process exited unexpectedly with code $exitCode", null)
                 }
             }
@@ -541,15 +560,18 @@ class DefaultTorProcessRunner(
         }
     }
 
+    @Synchronized
     override fun stop() {
         if (!running.compareAndSet(true, false)) {
             return
         }
         runnerJob?.cancel()
+        runnerScope?.cancel()
         runnerScope = null
 
         // Stop native process
         process?.let { p ->
+            previousProcess = p
             try {
                 p.destroy()
             } catch (_: Exception) {

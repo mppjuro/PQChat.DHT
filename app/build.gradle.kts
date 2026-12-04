@@ -1,3 +1,9 @@
+import org.gradle.api.file.ArchiveOperations
+import org.gradle.api.file.FileSystemOperations
+import org.gradle.api.tasks.PathSensitive
+import org.gradle.api.tasks.PathSensitivity
+import javax.inject.Inject
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.plugin.compose")
@@ -10,6 +16,45 @@ if (file("google-services.json").exists()) {
 }
 
 val releaseKeystore = providers.environmentVariable("PQCHAT_RELEASE_KEYSTORE").orNull
+val torExecutables by configurations.creating {
+    isCanBeConsumed = false
+    isTransitive = false
+}
+
+abstract class UnpackTorExecutables : DefaultTask() {
+    @get:InputFiles
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val archives: ConfigurableFileCollection
+
+    @get:OutputDirectory
+    abstract val outputDirectory: DirectoryProperty
+
+    @get:Inject
+    abstract val archiveOperations: ArchiveOperations
+
+    @get:Inject
+    abstract val fileSystemOperations: FileSystemOperations
+
+    @TaskAction
+    fun unpack() {
+        fileSystemOperations.sync {
+            from(archives.map(archiveOperations::zipTree))
+            include("*/libtor.so", "*/liblyrebird.so")
+            into(outputDirectory)
+        }
+    }
+}
+
+val unpackTorExecutables = tasks.register<UnpackTorExecutables>("unpackTorExecutables") {
+    archives.from(torExecutables)
+    outputDirectory.set(layout.buildDirectory.dir("generated/tor-jni"))
+}
+
+androidComponents {
+    onVariants { variant ->
+        variant.sources.jniLibs?.addGeneratedSourceDirectory(unpackTorExecutables, UnpackTorExecutables::outputDirectory)
+    }
+}
 
 android {
     namespace = "org.pqchat.dht"
@@ -104,7 +149,10 @@ android {
             excludes += "META-INF/versions/9/OSGI-INF/MANIFEST.MF"
         }
         jniLibs {
+            useLegacyPackaging = true
             keepDebugSymbols += setOf(
+                "**/libtor.so",
+                "**/liblyrebird.so",
                 "**/libandroidx.graphics.path.so",
                 "**/libdatastore_shared_counter.so",
                 "**/libimage_processing_util_jni.so",
@@ -226,6 +274,9 @@ afterEvaluate {
 }
 
 dependencies {
+    // Executables distributed in ABI-directory JARs by the Briar Project.
+    torExecutables("org.briarproject:tor-android:0.4.9.15")
+    torExecutables("org.briarproject:lyrebird-android:0.6.2")
     // Kotlin & Coroutines
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")

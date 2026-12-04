@@ -17,21 +17,23 @@ data class TorConfig(
     /** Destination file path where the generated `torrc` configuration is written. */
     val torrcFile: File = File(dataDir, "torrc"),
     /** Additional raw `torrc` lines appended after the standard client-only directives. */
-    val customDirectives: List<String> = emptyList()
+    val customDirectives: List<String> = emptyList(),
+    val bridges: TorBridgeSettings = TorBridgeSettings()
 ) {
+    internal val usesBridges: Boolean get() = bridges.mode != TorBridgeMode.DIRECT
     /**
      * Generates standard torrc content with strict client-only and metadata-protection directives.
      */
-    fun generateTorrc(actualSocksPort: Int, actualControlPort: Int): String {
+    fun generateTorrc(actualSocksPort: Int, actualControlPort: Int, lyrebird: File? = null): String {
         return buildString {
             appendLine("# ==================================================")
             appendLine("# PQChat Embedded Tor Configuration (Auto-generated)")
             appendLine("# ==================================================")
-            appendLine("DataDirectory ${dataDir.absolutePath}")
+            appendLine("DataDirectory ${quoteTorrcPath(dataDir)}")
             appendLine("SocksPort 127.0.0.1:$actualSocksPort")
             if (actualControlPort > 0) {
                 appendLine("ControlPort 127.0.0.1:$actualControlPort")
-                appendLine("CookieAuthentication 0")
+                appendLine("CookieAuthentication ${if (usesBridges) 1 else 0}")
             }
             if (dnsPort > 0) {
                 appendLine("DNSPort 127.0.0.1:$dnsPort")
@@ -41,6 +43,10 @@ data class TorConfig(
             appendLine("SafeLogging 1")
             appendLine("LearnCircuitBuildTimeout 1")
             customDirectives.forEach { appendLine(it) }
+            if (usesBridges) {
+                bridges.directives(requireNotNull(lyrebird) { "Bundled Lyrebird executable is required" })
+                    .forEach { appendLine(it) }
+            }
         }
     }
 }

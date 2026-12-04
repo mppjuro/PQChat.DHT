@@ -132,11 +132,17 @@ class KrpcUdpTransport(
                 readTimeoutMs = config.timeoutMs
             )
             try {
-                val assoc = client.createUdpAssociation()
-                torUdpAssociation = assoc
-                torTransportMode = TorTransportMode.SOCKS5_UDP
-                startTorRelayListener(assoc)
-                torDiagnosticMessage = "Tor SOCKS5 UDP ASSOCIATE active (${config.socksHost}:${config.socksPort})"
+                if (config.bridgeOnly) {
+                    torTcpTunnelClient = TorTcpTunnelClient(client)
+                    torTransportMode = TorTransportMode.SOCKS5_TCP
+                    torDiagnosticMessage = "Bridged Tor SOCKS5 TCP tunnel active"
+                } else {
+                    val assoc = client.createUdpAssociation()
+                    torUdpAssociation = assoc
+                    torTransportMode = TorTransportMode.SOCKS5_UDP
+                    startTorRelayListener(assoc)
+                    torDiagnosticMessage = "Tor SOCKS5 UDP ASSOCIATE active (${config.socksHost}:${config.socksPort})"
+                }
                 println("[PQChat] DhtLeafNode: $torDiagnosticMessage")
             } catch (e: Socks5CommandNotSupportedException) {
                 torUdpAssociation = null
@@ -243,6 +249,7 @@ class KrpcUdpTransport(
             try {
                 val packet = DatagramPacket(buffer, buffer.size)
                 socket?.receive(packet) ?: break
+                if (torProxyConfig?.bridgeOnly == true) continue
                 _totalBytesReceived.addAndGet(packet.length.toLong())
                 val data = packet.data.copyOf(packet.length)
                 handleIncomingPacket(data, packet.socketAddress as InetSocketAddress)
@@ -280,6 +287,7 @@ class KrpcUdpTransport(
     /**
      * Sends a pre-encoded KRPC response [bencoded] to [recipient], respecting fail-closed Tor routing.
      */
+    @Synchronized
     fun sendKrpcResponse(bencoded: ByteArray, recipient: InetSocketAddress) {
         if (torProxyConfig?.enabled == true) {
             if (torTransportMode == TorTransportMode.SOCKS5_UDP) {
@@ -358,11 +366,16 @@ class KrpcUdpTransport(
                     }
                 }
             } else {
-                val s = socket ?: return@withContext DhtLeafNode.QueryResult.Failure("Socket null")
-                if (s.isClosed) return@withContext DhtLeafNode.QueryResult.Failure("Socket closed")
-                val packet = DatagramPacket(bytes, bytes.size, targetAddress)
-                s.send(packet)
-                _totalBytesSent.addAndGet(bytes.size.toLong())
+                synchronized(this@KrpcUdpTransport) {
+                    if (torProxyConfig?.enabled == true) {
+                        return@withContext DhtLeafNode.QueryResult.Failure("Tor route changed")
+                    }
+                    val s = socket ?: return@withContext DhtLeafNode.QueryResult.Failure("Socket null")
+                    if (s.isClosed) return@withContext DhtLeafNode.QueryResult.Failure("Socket closed")
+                    val packet = DatagramPacket(bytes, bytes.size, targetAddress)
+                    s.send(packet)
+                    _totalBytesSent.addAndGet(bytes.size.toLong())
+                }
             }
 
             val effectiveTimeout = if (isTorRoutingActive) maxOf(timeoutMs, 4000L) else timeoutMs

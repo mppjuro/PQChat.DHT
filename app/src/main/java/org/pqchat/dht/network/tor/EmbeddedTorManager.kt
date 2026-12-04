@@ -35,6 +35,9 @@ class EmbeddedTorManager(
     private val managerScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private var startJob: Job? = null
     private var controlMonitorJob: Job? = null
+    private var generation = 0L
+    @Volatile private var bridgeSettings = TorBridgeSettings()
+    @Volatile private var controlCookie: File? = null
 
     /** Optional listener invoked when a new Tor circuit is built or `SIGNAL NEWNYM` completes. */
     @Volatile
@@ -72,41 +75,79 @@ class EmbeddedTorManager(
     /**
      * Starts the embedded Tor engine asynchronously.
      */
-    suspend fun start() = withContext(Dispatchers.IO) {
+    suspend fun start(bridges: TorBridgeSettings = TorBridgeSettings()) = withContext(Dispatchers.IO) {
+        startLocked(bridges)
+    }
+
+    @Synchronized
+    private fun startLocked(bridges: TorBridgeSettings) {
         if (_state.value is TorState.Starting || _state.value is TorState.Bootstrapping || _state.value is TorState.Connected) {
-            return@withContext
+            if (bridgeSettings == bridges) return
         }
+        stop()
+        val startingGeneration = generation
+        bridgeSettings = bridges
 
         _state.value = TorState.Starting
 
+        val modeDir = when (bridges.mode) {
+            TorBridgeMode.DIRECT -> dataDir
+            TorBridgeMode.OBFS4 -> File(dataDir, "obfs4")
+            TorBridgeMode.SNOWFLAKE -> File(dataDir, "snowflake")
+        }
         val config = TorConfig(
-            dataDir = dataDir,
+            dataDir = modeDir,
             socksPort = 0, // dynamic ephemeral
-            controlPort = 0
+            controlPort = 0,
+            bridges = bridges
         )
 
-        startJob?.cancel()
         startJob = managerScope.launch {
             try {
                 processRunner.start(
                     config = config,
                     onBootstrapUpdate = { progress, summary ->
-                        _state.value = TorState.Bootstrapping(progress, summary)
+                        applyIfCurrent(startingGeneration) {
+                            _state.value = TorState.Bootstrapping(progress, summary)
+                        }
                     },
                     onReady = { readySocksPort, readyControlPort ->
-                        _state.value = TorState.Connected(readySocksPort, readyControlPort)
-                        onCircuitChanged?.invoke("ready:$readySocksPort:$readyControlPort")
-                        if (readyControlPort > 0) {
-                            startControlPortCircuitMonitor(readyControlPort)
+                        applyIfCurrent(startingGeneration) {
+                            controlCookie = if (config.usesBridges) File(modeDir, "control_auth_cookie") else null
+                            _state.value = TorState.Connected(readySocksPort, readyControlPort)
+                            onCircuitChanged?.invoke("ready:$readySocksPort:$readyControlPort")
+                            if (readyControlPort > 0) {
+                                startControlPortCircuitMonitor(readyControlPort, controlCookie)
+                            }
                         }
                     },
                     onError = { message, cause ->
-                        _state.value = TorState.Error(message, cause)
+                        applyIfCurrent(startingGeneration) {
+                            _state.value = TorState.Error(message, cause)
+                        }
                     }
                 )
             } catch (e: Exception) {
-                _state.value = TorState.Error("Tor initialization failed: ${e.message}", e)
+                applyIfCurrent(startingGeneration) {
+                    _state.value = TorState.Error("Tor initialization failed: ${e.message}", e)
+                }
             }
+        }
+    }
+
+    @Synchronized
+    private fun applyIfCurrent(expectedGeneration: Long, update: () -> Unit) {
+        if (generation == expectedGeneration) update()
+    }
+
+    private fun authenticationCommand(cookie: File?): String {
+        if (cookie == null) return "AUTHENTICATE\r\n"
+        val bytes = cookie.readBytes()
+        return try {
+            require(bytes.size == 32)
+            "AUTHENTICATE ${org.pqchat.dht.crypto.CryptoUtils.toHex(bytes)}\r\n"
+        } finally {
+            bytes.fill(0)
         }
     }
 
@@ -122,7 +163,7 @@ class EmbeddedTorManager(
                 sock.connect(InetSocketAddress("127.0.0.1", port), 3000)
                 val out = sock.getOutputStream().bufferedWriter()
                 val reader = sock.getInputStream().bufferedReader()
-                out.write("AUTHENTICATE\r\n")
+                out.write(authenticationCommand(controlCookie))
                 out.flush()
                 val authResp = reader.readLine() ?: ""
                 if (!authResp.startsWith("250")) return@withContext false
@@ -143,7 +184,7 @@ class EmbeddedTorManager(
         }
     }
 
-    private fun startControlPortCircuitMonitor(port: Int) {
+    private fun startControlPortCircuitMonitor(port: Int, cookie: File?) {
         controlMonitorJob?.cancel()
         controlMonitorJob = managerScope.launch {
             val seenCircuits = HashSet<String>()
@@ -153,7 +194,8 @@ class EmbeddedTorManager(
                     sock.connect(InetSocketAddress("127.0.0.1", port), 3000)
                     val out = sock.getOutputStream().bufferedWriter()
                     val reader = sock.getInputStream().bufferedReader()
-                    out.write("AUTHENTICATE\r\nSETEVENTS CIRC\r\n")
+                    out.write(authenticationCommand(cookie))
+                    out.write("SETEVENTS CIRC\r\n")
                     out.flush()
                     while (isConnected && kotlinx.coroutines.currentCoroutineContext()[Job]?.isActive == true) {
                         val line = reader.readLine() ?: break
@@ -175,7 +217,10 @@ class EmbeddedTorManager(
     /**
      * Gracefully stops the Tor engine and reverts state to [TorState.Disconnected].
      */
+    @Synchronized
     fun stop() {
+        generation++
+        controlCookie = null
         controlMonitorJob?.cancel()
         controlMonitorJob = null
         startJob?.cancel()
@@ -191,7 +236,8 @@ class EmbeddedTorManager(
      * Restarts the Tor engine.
      */
     suspend fun restart() {
+        val bridges = bridgeSettings
         stop()
-        start()
+        start(bridges)
     }
 }

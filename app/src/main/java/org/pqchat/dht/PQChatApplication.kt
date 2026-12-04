@@ -6,6 +6,9 @@ import org.pqchat.dht.data.db.AppDatabase
 import org.pqchat.dht.data.repository.ChatRepository
 import org.pqchat.dht.data.settings.AppSettingsManager
 import org.pqchat.dht.dht.leaf.DhtLeafNode
+import org.pqchat.dht.dht.leaf.TorProxyConfig
+import org.pqchat.dht.network.tor.TorBridgeMode
+import org.pqchat.dht.network.tor.TorState
 import org.pqchat.dht.service.PollingScheduler
 import org.pqchat.dht.traffic.PoissonTrafficGenerator
 import org.pqchat.dht.ui.util.NotificationHelper
@@ -13,6 +16,10 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import java.security.Security
 
@@ -152,11 +159,7 @@ class PQChatApplication : Application() {
         // 1 & 2: Fail-Closed Tor configuration across both stacks prior to any network start or worker queues
         if (isTorInitiallyEnabled) {
             dualStackClient.setTorProxy(
-                org.pqchat.dht.dht.leaf.TorProxyConfig(
-                    enabled = true,
-                    socksHost = "127.0.0.1",
-                    socksPort = 0
-                )
+                TorProxyConfig(socksPort = 0, bridgeOnly = settingsManager.torBridgeSettings.value.mode != TorBridgeMode.DIRECT)
             )
         }
 
@@ -208,45 +211,33 @@ class PQChatApplication : Application() {
             }
         }
         appScope.launch {
-            settingsManager.isTorEnabled.collect { enabled ->
-                if (enabled) {
-                    dualStackClient.setTorProxy(
-                        org.pqchat.dht.dht.leaf.TorProxyConfig(
-                            enabled = true,
-                            socksHost = "127.0.0.1",
-                            socksPort = 0
-                        )
-                    )
-                    embeddedTorManager.start()
-                } else {
+            combine(settingsManager.isTorEnabled, settingsManager.torBridgeSettings) { enabled, bridges ->
+                if (enabled) bridges else null
+            }.distinctUntilChanged().collectLatest { bridges ->
+                if (bridges == null) {
                     embeddedTorManager.stop()
                     dualStackClient.setTorProxy(null)
                     appScope.launch { repository.flushOutboundPoissonQueue() }
+                    return@collectLatest
                 }
-            }
-        }
 
-        appScope.launch {
-            embeddedTorManager.state.collect { state ->
-                if (state is org.pqchat.dht.network.tor.TorState.Connected && settingsManager.isTorEnabled.value) {
-                    dualStackClient.setTorProxy(
-                        org.pqchat.dht.dht.leaf.TorProxyConfig(
-                            enabled = true,
-                            socksHost = "127.0.0.1",
-                            socksPort = state.socksPort
-                        )
-                    )
-                    trafficGenerator.triggerImmediateTick()
-                    appScope.launch { repository.flushOutboundPoissonQueue() }
-                } else if ((state is org.pqchat.dht.network.tor.TorState.Error || state is org.pqchat.dht.network.tor.TorState.Disconnected) && settingsManager.isTorEnabled.value) {
-                    dualStackClient.setTorProxy(
-                        org.pqchat.dht.dht.leaf.TorProxyConfig(
-                            enabled = true,
-                            socksHost = "127.0.0.1",
-                            socksPort = 0
-                        )
-                    )
-                }
+                val blocked = TorProxyConfig(socksPort = 0, bridgeOnly = bridges.mode != TorBridgeMode.DIRECT)
+                dualStackClient.setTorProxy(blocked)
+                embeddedTorManager.start(bridges)
+                embeddedTorManager.state
+                    .map { (it as? TorState.Connected)?.socksPort }
+                    .distinctUntilChanged()
+                    .collect { port ->
+                        if (port != null && settingsManager.isTorEnabled.value &&
+                            settingsManager.torBridgeSettings.value == bridges
+                        ) {
+                            dualStackClient.setTorProxy(blocked.copy(socksPort = port))
+                            trafficGenerator.triggerImmediateTick()
+                            appScope.launch { repository.flushOutboundPoissonQueue() }
+                        } else {
+                            dualStackClient.setTorProxy(blocked)
+                        }
+                    }
             }
         }
 

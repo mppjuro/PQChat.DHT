@@ -25,6 +25,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import org.pqchat.dht.data.settings.*
+import org.pqchat.dht.network.tor.TorBridgeMode
+import org.pqchat.dht.network.tor.TorBridgeSettings
 import org.pqchat.dht.network.tor.TorState
 import org.pqchat.dht.network.transport.TransportMode
 import org.pqchat.dht.network.transport.TransportPacketType
@@ -90,6 +92,7 @@ fun SettingsScreen(
     val attachmentCoding by viewModel.settingsManager.attachmentCoding.collectAsState()
     val isCrowdsourcedRepublishEnabled by viewModel.isCrowdsourcedRepublishEnabled.collectAsState()
     val isTorEnabled by viewModel.isTorEnabled.collectAsState()
+    val torBridgeSettings by viewModel.torBridgeSettings.collectAsState()
     val isBiometricLockEnabled by viewModel.isBiometricLockEnabled.collectAsState()
     val isAppLockPinSet by viewModel.isAppLockPinSet.collectAsState()
     val isDuressPinSet by viewModel.isDuressPinSet.collectAsState()
@@ -910,6 +913,12 @@ fun SettingsScreen(
                             onCheckedChange = { viewModel.setTorEnabled(it) }
                         )
                     }
+
+                    TorBridgeOptions(
+                        settings = torBridgeSettings,
+                        onModeSelected = viewModel::setTorBridgeMode,
+                        onBridgeSaved = viewModel::setTorObfs4Bridge
+                    )
 
                     HorizontalDivider(
                         color = appColors.border,
@@ -3198,6 +3207,50 @@ fun IntervalDropdownRow(
                     )
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun TorBridgeOptions(
+    settings: TorBridgeSettings,
+    onModeSelected: (TorBridgeMode) -> Unit,
+    onBridgeSaved: (String) -> Boolean
+) {
+    Column(modifier = Modifier.fillMaxWidth().padding(top = 12.dp)) {
+        Text("Tor connection method", style = MaterialTheme.typography.titleSmall)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            TorBridgeMode.entries.forEach { mode ->
+                FilterChip(
+                    selected = settings.mode == mode,
+                    onClick = { onModeSelected(mode) },
+                    label = { Text(mode.label) }
+                )
+            }
+        }
+        when (settings.mode) {
+            TorBridgeMode.DIRECT -> Unit
+            TorBridgeMode.OBFS4 -> {
+                var bridge by remember(settings.obfs4Bridge) { mutableStateOf(settings.obfs4Bridge) }
+                val validBridge = TorBridgeSettings.normalizeObfs4(bridge)
+                OutlinedTextField(
+                    value = bridge,
+                    onValueChange = { bridge = it.take(256) },
+                    label = { Text("obfs4 bridge line") },
+                    supportingText = { Text("Paste a complete bridge line from Tor BridgeDB.") },
+                    isError = bridge.isNotEmpty() && validBridge == null,
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                TextButton(
+                    enabled = validBridge != null && validBridge != settings.obfs4Bridge,
+                    onClick = { onBridgeSaved(bridge) }
+                ) { Text("Save bridge") }
+            }
+            TorBridgeMode.SNOWFLAKE -> Text(
+                "Uses the built-in Tor Project Snowflake bridge.",
+                style = MaterialTheme.typography.bodySmall
+            )
         }
     }
 }

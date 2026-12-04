@@ -43,6 +43,25 @@ import java.util.concurrent.atomic.AtomicInteger
  */
 class Libp2pInteropAndTorTransportTest {
 
+    @Test
+    fun `bridge mode takes the direct TCP listener offline until routing is disabled`() {
+        val transport = Libp2pKademliaTransport(listenPort = 0, autoBootstrap = false)
+        try {
+            transport.start()
+            val directPort = transport.localPort
+            assertTrue(directPort > 0)
+            transport.setTorProxy(TorProxyConfig(socksPort = 0, bridgeOnly = true))
+            assertEquals(-1, transport.localPort)
+            assertThrows(java.io.IOException::class.java) {
+                Socket().use { it.connect(InetSocketAddress("127.0.0.1", directPort), 300) }
+            }
+            transport.setTorProxy(null)
+            assertTrue(transport.localPort > 0)
+        } finally {
+            transport.stop()
+        }
+    }
+
     companion object {
         private val localConformanceRows = ConcurrentLinkedQueue<String>()
         private val crossImplInteropRows = ConcurrentLinkedQueue<String>()

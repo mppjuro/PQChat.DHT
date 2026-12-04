@@ -399,6 +399,11 @@ class ChatViewModel @JvmOverloads constructor(
 
     /** Whether fail-closed embedded Tor SOCKS5/TCP routing is enabled. */
     val isTorEnabled: StateFlow<Boolean> = settingsManager.isTorEnabled
+    val torBridgeSettings = settingsManager.torBridgeSettings
+
+    fun setTorBridgeMode(mode: org.pqchat.dht.network.tor.TorBridgeMode) = settingsManager.setTorBridgeMode(mode)
+
+    fun setTorObfs4Bridge(bridge: String): Boolean = settingsManager.setTorObfs4Bridge(bridge)
 
     /** Whether Android BiometricPrompt lock is enabled on app launch. */
     val isBiometricLockEnabled: StateFlow<Boolean> = settingsManager.isBiometricLockEnabled

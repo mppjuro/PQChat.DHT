@@ -18,7 +18,9 @@ data class TorProxyConfig(
     /** TCP port on which the Tor SOCKS5 proxy listens. */
     val socksPort: Int = 9050,
     /** Connection and read timeout in milliseconds for SOCKS5 handshakes. */
-    val timeoutMs: Int = 3000
+    val timeoutMs: Int = 3000,
+    /** Bridge routes use outbound SOCKS streams exclusively, including relayed inbound libp2p. */
+    val bridgeOnly: Boolean = false
 )
 
 /**

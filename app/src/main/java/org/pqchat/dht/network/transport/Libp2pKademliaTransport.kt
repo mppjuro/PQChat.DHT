@@ -112,7 +112,7 @@ class Libp2pKademliaTransport(
 
     /** Bound local TCP listen port when the server socket is active, or the configured port fallback. */
     val localPort: Int
-        get() = serverSocket?.localPort ?: boundListenPort
+        get() = if (torProxyConfig?.bridgeOnly == true) -1 else serverSocket?.localPort ?: boundListenPort
 
     private val routingPeers = ConcurrentHashMap<String, Libp2pPeer>()
     private val directPeers = ConcurrentHashMap<String, Libp2pPeer>()
@@ -135,6 +135,8 @@ class Libp2pKademliaTransport(
 
     @Volatile
     private var torProxyConfig: TorProxyConfig? = null
+    private var socketRouteGeneration = 0L
+    private val routeSockets = HashSet<Socket>()
 
     @Volatile
     private var _torTransportMode: TorTransportMode = TorTransportMode.DIRECT_UDP
@@ -216,8 +218,12 @@ class Libp2pKademliaTransport(
     override val torDiagnosticMessage: String?
         get() = _torDiagnosticMessage
 
+    @Synchronized
     override fun setTorProxy(config: TorProxyConfig?) {
+        if (torProxyConfig == config) return
         torProxyConfig = config
+        socketRouteGeneration++
+        closeRouteSockets()
         if (config == null || !config.enabled) {
             _torTransportMode = TorTransportMode.DIRECT_UDP
             _torDiagnosticMessage = "Tor disabled: libp2p direct TCP streams active"
@@ -226,17 +232,28 @@ class Libp2pKademliaTransport(
             _torDiagnosticMessage = "Tor Fail-Closed: waiting for Tor SOCKS5 proxy before libp2p traffic"
         } else {
             _torTransportMode = TorTransportMode.SOCKS5_TCP
-            _torDiagnosticMessage = "libp2p SOCKS5 TCP tunneling active via ${config.socksHost}:${config.socksPort}"
+            _torDiagnosticMessage = if (config.bridgeOnly) "libp2p is using bridged Tor via SOCKS5"
+            else "libp2p SOCKS5 TCP tunneling active via ${config.socksHost}:${config.socksPort}"
         }
+        if (config?.bridgeOnly == true) closeListener()
+        else if (isRunningFlag.get()) startListener()
     }
 
+    @Synchronized
     override fun start() {
         if (!isRunningFlag.compareAndSet(false, true)) return
         if (scope.coroutineContext[Job]?.isActive != true) {
             scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
         }
-        if (listenPort >= 0) {
-            val ss = ServerSocket(listenPort)
+        if (torProxyConfig?.bridgeOnly != true) startListener()
+    }
+
+    private fun startListener() {
+        if (listenPort >= 0 && serverSocket == null) {
+            val ss = ServerSocket().apply {
+                reuseAddress = true
+                bind(InetSocketAddress(listenPort))
+            }
             serverSocket = ss
             boundListenPort = ss.localPort
             acceptJob = scope.launch {
@@ -246,29 +263,40 @@ class Libp2pKademliaTransport(
                     } catch (_: Exception) {
                         break
                     }
-                    launch { handleIncomingSocket(client) }
+                    synchronized(this@Libp2pKademliaTransport) {
+                        if (serverSocket !== ss || torProxyConfig?.bridgeOnly == true) {
+                            runCatching { client.close() }
+                        } else {
+                            routeSockets.removeAll { it.isClosed }
+                            routeSockets.add(client)
+                            launch { handleIncomingSocket(client) }
+                        }
+                    }
                 }
             }
         }
     }
 
-    override fun stop() {
-        isRunningFlag.set(false)
-        try {
-            serverSocket?.close()
-        } catch (_: Exception) {
-        }
+    private fun closeListener() {
+        runCatching { serverSocket?.close() }
         serverSocket = null
-        relayStandbySockets.forEach { sock ->
-            try { sock.close() } catch (_: Exception) {}
-        }
-        relayStandbySockets.clear()
-        relayReservations.values.forEach { res ->
-            try { res.standbySocket?.close() } catch (_: Exception) {}
-        }
-        relayReservations.clear()
         acceptJob?.cancel()
         acceptJob = null
+    }
+
+    private fun closeRouteSockets() {
+        routeSockets.forEach { runCatching { it.close() } }
+        routeSockets.clear()
+        relayStandbySockets.clear()
+        relayReservations.clear()
+    }
+
+    @Synchronized
+    override fun stop() {
+        isRunningFlag.set(false)
+        socketRouteGeneration++
+        closeListener()
+        closeRouteSockets()
         scope.cancel()
     }
 
@@ -395,9 +423,9 @@ class Libp2pKademliaTransport(
         if (port <= 0 || host.isBlank()) {
             throw IOException("Invalid libp2p destination endpoint: $host:$port")
         }
-        val tor = torProxyConfig
+        val (tor, generation) = synchronized(this) { torProxyConfig to socketRouteGeneration }
         if (tor != null && tor.enabled) {
-            if (_torTransportMode == TorTransportMode.BLOCKED_ERROR || tor.socksPort <= 0) {
+            if (tor.socksPort <= 0) {
                 throw IOException("Tor Fail-Closed: libp2p direct stream blocked while Tor is offline")
             }
             return try {
@@ -407,16 +435,32 @@ class Libp2pKademliaTransport(
                     connectTimeoutMs = connectTimeoutOverrideMs,
                     readTimeoutMs = readTimeoutOverrideMs
                 )
-                socks.connectTcp(host, port)
+                socks.connectTcp(host, port).also { registerRouteSocket(it, generation) }
             } catch (e: Exception) {
                 throw IOException("Tor SOCKS5 TCP connect failed to $host:$port: ${e.message}", e)
             }
         }
 
         val socket = Socket()
-        socket.soTimeout = readTimeoutOverrideMs
-        socket.connect(InetSocketAddress(host, port), connectTimeoutOverrideMs)
-        return socket
+        return try {
+            registerRouteSocket(socket, generation)
+            socket.soTimeout = readTimeoutOverrideMs
+            socket.connect(InetSocketAddress(host, port), connectTimeoutOverrideMs)
+            socket
+        } catch (error: Exception) {
+            runCatching { socket.close() }
+            throw error
+        }
+    }
+
+    @Synchronized
+    private fun registerRouteSocket(socket: Socket, generation: Long) {
+        if (generation != socketRouteGeneration) {
+            runCatching { socket.close() }
+            throw IOException("libp2p route changed during connection setup")
+        }
+        routeSockets.removeAll { it.isClosed }
+        routeSockets.add(socket)
     }
 
     @Throws(IOException::class)
@@ -500,6 +544,7 @@ class Libp2pKademliaTransport(
         if (_torTransportMode == TorTransportMode.BLOCKED_ERROR) {
             return@withContext AutoNatStatus.UNKNOWN
         }
+        if (torProxyConfig?.bridgeOnly == true) return@withContext AutoNatStatus.PRIVATE
         var sock: Socket? = null
         try {
             sock = openStream(peer.host, peer.port)
@@ -545,6 +590,8 @@ class Libp2pKademliaTransport(
         if (_torTransportMode == TorTransportMode.BLOCKED_ERROR) {
             return@withContext false
         }
+        val bridgeOnly = torProxyConfig?.bridgeOnly == true
+        if (bridgeOnly && !keepStandbyTunnel) return@withContext false
         try {
             val sock = openStream(relay.host, relay.port)
             sock.soTimeout = readTimeoutMs
@@ -558,8 +605,8 @@ class Libp2pKademliaTransport(
                 Libp2pWireCodec.RelayHopMessage(
                     type = Libp2pWireCodec.RELAY_HOP_RESERVE,
                     peerId = myNodeId,
-                    stopHost = advertisedLocalHost,
-                    stopPort = advertisedLocalPort
+                    stopHost = if (bridgeOnly) "" else advertisedLocalHost,
+                    stopPort = if (bridgeOnly) 0 else advertisedLocalPort
                 )
             )
             sendWireFrame(output, reserveReq)
@@ -943,9 +990,7 @@ class Libp2pKademliaTransport(
             if (req.type != Libp2pWireCodec.AUTONAT_DIAL) return
             val dialStatus = if (req.dialHost.isNotBlank() && req.dialPort > 0) {
                 try {
-                    Socket().use { probe ->
-                        probe.soTimeout = 1000
-                        probe.connect(InetSocketAddress(req.dialHost, req.dialPort), 1000)
+                    openStream(req.dialHost, req.dialPort, 1000, 1000).use {
                         Libp2pWireCodec.AUTONAT_OK
                     }
                 } catch (_: Exception) {
@@ -1098,10 +1143,9 @@ class Libp2pKademliaTransport(
         }
 
         if (res.stopHost.isNotBlank() && res.stopPort > 0) {
+            var dialSock: Socket? = null
             try {
-                val dialSock = Socket()
-                dialSock.soTimeout = readTimeoutMs.coerceAtLeast(3000)
-                dialSock.connect(InetSocketAddress(res.stopHost, res.stopPort), connectTimeoutMs)
+                dialSock = openStream(res.stopHost, res.stopPort, readTimeoutOverrideMs = readTimeoutMs.coerceAtLeast(3000))
                 val tIn = dialSock.getInputStream()
                 val tOut = dialSock.getOutputStream()
                 if (Libp2pWireCodec.negotiateClient(tIn, tOut, Libp2pWireCodec.PROTOCOL_RELAY_STOP)) {
@@ -1119,9 +1163,9 @@ class Libp2pKademliaTransport(
                         return dialSock
                     }
                 }
-                dialSock.close()
             } catch (_: Exception) {
             }
+            runCatching { dialSock?.close() }
         }
         return null
     }
