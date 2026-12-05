@@ -297,7 +297,11 @@ class PoissonTrafficGenerator(
             null
         }
 
-        val queuedFrame = if (strictShapingEnabled()) outboundPoissonQueue.poll(coverProvider) else null
+        val queuedFrame = if (strictShapingEnabled()) {
+            outboundPoissonQueue.poll(coverProvider)
+        } else {
+            outboundPoissonQueue.pollTickOnly()
+        }
         val queueDelayNanos = queuedFrame?.enqueuedAtNanos?.let { System.nanoTime() - it }
         val outboundFrame = queuedFrame ?: coverProvider()
         val event = if (outboundFrame != null) {

@@ -108,6 +108,7 @@ interface DhtOutboxDao {
     @Query("""
         SELECT * FROM dht_outbox
         WHERE nextAttemptAt <= :now AND deadline > :now AND remainingAttempts > 0
+          AND (:poissonOnly IS NULL OR (id LIKE 'out/%/poisson/%') = :poissonOnly)
         ORDER BY
             CASE packetClass
                 WHEN 'URGENT_CONTROL' THEN 0
@@ -120,7 +121,7 @@ interface DhtOutboxDao {
             id
         LIMIT :limit
     """)
-    suspend fun getDue(now: Long, limit: Int): List<DhtOutboxRecord>
+    suspend fun getDue(now: Long, limit: Int, poissonOnly: Boolean? = null): List<DhtOutboxRecord>
 
     /** Atomically decrements `remainingAttempts` and advances `nextAttemptAt` if the record `id` is still claimable at `now`. */
     @Query("""

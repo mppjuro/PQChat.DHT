@@ -84,7 +84,6 @@ import kotlinx.coroutines.launch
 import org.pqchat.dht.crypto.BinaryFrameCodec
 import org.pqchat.dht.data.repository.ChatRepository
 import org.pqchat.dht.data.settings.AttachmentCoding
-import org.pqchat.dht.protocol.AttachmentCodingPlan
 import org.pqchat.dht.protocol.CompressedMicroDocData
 import org.pqchat.dht.protocol.ContactIntroducerData
 import org.pqchat.dht.protocol.LocationPinData
@@ -182,6 +181,7 @@ fun ChatScreen(
     var fullscreenImageBytes by remember { mutableStateOf<ByteArray?>(null) }
     val attachmentScope = rememberCoroutineScope()
     var pendingImage by remember(contactId) { mutableStateOf<ChatViewModel.PreparedImage?>(null) }
+    var sendingImage by remember(contactId) { mutableStateOf(false) }
     var showEphemeralMenu by remember { mutableStateOf(false) }
     var showLocationPinDialog by remember { mutableStateOf(false) }
     var showMicroDocDialog by remember { mutableStateOf(false) }
@@ -1556,30 +1556,57 @@ fun ChatScreen(
         }
 
         pendingImage?.let { image ->
-            AlertDialog(
-                onDismissRequest = { pendingImage = null },
-                title = { Text("Send image?") },
-                text = {
-                    val summary = when {
-                        !image.withinLimit -> "This image exceeds the attachment record limit."
-                        image.coding == AttachmentCoding.OFF ->
-                            "${image.bytes.size} bytes · ${image.firstWrites} initial record writes. The first record may be refreshed."
-                        else -> "${image.bytes.size} bytes · Reed–Solomon ${image.coding.label}. " +
-                            "${image.firstWrites} initial record writes and up to ${image.reservedWrites} including one refresh. " +
-                            "Per-recipient limit is ${AttachmentCodingPlan.MAX_RECORDS_PER_RECIPIENT} reserved writes per day."
+            val manyChunks = image.firstWrites > 4
+            fun sendImage(requirePoisson: Boolean) {
+                sendingImage = true
+                attachmentScope.launch {
+                    try {
+                        if (viewModel.sendPreparedImage(contactId, image, requirePoisson)) {
+                            pendingImage = null
+                        } else {
+                            Toast.makeText(context, "Image could not be queued. Try again after syncing.", Toast.LENGTH_SHORT).show()
+                        }
+                    } catch (error: kotlinx.coroutines.CancellationException) {
+                        throw error
+                    } catch (_: Exception) {
+                        Toast.makeText(context, "Could not queue the image", Toast.LENGTH_SHORT).show()
+                    } finally {
+                        sendingImage = false
                     }
-                    Text(summary)
+                }
+            }
+            AlertDialog(
+                onDismissRequest = { if (!sendingImage) pendingImage = null },
+                title = { Text(if (manyChunks) "Large image transfer" else "Send image?") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (image.withinLimit) {
+                            val coding = if (image.coding == AttachmentCoding.OFF) "" else " · Reed–Solomon ${image.coding.label}"
+                            Text("${image.bytes.size} bytes · ${image.firstWrites} DHT chunks$coding")
+                        } else {
+                            Text("This image exceeds the attachment record limit.")
+                        }
+                        if (manyChunks) {
+                            Text("DHT peers may limit bursts of writes. Strict-Poisson spaces the chunks over time.")
+                            Text("Up to ${image.reservedWrites} writes including one refresh.")
+                        }
+                    }
                 },
                 confirmButton = {
-                    TextButton(
-                        enabled = image.withinLimit,
-                        onClick = {
-                            pendingImage = null
-                            viewModel.sendPreparedImage(contactId, image)
+                    Column(horizontalAlignment = Alignment.End) {
+                        TextButton(enabled = image.withinLimit && !sendingImage, onClick = { sendImage(false) }) {
+                            Text("Send")
                         }
-                    ) { Text("Send") }
+                        if (manyChunks) {
+                            TextButton(enabled = image.withinLimit && !sendingImage, onClick = { sendImage(true) }) {
+                                Text("Send in Strict-Poisson mode")
+                            }
+                        }
+                    }
                 },
-                dismissButton = { TextButton(onClick = { pendingImage = null }) { Text("Cancel") } }
+                dismissButton = {
+                    TextButton(enabled = !sendingImage, onClick = { pendingImage = null }) { Text("Cancel") }
+                }
             )
         }
         if (showLocationPinDialog) {

@@ -458,7 +458,8 @@ internal class MediaTransferRepository(
     suspend fun sendImagePayload(
         contactId: String,
         rawBytes: ByteArray,
-        coding: org.pqchat.dht.data.settings.AttachmentCoding
+        coding: org.pqchat.dht.data.settings.AttachmentCoding,
+        requirePoisson: Boolean = false
     ): Boolean = withContext(Dispatchers.IO) {
         if (ctx.isIdentifierRevoked(contactId)) return@withContext false
         val plan = if (coding != org.pqchat.dht.data.settings.AttachmentCoding.OFF) {
@@ -472,14 +473,14 @@ internal class MediaTransferRepository(
         val isSelf = contactId == ChatRepository.SELF_CONTACT_ID
         val dualClient = ctx.dhtLeafNode as? DualStackDhtClient
         val canTryDirectMedia = !isSelf &&
-            !ctx.isStrictPoissonShaping() &&
+            !requirePoisson && !ctx.isStrictPoissonShaping() &&
             dualClient != null &&
             dualClient.shouldAttemptDirectMediaFirst(TransportPacketType.VECTOR_GRAPHIC) &&
             rawBytes.size <= Libp2pWireCodec.MAX_DIRECT_MEDIA_BYTES - DIRECT_MEDIA_HEADER_SIZE -
             AesGcmEngine.IV_SIZE_BYTES - AesGcmEngine.TAG_SIZE_BYTES
 
-        if (!canTryDirectMedia && plan != null) {
-            return@withContext sendCodedImage(contactId, rawBytes, plan)
+        if (requirePoisson || (!canTryDirectMedia && plan != null)) {
+            return@withContext sendPersistedImage(contactId, rawBytes, plan, requirePoisson)
         }
 
         ctx.getContactMutex(contactId).withLock {
@@ -507,7 +508,7 @@ internal class MediaTransferRepository(
                             status = "QUEUED"
                         )
                     )
-                    return@withLock false
+                    return@withLock true
                 }
             }
 
@@ -528,7 +529,7 @@ internal class MediaTransferRepository(
                         )
                     )
                 }
-                return@withLock false
+                return@withLock plan == null
             }
 
             // 3. Check if PQC rekey offer is due
@@ -550,7 +551,7 @@ internal class MediaTransferRepository(
                         )
                     )
                 }
-                return@withLock false
+                return@withLock plan == null
             }
 
             if (ctx.database != null && !isSelf) {
@@ -928,10 +929,11 @@ internal class MediaTransferRepository(
         }
     }
 
-    private suspend fun sendCodedImage(
+    private suspend fun sendPersistedImage(
         contactId: String,
         bytes: ByteArray,
-        plan: AttachmentCodingPlan
+        plan: AttachmentCodingPlan?,
+        requirePoisson: Boolean
     ): Boolean {
         if (ctx.database == null) return false
         val accepted = ctx.getContactMutex(contactId).withLock {
@@ -943,7 +945,7 @@ internal class MediaTransferRepository(
                 ctx.handshakeRepo.sendRekeyOfferInternal(contact)
                 return@withLock false
             }
-            reservePersistedImage(contact, bytes, plan)
+            reservePersistedImage(contact, bytes, plan, requirePoisson = requirePoisson)
         }
         if (accepted) ctx.repositoryScope.launch { ctx.outboxPublisher.pushDue() }
         return accepted
@@ -1024,7 +1026,8 @@ internal class MediaTransferRepository(
         bytes: ByteArray,
         plan: AttachmentCodingPlan?,
         existing: MessageEntity? = null,
-        dhtFallbackTiming: Pair<Long, Long>? = null
+        dhtFallbackTiming: Pair<Long, Long>? = null,
+        requirePoisson: Boolean = false
     ): Boolean {
         val database = checkNotNull(ctx.database)
         if (bytes.isEmpty() || bytes.size > ChunkingEngine.MAX_LEGACY_ATTACHMENT_BYTES) return false
@@ -1066,7 +1069,7 @@ internal class MediaTransferRepository(
                         seq and 0xFFFF, contact.counterIn and 0xFFFF, contact.outboundDirection
                     )
                 }
-                val deadline = now + if (ctx.isStrictPoissonShaping()) {
+                val deadline = now + if (requirePoisson || ctx.isStrictPoissonShaping()) {
                     48 * 60 * 60 * 1000L
                 } else {
                     AttachmentCodingPlan.LAST_WRITE_AFTER_MS
@@ -1074,11 +1077,12 @@ internal class MediaTransferRepository(
                 val records = try {
                     shards.flatMap { shard ->
                         List(AttachmentCodingPlan.PUBLISH_ROUNDS) { round ->
-                            val recordId = if (dhtFallbackTiming != null) {
-                                "$reservationId/dht-fallback/${shard.chunkIndex}/$round"
-                            } else {
-                                "$reservationId/${shard.chunkIndex}/$round"
+                            val route = when {
+                                requirePoisson -> "/poisson"
+                                dhtFallbackTiming != null -> "/dht-fallback"
+                                else -> ""
                             }
+                            val recordId = "$reservationId$route/${shard.chunkIndex}/$round"
                             DhtOutboxRecord.signed(
                                 id = recordId,
                                 messageId = id,

@@ -604,7 +604,7 @@ internal class RepublishAndPollingCoordinator(
         poissonFlushMutex.withLock {
             var count = 0
             while (!ctx.isStrictPoissonShaping() && ctx.dhtLeafNode.torTransportMode != TorTransportMode.BLOCKED_ERROR) {
-                val frame = ctx.outboundPoissonQueue.poll() ?: break
+                val frame = ctx.outboundPoissonQueue.pollImmediate() ?: break
                 if (frame.isDummyCover) {
                     frame.zeroSensitiveMemory()
                     continue

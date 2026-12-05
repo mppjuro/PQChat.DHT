@@ -56,6 +56,7 @@ internal class DhtOutboxPublisher(private val ctx: ChatRepositoryContext) {
             preSignedSig = record.signature,
             transportPacketType = inferredPacketType,
             forceDhtFallback = isDhtFallback,
+            requirePoissonTick = record.id.startsWith("out/") && record.id.contains("/poisson/"),
             onDhtFallbackStarted = if (isDhtFallback && messageId != null && telemetry?.isExactMeasurementEnabled == true) {
                 { telemetry.mediaFallbackTiming(messageId, System.nanoTime()) }
             } else null,
@@ -105,31 +106,30 @@ internal class DhtOutboxPublisher(private val ctx: ChatRepositoryContext) {
      */
     suspend fun pushDue() {
         val dao = ctx.database?.dhtOutboxDao() ?: return
-        if (ctx.isStrictPoissonShaping()) {
-            lock.withLock {
-                if (ctx.dhtLeafNode.torTransportMode == TorTransportMode.BLOCKED_ERROR) return
-                val now = System.currentTimeMillis()
-                dao.purgeUnavailable(now)
-                for (record in dao.getDue(now, MAX_PER_PASS)) {
-                    if (!queuedIds.add(record.id)) {
-                        record.value.zeroSensitiveMemory()
-                        continue
-                    }
-                    ctx.outboundPoissonQueue.enqueue(buildFrame(dao, record, synchronizeDbAccess = false))
+        val strict = ctx.isStrictPoissonShaping()
+        lock.withLock {
+            if (ctx.dhtLeafNode.torTransportMode == TorTransportMode.BLOCKED_ERROR) return
+            val now = System.currentTimeMillis()
+            dao.purgeUnavailable(now)
+            for (record in dao.getDue(now, MAX_PER_PASS, poissonOnly = if (strict) null else true)) {
+                if (!queuedIds.add(record.id)) {
+                    record.value.zeroSensitiveMemory()
+                    continue
                 }
+                ctx.outboundPoissonQueue.enqueue(buildFrame(dao, record, synchronizeDbAccess = false))
             }
-            return
         }
+        if (strict) return
 
         for (pass in 0 until MAX_DIRECT_PASSES) {
             var dueCount = 0
             val batch = lock.withLock {
-                if (ctx.dhtLeafNode.torTransportMode == TorTransportMode.BLOCKED_ERROR) {
+                if (ctx.isStrictPoissonShaping() || ctx.dhtLeafNode.torTransportMode == TorTransportMode.BLOCKED_ERROR) {
                     return@withLock emptyList()
                 }
                 val now = System.currentTimeMillis()
                 dao.purgeUnavailable(now)
-                val due = dao.getDue(now, DIRECT_BATCH_SIZE)
+                val due = dao.getDue(now, DIRECT_BATCH_SIZE, poissonOnly = false)
                 dueCount = due.size
                 due.filter { record ->
                     val queued = queuedIds.add(record.id)
@@ -149,7 +149,9 @@ internal class DhtOutboxPublisher(private val ctx: ChatRepositoryContext) {
                         try {
                             suspend fun publish() {
                                 directSendSemaphore.withPermit {
-                                    if (ctx.dhtLeafNode.torTransportMode != TorTransportMode.BLOCKED_ERROR) {
+                                    if (!ctx.isStrictPoissonShaping() &&
+                                        ctx.dhtLeafNode.torTransportMode != TorTransportMode.BLOCKED_ERROR
+                                    ) {
                                         // The claim checks the current schedule after waiting for a send permit.
                                         sent = ctx.dhtLeafNode.putScheduledFrame(frame)
                                     }

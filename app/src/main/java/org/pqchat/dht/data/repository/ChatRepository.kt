@@ -529,8 +529,9 @@ class ChatRepository(
         contactId: String,
         rawBytes: ByteArray,
         coding: org.pqchat.dht.data.settings.AttachmentCoding =
-            ctx.settingsManager?.attachmentCoding?.value ?: org.pqchat.dht.data.settings.AttachmentCoding.OFF
-    ): Boolean = mediaTransferRepo.sendImagePayload(contactId, rawBytes, coding)
+            ctx.settingsManager?.attachmentCoding?.value ?: org.pqchat.dht.data.settings.AttachmentCoding.OFF,
+        requirePoisson: Boolean = false
+    ): Boolean = mediaTransferRepo.sendImagePayload(contactId, rawBytes, coding, requirePoisson)
     /** Fetches missing chunks for pending attachment transfers belonging to `contactId`. */
     suspend fun resumePendingChunkTransfers(contactId: String): Boolean =
         mediaTransferRepo.resumePendingChunkTransfers(contactId)

@@ -68,6 +68,7 @@ enum class PacketClass(val priority: Int, val weight: Int) {
  * @property preSignedSig Optional 64-byte Ed25519 signature for pre-signed records.
  * @property transportPacketType Transport-layer classification used for dual-stack routing.
  * @property forceDhtFallback When `true`, routes pre-signed chunk records directly to Mainline BEP-44 DHT without retrying direct libp2p streams.
+ * @property requirePoissonTick Whether the frame must wait for a tick even when global shaping is disabled.
  * @property beforeSend Optional suspending guard invoked immediately before transmission; returning `false` aborts send.
  * @property onSent Optional suspending callback invoked with transmission success status.
  * @property onDhtFallbackStarted Optional measurement callback invoked before the first fallback chunk attempt.
@@ -95,7 +96,8 @@ data class OutboundPoissonFrame(
     val beforeSend: (suspend () -> Boolean)? = null,
     val onSent: (suspend (success: Boolean) -> Unit)? = null,
     val onDhtFallbackStarted: (() -> org.pqchat.dht.network.transport.TransportFallbackTiming?)? = null,
-    val onDhtFallbackCompleted: ((org.pqchat.dht.network.transport.TransportFallbackTiming) -> Unit)? = null
+    val onDhtFallbackCompleted: ((org.pqchat.dht.network.transport.TransportFallbackTiming) -> Unit)? = null,
+    val requirePoissonTick: Boolean = false
 ) {
     internal var enqueuedAtNanos: Long? = null
 
@@ -368,31 +370,45 @@ class OutboundPoissonQueue {
      * Class 1 (Urgent Rekey/Handshake) has strict priority.
      * Classes 2..5 are interleaved according to the 8-slot WFQ cycle.
      */
-    fun poll(coverProvider: (() -> OutboundPoissonFrame?)? = null): OutboundPoissonFrame? {
+    fun poll(coverProvider: (() -> OutboundPoissonFrame?)? = null): OutboundPoissonFrame? =
+        poll(coverProvider, tickOnly = null)
+
+    /** Polls frames eligible for direct dispatch when global strict shaping is disabled. */
+    internal fun pollImmediate(): OutboundPoissonFrame? = poll(null, tickOnly = false)
+
+    /** Polls an individually shaped frame when global strict shaping is disabled. */
+    internal fun pollTickOnly(): OutboundPoissonFrame? = poll(null, tickOnly = true)
+
+    private fun poll(
+        coverProvider: (() -> OutboundPoissonFrame?)?,
+        tickOnly: Boolean?
+    ): OutboundPoissonFrame? {
         val effectiveCoverProvider = if (isFastMode) null else coverProvider
-        synchronized(this) {
-            // Priority 1: Urgent Rekey / Handshake
-            val urgent = classQueues[PacketClass.URGENT_CONTROL]!!.pollFirst()
-            if (urgent != null) return urgent
-
-            val hasDirect = classQueues[PacketClass.DIRECT_MESSAGE]!!.isNotEmpty()
-            val hasGroup = classQueues[PacketClass.GROUP_MESSAGE]!!.isNotEmpty()
-            val hasImage = classQueues[PacketClass.IMAGE_CHUNK]!!.isNotEmpty()
-            val hasCover = classQueues[PacketClass.BACKGROUND_COVER]!!.isNotEmpty()
-
-            if (!hasDirect && !hasGroup && !hasImage && !hasCover && effectiveCoverProvider == null) {
-                return null
+        fun take(packetClass: PacketClass): OutboundPoissonFrame? {
+            val queue = classQueues.getValue(packetClass)
+            if (tickOnly == null) return queue.pollFirst()
+            val iterator = queue.iterator()
+            while (iterator.hasNext()) {
+                val frame = iterator.next()
+                if (frame.requirePoissonTick == tickOnly) {
+                    iterator.remove()
+                    return frame
+                }
             }
+            return null
+        }
+        synchronized(this) {
+            val urgent = take(PacketClass.URGENT_CONTROL)
+            if (urgent != null) return urgent
 
             var coverQueried = false
             for (step in 0 until WFQ_CYCLE.size) {
                 val slotIdx = (currentScheduleIndex + step) % WFQ_CYCLE.size
                 val targetClass = WFQ_CYCLE[slotIdx]
-                val q = classQueues[targetClass]!!
-
-                if (q.isNotEmpty()) {
+                val frame = take(targetClass)
+                if (frame != null) {
                     currentScheduleIndex = (slotIdx + 1) % WFQ_CYCLE.size
-                    return q.pollFirst()
+                    return frame
                 } else if (targetClass == PacketClass.BACKGROUND_COVER && effectiveCoverProvider != null && !coverQueried) {
                     coverQueried = true
                     val coverFrame = effectiveCoverProvider.invoke()
@@ -403,11 +419,6 @@ class OutboundPoissonQueue {
                 }
             }
 
-            // Fallback: poll whatever is non-empty
-            for (c in listOf(PacketClass.DIRECT_MESSAGE, PacketClass.GROUP_MESSAGE, PacketClass.IMAGE_CHUNK, PacketClass.BACKGROUND_COVER)) {
-                val q = classQueues[c]!!
-                if (q.isNotEmpty()) return q.pollFirst()
-            }
             return if (!coverQueried) effectiveCoverProvider?.invoke() else null
         }
     }

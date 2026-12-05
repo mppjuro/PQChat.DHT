@@ -1612,7 +1612,7 @@ class ChatViewModel @JvmOverloads constructor(
      * @property bytes Compressed PNG8 image byte array.
      * @property coding Active [AttachmentCoding] redundancy level used for sizing.
      * @property firstWrites Number of initial DHT records required for transmission.
-     * @property reservedWrites Total DHT write slots reserved including FEC parity shards.
+     * @property reservedWrites Total DHT write slots reserved including initial writes and a refresh.
      * @property withinLimit `true` if the attachment fits within chunk/budget constraints.
      */
     data class PreparedImage(
@@ -1649,19 +1649,21 @@ class ChatViewModel @JvmOverloads constructor(
      *
      * @param contactId Destination contact or group identifier.
      * @param image Pre-compressed [PreparedImage] produced by [prepareImage].
+     * @param requirePoisson Schedules this attachment on Poisson ticks independently of the global setting.
      */
-    fun sendPreparedImage(contactId: String, image: PreparedImage) {
-        if (!image.withinLimit || _selectedContactId.value != contactId) return
-        viewModelScope.launch(Dispatchers.IO) {
-            val success = repository.sendImagePayload(contactId, image.bytes, image.coding)
-            _statusNotification.value = when {
-                !success && image.coding != AttachmentCoding.OFF ->
-                    "Image could not be queued. Check the attachment budget and rekey status."
-                !success -> "Error sending image"
-                image.coding != AttachmentCoding.OFF -> "Image queued for DHT delivery"
-                else -> "Image (${image.bytes.size} B) sent via DHT"
-            }
+    suspend fun sendPreparedImage(
+        contactId: String,
+        image: PreparedImage,
+        requirePoisson: Boolean = false
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (!image.withinLimit || _selectedContactId.value != contactId) return@withContext false
+        val success = repository.sendImagePayload(contactId, image.bytes, image.coding, requirePoisson)
+        _statusNotification.value = when {
+            !success -> "Image could not be queued. Check the attachment budget and rekey status."
+            requirePoisson -> "Image queued for Strict-Poisson delivery"
+            else -> "Image queued for delivery"
         }
+        success
     }
 
     /**

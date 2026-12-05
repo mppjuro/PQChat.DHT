@@ -25,6 +25,7 @@ import org.pqchat.dht.network.transport.TransportMode
 import org.pqchat.dht.protocol.AttachmentCodingPlan
 import org.pqchat.dht.protocol.ChunkingEngine
 import org.pqchat.dht.protocol.RatchetChain
+import org.pqchat.dht.traffic.PoissonTrafficGenerator
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
@@ -124,6 +125,42 @@ class CodedAttachmentTest {
             val plan = checkNotNull(AttachmentCodingPlan.create(4_000, coding.dataShards, coding.totalShards))
             assertTrue(plan.budgetedRecords <= AttachmentCodingPlan.MAX_RECORDS_PER_ATTACHMENT)
         }
+    }
+
+    @Test
+    fun oneLargeAttachmentWaitsForPoissonTicksAfterRestartWhileTextSendsNormally() = runBlocking {
+        val aToB = CryptoUtils.secureRandomBytes(64)
+        val bToA = CryptoUtils.secureRandomBytes(64)
+        alice.addContact(ContactEntity("bob", "Bob", aToB, bToA, 0, 0))
+        val image = kotlin.random.Random(91).nextBytes(ChunkingEngine.CHUNK_SIZE * 4 + 1)
+        assertTrue(alice.sendImagePayload("bob", image, AttachmentCoding.OFF, requirePoisson = true))
+        alice.closeAndJoin()
+        alice = ChatRepository(aliceDb, dht).apply {
+            enableDecoyGets = false
+            decoyPutSlotsCount = 0
+            delayedPutMaxMs = 0
+        }
+
+        assertFalse(alice.isStrictPoissonShaping())
+        alice.publishPendingDhtWrites()
+        assertEquals(5, alice.outboundPoissonQueue.size)
+        assertEquals(0, alice.flushOutboundPoissonQueue())
+        assertTrue(dht.storage.isEmpty())
+
+        assertTrue(alice.sendTextMessage("bob", "After the image"))
+        assertEquals(1, dht.storage.size)
+        PoissonTrafficGenerator(
+            dhtLeafNode = dht,
+            outboundPoissonQueue = alice.outboundPoissonQueue,
+            strictShapingEnabled = alice::isStrictPoissonShaping,
+            researchTelemetryProvider = { null }
+        ).use { generator ->
+            generator.isFastMode = true
+            assertTrue(generator.processCoverTrafficTick().isFirstSend)
+        }
+        assertEquals(4, alice.outboundPoissonQueue.size)
+        assertEquals(2, dht.storage.size)
+        assertTrue(dht.storage.values.all { it.item.v.size == 900 })
     }
 
     @Test
