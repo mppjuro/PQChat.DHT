@@ -92,18 +92,24 @@ object DefaultRepublishConfig {
 
 /** Default and bounded PNG8 image compression parameters. */
 object DefaultImageCompression {
-    /** Default maximum image dimension in pixels (`1000`). */
-    const val DEFAULT_MAX_EDGE = 1000 // Default max edge value: 1000px
-    /** Default indexed PNG8 palette size (`128` colors). */
-    const val DEFAULT_COLOR_COUNT = 128 // Default PNG8 color count
-    /** Minimum allowed PNG8 palette size (`8` colors). */
-    const val MIN_COLORS = 8
+    /** Default maximum image dimension in pixels (`400`). */
+    const val DEFAULT_MAX_EDGE = 400
+    /** Default indexed PNG8 palette size (`16` colors). */
+    const val DEFAULT_COLOR_COUNT = 16
+    /** Minimum allowed PNG8 palette size (`2` colors). */
+    const val MIN_COLORS = 2
     /** Maximum allowed PNG8 palette size (`256` colors). */
     const val MAX_COLORS = 256
-    /** Minimum allowed maximum-edge pixel dimension (`400`). */
-    const val MIN_MAX_EDGE = 400
-    /** Maximum allowed maximum-edge pixel dimension (`1600`). */
-    const val MAX_MAX_EDGE = 1600
+    /** Minimum maximum-edge value in pixels. */
+    const val MIN_MAX_EDGE = 200
+    /** Maximum maximum-edge value in pixels. */
+    const val MAX_MAX_EDGE = 1000
+    /** Available longest-edge settings in pixels. */
+    val EDGE_OPTIONS = listOf(200, 400, 600, 800, 1000)
+    /** Quick choices for the indexed PNG8 palette. */
+    val PALETTE_PRESETS = listOf(2, 16, 32, 64, 128)
+
+    internal fun nearestEdge(pixels: Int): Int = EDGE_OPTIONS.minBy { kotlin.math.abs(pixels.toLong() - it) }
 }
 
 /** Selectable interval options for Tier 1 DHT republishing. */
@@ -245,13 +251,18 @@ class AppSettingsManager(
     val republishMaxTtl: StateFlow<Long> = _republishMaxTtl.asStateFlow()
 
     private val _imageMaxEdge = MutableStateFlow(
-        prefs?.getInt(KEY_IMAGE_MAX_EDGE, DefaultImageCompression.DEFAULT_MAX_EDGE) ?: DefaultImageCompression.DEFAULT_MAX_EDGE
+        DefaultImageCompression.nearestEdge(
+            prefs?.getInt(KEY_IMAGE_MAX_EDGE, DefaultImageCompression.DEFAULT_MAX_EDGE)
+                ?: DefaultImageCompression.DEFAULT_MAX_EDGE
+        )
     )
     /** Configured maximum edge length in pixels for outgoing compressed PNG8 images. */
     val imageMaxEdge: StateFlow<Int> = _imageMaxEdge.asStateFlow()
 
     private val _imageColorCount = MutableStateFlow(
-        prefs?.getInt(KEY_IMAGE_COLOR_COUNT, DefaultImageCompression.DEFAULT_COLOR_COUNT) ?: DefaultImageCompression.DEFAULT_COLOR_COUNT
+        (prefs?.getInt(KEY_IMAGE_COLOR_COUNT, DefaultImageCompression.DEFAULT_COLOR_COUNT)
+            ?: DefaultImageCompression.DEFAULT_COLOR_COUNT)
+            .coerceIn(DefaultImageCompression.MIN_COLORS, DefaultImageCompression.MAX_COLORS)
     )
     /** Configured color palette size for outgoing PNG8 quantization. */
     val imageColorCount: StateFlow<Int> = _imageColorCount.asStateFlow()
@@ -700,9 +711,9 @@ class AppSettingsManager(
         _republishMaxTtl.value = millis
     }
 
-    /** Sets the maximum image edge dimension in pixels, clamped to `MIN_MAX_EDGE..MAX_MAX_EDGE`. */
+    /** Sets the maximum image edge dimension to the closest supported setting. */
     fun setImageMaxEdge(maxEdge: Int) {
-        val clamped = maxEdge.coerceIn(DefaultImageCompression.MIN_MAX_EDGE, DefaultImageCompression.MAX_MAX_EDGE)
+        val clamped = DefaultImageCompression.nearestEdge(maxEdge)
         prefs?.edit()?.putInt(KEY_IMAGE_MAX_EDGE, clamped)?.apply()
         _imageMaxEdge.value = clamped
     }

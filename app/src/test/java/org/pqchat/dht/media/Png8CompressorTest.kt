@@ -145,27 +145,30 @@ class Png8CompressorTest {
 
         // Default values
         assertEquals(DefaultImageCompression.DEFAULT_MAX_EDGE, settings.imageMaxEdge.value)
-        assertEquals(1000, settings.imageMaxEdge.value)
+        assertEquals(400, settings.imageMaxEdge.value)
 
         assertEquals(DefaultImageCompression.DEFAULT_COLOR_COUNT, settings.imageColorCount.value)
-        assertEquals(128, settings.imageColorCount.value)
+        assertEquals(16, settings.imageColorCount.value)
 
         // Max edge setter and clamping
         settings.setImageMaxEdge(800)
         assertEquals(800, settings.imageMaxEdge.value)
 
-        settings.setImageMaxEdge(100) // Below MIN_MAX_EDGE (400)
-        assertEquals(400, settings.imageMaxEdge.value)
+        settings.setImageMaxEdge(100)
+        assertEquals(200, settings.imageMaxEdge.value)
 
-        settings.setImageMaxEdge(3000) // Above MAX_MAX_EDGE (1600)
-        assertEquals(1600, settings.imageMaxEdge.value)
+        settings.setImageMaxEdge(3000)
+        assertEquals(1000, settings.imageMaxEdge.value)
+
+        settings.setImageMaxEdge(590)
+        assertEquals(600, settings.imageMaxEdge.value)
 
         // Color count setter and clamping
         settings.setImageColorCount(64)
         assertEquals(64, settings.imageColorCount.value)
 
-        settings.setImageColorCount(2) // Below MIN_COLORS (8)
-        assertEquals(8, settings.imageColorCount.value)
+        settings.setImageColorCount(1)
+        assertEquals(2, settings.imageColorCount.value)
 
         settings.setImageColorCount(500) // Above MAX_COLORS (256)
         assertEquals(256, settings.imageColorCount.value)

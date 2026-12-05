@@ -418,7 +418,7 @@ fun SettingsScreen(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        listOf(600, 800, 1000, 1200, 1600).forEach { px ->
+                        DefaultImageCompression.EDGE_OPTIONS.forEach { px ->
                             val isSelected = imageMaxEdge == px
                             Surface(
                                 color = if (isSelected) appColors.primary.copy(alpha = 0.2f) else appColors.surfaceVariant.copy(alpha = 0.5f),
@@ -450,8 +450,8 @@ fun SettingsScreen(
                     Spacer(modifier = Modifier.height(8.dp))
                     val imageMaxEdgeSliderState = rememberSliderState(
                         value = imageMaxEdge.toFloat(),
-                        steps = 11,
-                        trackRange = 400f..1600f
+                        steps = DefaultImageCompression.EDGE_OPTIONS.size - 2,
+                        trackRange = DefaultImageCompression.MIN_MAX_EDGE.toFloat()..DefaultImageCompression.MAX_MAX_EDGE.toFloat()
                     )
                     LaunchedEffect(imageMaxEdge) {
                         val target = imageMaxEdge.toFloat()
@@ -519,7 +519,7 @@ fun SettingsScreen(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        listOf(16, 32, 64, 128, 256).forEach { colors ->
+                        DefaultImageCompression.PALETTE_PRESETS.forEach { colors ->
                             val isSelected = imageColorCount == colors
                             Surface(
                                 color = if (isSelected) appColors.primary.copy(alpha = 0.2f) else appColors.surfaceVariant.copy(alpha = 0.5f),
@@ -551,7 +551,7 @@ fun SettingsScreen(
                     Spacer(modifier = Modifier.height(8.dp))
                     val imageColorCountSliderState = rememberSliderState(
                         value = imageColorCount.toFloat(),
-                        trackRange = 8f..256f
+                        trackRange = DefaultImageCompression.MIN_COLORS.toFloat()..DefaultImageCompression.MAX_COLORS.toFloat()
                     )
                     LaunchedEffect(imageColorCount) {
                         val target = imageColorCount.toFloat()
