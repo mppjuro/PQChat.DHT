@@ -7,6 +7,7 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.Timeout
 import org.pqchat.dht.crypto.BinaryFrameCodec
 import org.pqchat.dht.crypto.CryptoUtils
 import org.pqchat.dht.data.settings.AttachmentCoding
@@ -15,6 +16,7 @@ import org.pqchat.dht.dht.leaf.DhtLeafNode
 import org.pqchat.dht.protocol.RatchetChain
 import org.pqchat.dht.protocol.WholeRecordCoding
 import java.net.InetSocketAddress
+import java.util.concurrent.TimeUnit
 import kotlin.time.TimeSource
 
 class ReedSolomonDeliveryLatencyTest {
@@ -71,6 +73,7 @@ class ReedSolomonDeliveryLatencyTest {
 
     @Test
     @Tag("real-dht")
+    @Timeout(value = 8, unit = TimeUnit.MINUTES)
     fun pacedDeliveryAcrossProfilesOnPublicDht() = runBlocking {
         val sender = DhtLeafNode(port = 0)
         val receiver = DhtLeafNode(port = 0)
@@ -85,8 +88,8 @@ class ReedSolomonDeliveryLatencyTest {
             var deliveries = 0
             profiles.forEachIndexed { index, coding ->
                 if (index > 0) delay(PUBLIC_TRIAL_GAP_MS)
-                val latency = withTimeoutOrNull(25_000) {
-                    deliver(sender, receiver, coding, getTimeoutMs = 5_000)
+                val latency = withTimeoutOrNull(80_000) {
+                    deliver(sender, receiver, coding, getTimeoutMs = 25_000)
                 }
                 report(coding, "Public DHT", listOf(latency))
                 if (latency != null) deliveries++

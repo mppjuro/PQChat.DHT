@@ -415,9 +415,9 @@ internal class ChatRepositoryContext(
     /** Polls and removes the next urgent Type `0x0B` safety-canary frame from `canaryQueue`, if any. */
     fun pollPendingSafetyCanary(): OutboundPoissonFrame? = canaryQueue.poll()
 
-    /** Returns the active whole-record erasure coding mode from `settingsManager`, defaulting to `OFF`. */
+    /** Returns the active whole-record erasure coding mode from `settingsManager`. */
     fun currentRecordCoding(): AttachmentCoding =
-        settingsManager?.attachmentCoding?.value ?: AttachmentCoding.OFF
+        settingsManager?.attachmentCoding?.value ?: AttachmentCoding.DEFAULT
 
     /** Returns `true` when whole-record erasure coding is enabled for DHT writes and reads. */
     fun isRecordCodingEnabled(): Boolean = currentRecordCoding() != AttachmentCoding.OFF

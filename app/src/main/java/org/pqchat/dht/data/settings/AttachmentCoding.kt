@@ -28,6 +28,9 @@ data class AttachmentCoding(
         /** Erasure coding disabled (`1:1` raw chunk delivery). */
         val OFF = AttachmentCoding(1, 1)
 
+        /** Default delivery profile, which uses one write per record. */
+        val DEFAULT = OFF
+
         /** 2-of-3 Reed-Solomon coding (tolerates loss of 1 shard). */
         val TWO_OF_THREE = AttachmentCoding(2, 3)
 
@@ -44,16 +47,17 @@ data class AttachmentCoding(
             (dataShards == 1 && totalShards == 1) ||
                 (dataShards in 2..MAX_DATA_SHARDS && totalShards in (dataShards + 1)..MAX_TOTAL_SHARDS)
 
-        /** Parses a persisted preference string into an `AttachmentCoding`, defaulting to `OFF`. */
+        /** Parses a persisted preference string or returns the default delivery profile. */
         internal fun fromStoredValue(value: String?): AttachmentCoding = when (value) {
-            null, "OFF" -> OFF
+            null -> DEFAULT
+            "OFF" -> OFF
             "TWO_OF_THREE" -> TWO_OF_THREE
             "THREE_OF_FOUR" -> THREE_OF_FOUR
             "THREE_OF_FIVE" -> THREE_OF_FIVE
             else -> {
                 val data = value.substringBefore(':').toIntOrNull()
                 val total = value.substringAfter(':', "").toIntOrNull()
-                if (data != null && total != null && isSupported(data, total)) AttachmentCoding(data, total) else OFF
+                if (data != null && total != null && isSupported(data, total)) AttachmentCoding(data, total) else DEFAULT
             }
         }
     }
