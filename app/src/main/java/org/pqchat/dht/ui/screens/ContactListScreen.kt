@@ -674,24 +674,16 @@ fun ContactItem(
                             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                         )
                     }
-                } else {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            text = "Post-Quantum Ratchet (FIPS 203)",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = ElectricGreen.copy(alpha = 0.8f)
-                        )
-                        if (contact.sas.isNotEmpty()) {
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = "• SAS: ${contact.sas}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = if (contact.isVerified) ElectricGreen else AmberWarning,
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = FontWeight.Medium
-                            )
-                        }
-                    }
+                } else if (contact.sas.isNotEmpty()) {
+                    Text(
+                        text = "SAS ${contact.sas}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (contact.isVerified) ElectricGreen else AmberWarning,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        softWrap = false
+                    )
                 }
             }
 
