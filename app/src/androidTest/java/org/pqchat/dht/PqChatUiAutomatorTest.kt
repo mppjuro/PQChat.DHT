@@ -1173,6 +1173,11 @@ class PqChatUiAutomatorTest {
         openChatFromSettings()
 
         val composer = composeTestRule.onNodeWithTag("chat_message_input")
+        val microphone = composeTestRule.onNodeWithTag("chat_voice_record_button").fetchSemanticsNode().boundsInWindow
+        val location = composeTestRule.onNodeWithTag("chat_location_pin_button").fetchSemanticsNode().boundsInWindow
+        assertTrue(microphone.right <= composer.fetchSemanticsNode().boundsInWindow.left)
+        assertTrue(microphone.center.y < location.center.y)
+        assertEquals(microphone.center.x, location.center.x, 1f)
         val navigationLimit = bottomLimit(WindowInsetsCompat.Type.navigationBars())
         assertTrue(navigationLimit > 0)
         assertTrue(composer.fetchSemanticsNode().boundsInWindow.bottom <= navigationLimit)
@@ -1186,6 +1191,11 @@ class PqChatUiAutomatorTest {
 
         composer.assert(hasImeAction(ImeAction.Send))
             .performTextInput("Sent using the keyboard")
+        val send = composeTestRule.onNodeWithTag("chat_send_button").fetchSemanticsNode().boundsInWindow
+        val draftBounds = composer.fetchSemanticsNode().boundsInWindow
+        assertTrue(send.left >= draftBounds.right)
+        assertTrue(send.height > send.width)
+        assertTrue(send.height >= draftBounds.height)
         composer.performImeAction()
         composeTestRule.waitUntil(timeoutMillis = 10_000) {
             composeTestRule.onAllNodesWithText("Sent using the keyboard").fetchSemanticsNodes().isNotEmpty()
