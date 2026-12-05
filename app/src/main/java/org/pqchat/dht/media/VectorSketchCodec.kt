@@ -406,6 +406,8 @@ object VectorSketchCodec {
         raw[2] = VERSION_RAW
         System.arraycopy(body, 0, raw, 3, body.size)
 
+        // An oversized body must go through simplification even if it deflates below the wire budget.
+        if (body.size > MAX_DECOMPRESSED_BODY_BYTES) return raw to false
         val compressedBody = rawDeflate(body)
         if (compressedBody.size < body.size) {
             val deflated = ByteArray(3 + compressedBody.size)

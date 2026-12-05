@@ -353,6 +353,20 @@ class VectorSketchTest {
     }
 
     @Test
+    fun `a highly compressible drawing still fits the receiver inflation limit`() {
+        val stroke = SketchStroke(1, 1, List(80) { index ->
+            SketchPoint(index / 79f, if (index % 2 == 0) 0.1f else 0.9f)
+        })
+        val sketch = VectorSketch(strokes = List(150) { stroke })
+        val encoded = VectorSketchCodec.simplifyAndEncodeToBudget(sketch)
+
+        assertTrue(encoded.binarySizeBytes <= VectorSketchCodec.MAX_BINARY_BUDGET_BYTES)
+        val decoded = VectorSketchCodec.parseWireText(encoded.wireText)
+        assertNotNull(decoded)
+        assertTrue(decoded!!.strokes.isNotEmpty())
+    }
+
+    @Test
     fun `older client compatibility decrypts vector sketch as normal text without desync`() = runBlocking {
         val (aliceRepo, _) = createRepo()
         val ckAtoB = CryptoUtils.secureRandomBytes(64)

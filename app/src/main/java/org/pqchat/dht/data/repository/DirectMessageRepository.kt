@@ -390,7 +390,8 @@ internal class DirectMessageRepository(
             text = encoded.wireText,
             ephemeralTtlSeconds = ephemeralTtlSeconds,
             replyToSeqEpoch = replyToSeqEpoch,
-            replyToSeqNum = replyToSeqNum
+            replyToSeqNum = replyToSeqNum,
+            acceptDeferred = true
         )
     }
 
@@ -404,7 +405,8 @@ internal class DirectMessageRepository(
         text: String,
         ephemeralTtlSeconds: Long = 0L,
         replyToSeqEpoch: Int? = null,
-        replyToSeqNum: Int? = null
+        replyToSeqNum: Int? = null,
+        acceptDeferred: Boolean = false
     ): Boolean = withContext(Dispatchers.IO) {
         if (ctx.isIdentifierRevoked(contactId)) {
             ctx.logW("KeyRevocation", "Blocked outbound text message to revoked contactId=$contactId")
@@ -484,7 +486,7 @@ internal class DirectMessageRepository(
                             sqiSignRequested = signed
                         )
                     )
-                    return@withLock false
+                    return@withLock acceptDeferred
                 }
             }
 
@@ -507,7 +509,7 @@ internal class DirectMessageRepository(
                         sqiSignRequested = signed
                     )
                 )
-                return@withLock false
+                return@withLock acceptDeferred
             }
 
             // 3. Check if PQC rekey offer is due (every 50 messages)
@@ -531,7 +533,7 @@ internal class DirectMessageRepository(
                         sqiSignRequested = signed
                     )
                 )
-                return@withLock false
+                return@withLock acceptDeferred
             }
 
             // 4. Derive slot parameters for current counter

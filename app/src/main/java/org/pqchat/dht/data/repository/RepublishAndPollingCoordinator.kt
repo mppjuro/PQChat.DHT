@@ -25,6 +25,7 @@ import org.pqchat.dht.debug.MessageDebugLogger
 import org.pqchat.dht.dht.leaf.DhtClient
 import org.pqchat.dht.dht.leaf.DhtLeafNode
 import org.pqchat.dht.dht.leaf.TorTransportMode
+import org.pqchat.dht.media.VectorSketchCodec
 import org.pqchat.dht.network.transport.DualStackDhtClient
 import org.pqchat.dht.network.transport.TransportPacketType
 import org.pqchat.dht.protocol.CompressedMicroDocData
@@ -387,7 +388,8 @@ internal class RepublishAndPollingCoordinator(
         if (lastReceivedSeq <= 0) return@withContext
         val pending = ctx.messageDao.getPendingDeliveryMessagesForContact(contactId)
         for (msg in pending) {
-            if (msg.seqNum < lastReceivedSeq) {
+            // A lookahead frame can advance the peer counter past an unreceived sketch.
+            if (msg.seqNum < lastReceivedSeq && !VectorSketchCodec.isVectorSketchWireText(msg.rawTextContent)) {
                 ctx.messageDao.updateStatus(msg.id, "DELIVERED")
                 ctx.database?.dhtOutboxDao()?.deleteForMessage(msg.id)
                 PollingWorker.unregisterRepublishTask(msg.id)
