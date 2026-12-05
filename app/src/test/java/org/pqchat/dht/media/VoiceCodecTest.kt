@@ -52,6 +52,18 @@ class VoiceCodecTest {
         }
         assertTrue("Synthesized speech should produce audible signal, got $nonZeroCount non-zero samples", nonZeroCount > 500)
         assertTrue("Max amplitude should be significant", maxVal > 1000)
+        assertTrue("Synthesis should leave headroom for speech peaks", maxVal <= 30_000)
+        val sourceRms = kotlin.math.sqrt(samples.map { it.toDouble() * it }.average())
+        val decodedRms = kotlin.math.sqrt(decoded.map { it.toDouble() * it }.average())
+        assertTrue("Decoded speech should retain the original gain", decodedRms in sourceRms * 0.5..sourceRms * 1.25)
+    }
+
+    @Test
+    fun testShortRecordingRetainsItsLastSpeechFrame() {
+        val samples = ShortArray(VoiceCodec.FRAME_SAMPLES + 15) { 1_000 }
+        val bytes = VoiceCodec.encode(samples)
+        assertEquals(2 * VoiceCodec.BYTES_PER_FRAME, bytes.size)
+        assertEquals(2 * VoiceCodec.FRAME_SAMPLES, VoiceCodec.decode(bytes).size)
     }
 
     @Test

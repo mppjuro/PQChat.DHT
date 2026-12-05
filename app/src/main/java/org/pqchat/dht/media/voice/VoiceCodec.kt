@@ -6,6 +6,7 @@ import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.ln
 import kotlin.math.sqrt
+import kotlin.math.abs
 
 /**
  * Ultra-Low-Bitrate Parametric Speech Codec for PQChat DHT Push-To-Talk Voice Notes.
@@ -107,8 +108,7 @@ object VoiceCodec {
     fun encode(pcm16: ShortArray): ByteArray {
         if (pcm16.isEmpty()) return ByteArray(0)
 
-        val totalFrames = pcm16.size / FRAME_SAMPLES
-        if (totalFrames == 0) return ByteArray(0)
+        val totalFrames = 1 + (pcm16.size - 1) / FRAME_SAMPLES
 
         val output = ByteBuffer.allocate(totalFrames * BYTES_PER_FRAME).order(ByteOrder.BIG_ENDIAN)
 
@@ -120,21 +120,22 @@ object VoiceCodec {
 
         for (frameIdx in 0 until totalFrames) {
             val offset = frameIdx * FRAME_SAMPLES
+            val samplesInFrame = minOf(FRAME_SAMPLES, pcm16.size - offset)
 
             // 1. RMS Energy
             var sumSq = 0.0
-            for (i in 0 until FRAME_SAMPLES) {
+            for (i in 0 until samplesInFrame) {
                 val s = pcm16[offset + i].toDouble()
                 sumSq += s * s
             }
-            val rms = sqrt(sumSq / FRAME_SAMPLES)
+            val rms = sqrt(sumSq / samplesInFrame)
 
             // Quantize gain
             val gainIdx = quantizeGain(rms)
 
             // 2. Pre-emphasis & Windowing
             for (i in 0 until FRAME_SAMPLES) {
-                val s = pcm16[offset + i].toDouble()
+                val s = if (i < samplesInFrame) pcm16[offset + i].toDouble() else 0.0
                 val pre = s - PREEMPH_COEFF * preemphState
                 preemphState = s
                 windowed[i] = pre * HAMMING_WINDOW[i]
@@ -221,6 +222,7 @@ object VoiceCodec {
         val buffer = ByteBuffer.wrap(compressedBytes).order(ByteOrder.BIG_ENDIAN)
 
         val latticeState = DoubleArray(LPC_ORDER)
+        val synthesized = DoubleArray(FRAME_SAMPLES)
         var deemphState = 0.0
         var pitchPhase = 0
         var noiseSeed = 123456789L
@@ -253,14 +255,16 @@ object VoiceCodec {
             )
 
             val frameOffset = frameIdx * FRAME_SAMPLES
+            var sumSquared = 0.0
+            var peak = 0.0
 
             for (n in 0 until FRAME_SAMPLES) {
-                // Generate excitation
-                val excitation: Double = if (!isVoiced || gain == 0.0) {
-                    // White noise excitation
-                    noiseSeed = (noiseSeed * 6364136223846793005L + 1442695040888963407L)
-                    val rnd = ((noiseSeed ushr 33).toInt() - 1073741824).toDouble() / 1073741824.0
-                    rnd * gain * 1.5
+                noiseSeed = noiseSeed * 6364136223846793005L + 1442695040888963407L
+                val noise = ((noiseSeed ushr 33).toDouble() - 1073741824.0) / 1073741824.0
+                val excitation = if (gain == 0.0) {
+                    0.0
+                } else if (!isVoiced) {
+                    noise
                 } else {
                     // Periodic glottal pulse excitation
                     pitchPhase++
@@ -273,25 +277,32 @@ object VoiceCodec {
                     } else {
                         0.0
                     }
-                    pulse * gain * sqrt(pitchPeriod.toDouble())
+                    val mean = pulseDuration / (2.0 * pitchPeriod)
+                    pulse - mean + noise * 0.04
                 }
 
-                // Lattice synthesis filter (strictly stable)
+                // Invert the analysis lattice and update each backward error at its own stage.
                 var forward = excitation
                 for (i in LPC_ORDER - 1 downTo 0) {
                     forward -= k[i] * latticeState[i]
-                }
-                for (i in LPC_ORDER - 1 downTo 1) {
-                    latticeState[i] = latticeState[i - 1] + k[i - 1] * forward
+                    if (i < LPC_ORDER - 1) latticeState[i + 1] = latticeState[i] + k[i] * forward
                 }
                 latticeState[0] = forward
 
                 // De-emphasis filter: y[n] = x[n] + PREEMPH * y[n-1]
                 deemphState = forward + PREEMPH_COEFF * deemphState
 
-                // Clamp to 16-bit signed integer
-                val sample = deemphState.toInt().coerceIn(-32768, 32767).toShort()
-                output[frameOffset + n] = sample
+                synthesized[n] = deemphState
+                sumSquared += deemphState * deemphState
+                peak = maxOf(peak, abs(deemphState))
+            }
+
+            // The wire gain represents the original speech RMS, after synthesis and de-emphasis.
+            if (peak > 0.0 && peak.isFinite()) {
+                val scale = minOf(gain / sqrt(sumSquared / FRAME_SAMPLES), 30_000.0 / peak)
+                for (n in 0 until FRAME_SAMPLES) {
+                    output[frameOffset + n] = (synthesized[n] * scale).toInt().toShort()
+                }
             }
         }
 
