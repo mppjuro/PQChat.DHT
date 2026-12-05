@@ -16,6 +16,7 @@ import org.pqchat.dht.data.db.ChunkEntity
 import org.pqchat.dht.data.db.ContactEntity
 import org.pqchat.dht.data.db.MessageEntity
 import org.pqchat.dht.data.db.PendingChunkTransferEntity
+import org.pqchat.dht.data.db.SkippedKeyEntity
 import org.pqchat.dht.debug.MessageDebugLogger
 import org.pqchat.dht.dht.bencode.Bencode
 import org.pqchat.dht.dht.leaf.DhtClient
@@ -482,12 +483,13 @@ internal class MediaTransferRepository(
         }
 
         ctx.getContactMutex(contactId).withLock {
-            val contact = ctx.contactDao.getContactById(contactId) ?: return@withLock false
+            var contact = ctx.contactDao.getContactById(contactId) ?: return@withLock false
 
             // 1. Drain existing outbox first
             val queued = ctx.messageDao.getQueuedMessagesForContact(contactId)
             if (queued.isNotEmpty()) {
                 ctx.directMessageRepo.drainOutboxInternal(contactId, force = false)
+                contact = ctx.contactDao.getContactById(contactId) ?: return@withLock false
                 val remaining = ctx.messageDao.getQueuedMessagesForContact(contactId)
                 if (remaining.isNotEmpty()) {
                     if (plan != null) return@withLock false
@@ -561,25 +563,13 @@ internal class MediaTransferRepository(
                             val accepted = reservePersistedImage(
                                 contact, rawBytes, plan = plan, dhtFallbackTiming = routeStarted to System.nanoTime()
                             )
-                            if (accepted) {
-                                if (plan != null) {
-                                    ctx.repositoryScope.launch { ctx.outboxPublisher.pushDue() }
-                                } else {
-                                    ctx.outboxPublisher.pushDue()
-                                }
-                            }
+                            if (accepted) ctx.repositoryScope.launch { ctx.outboxPublisher.pushDue() }
                             return@withLock accepted
                         }
                     }
                 }
                 val accepted = reservePersistedImage(contact, rawBytes, plan = plan)
-                if (accepted) {
-                    if (plan != null) {
-                        ctx.repositoryScope.launch { ctx.outboxPublisher.pushDue() }
-                    } else {
-                        ctx.outboxPublisher.pushDue()
-                    }
-                }
+                if (accepted) ctx.repositoryScope.launch { ctx.outboxPublisher.pushDue() }
                 return@withLock accepted
             }
 
@@ -1148,14 +1138,12 @@ internal class MediaTransferRepository(
                             currentContact, rawBytes, plan = null, existing = msg,
                             dhtFallbackTiming = routeStarted to System.nanoTime()
                         )
-                        if (accepted) ctx.outboxPublisher.pushDue()
-                        return accepted
+                        return finishQueuedImageReservation(msg.id, accepted)
                     }
                 }
             }
             val accepted = reservePersistedImage(currentContact, rawBytes, plan = null, existing = msg)
-            if (accepted) ctx.outboxPublisher.pushDue()
-            return accepted
+            return finishQueuedImageReservation(msg.id, accepted)
         }
         val slot = RatchetChain.deriveSlot(currentContact.chainKeyOut, currentContact.counterOut)
         if (canTryDirectMedia) {
@@ -1418,32 +1406,53 @@ internal class MediaTransferRepository(
         val transferId: String?
     )
 
-    /** Selects discovery or missing chunk targets within the scheduled attachment quota. */
+    private suspend fun finishQueuedImageReservation(messageId: Long, accepted: Boolean): Boolean {
+        if (accepted) {
+            ctx.repositoryScope.launch { ctx.outboxPublisher.pushDue() }
+        } else {
+            // A byte or daily write limit must not hold subsequent messages behind this draft.
+            ctx.messageDao.updateStatus(messageId, "FAILED")
+        }
+        return true
+    }
+
+    /** Selects discovery or missing chunk targets for the scheduled attachment quota. */
     internal suspend fun legacyChunkProbes(
         contact: ContactEntity,
         slot: RatchetChain.SlotParameters,
+        skipped: List<SkippedKeyEntity>,
         quota: Int
     ): List<LegacyChunkProbe> {
         if (ctx.database == null || contact.id == ChatRepository.SELF_CONTACT_ID) return emptyList()
         val transfers = ctx.chunkDao.getPendingTransfersForContact(contact.id)
         try {
             val now = System.currentTimeMillis()
-            val pending = transfers.firstOrNull {
-                !it.transferId.startsWith(VOICE_TRANSFER_PREFIX) && it.seqNum == slot.counter && it.expiresAt > now &&
+            val skippedByCounter = skipped.filter { it.expiresAt > now }.associateBy { it.slotIndex }
+            val pending = transfers.filter {
+                !it.transferId.startsWith(VOICE_TRANSFER_PREFIX) && it.expiresAt > now &&
+                    (it.seqNum == slot.counter || skippedByCounter.containsKey(it.seqNum)) &&
                     it.totalChunks in 1..ChunkingEngine.MAX_LEGACY_CHUNKS &&
                     it.rawMissingIndices.length <= ChunkingEngine.MAX_LEGACY_CHUNKS * 4
             }
-            val indices = if (pending == null) {
-                listOf(ctx.pollBatchRandom.nextInt(2))
-            } else {
-                pending.parseMissingIndices().filter { it in 0 until pending.totalChunks }
-                    .shuffled(ctx.pollBatchRandom).take(quota)
-            }
-            return indices.map { index ->
+            fun probe(counter: Int, seed: ByteArray, index: Int, transferId: String?) =
                 LegacyChunkProbe(
-                    ChunkingEngine.deriveChunkTarget(slot.edPrivateKeySeed, index),
-                    slot.counter, contact.rekeyEpoch, index, pending?.transferId
+                    ChunkingEngine.deriveChunkTarget(seed, index), counter, contact.rekeyEpoch, index, transferId
                 )
+            val transfer = pending.shuffled(ctx.pollBatchRandom).firstOrNull()
+            return buildList {
+                if (transfer != null) {
+                    for (index in transfer.parseMissingIndices().filter { it in 0 until transfer.totalChunks }
+                        .shuffled(ctx.pollBatchRandom).take(quota)) {
+                        add(probe(transfer.seqNum, transfer.rawBaseEdSeed, index, transfer.transferId))
+                    }
+                }
+                if (pending.none { it.seqNum == slot.counter }) {
+                    add(probe(slot.counter, slot.edPrivateKeySeed, ctx.pollBatchRandom.nextInt(2), null))
+                }
+                skippedByCounter.values.filter { key -> pending.none { it.seqNum == key.slotIndex } }
+                    .shuffled(ctx.pollBatchRandom).firstOrNull()?.let { key ->
+                        add(probe(key.slotIndex, key.rawEdPrivateKeySeed, ctx.pollBatchRandom.nextInt(2), null))
+                    }
             }
         } finally {
             transfers.forEach { it.zeroSensitiveMemory() }
@@ -1457,8 +1466,18 @@ internal class MediaTransferRepository(
         item: DhtLeafNode.MutableItem
     ): Boolean = ctx.getContactMutex(contactId).withLock {
         val contact = ctx.contactDao.getContactById(contactId) ?: return@withLock false
-        if (contact.counterIn != probe.counter || contact.rekeyEpoch != probe.epoch) return@withLock false
-        val slot = RatchetChain.deriveSlot(contact.chainKeyIn, contact.counterIn)
+        if (contact.rekeyEpoch != probe.epoch || probe.counter > contact.counterIn) return@withLock false
+        val slot = if (contact.counterIn == probe.counter) {
+            RatchetChain.deriveSlot(contact.chainKeyIn, contact.counterIn)
+        } else {
+            val skipped = ctx.skippedKeyDao?.getSkippedKey(contactId, probe.counter) ?: return@withLock false
+            try {
+                if (skipped.expiresAt <= System.currentTimeMillis()) return@withLock false
+                skipped.toRatchetSlot()
+            } finally {
+                skipped.destroy()
+            }
+        }
         val key = ChunkingEngine.deriveChunkMsgKey(slot.msgKey, probe.index)
         try {
             val frame = BinaryFrameCodec.unpackAeadFrame(key, item.v, probe.target, contact.inboundDirection)
@@ -1561,61 +1580,53 @@ internal class MediaTransferRepository(
                 )
             }
             val fullData = ChunkingEngine.assembleChunks(decodedList)
-            ctx.chunkDao.deleteChunks(transferIdHex)
-            ctx.chunkDao.deletePendingTransfer(transferIdHex)
-            ctx.imageDownloadProgressFlow.update { it - transferIdHex }
-
-            bitmap.markReceived(slot.counter)
-
-            if (isSelf) {
-                ctx.messageDao.updateMessageStatusAndDirection(
-                    contactId = contactId,
-                    seqNum = slot.counter,
-                    isOutgoing = false,
-                    status = "CONFIRMED_DHT"
-                )
-                ctx.contactDao.updateIncomingStateWithBitmap(
-                    id = contactId,
-                    counterIn = slot.counter + 1,
-                    chainKeyIn = slot.nextChainKey,
-                    bitmapBase = bitmap.windowBase,
-                    bitmap = bitmap.toByteArray()
-                )
-                ctx.preWarmNextIncomingTarget(slot.nextChainKey, slot.counter + 1)
-            } else {
-                val seqEpoch = slot.counter / 65536
-                ctx.messageDao.insertMessage(
-                    MessageEntity(
+            val skipped = slot.counter < contact.counterIn
+            val store: suspend () -> Unit = {
+                if (isSelf) {
+                    ctx.messageDao.updateMessageStatusAndDirection(
                         contactId = contactId,
-                        isOutgoing = false,
-                        seqEpoch = seqEpoch,
                         seqNum = slot.counter,
-                        ackNum = frameMsg.ackNum,
-                        timestamp = frameMsg.timestampUTC,
-                        textContent = "[Image File - ${fullData.size} bytes]",
-                        imageBytes = fullData,
-                        status = "DELIVERED"
+                        isOutgoing = false,
+                        status = "CONFIRMED_DHT"
                     )
-                )
-
+                } else {
+                    val seqEpoch = slot.counter / 65536
+                    if (!ctx.messageDao.existsMessageWithEpoch(contactId, seqEpoch, slot.counter, false)) {
+                        ctx.messageDao.insertMessage(MessageEntity(
+                            contactId = contactId,
+                            isOutgoing = false,
+                            seqEpoch = seqEpoch,
+                            seqNum = slot.counter,
+                            ackNum = frameMsg.ackNum,
+                            timestamp = frameMsg.timestampUTC,
+                            textContent = "[Image File - ${fullData.size} bytes]",
+                            imageBytes = fullData,
+                            status = "DELIVERED"
+                        ))
+                    }
+                }
+                bitmap.markReceived(slot.counter)
                 ctx.contactDao.updateIncomingStateWithBitmap(
                     id = contactId,
-                    counterIn = slot.counter + 1,
-                    chainKeyIn = slot.nextChainKey,
+                    counterIn = if (skipped) contact.counterIn else slot.counter + 1,
+                    chainKeyIn = if (skipped) contact.rawChainKeyIn else slot.nextChainKey,
                     bitmapBase = bitmap.windowBase,
                     bitmap = bitmap.toByteArray()
                 )
-                ctx.preWarmNextIncomingTarget(slot.nextChainKey, slot.counter + 1)
+                if (skipped) ctx.skippedKeyDao?.deleteSkippedKey(contactId, slot.counter)
+                ctx.chunkDao.deleteChunks(transferIdHex)
+                ctx.chunkDao.deletePendingTransfer(transferIdHex)
+            }
+            try {
+                if (ctx.database == null) store() else ctx.database.withTransaction(store)
+            } finally {
+                allChunks.forEach { it.zeroSensitiveMemory() }
+            }
+            ctx.imageDownloadProgressFlow.update { it - transferIdHex }
+            if (!skipped) ctx.preWarmNextIncomingTarget(slot.nextChainKey, slot.counter + 1)
+            if (!isSelf) {
                 ctx.onIncomingMessageDelivered?.invoke(contactId, "[Image File - ${fullData.size} bytes]", true)
-
-                ctx.pendingAckQueue.enqueue(
-                    PendingAck(
-                        contactId = contactId,
-                        messageId = "${slot.counter}",
-                        ratchetKey = slot.msgKey.copyOf(),
-                        seqNum = slot.counter
-                    )
-                )
+                ctx.enqueueCoverAck(contactId, slot.counter.toString(), slot.msgKey, slot.counter)
             }
             return true
         } else {
@@ -1785,6 +1796,7 @@ internal class MediaTransferRepository(
                         bitmapBase = bitmap.windowBase,
                         bitmap = bitmap.toByteArray()
                     )
+                    ctx.skippedKeyDao?.deleteSkippedKey(contactId, pending.seqNum)
                 }
                 anyCompleted = true
             } else {

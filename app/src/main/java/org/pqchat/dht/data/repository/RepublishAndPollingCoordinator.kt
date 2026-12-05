@@ -388,8 +388,8 @@ internal class RepublishAndPollingCoordinator(
         if (lastReceivedSeq <= 0) return@withContext
         val pending = ctx.messageDao.getPendingDeliveryMessagesForContact(contactId)
         for (msg in pending) {
-            // A lookahead frame can advance the peer counter past an incomplete voice note or unreceived sketch.
-            if (msg.seqNum < lastReceivedSeq && msg.voiceBytes == null &&
+            // Media and sketches wait for their own ACK because lookahead can skip their slots.
+            if (msg.seqNum < lastReceivedSeq && msg.voiceBytes == null && msg.imageBytes == null &&
                 !VectorSketchCodec.isVectorSketchWireText(msg.rawTextContent)
             ) {
                 ctx.messageDao.updateStatus(msg.id, "DELIVERED")
@@ -1610,7 +1610,7 @@ internal class RepublishAndPollingCoordinator(
                     ctx.codedAttachmentReceiver.nextProbe(contact, currentSlot, skipped)?.let { probe ->
                         attachmentTasks.add(CodedAttachmentPollTask(contact.id, probe, isFocusedContact))
                     }
-                    for (probe in ctx.mediaTransferRepo.legacyChunkProbes(contact, currentSlot, attachmentBudget)) {
+                    for (probe in ctx.mediaTransferRepo.legacyChunkProbes(contact, currentSlot, skipped, attachmentBudget)) {
                         attachmentTasks.add(LegacyAttachmentPollTask(contact.id, probe, isFocusedContact))
                     }
                 }

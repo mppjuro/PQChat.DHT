@@ -12,6 +12,7 @@ import org.junit.BeforeClass
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.pqchat.dht.crypto.KeystoreCrypto
+import org.pqchat.dht.crypto.BinaryFrameCodec
 import org.pqchat.dht.data.db.AppDatabase
 import org.pqchat.dht.data.db.ContactEntity
 import org.pqchat.dht.dht.FakeDht
@@ -121,6 +122,49 @@ class CodedAttachmentReceiveIntegrationTest {
         assertEquals(1, db.contactDao().getContactById(contact.id)?.counterIn)
         assertTrue(db.chunkDao().getPendingTransfersForContact(contact.id).isEmpty())
         assertTrue(repo.imageDownloadProgress.value.isEmpty())
+    }
+
+    @Test
+    fun lateLegacyImageChunksDoNotBlockTextOrRewindTheRatchet() = runBlocking {
+        repo.pollBatchRandom = java.util.Random(19)
+        val image = Random(87).nextBytes(3_200)
+        val slot = RatchetChain.deriveSlot(contact.chainKeyIn, contact.counterIn)
+        val following = RatchetChain.deriveSlot(slot.nextChainKey, slot.counter + 1)
+        val chunks = ChunkingEngine.splitData(image, slot.edPrivateKeySeed, slot.msgKey, 0, 0, contact.inboundDirection)
+        suspend fun publish(chunk: ChunkingEngine.ChunkItem) {
+            assertTrue(dht.putMutable(chunk.target, chunk.frame, DhtClient.DEFAULT_MUTABLE_SEQ, sk = chunk.edPrivateKeySeed))
+        }
+        try {
+            chunks.take(2).forEach { publish(it) }
+            repeat(4) { repo.pollConstantBatch(contact.id, 8, 0, 0) }
+            assertTrue(repo.imageDownloadProgress.value.isNotEmpty())
+
+            val text = "After the screenshot"
+            val plain = BinaryFrameCodec.encodeTextMessage(1, 0, System.currentTimeMillis(), text)
+            val frame = BinaryFrameCodec.packAeadFrame(following.msgKey, plain, following.target, contact.inboundDirection)
+            assertTrue(dht.putMutable(following.target, frame, DhtClient.DEFAULT_MUTABLE_SEQ, sk = following.edPrivateKeySeed))
+            repo.checkLookaheadWindow(contact.id)
+            assertEquals(text, db.messageDao().getMessagesForContactFlow(contact.id).first().single().rawTextContent)
+            assertEquals(2, db.contactDao().getContactById(contact.id)?.counterIn)
+
+            chunks.drop(2).forEach { publish(it) }
+            repeat(12) {
+                val before = dht.getCalls.get()
+                repo.pollConstantBatch(contact.id, 8, 0, 0)
+                assertEquals(8, dht.getCalls.get() - before)
+            }
+            val received = db.messageDao().getMessagesForContactFlow(contact.id).first()
+            assertArrayEquals(image, received.single { it.imageBytes != null }.rawImageBytes)
+            assertEquals(2, db.contactDao().getContactById(contact.id)?.counterIn)
+            assertTrue(db.skippedKeyDao().getSkippedKeysForContact(contact.id).isEmpty())
+        } finally {
+            chunks.forEach { it.edPrivateKeySeed.fill(0) }
+            for (derived in listOf(slot, following)) {
+                derived.msgKey.fill(0)
+                derived.edPrivateKeySeed.fill(0)
+                derived.nextChainKey.fill(0)
+            }
+        }
     }
 
     private suspend fun publishShards(

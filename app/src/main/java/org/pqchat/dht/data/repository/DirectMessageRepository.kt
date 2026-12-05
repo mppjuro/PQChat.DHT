@@ -2623,6 +2623,18 @@ internal class DirectMessageRepository(
             val contact = ctx.contactDao.getContactById(msg.contactId) ?: return@withLock false
             val isSelf = msg.contactId == ChatRepository.SELF_CONTACT_ID
 
+            if (msg.imageBytes != null && ctx.database != null && !isSelf) {
+                if (ctx.pendingRekeyOfferDao?.getPendingOffer(contact.id) != null ||
+                    RekeyCoordinator.shouldOfferRekey(contact.counterOut)
+                ) {
+                    ctx.messageDao.updateStatus(messageId, "QUEUED")
+                    drainOutboxInternal(contact.id, force = false)
+                    return@withLock true
+                }
+                ctx.mediaTransferRepo.drainQueuedImageMessage(contact.id, contact, msg, isSelf = false)
+                return@withLock ctx.messageDao.getMessageById(messageId)?.status == "PENDING_DELIVERY"
+            }
+
             val slot = RatchetChain.deriveSlot(contact.chainKeyOut, contact.counterOut)
             val text = msg.textContent?.raw
             val image = msg.imageBytes?.raw

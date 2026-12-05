@@ -24,6 +24,7 @@ import java.util.concurrent.ConcurrentHashMap
 internal class DhtOutboxPublisher(private val ctx: ChatRepositoryContext) {
     private val lock = Mutex()
     private val directSendSemaphore = Semaphore(DIRECT_SEND_CONCURRENCY)
+    private val attachmentSendSemaphore = Semaphore(DIRECT_SEND_CONCURRENCY - 1)
     private val queuedIds = ConcurrentHashMap.newKeySet<String>()
 
     private fun buildFrame(
@@ -36,6 +37,7 @@ internal class DhtOutboxPublisher(private val ctx: ChatRepositoryContext) {
         val isDhtFallback = record.id.contains("/dht-fallback/")
         val telemetry = ctx.researchTelemetry
         val messageId = record.messageId
+        var claimed = false
         val inferredPacketType = when {
             record.id.contains("/vector") || record.id.startsWith("out/") -> TransportPacketType.VECTOR_GRAPHIC
             record.id.contains("/voice") -> TransportPacketType.VOICE_NOTE_LPC10
@@ -61,14 +63,23 @@ internal class DhtOutboxPublisher(private val ctx: ChatRepositoryContext) {
             beforeSend = {
                 suspend fun claimRecord(): Boolean {
                     val attemptAt = System.currentTimeMillis()
-                    return dao.claim(record.id, attemptAt, attemptAt + retryGapMs) == 1
+                    claimed = dao.claim(record.id, attemptAt, attemptAt + retryGapMs) == 1
+                    return claimed
                 }
                 if (synchronizeDbAccess) lock.withLock { claimRecord() } else claimRecord()
             },
             onSent = { sent ->
                 try {
-                    if (sent) {
+                    if (claimed) {
                         suspend fun finalizeRecord() {
+                            if (!sent) {
+                                if (record.id.startsWith("out/") && record.id.endsWith("/0")) {
+                                    // Spend the reserved second attempt soon after an initial failure.
+                                    dao.defer(record.id.removeSuffix("/0") + "/1",
+                                        System.currentTimeMillis() + retryGapMs)
+                                }
+                                return
+                            }
                             val groupData = record.id.startsWith("group-data/")
                             if (groupData) record.messageId?.let { dao.markGroupPublished(it) }
                             if (groupData || record.id.startsWith("direct-message/")) {
@@ -136,12 +147,19 @@ internal class DhtOutboxPublisher(private val ctx: ChatRepositoryContext) {
                         val frame = buildFrame(dao, record, synchronizeDbAccess = true)
                         var sent = false
                         try {
-                            directSendSemaphore.withPermit {
-                                if (ctx.dhtLeafNode.torTransportMode != TorTransportMode.BLOCKED_ERROR) {
-                                    // The claim checks the current schedule after waiting for a send permit.
-                                    sent = ctx.dhtLeafNode.putScheduledFrame(frame)
+                            suspend fun publish() {
+                                directSendSemaphore.withPermit {
+                                    if (ctx.dhtLeafNode.torTransportMode != TorTransportMode.BLOCKED_ERROR) {
+                                        // The claim checks the current schedule after waiting for a send permit.
+                                        sent = ctx.dhtLeafNode.putScheduledFrame(frame)
+                                    }
+                                    if (sent) ctx.decoyTargetPool.registerPopulatedTarget(frame.target)
                                 }
-                                if (sent) ctx.decoyTargetPool.registerPopulatedTarget(frame.target)
+                            }
+                            if (frame.packetClass == PacketClass.IMAGE_CHUNK) {
+                                attachmentSendSemaphore.withPermit { publish() }
+                            } else {
+                                publish()
                             }
                         } catch (error: CancellationException) {
                             throw error

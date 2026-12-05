@@ -76,7 +76,7 @@ internal class CodedAttachmentReceiver(private val ctx: ChatRepositoryContext) {
             val skippedRound = offset / SKIPPED_PROBE_INTERVAL
             val skipped = skippedKeys[skippedRound % skippedKeys.size]
             if (skipped.expiresAt > System.currentTimeMillis()) {
-                val slot = skipped.toSlot()
+                val slot = skipped.toRatchetSlot()
                 try {
                     return nextProbe(contact, slot, skippedRound / skippedKeys.size, skipped = true)
                 } finally {
@@ -134,7 +134,7 @@ internal class CodedAttachmentReceiver(private val ctx: ChatRepositoryContext) {
                 if (probe.counter >= contact.counterIn) return@withLock Result.NONE
                 val skipped = ctx.skippedKeyDao?.getSkippedKey(contactId, probe.counter) ?: return@withLock Result.NONE
                 if (skipped.expiresAt <= System.currentTimeMillis()) return@withLock Result.NONE
-                skipped.toSlot().also { skipped.destroy() }
+                skipped.toRatchetSlot().also { skipped.destroy() }
             } else {
                 if (contact.counterIn != probe.counter) return@withLock Result.NONE
                 RatchetChain.deriveSlot(contact.chainKeyIn, contact.counterIn)
@@ -346,10 +346,6 @@ internal class CodedAttachmentReceiver(private val ctx: ChatRepositoryContext) {
         stored.result
     }
 
-    private fun SkippedKeyEntity.toSlot() = RatchetChain.SlotParameters(
-        slotIndex, rawMsgKey.copyOf(), rawEdPrivateKeySeed.copyOf(), ByteArray(0), target, ByteArray(0)
-    )
-
     private fun RatchetChain.SlotParameters.zeroKeys() {
         msgKey.fill(0)
         edPrivateKeySeed.fill(0)
@@ -363,3 +359,8 @@ internal class CodedAttachmentReceiver(private val ctx: ChatRepositoryContext) {
         const val SKIPPED_PROBE_INTERVAL = 4
     }
 }
+
+/** Creates a slot for a skipped frame with no further chain advancement. */
+internal fun SkippedKeyEntity.toRatchetSlot() = RatchetChain.SlotParameters(
+    slotIndex, rawMsgKey.copyOf(), rawEdPrivateKeySeed.copyOf(), ByteArray(0), target, ByteArray(0)
+)
