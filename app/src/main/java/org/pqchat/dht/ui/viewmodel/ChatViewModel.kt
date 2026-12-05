@@ -1624,19 +1624,21 @@ class ChatViewModel @JvmOverloads constructor(
     )
 
     /**
-     * Compresses [rawBytes] into a quantized PNG8 image and computes its attachment chunk/FEC plan.
+     * Samples and compresses a gallery image into PNG8, then computes its attachment coding plan.
      *
-     * @param rawBytes Source image bytes selected by the user.
+     * @param openSource Reopens the selected image for bounds and pixel decoding.
      * @return [PreparedImage] ready for budget preview and transmission.
      */
-    suspend fun prepareImage(rawBytes: ByteArray): PreparedImage = withContext(Dispatchers.IO) {
+    suspend fun prepareImage(openSource: () -> java.io.InputStream): PreparedImage = withContext(Dispatchers.IO) {
         val maxEdge = settingsManager.imageMaxEdge.value
         val colorCount = settingsManager.imageColorCount.value
         val coding = settingsManager.attachmentCoding.value
-        val bytes = org.pqchat.dht.media.Png8Compressor.compressToPng8(rawBytes, maxEdge, colorCount)
+        val bytes = org.pqchat.dht.media.Png8Compressor.compressAttachment(
+            openSource, maxEdge, colorCount, AttachmentCodingPlan.maxPayloadBytes(coding)
+        )
         if (coding == AttachmentCoding.OFF) {
             val chunks = (bytes.size + ChunkingEngine.CHUNK_SIZE - 1) / ChunkingEngine.CHUNK_SIZE
-            return@withContext PreparedImage(bytes, coding, chunks, chunks, chunks in 1..ChunkingEngine.MAX_LEGACY_CHUNKS)
+            return@withContext PreparedImage(bytes, coding, chunks, chunks * AttachmentCodingPlan.PUBLISH_ROUNDS, true)
         }
         val plan = AttachmentCodingPlan.create(bytes.size, coding.dataShards, coding.totalShards)
         PreparedImage(bytes, coding, plan?.initialRecords ?: 0, plan?.budgetedRecords ?: 0, plan != null)

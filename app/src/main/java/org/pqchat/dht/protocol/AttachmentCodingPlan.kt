@@ -61,6 +61,11 @@ data class AttachmentCodingPlan private constructor(
         /** Rolling 24-hour window in milliseconds for per-recipient attachment write budgeting. */
         const val BUDGET_WINDOW_MS = 24 * 60 * 60 * 1000L
 
+        /** Largest attachment that fits the write budget for [coding], including refreshes. */
+        fun maxPayloadBytes(coding: AttachmentCoding): Int =
+            MAX_RECORDS_PER_ATTACHMENT / PUBLISH_ROUNDS / coding.totalShards *
+                coding.dataShards * ChunkingEngine.CHUNK_SIZE
+
         /** Creates a validated [AttachmentCodingPlan] for [payloadBytes] with `(k, n)` coding, or null if out of bounds. */
         fun create(payloadBytes: Int, k: Int, n: Int): AttachmentCodingPlan? {
             if (payloadBytes <= 0 ||

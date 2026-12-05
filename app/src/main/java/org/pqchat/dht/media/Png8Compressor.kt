@@ -4,10 +4,12 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
+import java.io.InputStream
 import java.util.PriorityQueue
 import java.util.zip.CRC32
 import java.util.zip.Deflater
 import java.util.zip.Inflater
+import kotlin.math.sqrt
 
 /**
  * High-performance PNG8 (Indexed 8-bit color) encoder and compressor for DHT block transfers.
@@ -718,33 +720,60 @@ object Png8Compressor {
             bitmap
         }
 
-        val w = scaled.width
-        val h = scaled.height
-        val pixels = IntArray(w * h)
-        scaled.getPixels(pixels, 0, w, 0, 0, w, h)
-
-        return encodePng8(w, h, pixels, maxColors, stegoPayload)
+        try {
+            val w = scaled.width
+            val h = scaled.height
+            val pixels = IntArray(w * h)
+            scaled.getPixels(pixels, 0, w, 0, 0, w, h)
+            return encodePng8(w, h, pixels, maxColors, stegoPayload)
+        } finally {
+            if (scaled !== bitmap) scaled.recycle()
+        }
     }
 
     /**
-     * Decodes [rawBytes] into a Bitmap, resizes to [maxEdge],
-     * quantizes to [maxColors], and encodes as PNG8.
-     * Falls back to original [rawBytes] if decoding fails.
+     * Decodes image bytes at a sampled resolution and encodes them as indexed PNG8.
      */
     fun compressToPng8(
         rawBytes: ByteArray,
         maxEdge: Int = 1000,
         maxColors: Int = 128
+    ): ByteArray = compressAttachment({ rawBytes.inputStream() }, maxEdge, maxColors, Int.MAX_VALUE)
+
+    /**
+     * Opens the source first for dimensions and then for a bounded bitmap decode. If the PNG8
+     * exceeds the transport's byte budget, decreases its longest edge and encodes it again.
+     */
+    fun compressAttachment(
+        openSource: () -> InputStream,
+        maxEdge: Int,
+        maxColors: Int,
+        maxBytes: Int
     ): ByteArray {
-        return try {
-            val bitmap = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size)
-            if (bitmap != null) {
-                compressBitmapToPng8(bitmap, maxEdge, maxColors)
-            } else {
-                rawBytes
+        require(maxEdge > 0 && maxBytes > 0)
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        openSource().use { BitmapFactory.decodeStream(it, null, bounds) }
+        require(bounds.outWidth > 0 && bounds.outHeight > 0) { "Could not read image dimensions" }
+        val longestEdge = maxOf(bounds.outWidth, bounds.outHeight)
+        var sampleSize = 1
+        while (longestEdge / sampleSize / 2 >= maxEdge) sampleSize *= 2
+        val options = BitmapFactory.Options().apply {
+            inSampleSize = sampleSize
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        val bitmap = openSource().use { BitmapFactory.decodeStream(it, null, options) }
+            ?: throw IllegalArgumentException("Could not decode the selected image")
+        try {
+            var edge = minOf(maxEdge, maxOf(bitmap.width, bitmap.height))
+            while (true) {
+                val bytes = compressBitmapToPng8(bitmap, edge, maxColors)
+                if (bytes.size <= maxBytes) return bytes
+                require(edge > 1) { "Image exceeds the attachment record limit" }
+                val scale = minOf(0.9, sqrt(maxBytes.toDouble() / bytes.size) * 0.9)
+                edge = (edge * scale).toInt().coerceIn(1, edge - 1)
             }
-        } catch (_: Exception) {
-            rawBytes
+        } finally {
+            bitmap.recycle()
         }
     }
 

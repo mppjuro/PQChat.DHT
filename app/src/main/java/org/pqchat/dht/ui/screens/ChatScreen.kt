@@ -226,11 +226,9 @@ fun ChatScreen(
         if (uri != null) {
             attachmentScope.launch {
                 try {
-                    val bytes = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                        context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                    }
-                    if (bytes != null && bytes.isNotEmpty()) {
-                        pendingImage = viewModel.prepareImage(bytes)
+                    pendingImage = viewModel.prepareImage {
+                        context.contentResolver.openInputStream(uri)
+                            ?: throw java.io.IOException("Could not open the selected image")
                     }
                 } catch (error: kotlinx.coroutines.CancellationException) {
                     throw error
