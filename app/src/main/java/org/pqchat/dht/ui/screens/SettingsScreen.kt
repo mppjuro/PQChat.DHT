@@ -5,6 +5,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.TextObfuscationMode
@@ -21,6 +22,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -125,6 +127,7 @@ fun SettingsScreen(
     val isStrictPoissonShapingEnabled by viewModel.isStrictPoissonShapingEnabled.collectAsState()
     val isReadReceiptsEnabled by viewModel.isReadReceiptsEnabled.collectAsState()
     val signDirectText by viewModel.settingsManager.signDirectText.collectAsState()
+    val signDirectSketch by viewModel.settingsManager.signDirectSketch.collectAsState()
     val torState by viewModel.torState.collectAsState()
     val transportMode by viewModel.transportMode.collectAsState()
     val transportPriorityPolicy by viewModel.transportPriorityPolicy.collectAsState()
@@ -1429,29 +1432,36 @@ fun SettingsScreen(
                         modifier = Modifier.padding(vertical = 12.dp)
                     )
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f).padding(end = 16.dp)) {
-                            Text(
-                                text = "Sign direct messages with SQIsign",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = appColors.textPrimary,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            Text(
-                                text = "Adds post-quantum signatures to new direct texts. Signature badges require SAS verification.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = appColors.textSecondary,
-                                modifier = Modifier.padding(top = 2.dp)
-                            )
-                        }
-                        Switch(
-                            checked = signDirectText,
-                            onCheckedChange = viewModel.settingsManager::setSignDirectText
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Text(
+                            text = "SQIsign authentication",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = appColors.textPrimary,
+                            fontWeight = FontWeight.SemiBold
                         )
+                        Text(
+                            text = "Sign selected outgoing direct messages. Signature badges require SAS verification.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = appColors.textSecondary,
+                            modifier = Modifier.padding(vertical = 2.dp)
+                        )
+                        val options = listOf(
+                            Triple("Text messages", signDirectText, viewModel.settingsManager::setSignDirectText),
+                            Triple("Vector sketches", signDirectSketch, viewModel.settingsManager::setSignDirectSketch)
+                        )
+                        for ((label, checked, onCheckedChange) in options) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .toggleable(value = checked, role = Role.Checkbox, onValueChange = onCheckedChange),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Checkbox(checked = checked, onCheckedChange = null)
+                                Spacer(Modifier.width(10.dp))
+                                Text(label, color = appColors.textPrimary)
+                            }
+                        }
                     }
 
                     // DHT latency tradeoff info

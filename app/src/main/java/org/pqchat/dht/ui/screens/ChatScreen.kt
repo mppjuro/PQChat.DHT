@@ -155,6 +155,7 @@ fun ChatScreen(
     val ephemeralTtlSeconds by viewModel.ephemeralTtlSeconds.collectAsState()
     val replyingToMessage by viewModel.replyingToMessage.collectAsState()
     val signDirectText by viewModel.settingsManager.signDirectText.collectAsState()
+    val signDirectSketch by viewModel.settingsManager.signDirectSketch.collectAsState()
     var textInput by remember { mutableStateOf("") }
     fun submitMessage() {
         if (textInput.isBlank()) return
@@ -1706,6 +1707,11 @@ fun ChatScreen(
 
         if (showVectorSketchDialog) {
             VectorSketchComposerDialog(
+                maxBinaryBytes = VectorSketchCodec.textFrameBinaryBudget(
+                    hasReply = replyingToMessage != null,
+                    hasTtl = ephemeralTtlSeconds > 0,
+                    signed = signDirectSketch && !isGroup && contactId != ChatRepository.SELF_CONTACT_ID
+                ),
                 onDismiss = { showVectorSketchDialog = false },
                 onSend = { sketch ->
                     viewModel.sendVectorSketch(sketch = sketch, targetContactId = contactId)

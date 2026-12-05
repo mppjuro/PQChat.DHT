@@ -207,6 +207,12 @@ object VectorSketchCodec {
     fun isVectorSketchWireText(text: String?): Boolean =
         text != null && text.startsWith(WIRE_PREFIX)
 
+    /** Maximum sketch binary bytes after Base64, reply and signature overhead. */
+    fun textFrameBinaryBudget(hasReply: Boolean, hasTtl: Boolean, signed: Boolean): Int {
+        val base64Budget = BinaryFrameCodec.maxTextBytes(hasReply, hasTtl, signed) - WIRE_PREFIX.length
+        return minOf(MAX_BINARY_BUDGET_BYTES, base64Budget * 3 / 4)
+    }
+
     /**
      * Progressively simplifies [sketch] via Ramer-Douglas-Peucker and deterministic
      * worst-case decimation until the encoded binary representation fits within

@@ -202,6 +202,44 @@ class DirectDhtOutboxRestartTest {
     }
 
     @Test
+    fun `SQIsign preferences independently authenticate sketches and text`() = runBlocking {
+        val aToB = Random(21).nextBytes(64)
+        val bToA = Random(39).nextBytes(64)
+        alice.repository.addContact(ContactEntity("bob", "Bob", aToB, bToA, 0, 0))
+        bob.repository.addContact(ContactEntity("alice", "Alice", bToA, aToB, 0, 0, isInitiator = false, isVerified = true))
+        val settings = AppSettingsManager().apply {
+            setSignDirectSketch(true)
+            setStrictPoissonShapingEnabled(true)
+        }
+        alice.repository.settingsManager = settings
+        val sketch = org.pqchat.dht.media.VectorSketchCodec.VectorSketch(strokes = List(25) { stroke ->
+            org.pqchat.dht.media.VectorSketchCodec.SketchStroke(stroke % 6, 1, List(20) { index ->
+                org.pqchat.dht.media.VectorSketchCodec.SketchPoint(index / 20f, ((index * 17 + stroke * 13) % 97) / 97f)
+            })
+        })
+
+        assertTrue(alice.repository.sendTextMessage("bob", "Unsigned text"))
+        tick(alice)
+        assertTrue(alice.repository.sendVectorSketch("bob", sketch, 60L, 0, 0))
+        tick(alice)
+        settings.setSignDirectSketch(false)
+        settings.setSignDirectText(true)
+        assertTrue(alice.repository.sendVectorSketch("bob", sketch))
+        tick(alice)
+        assertTrue(alice.repository.sendTextMessage("bob", "Signed text"))
+        tick(alice)
+
+        assertTrue(bob.repository.pollContactIncoming("alice"))
+        val received = bob.db.messageDao().getMessagesForContactFlow("alice").first().sortedBy { it.seqNum }
+        assertEquals(4, received.size)
+        assertEquals(listOf(false, true, false, true), received.map { it.sqiSignVerified })
+        val signedSketch = received[1]
+        assertNotNull(org.pqchat.dht.media.VectorSketchCodec.parseWireText(signedSketch.rawTextContent))
+        assertEquals(60L, signedSketch.rawEphemeralTtlSeconds)
+        assertEquals(0, signedSketch.rawReplyToSeqNum)
+    }
+
+    @Test
     fun `direct outbox drains concurrently with priority`() = runBlocking {
         val dbName = "p.db"
         val db = Room.databaseBuilder(context, AppDatabase::class.java, dbName).build()

@@ -128,12 +128,13 @@ fun VectorSketchCanvasView(
  * Interactive single-frame hand-drawn vector sketch composer showing:
  * - Touch drawing surface (`Draw` vs exact `Encoded Preview` after Ramer-Douglas-Peucker budgeting)
  * - Live quality fidelity score (%)
- * - Live remaining bytes counter within the 600-byte binary / single 900-byte DHT frame budget
+ * - Live remaining bytes within the available single-frame binary budget
  */
 @Composable
 fun VectorSketchComposerDialog(
     onDismiss: () -> Unit,
-    onSend: (VectorSketch) -> Unit
+    onSend: (VectorSketch) -> Unit,
+    maxBinaryBytes: Int = VectorSketchCodec.MAX_BINARY_BUDGET_BYTES
 ) {
     val appColors = LocalAppColors.current
     val committedStrokes = remember { mutableStateListOf<SketchStroke>() }
@@ -161,8 +162,8 @@ fun VectorSketchComposerDialog(
             strokes = allStrokes
         )
     }
-    val encoded = remember(rawSketch) {
-        VectorSketchCodec.simplifyAndEncodeToBudget(rawSketch)
+    val encoded = remember(rawSketch, maxBinaryBytes) {
+        VectorSketchCodec.simplifyAndEncodeToBudget(rawSketch, maxBinaryBytes)
     }
 
     val bytesBadgeColor = when {
@@ -260,7 +261,7 @@ fun VectorSketchComposerDialog(
                                 fontFamily = FontFamily.Monospace
                             )
                             Text(
-                                text = "${encoded.binarySizeBytes}/${VectorSketchCodec.MAX_BINARY_BUDGET_BYTES} B (1 record)",
+                                text = "${encoded.binarySizeBytes}/$maxBinaryBytes B (1 record)",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = appColors.textSecondary,
                                 fontFamily = FontFamily.Monospace

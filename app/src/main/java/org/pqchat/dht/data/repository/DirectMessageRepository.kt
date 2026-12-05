@@ -384,14 +384,20 @@ internal class DirectMessageRepository(
         replyToSeqNum: Int? = null
     ): Boolean {
         if (sketch.strokes.isEmpty()) return false
-        val encoded = org.pqchat.dht.media.VectorSketchCodec.simplifyAndEncodeToBudget(sketch)
+        val signed = ctx.database != null && contactId != ChatRepository.SELF_CONTACT_ID &&
+            ctx.settingsManager?.signDirectSketch?.value == true
+        val budget = VectorSketchCodec.textFrameBinaryBudget(
+            hasReply = replyToSeqNum != null, hasTtl = ephemeralTtlSeconds > 0, signed = signed
+        )
+        val encoded = VectorSketchCodec.simplifyAndEncodeToBudget(sketch, budget)
         return sendTextMessage(
             contactId = contactId,
             text = encoded.wireText,
             ephemeralTtlSeconds = ephemeralTtlSeconds,
             replyToSeqEpoch = replyToSeqEpoch,
             replyToSeqNum = replyToSeqNum,
-            acceptDeferred = true
+            acceptDeferred = true,
+            signatureRequested = signed
         )
     }
 
@@ -406,7 +412,8 @@ internal class DirectMessageRepository(
         ephemeralTtlSeconds: Long = 0L,
         replyToSeqEpoch: Int? = null,
         replyToSeqNum: Int? = null,
-        acceptDeferred: Boolean = false
+        acceptDeferred: Boolean = false,
+        signatureRequested: Boolean? = null
     ): Boolean = withContext(Dispatchers.IO) {
         if (ctx.isIdentifierRevoked(contactId)) {
             ctx.logW("KeyRevocation", "Blocked outbound text message to revoked contactId=$contactId")
@@ -451,8 +458,9 @@ internal class DirectMessageRepository(
                 return@withLock true
             }
 
-            val signed = ctx.database != null && ctx.settingsManager?.signDirectText?.value == true &&
-                !VectorSketchCodec.isVectorSketchWireText(text)
+            val signed = ctx.database != null && (signatureRequested ?: (
+                ctx.settingsManager?.signDirectText?.value == true && !VectorSketchCodec.isVectorSketchWireText(text)
+            ))
             if (signed && text.toByteArray(Charsets.UTF_8).size > BinaryFrameCodec.maxTextBytes(
                     hasReply = replyToSeqNum != null,
                     hasTtl = ephemeralTtlSeconds > 0,
