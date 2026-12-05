@@ -662,109 +662,10 @@ fun ChatScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 8.dp, vertical = 8.dp),
+                            .padding(horizontal = 8.dp, vertical = 8.dp)
+                            .then(if (isRecordingVoice) Modifier else Modifier.height(IntrinsicSize.Min)),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        // Attachment button for sending real pictures/files over 900B DHT chunks
-                        IconButton(
-                            onClick = { imagePickerLauncher.launch("image/*") },
-                            modifier = Modifier.size(40.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.AddPhotoAlternate,
-                                contentDescription = "Attach Image",
-                                tint = appColors.primary
-                            )
-                        }
-
-                        // Ephemeral Messages TTL Switcher
-                        Box {
-                            IconButton(
-                                onClick = { showEphemeralMenu = true },
-                                modifier = Modifier
-                                    .size(40.dp)
-                                    .testTag("chat_ephemeral_ttl_button")
-                            ) {
-                                Icon(
-                                    imageVector = if (ephemeralTtlSeconds > 0) Icons.Default.HourglassTop else Icons.Default.HourglassEmpty,
-                                    contentDescription = "Message expiration timer",
-                                    tint = if (ephemeralTtlSeconds > 0) AmberWarning else appColors.textSecondary
-                                )
-                            }
-
-                            DropdownMenu(
-                                expanded = showEphemeralMenu,
-                                onDismissRequest = { showEphemeralMenu = false },
-                                modifier = Modifier.semantics { testTagsAsResourceId = true }
-                            ) {
-                                DropdownMenuItem(
-                                    text = { Text("Disappearing messages: Off") },
-                                    onClick = {
-                                        viewModel.setEphemeralTtl(0L)
-                                        showEphemeralMenu = false
-                                    },
-                                    leadingIcon = {
-                                        if (ephemeralTtlSeconds == 0L) {
-                                            Icon(Icons.Default.Check, contentDescription = null, tint = ElectricGreen)
-                                        }
-                                    },
-                                    modifier = Modifier.testTag("chat_ephemeral_ttl_item_0")
-                                )
-                                DropdownMenuItem(
-                                    text = { Text("1 minute") },
-                                    onClick = {
-                                        viewModel.setEphemeralTtl(60L)
-                                        showEphemeralMenu = false
-                                    },
-                                    leadingIcon = {
-                                        if (ephemeralTtlSeconds == 60L) {
-                                            Icon(Icons.Default.Check, contentDescription = null, tint = ElectricGreen)
-                                        }
-                                    },
-                                    modifier = Modifier.testTag("chat_ephemeral_ttl_item_60")
-                                )
-                                DropdownMenuItem(
-                                    text = { Text("15 minutes") },
-                                    onClick = {
-                                        viewModel.setEphemeralTtl(900L)
-                                        showEphemeralMenu = false
-                                    },
-                                    leadingIcon = {
-                                        if (ephemeralTtlSeconds == 900L) {
-                                            Icon(Icons.Default.Check, contentDescription = null, tint = ElectricGreen)
-                                        }
-                                    },
-                                    modifier = Modifier.testTag("chat_ephemeral_ttl_item_900")
-                                )
-                                DropdownMenuItem(
-                                    text = { Text("1 hour") },
-                                    onClick = {
-                                        viewModel.setEphemeralTtl(3600L)
-                                        showEphemeralMenu = false
-                                    },
-                                    leadingIcon = {
-                                        if (ephemeralTtlSeconds == 3600L) {
-                                            Icon(Icons.Default.Check, contentDescription = null, tint = ElectricGreen)
-                                        }
-                                    },
-                                    modifier = Modifier.testTag("chat_ephemeral_ttl_item_3600")
-                                )
-                                DropdownMenuItem(
-                                    text = { Text("24 hours") },
-                                    onClick = {
-                                        viewModel.setEphemeralTtl(86400L)
-                                        showEphemeralMenu = false
-                                    },
-                                    leadingIcon = {
-                                        if (ephemeralTtlSeconds == 86400L) {
-                                            Icon(Icons.Default.Check, contentDescription = null, tint = ElectricGreen)
-                                        }
-                                    },
-                                    modifier = Modifier.testTag("chat_ephemeral_ttl_item_86400")
-                                )
-                            }
-                        }
-
                         if (isRecordingVoice) {
                             // Push-To-Talk Voice Recording HUD
                             Row(
@@ -889,55 +790,185 @@ fun ChatScreen(
                                 }
                             }
                         } else {
-                            // Location pin / offline safety status button (single-frame 900B BEP 44 micro-payload)
-                            IconButton(
-                                onClick = { showLocationPinDialog = true },
-                                modifier = Modifier
-                                    .size(36.dp)
-                                    .testTag("chat_location_pin_button")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Place,
-                                    contentDescription = "Location Pin",
-                                    tint = ElectricGreen
-                                )
-                            }
+                            Column {
+                                Row {
+                                    // Push-To-Talk Microphone button
+                                    IconButton(
+                                        onClick = {
+                                            val hasPermission = ContextCompat.checkSelfPermission(
+                                                context,
+                                                Manifest.permission.RECORD_AUDIO
+                                            ) == PackageManager.PERMISSION_GRANTED
 
-                            // Type 0x0C Compressed Micro-Doc / Trusted Contact Introducer button
-                            IconButton(
-                                onClick = { showMicroDocDialog = true },
-                                modifier = Modifier
-                                    .size(36.dp)
-                                    .testTag("chat_micro_doc_button")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Description,
-                                    contentDescription = "Micro-Doc or Trusted Introducer",
-                                    tint = CryptoPurple
-                                )
-                            }
+                                            if (hasPermission || org.pqchat.dht.media.voice.VoiceRecorder.isSyntheticAudioTestMode) {
+                                                viewModel.startVoiceRecording()
+                                            } else {
+                                                audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                            }
+                                        },
+                                        modifier = Modifier
+                                            .size(40.dp)
+                                            .testTag("chat_voice_record_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Mic,
+                                            contentDescription = "Push-To-Talk Voice Note",
+                                            tint = ElectricGreen
+                                        )
+                                    }
 
-                            // Single-frame Vector Sketch composer button (fits in 1 BEP-44 DHT record)
-                            IconButton(
-                                onClick = { showVectorSketchDialog = true },
-                                modifier = Modifier
-                                    .size(36.dp)
-                                    .testTag("chat_vector_sketch_button")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Brush,
-                                    contentDescription = "Hand-Drawn Vector Sketch",
-                                    tint = NeonCyan
-                                )
+                                    // Attachment button for sending real pictures/files over 900B DHT chunks
+                                    IconButton(
+                                        onClick = { imagePickerLauncher.launch("image/*") },
+                                        modifier = Modifier.size(40.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.AddPhotoAlternate,
+                                            contentDescription = "Attach Image",
+                                            tint = appColors.primary
+                                        )
+                                    }
+
+                                    // Ephemeral Messages TTL Switcher
+                                    Box {
+                                        IconButton(
+                                            onClick = { showEphemeralMenu = true },
+                                            modifier = Modifier
+                                                .size(40.dp)
+                                                .testTag("chat_ephemeral_ttl_button")
+                                        ) {
+                                            Icon(
+                                                imageVector = if (ephemeralTtlSeconds > 0) Icons.Default.HourglassTop else Icons.Default.HourglassEmpty,
+                                                contentDescription = "Message expiration timer",
+                                                tint = if (ephemeralTtlSeconds > 0) AmberWarning else appColors.textSecondary
+                                            )
+                                        }
+
+                                        DropdownMenu(
+                                            expanded = showEphemeralMenu,
+                                            onDismissRequest = { showEphemeralMenu = false },
+                                            modifier = Modifier.semantics { testTagsAsResourceId = true }
+                                        ) {
+                                            DropdownMenuItem(
+                                                text = { Text("Disappearing messages: Off") },
+                                                onClick = {
+                                                    viewModel.setEphemeralTtl(0L)
+                                                    showEphemeralMenu = false
+                                                },
+                                                leadingIcon = {
+                                                    if (ephemeralTtlSeconds == 0L) {
+                                                        Icon(Icons.Default.Check, contentDescription = null, tint = ElectricGreen)
+                                                    }
+                                                },
+                                                modifier = Modifier.testTag("chat_ephemeral_ttl_item_0")
+                                            )
+                                            DropdownMenuItem(
+                                                text = { Text("1 minute") },
+                                                onClick = {
+                                                    viewModel.setEphemeralTtl(60L)
+                                                    showEphemeralMenu = false
+                                                },
+                                                leadingIcon = {
+                                                    if (ephemeralTtlSeconds == 60L) {
+                                                        Icon(Icons.Default.Check, contentDescription = null, tint = ElectricGreen)
+                                                    }
+                                                },
+                                                modifier = Modifier.testTag("chat_ephemeral_ttl_item_60")
+                                            )
+                                            DropdownMenuItem(
+                                                text = { Text("15 minutes") },
+                                                onClick = {
+                                                    viewModel.setEphemeralTtl(900L)
+                                                    showEphemeralMenu = false
+                                                },
+                                                leadingIcon = {
+                                                    if (ephemeralTtlSeconds == 900L) {
+                                                        Icon(Icons.Default.Check, contentDescription = null, tint = ElectricGreen)
+                                                    }
+                                                },
+                                                modifier = Modifier.testTag("chat_ephemeral_ttl_item_900")
+                                            )
+                                            DropdownMenuItem(
+                                                text = { Text("1 hour") },
+                                                onClick = {
+                                                    viewModel.setEphemeralTtl(3600L)
+                                                    showEphemeralMenu = false
+                                                },
+                                                leadingIcon = {
+                                                    if (ephemeralTtlSeconds == 3600L) {
+                                                        Icon(Icons.Default.Check, contentDescription = null, tint = ElectricGreen)
+                                                    }
+                                                },
+                                                modifier = Modifier.testTag("chat_ephemeral_ttl_item_3600")
+                                            )
+                                            DropdownMenuItem(
+                                                text = { Text("24 hours") },
+                                                onClick = {
+                                                    viewModel.setEphemeralTtl(86400L)
+                                                    showEphemeralMenu = false
+                                                },
+                                                leadingIcon = {
+                                                    if (ephemeralTtlSeconds == 86400L) {
+                                                        Icon(Icons.Default.Check, contentDescription = null, tint = ElectricGreen)
+                                                    }
+                                                },
+                                                modifier = Modifier.testTag("chat_ephemeral_ttl_item_86400")
+                                            )
+                                        }
+                                    }
+                                }
+                                Row {
+                                    // Location pin / offline safety status button (single-frame 900B BEP 44 micro-payload)
+                                    IconButton(
+                                        onClick = { showLocationPinDialog = true },
+                                        modifier = Modifier
+                                            .size(40.dp)
+                                            .testTag("chat_location_pin_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Place,
+                                            contentDescription = "Location Pin",
+                                            tint = ElectricGreen
+                                        )
+                                    }
+
+                                    // Type 0x0C Compressed Micro-Doc / Trusted Contact Introducer button
+                                    IconButton(
+                                        onClick = { showMicroDocDialog = true },
+                                        modifier = Modifier
+                                            .size(40.dp)
+                                            .testTag("chat_micro_doc_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Description,
+                                            contentDescription = "Micro-Doc or Trusted Introducer",
+                                            tint = CryptoPurple
+                                        )
+                                    }
+
+                                    // Single-frame Vector Sketch composer button (fits in 1 BEP-44 DHT record)
+                                    IconButton(
+                                        onClick = { showVectorSketchDialog = true },
+                                        modifier = Modifier
+                                            .size(40.dp)
+                                            .testTag("chat_vector_sketch_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Brush,
+                                            contentDescription = "Hand-Drawn Vector Sketch",
+                                            tint = NeonCyan
+                                        )
+                                    }
+                                }
                             }
 
                             OutlinedTextField(
                                 value = textInput,
                                 onValueChange = { textInput = it },
-                                placeholder = { Text("Message (encrypted DHT frame)...", color = appColors.textSecondary) },
+                                placeholder = { Text("Message", color = appColors.textSecondary) },
                                 modifier = Modifier
                                     .weight(1f)
-                                    .padding(end = 4.dp)
+                                    .padding(horizontal = 4.dp)
                                     .onPreviewKeyEvent { event ->
                                         val isEnter = event.key == Key.Enter || event.key == Key.NumPadEnter
                                         val hasModifier = event.isAltPressed || event.isCtrlPressed ||
@@ -968,39 +999,15 @@ fun ChatScreen(
                                 maxLines = 4
                             )
 
-                            // Push-To-Talk Microphone button
-                            IconButton(
-                                onClick = {
-                                    val hasPermission = ContextCompat.checkSelfPermission(
-                                        context,
-                                        Manifest.permission.RECORD_AUDIO
-                                    ) == PackageManager.PERMISSION_GRANTED
-
-                                    if (hasPermission || org.pqchat.dht.media.voice.VoiceRecorder.isSyntheticAudioTestMode) {
-                                        viewModel.startVoiceRecording()
-                                    } else {
-                                        audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                                    }
-                                },
-                                modifier = Modifier
-                                    .size(44.dp)
-                                    .testTag("chat_voice_record_button")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Mic,
-                                    contentDescription = "Push-To-Talk Voice Note",
-                                    tint = ElectricGreen
-                                )
-                            }
-
                             if (textInput.isNotBlank()) {
-                                Spacer(modifier = Modifier.width(4.dp))
-                                IconButton(
+                                FilledIconButton(
                                     onClick = ::submitMessage,
                                     modifier = Modifier
-                                        .size(44.dp)
+                                        .width(40.dp)
+                                        .fillMaxHeight()
                                         .testTag("chat_send_button"),
-                                    colors = IconButtonDefaults.iconButtonColors(
+                                    shape = RoundedCornerShape(12.dp),
+                                    colors = IconButtonDefaults.filledIconButtonColors(
                                         containerColor = appColors.primary,
                                         contentColor = Color.Black
                                     )
