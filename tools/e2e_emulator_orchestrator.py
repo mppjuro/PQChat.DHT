@@ -151,7 +151,7 @@ def image_fallback_chunks(attempts: List[TransportAttempt]) -> set[str]:
                 and not attempt.success and not attempt.fallback and attempt.size > 900):
             failed = True
         if (failed and attempt.operation == "FRAGMENTED_DHT_PUT" and attempt.backend == "MAINLINE_BEP44"
-                and attempt.success and attempt.fallback and attempt.size == 900):
+                and attempt.success and attempt.fallback and not attempt.direct and attempt.size == 900):
             chunks.add(attempt.slot)
     return chunks
 
@@ -393,9 +393,17 @@ class AdbDevice:
         """Deliver debug-only peer or reset options to the emulator's running app."""
         self.checked("shell", "am", "start", "-W", "-n", "org.pqchat.dht/.ui.MainActivity", *extras)
 
-    def transport_attempts(self) -> List[TransportAttempt]:
-        """Read only the stable transport outcome records emitted by a debug probe."""
-        return TransportAttempt.parse(self.checked("logcat", "-d", "-v", "brief", "-s", "TransportE2E:I", "*:S"))
+    def transport_checkpoint(self) -> str:
+        """Read the Android clock for a logcat time filter unaffected by log rotation."""
+        stamp = self.checked("shell", "date '+%Y-%m-%d %H:%M:%S.%3N'").strip()
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}", stamp):
+            raise RuntimeError(f"{self.name}: invalid transport log timestamp")
+        return stamp
+
+    def transport_attempts(self, since: str) -> List[TransportAttempt]:
+        """Read transport outcomes emitted at or after a device log checkpoint."""
+        output = self.checked("logcat", "-d", "-T", since, "-v", "brief", "-s", "TransportE2E:I", "*:S")
+        return TransportAttempt.parse(output)
 
     def reject_transport_port(self, cleanup: ExitStack, protocol: str, port: str) -> Callable[[], int]:
         """Reject TCP or UDP to a test port on the emulator host and return its packet counter."""
@@ -1970,7 +1978,7 @@ class MultiEmulatorOrchestrator:
                 if device.wait_for_dht_peers(min_peers=2, timeout=30) < 2:
                     raise RuntimeError(f"{device.name}: isolated DHT routing table did not warm up")
 
-            start = len(bob.transport_attempts())
+            start = bob.transport_checkpoint()
             with ExitStack() as fault:
                 hits = None
 
@@ -1992,7 +2000,7 @@ class MultiEmulatorOrchestrator:
                     raise RuntimeError(f"{device.name}: chat composer did not appear")
                 device.start_transport_probe("--ez", "e2e_transport_reset", "true")
 
-            alice_start, bob_start = len(alice.transport_attempts()), len(bob.transport_attempts())
+            alice_start, bob_start = alice.transport_checkpoint(), bob.transport_checkpoint()
             with ExitStack() as fault:
                 hits = {}
 
@@ -2019,7 +2027,7 @@ class MultiEmulatorOrchestrator:
             self.log_step("Coordinate touch chaos", "PASS", "Jittered taps and short swipes preserved the draft until its coordinate send")
 
             alice.start_transport_probe("--ez", "e2e_transport_reset", "true")
-            start = len(alice.transport_attempts())
+            start = alice.transport_checkpoint()
             with ExitStack() as fault:
                 hits = alice.reject_transport_port(fault, "tcp", str(ports[bob]))
                 self.send_fault_voice()
@@ -2029,21 +2037,30 @@ class MultiEmulatorOrchestrator:
                     raise RuntimeError("Bob did not render the voice note from DHT")
             self.log_step("Voice fallback to DHT", "PASS", "The matching TCP batch failed, its segments reached DHT, and Bob rendered the note")
 
-            alice.start_transport_probe("--ez", "e2e_transport_reset", "true")
-            start = len(alice.transport_attempts())
+            start = alice.transport_checkpoint()
             with ExitStack() as fault:
-                hits = alice.reject_transport_port(fault, "tcp", str(ports[bob]))
-                self.send_fault_image(314)
+                hits = None
+
+                def cut_image_port():
+                    nonlocal hits
+                    hits = alice.reject_transport_port(fault, "tcp", str(ports[bob]))
+                    alice.start_transport_probe("--ez", "e2e_transport_reset", "true")
+
+                self.send_fault_image(314, before_send=cut_image_port)
+                if hits is None:
+                    raise RuntimeError("The image TCP fault was not installed")
                 if not bob.wait_for_element(content_desc="PNG Attachment", timeout=180):
                     raise RuntimeError("Bob did not render the reassembled PNG")
-                chunks = image_fallback_chunks(alice.transport_attempts()[start:])
-                if len(chunks) < 2:
-                    raise RuntimeError("Image delivery lacked an unchunked TCP failure followed by distinct DHT chunks")
+                attempts = self.wait_for_transport_attempts(
+                    alice, start, lambda attempts: len(image_fallback_chunks(attempts)) >= 2,
+                    "Image delivery lacked an unchunked TCP failure followed by distinct DHT chunks",
+                )
+                chunks = image_fallback_chunks(attempts)
                 self.require_fault_hits(hits, "image TCP")
             self.log_step("Image fallback to DHT chunks", "PASS", f"Bob decoded the image after {len(chunks)} distinct DHT chunk writes")
 
             alice.start_transport_probe("--ez", "e2e_transport_reset", "true")
-            start = len(alice.transport_attempts())
+            start = alice.transport_checkpoint()
             self.send_coordinate_text("E2E_ports_restored_text")
             self.send_fault_image(271)
             self.wait_for_transport_attempts(alice, start, lambda attempts: (
@@ -2060,26 +2077,28 @@ class MultiEmulatorOrchestrator:
         if hits() < 1:
             raise RuntimeError(f"No blocked packets for the {description} port cut")
 
-    def wait_for_transport_attempts(self, device: AdbDevice, start: int,
-                                    predicate: Callable[[List[TransportAttempt]], bool], error: str):
-        """Wait up to 30 seconds for the predicate to match attempts logged after start."""
+    def wait_for_transport_attempts(self, device: AdbDevice, since: str,
+                                    predicate: Callable[[List[TransportAttempt]], bool],
+                                    error: str) -> List[TransportAttempt]:
+        """Return the matching log snapshot when the predicate succeeds within 30 seconds."""
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
-            if predicate(device.transport_attempts()[start:]):
-                return
+            attempts = device.transport_attempts(since)
+            if predicate(attempts):
+                return attempts
             self.sleep(0.5)
         raise RuntimeError(f"{device.name}: {error}")
 
-    def require_slot_fallback(self, device: AdbDevice, start: int, packet_type: str, to_libp2p: bool):
+    def require_slot_fallback(self, device: AdbDevice, since: str, packet_type: str, to_libp2p: bool):
         """Require a primary failure followed by the expected fallback for the same slot."""
         self.wait_for_transport_attempts(
-            device, start, lambda attempts: has_slot_fallback(attempts, packet_type, to_libp2p),
+            device, since, lambda attempts: has_slot_fallback(attempts, packet_type, to_libp2p),
             f"No ordered {packet_type} failure and fallback for the same slot"
         )
 
-    def require_direct_fallback(self, device: AdbDevice, start: int, packet_type: str):
+    def require_direct_fallback(self, device: AdbDevice, since: str, packet_type: str):
         """Check direct delivery when the primary port is already known to be unavailable."""
-        self.wait_for_transport_attempts(device, start, lambda attempts: any(
+        self.wait_for_transport_attempts(device, since, lambda attempts: any(
             a.operation == "DIRECT_PUT" and a.packet_type == packet_type
             and a.backend == "LIBP2P_KADEMLIA" and a.direct and a.success
             and a.fallback and a.size == 900 for a in attempts
@@ -2125,7 +2144,7 @@ class MultiEmulatorOrchestrator:
         if not alice.click_element(test_tag="chat_voice_send_button", auto_scroll=False):
             raise RuntimeError("Could not send the voice note")
 
-    def send_fault_image(self, seed: int):
+    def send_fault_image(self, seed: int, before_send: Optional[Callable[[], None]] = None):
         """Stage a deterministic multichunk PNG, then send it through Android's image picker."""
         from PIL import Image
 
@@ -2152,6 +2171,8 @@ class MultiEmulatorOrchestrator:
                     raise RuntimeError("The generated PNG did not appear in the attachment picker")
                 if not alice.wait_for_element(text="Send image?", timeout=15):
                     raise RuntimeError("The attachment picker did not hand the PNG to PQChat")
+                if before_send:
+                    before_send()
                 if not alice.click_element(text="Send", allow_substring=False, auto_scroll=False):
                     raise RuntimeError("Could not confirm the PNG send")
             finally:

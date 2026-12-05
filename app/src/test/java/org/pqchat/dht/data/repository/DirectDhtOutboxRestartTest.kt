@@ -294,6 +294,39 @@ class DirectDhtOutboxRestartTest {
     fun `epoch rotation defers old epoch outbox and drains new epoch without starvation`() = runBlocking {
         val dbName = "epoch-defer.db"
         val db = Room.databaseBuilder(context, AppDatabase::class.java, dbName).build()
+        val now = System.currentTimeMillis()
+        val payload = ByteArray(BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES) { 0x42 }
+        fun groupRecord(epoch: Int, counter: Int, nextAttemptAt: Long): DhtOutboxRecord {
+            val seed = CryptoUtils.secureRandomBytes(32)
+            val pair = Ed25519Engine.generateKeyPairFromSeed(seed)
+            try {
+                return DhtOutboxRecord.signed(
+                    id = "group-data/g1/$epoch/$counter/0",
+                    messageId = null,
+                    target = Ed25519Engine.computeTarget(pair.publicKey),
+                    value = payload,
+                    seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                    seed = seed,
+                    packetClass = PacketClass.GROUP_MESSAGE.name,
+                    nextAttemptAt = nextAttemptAt,
+                    deadline = now + 60_000L,
+                    remainingAttempts = 4
+                )
+            } finally {
+                pair.seed.fill(0)
+                seed.fill(0)
+            }
+        }
+
+        val epoch1Records = List(140) { counter ->
+            groupRecord(1, counter, if (counter % 2 == 0) now - 1_000L else now + 2_000L)
+        }
+        val epoch1Targets = epoch1Records.map { CryptoUtils.toHex(it.target) }.toSet()
+        val epoch2Records = List(3) { groupRecord(2, it, now) }
+        val epoch2Targets = epoch2Records.map { CryptoUtils.toHex(it.target) }.toSet()
+        val oldEpochSends = AtomicInteger()
+        val oldEpochInFlight = CompletableDeferred<Unit>()
+        val releaseWrites = CompletableDeferred<Unit>()
         val putOrder = Collections.synchronizedList(mutableListOf<String>())
         val recordingTransport = object : DhtClient by dht {
             override suspend fun putMutablePreSigned(
@@ -305,8 +338,12 @@ class DirectDhtOutboxRestartTest {
                 sig: ByteArray,
                 skipLocalStore: Boolean
             ): Boolean {
-                putOrder.add(CryptoUtils.toHex(target))
-                delay(15)
+                val targetHex = CryptoUtils.toHex(target)
+                if (targetHex in epoch1Targets) {
+                    if (oldEpochSends.incrementAndGet() == 6) oldEpochInFlight.complete(Unit)
+                    releaseWrites.await()
+                }
+                putOrder.add(targetHex)
                 return dht.putMutablePreSigned(target, v, seq, salt, pk, sig, skipLocalStore)
             }
         }
@@ -315,63 +352,28 @@ class DirectDhtOutboxRestartTest {
             researchTelemetryProvider = { null }
         }
         try {
-            delay(100)
-            val payload = ByteArray(BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES) { 0x42 }
-            val now = System.currentTimeMillis()
-            val epoch1Records = (0 until 140).map { i ->
-                val seed = CryptoUtils.secureRandomBytes(32)
-                val kp = Ed25519Engine.generateKeyPairFromSeed(seed)
-                val target = Ed25519Engine.computeTarget(kp.publicKey)
-                DhtOutboxRecord.signed(
-                    id = "group-data/g1/1/$i/0",
-                    messageId = null,
-                    target = target,
-                    value = payload,
-                    seq = DhtClient.DEFAULT_MUTABLE_SEQ,
-                    seed = seed,
-                    packetClass = PacketClass.GROUP_MESSAGE.name,
-                    nextAttemptAt = if (i % 2 == 0) now - 1_000L else now + 2_000L,
-                    deadline = now + 60_000L,
-                    remainingAttempts = 4
-                )
-            }
-            db.dhtOutboxDao().insertAll(epoch1Records)
-            db.dhtOutboxDao().deferByIdPrefix("group-data/g1/1/%", now + 15_000L)
-            val deferredEpoch1 = db.dhtOutboxDao().getDue(now + 10_000L, 200)
-            assertTrue(
-                "Rotation must defer in-flight old-epoch records with a future retry time",
-                deferredEpoch1.none { it.id.startsWith("group-data/g1/1/") }
-            )
-
-            val epoch2Targets = mutableSetOf<String>()
-            val epoch2Records = (0 until 3).map { i ->
-                val seed = CryptoUtils.secureRandomBytes(32)
-                val kp = Ed25519Engine.generateKeyPairFromSeed(seed)
-                val target = Ed25519Engine.computeTarget(kp.publicKey)
-                epoch2Targets.add(CryptoUtils.toHex(target))
-                DhtOutboxRecord.signed(
-                    id = "group-data/g1/2/$i/0",
-                    messageId = null,
-                    target = target,
-                    value = payload,
-                    seq = DhtClient.DEFAULT_MUTABLE_SEQ,
-                    seed = seed,
-                    packetClass = PacketClass.GROUP_MESSAGE.name,
-                    nextAttemptAt = System.currentTimeMillis(),
-                    deadline = System.currentTimeMillis() + 60_000L,
-                    remainingAttempts = 4
-                )
-            }
-            db.dhtOutboxDao().insertAll(epoch2Records)
-
+            val outbox = db.dhtOutboxDao()
+            outbox.insertAll(epoch1Records)
             coroutineScope {
-                repeat(3) {
+                launch { repo.publishPendingDhtWrites() }
+                try {
+                    withTimeout(10_000L) { oldEpochInFlight.await() }
+                    val rotationTime = System.currentTimeMillis()
+                    val retryAt = rotationTime + 15_000L
+                    outbox.deferByIdPrefix("group-data/g1/1/%", retryAt)
+                    assertTrue(outbox.getDue(rotationTime + 10_000L, 200).isEmpty())
+                    val resumed = outbox.getDue(retryAt, 200)
+                    assertEquals(epoch1Records.size - 6, resumed.count { it.remainingAttempts == 4 })
+                    outbox.insertAll(epoch2Records)
                     launch { repo.publishPendingDhtWrites() }
+                } finally {
+                    releaseWrites.complete(Unit)
                 }
             }
 
-            assertEquals(3, putOrder.size)
-            assertEquals(epoch2Targets, putOrder.toSet())
+            assertEquals("Only writes underway at rotation may finish for the old epoch", 6, oldEpochSends.get())
+            assertEquals(epoch2Targets, putOrder.filter { it in epoch2Targets }.toSet())
+            assertEquals(9, putOrder.size)
         } finally {
             repo.closeAndJoin()
             db.close()

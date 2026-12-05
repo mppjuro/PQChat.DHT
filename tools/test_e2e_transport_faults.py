@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 from tools.e2e_emulator_orchestrator import (
     AdbDevice,
+    MultiEmulatorOrchestrator,
     TransportAttempt,
     composer_points,
     has_slot_fallback,
@@ -36,6 +37,29 @@ class TransportFaultAssertionsTest(unittest.TestCase):
         other = chunk._replace(slot="cccccccccccccccc")
         self.assertEqual(image_fallback_chunks([chunk, primary, chunk, chunk, other]), {chunk.slot, other.slot})
         self.assertEqual(image_fallback_chunks([chunk, other, primary]), set())
+        self.assertEqual(image_fallback_chunks([primary, chunk._replace(direct=True)]), set())
+
+    def test_transport_checkpoint_can_match_chunks_logged_after_the_first_read(self):
+        """Check later snapshots even when the first one contains only the failed direct send."""
+        device = AdbDevice.__new__(AdbDevice)
+        orchestrator = MultiEmulatorOrchestrator.__new__(MultiEmulatorOrchestrator)
+        stamp = "2026-12-05 05:02:59.124"
+        failure = "I/TransportE2E: attempt DIRECT_MEDIA_PUT VECTOR_GRAPHIC LIBP2P_KADEMLIA aaaaaaaaaaaaaaaa 1 2000 false false false"
+        complete = failure + (
+            "\nI/TransportE2E: attempt FRAGMENTED_DHT_PUT VECTOR_GRAPHIC MAINLINE_BEP44 bbbbbbbbbbbbbbbb 1 900 true true false"
+            "\nI/TransportE2E: attempt FRAGMENTED_DHT_PUT VECTOR_GRAPHIC MAINLINE_BEP44 cccccccccccccccc 1 900 true true false"
+        )
+        with (
+            patch.object(device, "checked", side_effect=[stamp + "\n", failure, complete]) as checked,
+            patch.object(orchestrator, "sleep"),
+        ):
+            attempts = orchestrator.wait_for_transport_attempts(
+                device, device.transport_checkpoint(),
+                lambda snapshot: len(image_fallback_chunks(snapshot)) == 2, "Missing chunks",
+            )
+        self.assertEqual(image_fallback_chunks(attempts), {"bbbbbbbbbbbbbbbb", "cccccccccccccccc"})
+        for log_call in checked.call_args_list[1:]:
+            self.assertEqual(log_call.args[:4], ("logcat", "-d", "-T", stamp))
 
     def test_voice_requires_every_segment_from_the_failed_batch(self):
         """Reject fallback evidence missing a segment from the failed voice batch."""

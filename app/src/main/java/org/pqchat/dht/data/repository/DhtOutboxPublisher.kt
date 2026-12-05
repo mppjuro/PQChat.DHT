@@ -29,8 +29,7 @@ internal class DhtOutboxPublisher(private val ctx: ChatRepositoryContext) {
     private fun buildFrame(
         dao: DhtOutboxDao,
         record: DhtOutboxRecord,
-        synchronizeDbAccess: Boolean,
-        skipBeforeSendClaim: Boolean = false
+        synchronizeDbAccess: Boolean
     ): OutboundPoissonFrame {
         val retryGapMs = if (ctx.isFastTestMode) FAST_RETRY_GAP_MS else RETRY_GAP_MS
         val packetClass = PacketClass.valueOf(record.packetClass)
@@ -59,13 +58,13 @@ internal class DhtOutboxPublisher(private val ctx: ChatRepositoryContext) {
                 { telemetry.mediaFallbackTiming(messageId, System.nanoTime()) }
             } else null,
             onDhtFallbackCompleted = telemetry?.let { it::recordFallbackTiming },
-            beforeSend = if (skipBeforeSendClaim) null else ({
+            beforeSend = {
                 suspend fun claimRecord(): Boolean {
                     val attemptAt = System.currentTimeMillis()
                     return dao.claim(record.id, attemptAt, attemptAt + retryGapMs) == 1
                 }
                 if (synchronizeDbAccess) lock.withLock { claimRecord() } else claimRecord()
-            }),
+            },
             onSent = { sent ->
                 try {
                     if (sent) {
@@ -111,7 +110,6 @@ internal class DhtOutboxPublisher(private val ctx: ChatRepositoryContext) {
             return
         }
 
-        val retryGapMs = if (ctx.isFastTestMode) FAST_RETRY_GAP_MS else RETRY_GAP_MS
         for (pass in 0 until MAX_DIRECT_PASSES) {
             var dueCount = 0
             val batch = lock.withLock {
@@ -123,16 +121,11 @@ internal class DhtOutboxPublisher(private val ctx: ChatRepositoryContext) {
                 val due = dao.getDue(now, DIRECT_BATCH_SIZE)
                 dueCount = due.size
                 due.filter { record ->
-                    if (!queuedIds.add(record.id)) {
-                        record.value.zeroSensitiveMemory()
-                        return@filter false
-                    }
-                    val claimedInDb = dao.claim(record.id, now, now + retryGapMs) == 1
-                    if (!claimedInDb) {
-                        queuedIds.remove(record.id)
+                    val queued = queuedIds.add(record.id)
+                    if (!queued) {
                         record.value.zeroSensitiveMemory()
                     }
-                    claimedInDb
+                    queued
                 }
             }
             if (batch.isEmpty()) break
@@ -140,11 +133,12 @@ internal class DhtOutboxPublisher(private val ctx: ChatRepositoryContext) {
             coroutineScope {
                 batch.map { record ->
                     launch {
-                        val frame = buildFrame(dao, record, synchronizeDbAccess = true, skipBeforeSendClaim = true)
+                        val frame = buildFrame(dao, record, synchronizeDbAccess = true)
                         var sent = false
                         try {
                             directSendSemaphore.withPermit {
                                 if (ctx.dhtLeafNode.torTransportMode != TorTransportMode.BLOCKED_ERROR) {
+                                    // The claim checks the current schedule after waiting for a send permit.
                                     sent = ctx.dhtLeafNode.putScheduledFrame(frame)
                                 }
                                 if (sent) ctx.decoyTargetPool.registerPopulatedTarget(frame.target)
