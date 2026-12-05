@@ -951,11 +951,11 @@ fun SettingsScreen(
                             val isSelected = transportMode == mode
                             val (label, subtitle) = when (mode) {
                                 TransportMode.AUTO_FALLBACK ->
-                                    "Auto Failover (Recommended)" to "Mainline BEP-44 primary with automatic libp2p Kademlia failover"
+                                    "Auto Failover" to "Mainline BEP-44 primary with automatic libp2p Kademlia failover"
                                 TransportMode.PRIORITY_ROUTED ->
                                     "Configurable Packet Priorities" to "Per-packet-type preferred path with automatic fallback (DHT for handshakes/text, direct libp2p for graphics & LPC-10 voice)"
                                 TransportMode.DUAL_STACK_RACE ->
-                                    "Dual-Stack Race" to "Parallel writes and first-hit race reads across Mainline BEP-44 & libp2p"
+                                    "Dual-Stack Race (Default)" to "Parallel writes and first-hit race reads across Mainline BEP-44 & libp2p"
                                 TransportMode.MAINLINE_BEP44_ONLY ->
                                     "Mainline BEP-44 Only" to "BitTorrent Mainline Kademlia DHT (UDP / Tor TCP relay)"
                                 TransportMode.LIBP2P_ONLY ->

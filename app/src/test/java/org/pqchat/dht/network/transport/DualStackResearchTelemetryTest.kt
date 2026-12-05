@@ -133,10 +133,10 @@ class DualStackResearchTelemetryTest {
     fun `comparative metrics TTL decay calibration ZIP export and Firestore schema v2 work accurately`(@TempDir tempDir: Path) = runBlocking {
         val settings = AppSettingsManager()
         settings.setAnonymousStatsEnabled(true)
-        assertEquals(TransportMode.AUTO_FALLBACK, settings.transportMode.value)
-        settings.setTransportMode(TransportMode.DUAL_STACK_RACE)
         assertEquals(TransportMode.DUAL_STACK_RACE, settings.transportMode.value)
-        assertEquals(TransportMode.AUTO_FALLBACK, TransportMode.fromNameOrDefault("UNKNOWN_MODE"))
+        settings.setTransportMode(TransportMode.AUTO_FALLBACK)
+        assertEquals(TransportMode.AUTO_FALLBACK, settings.transportMode.value)
+        assertEquals(TransportMode.DUAL_STACK_RACE, TransportMode.fromNameOrDefault("UNKNOWN_MODE"))
 
         val primary = InMemoryMockBackend()
         val secondary = InMemoryMockBackend()

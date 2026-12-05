@@ -31,7 +31,7 @@ class DualStackDhtClient(
     val primaryDht: DhtClient,
     /** Secondary libp2p Kademlia and direct-stream client backend. */
     val secondaryLibp2p: DhtClient,
-    initialMode: TransportMode = TransportMode.AUTO_FALLBACK,
+    initialMode: TransportMode = TransportMode.DUAL_STACK_RACE,
     private val failoverThreshold: Int = DEFAULT_FAILOVER_THRESHOLD,
     private val primaryProbeIntervalMs: Long = DEFAULT_PRIMARY_PROBE_INTERVAL_MS,
     /** Optional telemetry callback invoked after each transport read or write attempt. */

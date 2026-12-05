@@ -29,7 +29,7 @@ enum class TransportMode(
         description = "Parallel Mainline BEP-44 + libp2p Kademlia; fastest verified response wins"
     ),
     AUTO_FALLBACK(
-        displayName = "Auto Fallback (Recommended)",
+        displayName = "Auto Fallback",
         description = "Mainline BEP-44 primary with automatic libp2p circuit-breaker failover & recovery"
     ),
     PRIORITY_ROUTED(
@@ -42,7 +42,7 @@ enum class TransportMode(
      */
     companion object {
         /** Parses a [TransportMode] enum name or falls back to [defaultMode] when blank or unknown. */
-        fun fromNameOrDefault(raw: String?, defaultMode: TransportMode = AUTO_FALLBACK): TransportMode {
+        fun fromNameOrDefault(raw: String?, defaultMode: TransportMode = DUAL_STACK_RACE): TransportMode {
             if (raw.isNullOrBlank()) return defaultMode
             return entries.firstOrNull { it.name == raw } ?: defaultMode
         }
