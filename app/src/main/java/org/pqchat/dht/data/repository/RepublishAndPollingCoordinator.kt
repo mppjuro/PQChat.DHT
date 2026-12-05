@@ -388,8 +388,10 @@ internal class RepublishAndPollingCoordinator(
         if (lastReceivedSeq <= 0) return@withContext
         val pending = ctx.messageDao.getPendingDeliveryMessagesForContact(contactId)
         for (msg in pending) {
-            // A lookahead frame can advance the peer counter past an unreceived sketch.
-            if (msg.seqNum < lastReceivedSeq && !VectorSketchCodec.isVectorSketchWireText(msg.rawTextContent)) {
+            // A lookahead frame can advance the peer counter past an incomplete voice note or unreceived sketch.
+            if (msg.seqNum < lastReceivedSeq && msg.voiceBytes == null &&
+                !VectorSketchCodec.isVectorSketchWireText(msg.rawTextContent)
+            ) {
                 ctx.messageDao.updateStatus(msg.id, "DELIVERED")
                 ctx.database?.dhtOutboxDao()?.deleteForMessage(msg.id)
                 PollingWorker.unregisterRepublishTask(msg.id)
@@ -886,6 +888,14 @@ internal class RepublishAndPollingCoordinator(
                             true
                         }
                         BinaryFrameCodec.TYPE_VOICE_NOTE -> {
+                            if (ctx.database != null && !isSelf) {
+                                val processed = ctx.durableDirectDelivery.storeVoiceSegment(
+                                    contact, skippedKey.slotIndex, skippedKey.target, skippedKey.rawMsgKey,
+                                    skippedKey.rawEdPrivateKeySeed, frameMsg, bitmap, nextChainKey = null
+                                )
+                                if (processed) skippedKey.destroy()
+                                return@withLock processed
+                            }
                             val voicePayload = frameMsg.payload as BinaryFrameCodec.DecodedPayload.VoiceNote
                             val assembled = ctx.voiceSegmentAssembler.ingest(voicePayload)
                             if (assembled != null) {

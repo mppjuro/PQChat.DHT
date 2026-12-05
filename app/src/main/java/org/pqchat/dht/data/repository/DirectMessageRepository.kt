@@ -1265,7 +1265,11 @@ internal class DirectMessageRepository(
 
             val isSelf = contactId == ChatRepository.SELF_CONTACT_ID
 
-            if (msg.imageBytes != null) {
+            if (msg.voiceBytes != null && ctx.database != null && !isSelf) {
+                ctx.durableDirectDelivery.reserveVoice(currentContact, msg)
+                ctx.repositoryScope.launch { ctx.outboxPublisher.pushDue() }
+                sentCount++
+            } else if (msg.imageBytes != null) {
                 val ok = ctx.mediaTransferRepo.drainQueuedImageMessage(contactId, currentContact, msg, isSelf)
                 if (ok) {
                     sentCount++
@@ -1555,6 +1559,16 @@ internal class DirectMessageRepository(
                         anyProcessed = true
                     }
                     BinaryFrameCodec.TYPE_VOICE_NOTE -> {
+                        if (ctx.database != null && !isSelf) {
+                            if (ctx.durableDirectDelivery.storeVoiceSegment(
+                                    contact, sk.slotIndex, sk.target, sk.rawMsgKey, sk.rawEdPrivateKeySeed,
+                                    frameMsg, bitmap, nextChainKey = null
+                                )) {
+                                sk.destroy()
+                                anyProcessed = true
+                            }
+                            continue
+                        }
                         val voicePayload = frameMsg.payload as BinaryFrameCodec.DecodedPayload.VoiceNote
                         val assembled = ctx.voiceSegmentAssembler.ingest(voicePayload)
                         if (assembled != null) {
@@ -2359,6 +2373,12 @@ internal class DirectMessageRepository(
                 }
 
                 BinaryFrameCodec.TYPE_VOICE_NOTE -> {
+                    if (ctx.database != null && !isSelf) {
+                        return@withContext ctx.durableDirectDelivery.storeVoiceSegment(
+                            contact, slot.counter, slot.target, slot.msgKey, slot.edPrivateKeySeed,
+                            frameMsg, bitmap, slot.nextChainKey
+                        )
+                    }
                     val voicePayload = frameMsg.payload as BinaryFrameCodec.DecodedPayload.VoiceNote
                     bitmap.markReceived(slot.counter)
                     val assembled = ctx.voiceSegmentAssembler.ingest(voicePayload)

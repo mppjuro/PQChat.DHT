@@ -2924,7 +2924,10 @@ internal class GroupChatRepository(
         } else {
             BinaryFrameCodec.T9_MAX_VOICE_SIZE
         }
-        val totalSegments = ((voiceBytes.size + maxSegmentSize - 1) / maxSegmentSize).coerceIn(1, 3)
+        if (voiceBytes.size > VoiceCodec.MAX_VOICE_NOTE_SEGMENTS * maxSegmentSize || durationMs <= 0) {
+            return@withContext false
+        }
+        val totalSegments = (voiceBytes.size + maxSegmentSize - 1) / maxSegmentSize
         val voiceClipId = CryptoUtils.secureRandom.nextLong()
         val durable = ctx.database != null
         var pendingRekey: PendingGroupRekeyBroadcast? = null

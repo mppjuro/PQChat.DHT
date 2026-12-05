@@ -198,6 +198,7 @@ internal class MediaTransferRepository(
             val pending = ctx.chunkDao.getAllPendingTransfers()
             val map = mutableMapOf<String, ChatRepository.ImageDownloadProgress>()
             for (p in pending) {
+                if (p.transferId.startsWith(VOICE_TRANSFER_PREFIX)) continue
                 val count = ctx.chunkDao.countChunks(p.transferId)
                 map[p.transferId] = ChatRepository.ImageDownloadProgress(
                     transferId = p.transferId,
@@ -247,7 +248,47 @@ internal class MediaTransferRepository(
         } else {
             BinaryFrameCodec.T9_MAX_VOICE_SIZE
         }
-        val totalSegments = ((voiceBytes.size + maxSegmentSize - 1) / maxSegmentSize).coerceIn(1, 3)
+        if (voiceBytes.size > VoiceCodec.MAX_VOICE_NOTE_SEGMENTS * maxSegmentSize || durationMs <= 0) {
+            return@withContext false
+        }
+        val totalSegments = (voiceBytes.size + maxSegmentSize - 1) / maxSegmentSize
+        if (ctx.database != null && contactId != ChatRepository.SELF_CONTACT_ID) {
+            val accepted = ctx.getContactMutex(contactId).withLock {
+                var contact = ctx.contactDao.getContactById(contactId) ?: return@withLock false
+                if (ctx.messageDao.getQueuedMessagesForContact(contactId).isNotEmpty()) {
+                    ctx.directMessageRepo.drainOutboxInternal(contactId, force = false)
+                    contact = ctx.contactDao.getContactById(contactId) ?: return@withLock false
+                }
+                val pendingRekey = ctx.pendingRekeyOfferDao?.getPendingOffer(contactId) != null
+                val rekeyDue = !pendingRekey && RekeyCoordinator.shouldOfferRekey(contact.counterOut)
+                val defer = pendingRekey || rekeyDue || ctx.messageDao.getQueuedMessagesForContact(contactId).isNotEmpty()
+                val now = System.currentTimeMillis()
+                val message = MessageEntity(
+                    contactId = contactId,
+                    isOutgoing = true,
+                    seqEpoch = contact.counterOut / 65536,
+                    seqNum = contact.counterOut,
+                    ackNum = contact.counterIn,
+                    timestamp = now,
+                    voiceBytes = voiceBytes,
+                    voiceDurationMs = durationMs,
+                    status = "QUEUED",
+                    ephemeralTtlSeconds = ephemeralTtlSeconds,
+                    expiresAtTimestamp = if (ephemeralTtlSeconds > 0) now + ephemeralTtlSeconds * 1000 else null,
+                    replyToSeqEpoch = replyToSeqEpoch,
+                    replyToSeqNum = replyToSeqNum
+                )
+                if (defer) {
+                    if (rekeyDue) ctx.handshakeRepo.sendRekeyOfferInternal(contact)
+                    ctx.messageDao.insertMessage(message)
+                } else {
+                    ctx.durableDirectDelivery.reserveVoice(contact, message)
+                }
+                true
+            }
+            if (accepted) ctx.outboxPublisher.pushDue()
+            return@withContext accepted
+        }
         val voiceClipId = CryptoUtils.secureRandom.nextLong()
 
         ctx.getContactMutex(contactId).withLock {
@@ -1388,7 +1429,7 @@ internal class MediaTransferRepository(
         try {
             val now = System.currentTimeMillis()
             val pending = transfers.firstOrNull {
-                it.seqNum == slot.counter && it.expiresAt > now &&
+                !it.transferId.startsWith(VOICE_TRANSFER_PREFIX) && it.seqNum == slot.counter && it.expiresAt > now &&
                     it.totalChunks in 1..ChunkingEngine.MAX_LEGACY_CHUNKS &&
                     it.rawMissingIndices.length <= ChunkingEngine.MAX_LEGACY_CHUNKS * 4
             }
@@ -1625,7 +1666,8 @@ internal class MediaTransferRepository(
         val bitmap = SlidingWindowBitmap(contact.receivedBitmapBase, 1024, contact.receivedBitmap)
 
         for (pending in pendingList) {
-            if (pending.totalChunks !in 1..ChunkingEngine.MAX_LEGACY_CHUNKS ||
+            if (pending.transferId.startsWith(VOICE_TRANSFER_PREFIX) ||
+                pending.totalChunks !in 1..ChunkingEngine.MAX_LEGACY_CHUNKS ||
                 pending.rawMissingIndices.length > ChunkingEngine.MAX_LEGACY_CHUNKS * 4
             ) continue
             val transferId = runCatching { CryptoUtils.fromHex(pending.transferId) }.getOrNull() ?: continue

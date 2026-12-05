@@ -488,6 +488,51 @@ class RatchetResyncAndMicroReplyTest {
     }
 
     @Test
+    fun testVoiceReassemblesAfterRestartWithoutBlockingFollowingText() = runBlocking {
+        setupPairedContacts()
+        val clip = ByteArray(1_900) { (it * 31).toByte() }
+        val bobContact = checkNotNull(bobRepo.getContact("alice"))
+        val slots = RatchetChain.computeLookaheadSlots(bobContact.chainKeyIn, 0, 3)
+        val missingTarget = CryptoUtils.toHex(slots[1].target)
+        slots.forEach {
+            it.msgKey.fill(0)
+            it.edPrivateKeySeed.fill(0)
+            it.nextChainKey.fill(0)
+        }
+
+        assertTrue(aliceRepo.sendVoiceNote("bob", clip, 11_875))
+        val dropped = checkNotNull(sharedDht.storage.remove(missingTarget))
+        assertTrue(aliceRepo.sendTextMessage("bob", "After the voice note"))
+        bobRepo.checkLookaheadWindow("alice")
+        val partial = bobDb.messageDao().getMessagesForContactFlow("alice").first()
+        assertEquals("After the voice note", partial.single().rawTextContent)
+        assertEquals(4, bobRepo.getContact("alice")?.counterIn)
+        assertTrue(bobRepo.sendTextMessage("alice", "Received the following text"))
+        assertTrue(aliceRepo.pollContactIncoming("bob"))
+        val outgoing = aliceDb.messageDao().getMessagesForContactFlow("bob").first()
+        assertEquals("PENDING_DELIVERY", outgoing.single { it.voiceBytes != null }.status)
+
+        bobRepo.closeAndJoin()
+        bobRepo = ChatRepository(database = bobDb, dhtLeafNode = sharedDht).apply {
+            isFastTestMode = true
+            enableDecoyGets = false
+            researchTelemetryProvider = { null }
+        }
+        sharedDht.storage[missingTarget] = dropped
+        assertTrue(bobRepo.pollContactIncoming("alice"))
+        val received = bobDb.messageDao().getMessagesForContactFlow("alice").first()
+            .single { it.voiceBytes != null }
+        assertArrayEquals(clip, received.rawVoiceBytes)
+        assertEquals(11_875, received.voiceDurationMs)
+        assertEquals(0, received.seqNum)
+        bobRepo.publishPendingDhtWrites()
+        aliceRepo.checkPendingAcks("bob")
+        val confirmed = aliceDb.messageDao().getMessagesForContactFlow("bob").first()
+            .single { it.voiceBytes != null }
+        assertEquals("DELIVERED", confirmed.status)
+    }
+
+    @Test
     fun testMicroReplyDirectAndGroupEndToEndWithRowBoundPersistence() = runBlocking {
         setupPairedContacts()
 

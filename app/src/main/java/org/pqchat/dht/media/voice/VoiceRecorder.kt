@@ -34,6 +34,7 @@ class VoiceRecorder(
     private val isRecording = AtomicBoolean(false)
     private var recordJob: Job? = null
     private var audioRecord: AudioRecord? = null
+    private var segmentCapacity = BinaryFrameCodec.T9_MAX_VOICE_SIZE
     private val sampleBuffer = mutableListOf<Short>()
     private val bufferLock = Any()
 
@@ -81,6 +82,7 @@ class VoiceRecorder(
     /**
      * Starts recording audio.
      * @param maxFrames Maximum DHT BEP 44 frames allowed (1 or 3).
+     * @param hasReply Whether to reserve space for the reply header in each frame.
      * @param onAmplitude Callback with normalized audio amplitude (0.0 to 1.0) for UI waveforms.
      * @param onProgress Callback with duration in ms, estimated compressed byte count, and DHT frame count.
      * @param onAutoStop Callback triggered if recording hits maxFrames limit.
@@ -90,7 +92,8 @@ class VoiceRecorder(
         maxFrames: Int = 3,
         onAmplitude: ((Float) -> Unit)? = null,
         onProgress: ((durationMs: Int, bytesCount: Int, framesCount: Int) -> Unit)? = null,
-        onAutoStop: ((RecordingResult) -> Unit)? = null
+        onAutoStop: ((RecordingResult) -> Unit)? = null,
+        hasReply: Boolean = false
     ): Boolean {
         if (!isRecording.compareAndSet(false, true)) {
             return false
@@ -101,7 +104,9 @@ class VoiceRecorder(
         }
 
         val clampedMaxFrames = maxFrames.coerceIn(1, 3)
-        val maxCompressedBytes = clampedMaxFrames * BinaryFrameCodec.T9_MAX_VOICE_SIZE // 840 or 2520
+        val maxSegmentSize = if (hasReply) BinaryFrameCodec.T9_MAX_VOICE_SIZE_WITH_REPLY else BinaryFrameCodec.T9_MAX_VOICE_SIZE
+        segmentCapacity = maxSegmentSize
+        val maxCompressedBytes = clampedMaxFrames * maxSegmentSize
         val maxSpeechFrames = maxCompressedBytes / VoiceCodec.BYTES_PER_FRAME // 210 or 630
         val maxSamples = maxSpeechFrames * VoiceCodec.FRAME_SIZE // 42,000 or 126,000 samples
 
@@ -226,7 +231,7 @@ class VoiceRecorder(
                         val currentDurationMs = (currentSamples * 1000L / VoiceCodec.SAMPLE_RATE).toInt()
                         val speechFrames = (currentSamples + VoiceCodec.FRAME_SIZE - 1) / VoiceCodec.FRAME_SIZE
                         val bytesCount = speechFrames * VoiceCodec.BYTES_PER_FRAME
-                        val dhtFrames = ((bytesCount + BinaryFrameCodec.T9_MAX_VOICE_SIZE - 1) / BinaryFrameCodec.T9_MAX_VOICE_SIZE).coerceIn(1, 3)
+                        val dhtFrames = ((bytesCount + maxSegmentSize - 1) / maxSegmentSize).coerceIn(1, 3)
 
                         onProgress?.invoke(currentDurationMs, bytesCount, dhtFrames)
                     }
@@ -296,7 +301,7 @@ class VoiceRecorder(
         val durationMs = (samples.size * 1000L / VoiceCodec.SAMPLE_RATE).toInt()
         val speechFrames = (samples.size + VoiceCodec.FRAME_SIZE - 1) / VoiceCodec.FRAME_SIZE
         val bytesCount = speechFrames * VoiceCodec.BYTES_PER_FRAME
-        val dhtFrames = ((bytesCount + BinaryFrameCodec.T9_MAX_VOICE_SIZE - 1) / BinaryFrameCodec.T9_MAX_VOICE_SIZE).coerceIn(1, 3)
+        val dhtFrames = ((bytesCount + segmentCapacity - 1) / segmentCapacity).coerceIn(1, 3)
 
         return RecordingResult(
             pcm16Samples = samples,

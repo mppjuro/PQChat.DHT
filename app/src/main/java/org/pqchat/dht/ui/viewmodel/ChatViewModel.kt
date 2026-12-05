@@ -2351,6 +2351,7 @@ class ChatViewModel @JvmOverloads constructor(
 
         val started = voiceRecorder.startRecording(
             maxFrames = maxFrames,
+            hasReply = _replyingToMessage.value != null,
             onAmplitude = { amp ->
                 _recordingAmplitude.value = amp
             },
