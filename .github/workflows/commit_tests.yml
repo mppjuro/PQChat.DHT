@@ -78,6 +78,18 @@ jobs:
       - name: Run Fast Unit Tests
         run: ./gradlew testDebugUnitTest
 
+      - name: Report Reed–Solomon delivery times
+        run: |
+          report="app/build/test-results/testDebugUnitTest/TEST-org.pqchat.dht.dht.ReedSolomonDeliveryLatencyTest.xml"
+          rows=$(grep -o 'RS_LATENCY |.*' "$report" | sed 's/^RS_LATENCY //')
+          test "$(printf '%s\n' "$rows" | wc -l)" -eq 8
+          {
+            echo '## Reed–Solomon delivery over loopback UDP'
+            echo '| Settings | Condition | Delivered | Median latency (ms) |'
+            echo '| --- | --- | --- | --- |'
+            printf '%s\n' "$rows"
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Verify Dual-Stack & libp2p Test Execution
         run: |
           for cls in Libp2pWireCodecTest Libp2pKademliaTransportTest DualStackDhtClientTest DualStackResearchTelemetryTest; do
