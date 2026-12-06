@@ -16,7 +16,7 @@ if (file("google-services.json").exists()) {
 }
 
 val releaseKeystore = providers.environmentVariable("PQCHAT_RELEASE_KEYSTORE").orNull
-val torExecutables by configurations.creating {
+val torExecutables = configurations.create("torExecutables") {
     isCanBeConsumed = false
     isTransitive = false
 }
@@ -275,8 +275,8 @@ afterEvaluate {
 
 dependencies {
     // Executables distributed in ABI-directory JARs by the Briar Project.
-    torExecutables("org.briarproject:tor-android:0.4.9.15")
-    torExecutables("org.briarproject:lyrebird-android:0.6.2")
+    add(torExecutables.name, "org.briarproject:tor-android:0.4.9.15")
+    add(torExecutables.name, "org.briarproject:lyrebird-android:0.6.2")
     // Kotlin & Coroutines
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")

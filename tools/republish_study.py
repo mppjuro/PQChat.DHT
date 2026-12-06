@@ -192,7 +192,8 @@ def generate_reference_campaign(
         writer.writeheader()
         writer.writerows(rows)
 
-    csv_sha = hashlib.sha256(open(csv_path, "rb").read()).hexdigest()
+    with open(csv_path, "rb") as observations:
+        csv_sha = hashlib.sha256(observations.read()).hexdigest()
     manifest = {
         "schema_version": 1,
         "campaign_id": campaign_id,
@@ -293,7 +294,8 @@ def analyze_campaign_from_manifest(manifest_path: str) -> Dict[str, Any]:
 
     base_dir = os.path.dirname(os.path.abspath(manifest_path))
     obs_path = os.path.join(base_dir, manifest["observations_file"])
-    actual_sha = hashlib.sha256(open(obs_path, "rb").read()).hexdigest()
+    with open(obs_path, "rb") as observations:
+        actual_sha = hashlib.sha256(observations.read()).hexdigest()
     expected_sha = str(manifest.get("observations_sha256", "")).lower()
     if expected_sha and actual_sha.lower() != expected_sha:
         raise ValueError(

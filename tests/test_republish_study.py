@@ -45,7 +45,8 @@ class TestRepublishStudy(unittest.TestCase):
             out = rs.generate_latex_report(summary, tmpdir, compile_pdf=False)
             self.assertTrue(os.path.isfile(out["tables_tex"]))
             self.assertTrue(os.path.isfile(out["report_tex"]))
-            tex = open(out["report_tex"], "r", encoding="utf-8").read()
+            with open(out["report_tex"], "r", encoding="utf-8") as report:
+                tex = report.read()
             self.assertIn("\\documentclass[11pt,a4paper]{article}", tex)
             self.assertIn("\\begin{document}", tex)
             self.assertIn("\\end{document}", tex)
