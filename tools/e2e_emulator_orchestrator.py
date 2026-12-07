@@ -25,6 +25,7 @@ import base64
 import csv
 from contextlib import ExitStack
 import datetime
+import hashlib
 import io
 import json
 import os
@@ -36,10 +37,11 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.request
 import uuid
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import Callable, Dict, List, NamedTuple, Optional, Tuple
+from typing import Callable, Dict, List, NamedTuple, Optional, Set, Tuple
 
 if __package__:
     from .e2e_pairing_audit import AUDIT_MARKER, PairingAudit, pairing_payloads
@@ -69,6 +71,126 @@ TRANSPORT_FAULT_ASSERTIONS = [
     "Coordinate touch chaos",
     "Primary transports recovered",
 ]
+
+#: Scenario checkpoint names required in the 3-emulator blind cooperative republish report.
+BLIND_REPUBLISH_ASSERTIONS = [
+    "SAS 8-Digit Match (alice_bob)",
+    "Charlie Zero-Contact Isolation",
+    "Alice -> DHT Offline Message Stored",
+    "Charlie Blindly Harvested Foreign Packet",
+    "Alice Offline & DHT Storage Evicted",
+    "Charlie Blindly Republished Foreign Packet",
+    "Bob Decrypted Charlie-Republished Message",
+]
+
+#: Synthetic plaintext probe delivered via an unrelated third emulator in blind-republish E2E.
+BLIND_REPUBLISH_PROBE_MESSAGE = "BlindRepublish_Relay_PQC_Probe"
+
+
+def redacted_slot_token(target_hex: str) -> str:
+    """Return the 16-hex redacted SHA-256 token matching SecureLog.sha256Token(targetHex)."""
+    return hashlib.sha256(target_hex.encode("utf-8")).hexdigest()[:16]
+
+
+def parse_blind_republish_probe_logs(output: str) -> Tuple[Set[str], Set[str]]:
+    """Extract redacted slot tokens harvested and blindly republished from BlindRepublishE2E logs."""
+    harvested: Set[str] = set()
+    republished: Set[str] = set()
+    harvest_re = re.compile(r"\bharvested\s+([a-f0-9]{16})\s+\d+\s+\d+\b")
+    republish_re = re.compile(r"\brepublished\s+([a-f0-9]{16})\s+900\s+true\b")
+    for line in output.splitlines():
+        h_match = harvest_re.search(line)
+        if h_match:
+            harvested.add(h_match.group(1))
+        r_match = republish_re.search(line)
+        if r_match:
+            republished.add(r_match.group(1))
+    return harvested, republished
+
+
+def find_alice_stored_records(
+    status: Dict[str, object],
+    alice_node_ids: Set[str],
+    since_ms: int,
+) -> Dict[str, Dict[str, object]]:
+    """Collect 900-byte BEP-44 records stored on the cluster by Alice at or after since_ms."""
+    stored_targets = status.get("stored_targets") or {}
+    put_events = status.get("put_events") or []
+    records: Dict[str, Dict[str, object]] = {}
+    for evt in put_events:
+        if not isinstance(evt, dict):
+            continue
+        if evt.get("sender_node_id") not in alice_node_ids:
+            continue
+        if int(evt.get("timestamp_ms", 0)) < since_ms:
+            continue
+        if int(evt.get("v_size", 0)) != 900:
+            continue
+        target_hex = str(evt.get("target_hex", ""))
+        if not target_hex or target_hex not in stored_targets:
+            continue
+        records[target_hex] = {
+            "seq": int(evt.get("seq", 0)),
+            "v_size": int(evt.get("v_size", 0)),
+            "v_sha256": str(evt.get("v_sha256", "")),
+            "k_sha256": str(evt.get("k_sha256", "")),
+            "sig_sha256": str(evt.get("sig_sha256", "")),
+        }
+    return records
+
+
+def verify_charlie_republish(
+    status: Dict[str, object],
+    alice_records: Dict[str, Dict[str, object]],
+    charlie_node_ids: Set[str],
+    forbidden_node_ids: Set[str],
+    evicted_at_ms: int,
+) -> Tuple[bool, List[str]]:
+    """Verify Charlie (and no forbidden peer) blindly republished every Alice record after eviction."""
+    if not alice_records or not charlie_node_ids:
+        return False, []
+    stored_targets = status.get("stored_targets") or {}
+    put_events = status.get("put_events") or []
+
+    for evt in put_events:
+        if not isinstance(evt, dict):
+            continue
+        if int(evt.get("timestamp_ms", 0)) < evicted_at_ms:
+            continue
+        sender = str(evt.get("sender_node_id", ""))
+        target_hex = str(evt.get("target_hex", ""))
+        if target_hex in alice_records and sender in forbidden_node_ids:
+            return False, []
+
+    republished_targets: List[str] = []
+    for target_hex, expected in alice_records.items():
+        current = stored_targets.get(target_hex)
+        if not isinstance(current, dict):
+            continue
+        if (
+            int(current.get("v_size", 0)) != 900
+            or int(current.get("seq", -1)) != int(expected["seq"])
+            or str(current.get("v_sha256", "")) != str(expected["v_sha256"])
+            or str(current.get("k_sha256", "")) != str(expected["k_sha256"])
+            or str(current.get("sig_sha256", "")) != str(expected["sig_sha256"])
+        ):
+            continue
+        charlie_put = any(
+            isinstance(evt, dict)
+            and str(evt.get("target_hex", "")) == target_hex
+            and str(evt.get("sender_node_id", "")) in charlie_node_ids
+            and int(evt.get("timestamp_ms", 0)) >= evicted_at_ms
+            and int(evt.get("v_size", 0)) == 900
+            and int(evt.get("seq", -1)) == int(expected["seq"])
+            and str(evt.get("v_sha256", "")) == str(expected["v_sha256"])
+            and str(evt.get("k_sha256", "")) == str(expected["k_sha256"])
+            and str(evt.get("sig_sha256", "")) == str(expected["sig_sha256"])
+            for evt in put_events
+        )
+        if charlie_put:
+            republished_targets.append(target_hex)
+
+    return len(republished_targets) == len(alice_records), republished_targets
 
 
 class TransportAttempt(NamedTuple):
@@ -204,7 +326,7 @@ def dropped_replies() -> int:
 class LocalDhtClusterManager:
     """Manages an in-process or background isolated DHT cluster for real UDP routing."""
 
-    def __init__(self, base_port: int = 30000, num_nodes: int = 20, output_dir: Optional[Path] = None, dry_run: bool = False, enabled: bool = True):
+    def __init__(self, base_port: int = 30000, num_nodes: int = 20, output_dir: Optional[Path] = None, dry_run: bool = False, enabled: bool = True, control_port: int = 0):
         """Initialize a local DHT cluster manager with port, node count, and logging settings."""
         #: Base UDP port for the local DHT cluster nodes.
         self.base_port = base_port
@@ -216,13 +338,15 @@ class LocalDhtClusterManager:
         self.dry_run = dry_run
         #: Whether the local DHT cluster is enabled instead of the real DHT network.
         self.enabled = enabled
+        #: Optional loopback HTTP port for cluster inspection and eviction control.
+        self.control_port = control_port
         #: Subprocess handle for the running local DHT cluster server.
         self.process: Optional[subprocess.Popen] = None
         #: Open file handle capturing cluster stdout and stderr logs.
         self.log_file = None
 
     def is_healthy(self) -> bool:
-        """Check whether the local DHT cluster responds to a KRPC ping query."""
+        """Check whether the local DHT cluster responds to a KRPC ping query (and control HTTP if enabled)."""
         if not self.enabled:
             return True
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -230,11 +354,35 @@ class LocalDhtClusterManager:
             sock.settimeout(0.6)
             sock.sendto(b"d1:ad2:id20:01234567890123456789e1:q4:ping1:t2:aa1:y1:qe", ("127.0.0.1", self.base_port))
             data, _ = sock.recvfrom(1024)
-            return bool(data)
+            if not data:
+                return False
         except Exception:
             return False
         finally:
             sock.close()
+
+        if self.control_port > 0:
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{self.control_port}/status", timeout=1.0) as resp:
+                    return resp.status == 200
+            except Exception:
+                return False
+        return True
+
+    def get_control_status(self) -> Dict[str, object]:
+        """Fetch stored BEP-44 target digests and put/get events from the loopback control server."""
+        if self.dry_run or self.control_port <= 0:
+            return {"now_ms": int(time.time() * 1000), "stored_targets": {}, "put_events": [], "get_events": []}
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.control_port}/status", timeout=5.0) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def evict_all(self) -> Dict[str, object]:
+        """Evict all stored BEP-44 records across every node in the local DHT cluster."""
+        if self.dry_run or self.control_port <= 0:
+            return {"evicted_records": 0, "evicted_at_ms": int(time.time() * 1000)}
+        req = urllib.request.Request(f"http://127.0.0.1:{self.control_port}/evict", data=b"{}", method="POST")
+        with urllib.request.urlopen(req, timeout=5.0) as resp:
+            return json.loads(resp.read().decode("utf-8"))
 
     def start(self):
         """Launch the local DHT cluster subprocess and wait until it answers KRPC pings."""
@@ -258,6 +406,8 @@ class LocalDhtClusterManager:
             "--nodes", str(self.num_nodes),
             "--advertised-ip", "10.0.2.2"
         ]
+        if self.control_port > 0:
+            cmd.extend(["--control-port", str(self.control_port)])
         print(f"[DHT Cluster] Launching local cluster: {' '.join(cmd)}", flush=True)
         try:
             self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -1656,7 +1806,8 @@ class MultiEmulatorOrchestrator:
             num_nodes=20,
             output_dir=self.output_dir,
             dry_run=args.dry_run,
-            enabled=not real_dht
+            enabled=not real_dht,
+            control_port=30099 if getattr(args, "blind_republish", False) else 0,
         )
         #: Chronological list of recorded test step result dictionaries.
         self.report_entries: List[Dict[str, str]] = []
@@ -1734,6 +1885,8 @@ class MultiEmulatorOrchestrator:
 
     def get_required_assertions(self) -> List[str]:
         """Returns the list of mandatory assertions that must PASS for this E2E profile."""
+        if getattr(self.args, "blind_republish", False):
+            return BLIND_REPUBLISH_ASSERTIONS
         if getattr(self.args, "transport_faults", False):
             return TRANSPORT_FAULT_ASSERTIONS
         if getattr(self.args, "network_profile", None):
@@ -1907,6 +2060,16 @@ class MultiEmulatorOrchestrator:
 
     def run_scenario(self) -> bool:
         """Run the selected test phases before the common report and audit step."""
+        if getattr(self.args, "blind_republish", False):
+            try:
+                self.run_blind_republish()
+            except RuntimeError as error:
+                self.log_step("Blind republish scenario", "FAIL", str(error))
+                return False
+            required, missing = self.evaluate_required_assertions()
+            if missing:
+                print(f"[Orchestrator] Missing required assertions: {missing}", flush=True)
+            return required and all(entry["status"] in ("PASS", "WARN") for entry in self.report_entries)
         if getattr(self.args, "transport_faults", False):
             try:
                 self.run_transport_faults()
@@ -2265,9 +2428,12 @@ class MultiEmulatorOrchestrator:
                     print(f"[{dev.name}] Installing APK: {apk_path}", flush=True)
                     dev.run_cmd(["install", "-r", "-t", str(apk_path)], timeout=60)
             dev.clear_data()
-            if getattr(self.args, "network_profile", None) or getattr(self.args, "transport_faults", False):
+            if getattr(self.args, "network_profile", None) or getattr(self.args, "transport_faults", False) or getattr(self.args, "blind_republish", False):
                 dev.checked("shell", "run-as org.pqchat.dht mkdir -p files")
-                marker = "transport-e2e" if getattr(self.args, "transport_faults", False) else "network-chaos"
+                marker = (
+                    "blind-republish-e2e" if getattr(self.args, "blind_republish", False)
+                    else ("transport-e2e" if getattr(self.args, "transport_faults", False) else "network-chaos")
+                )
                 dev.checked("shell", "run-as", "org.pqchat.dht", "touch", f"files/{marker}")
             dev.grant_app_permissions()
             dev.start_app()
@@ -3728,6 +3894,243 @@ class MultiEmulatorOrchestrator:
                 else:
                     self.log_step("Post-Doze Delivery", "FAIL", f"Bob missed '{doze_msg}' after exiting Doze", sc)
 
+    def run_blind_republish(self) -> None:
+        """Verify on 3 emulators that unrelated Charlie blindly republishes Alice's packet for offline Bob."""
+        print("\n--- SCENARIO: 3-EMULATOR BLIND COOPERATIVE REPUBLISH (UNRELATED NODE C) ---", flush=True)
+        if self.dry_run:
+            self.log_step("SAS 8-Digit Match (alice_bob)", "PASS", "Dry-run: Alice and Bob paired via 8-digit SAS")
+            self.log_step("Charlie Zero-Contact Isolation", "PASS", "Dry-run: Charlie has zero contacts")
+            self.log_step("Alice -> DHT Offline Message Stored", "PASS", "Dry-run: Alice stored 900B record while Bob offline")
+            self.log_step("Charlie Blindly Harvested Foreign Packet", "PASS", "Dry-run: Charlie cached foreign BEP-44 record")
+            self.log_step("Alice Offline & DHT Storage Evicted", "PASS", "Dry-run: Alice stopped and DHT cluster evicted")
+            self.log_step("Charlie Blindly Republished Foreign Packet", "PASS", "Dry-run: Charlie republished 900B record")
+            self.log_step("Bob Decrypted Charlie-Republished Message", "PASS", "Dry-run: Bob decrypted relayed message")
+            return
+
+        alice, bob, charlie = self.alice, self.bob, self.charlie
+        if charlie is None:
+            raise RuntimeError("Blind republish scenario requires 3 emulators (Alice, Bob, Charlie)")
+        if not self.dht_cluster.is_healthy():
+            raise RuntimeError("Isolated DHT cluster or loopback control endpoint is not answering")
+
+        def read_node_ids(device: AdbDevice) -> Set[str]:
+            raw = device.checked("shell", "run-as", "org.pqchat.dht", "cat", "files/blind-republish-e2e-node")
+            return {line.strip().lower() for line in raw.splitlines() if re.fullmatch(r"[0-9a-f]{40}", line.strip().lower())}
+
+        def assert_charlie_isolated() -> None:
+            charlie.ensure_app_foreground()
+            charlie.navigate_to_contact_list()
+            if (
+                charlie.find_node(test_tag="contact_item_Alice")
+                or charlie.find_node(test_tag="contact_item_Bob")
+                or charlie.find_node(text="Alice", allow_substring=False)
+                or charlie.find_node(text="Bob", allow_substring=False)
+            ):
+                raise RuntimeError("Charlie unexpectedly contains Alice or Bob in contacts")
+            if alice.find_node(test_tag="contact_item_Charlie") or bob.find_node(test_tag="contact_item_Charlie"):
+                raise RuntimeError("Alice or Bob unexpectedly contains Charlie in contacts")
+
+        with ExitStack() as cleanup:
+            for dev in (alice, bob):
+                cleanup.callback(dev.run_cmd, ["shell", "svc", "wifi", "enable"])
+                cleanup.callback(dev.run_cmd, ["shell", "svc", "data", "enable"])
+            for dev in (alice, bob, charlie):
+                cleanup.callback(dev.run_cmd, ["shell", "am", "force-stop", "org.pqchat.dht"])
+                cleanup.callback(
+                    dev.run_cmd,
+                    ["shell", "run-as", "org.pqchat.dht", "rm", "-f", "files/blind-republish-e2e", "files/blind-republish-e2e-node"],
+                )
+
+            self._phase_0_init_and_health_check()
+            for dev in (alice, bob, charlie):
+                if dev.wait_for_dht_peers(min_peers=4, timeout=30.0) < 4:
+                    raise RuntimeError(f"{dev.name}: local DHT routing table did not reach 4 peers")
+
+            alice_ids = read_node_ids(alice)
+            bob_ids = read_node_ids(bob)
+            charlie_ids = read_node_ids(charlie)
+            if not (alice_ids and bob_ids and charlie_ids):
+                raise RuntimeError("Missing BlindRepublishE2E node ID probe files")
+            if (alice_ids & charlie_ids) or (bob_ids & charlie_ids):
+                raise RuntimeError("Charlie shares an initial DHT node ID with Alice or Bob")
+
+            # Pair ONLY Alice <-> Bob (Charlie remains completely isolated)
+            for dev in (alice, bob, charlie):
+                dev.allow_artifact_screenshots = False
+            ok_ab = self._perform_pair_handshake(alice, bob, "alice_bob", is_retryable=True)
+            if not ok_ab:
+                alice.navigate_to_contact_list()
+                bob.navigate_to_contact_list()
+                self.sleep(2.0)
+                ok_ab = self._perform_pair_handshake(alice, bob, "alice_bob_retry")
+            for dev in (alice, bob, charlie):
+                dev.allow_artifact_screenshots = True
+            if not ok_ab:
+                raise RuntimeError("Alice <-> Bob PQC handshake failed")
+
+            assert_charlie_isolated()
+            self.log_step(
+                "Charlie Zero-Contact Isolation",
+                "PASS",
+                "Verified Charlie has zero contacts and neither Alice nor Bob has Charlie",
+            )
+
+            # Open direct chat on Alice & Bob, then clear handshake slot from cluster before offline send
+            for dev, peer in ((bob, "Alice"), (alice, "Bob")):
+                dev.ensure_app_foreground()
+                dev.navigate_to_contact_list()
+                if not dev.click_element(test_tag=f"contact_item_{peer}", text=peer):
+                    raise RuntimeError(f"{dev.name}: failed to open direct chat with {peer}")
+                if not dev.wait_for_element(test_tag="chat_message_input", timeout=20):
+                    raise RuntimeError(f"{dev.name}: chat input did not appear")
+                dev.close_keyboard()
+
+            self.dht_cluster.evict_all()
+
+            # Take Bob offline before Alice sends the probe message
+            bob.checked("shell", "svc", "wifi", "disable")
+            bob.checked("shell", "svc", "data", "disable")
+            self.sleep(2.0)
+
+            send_start_ms = int(self.dht_cluster.get_control_status().get("now_ms", int(time.time() * 1000))) - 500
+            alice.ensure_app_foreground()
+            if not alice.click_element(test_tag="chat_message_input", auto_scroll=False):
+                raise RuntimeError("Alice: chat_message_input not found")
+            alice.type_text(BLIND_REPUBLISH_PROBE_MESSAGE)
+            self.sleep(0.3)
+            if not alice.click_element(test_tag="chat_send_button", content_desc="Send", auto_scroll=False):
+                raise RuntimeError("Alice: chat_send_button not found")
+            alice.close_keyboard()
+            if not alice.wait_for_element(text=BLIND_REPUBLISH_PROBE_MESSAGE, timeout=20, sync_chip_tag=None):
+                raise RuntimeError("Alice: sent probe message bubble did not appear")
+
+            # Wait for Alice's 900B record(s) to stabilize on the emulated DHT cluster
+            alice_records: Dict[str, Dict[str, object]] = {}
+            previous_targets: Set[str] = set()
+            stable_polls = 0
+            store_deadline = time.monotonic() + 90.0
+            while time.monotonic() < store_deadline:
+                alice_ids = read_node_ids(alice)
+                status = self.dht_cluster.get_control_status()
+                candidate_records = find_alice_stored_records(status, alice_ids, send_start_ms)
+                candidate_targets = set(candidate_records.keys())
+                if candidate_targets:
+                    if candidate_targets == previous_targets:
+                        stable_polls += 1
+                    else:
+                        previous_targets = candidate_targets
+                        stable_polls = 1
+                    alice_records = candidate_records
+                    if stable_polls >= 2:
+                        break
+                self.sleep(2.0)
+            if not alice_records:
+                raise RuntimeError("Alice did not store any 900B BEP-44 record in emulated DHT while Bob was offline")
+
+            slot_tokens = {redacted_slot_token(t) for t in alice_records}
+            self.log_step(
+                "Alice -> DHT Offline Message Stored",
+                "PASS",
+                f"Alice stored {len(alice_records)} 900B BEP-44 record(s) (tokens={sorted(slot_tokens)}) while Bob offline",
+            )
+
+            # Wait for unrelated Charlie to discover and harvest Alice's foreign record(s) via BEP-51 + Decoy GET
+            harvest_deadline = time.monotonic() + 180.0
+            harvested_confirmed = False
+            while time.monotonic() < harvest_deadline:
+                charlie_ids = read_node_ids(charlie)
+                status = self.dht_cluster.get_control_status()
+                get_hits = {
+                    str(evt.get("target_hex", ""))
+                    for evt in (status.get("get_events") or [])
+                    if isinstance(evt, dict)
+                    and str(evt.get("sender_node_id", "")) in charlie_ids
+                    and int(evt.get("timestamp_ms", 0)) >= send_start_ms
+                }
+                log_out = charlie.checked("logcat", "-d", "-v", "brief", "-s", "BlindRepublishE2E:I", "*:S")
+                harvested_logs, _ = parse_blind_republish_probe_logs(log_out)
+                if alice_records.keys() <= get_hits and slot_tokens <= harvested_logs:
+                    harvested_confirmed = True
+                    break
+                self.sleep(3.0)
+            if not harvested_confirmed:
+                raise RuntimeError("Charlie did not harvest Alice's foreign BEP-44 packet(s) within 180s")
+
+            self.log_step(
+                "Charlie Blindly Harvested Foreign Packet",
+                "PASS",
+                f"Charlie harvested foreign BEP-44 item(s) (tokens={sorted(slot_tokens)}) into BlindRepublishPool",
+            )
+
+            # Force-stop Alice and disable her network, then wipe all cluster storage
+            alice_ids = read_node_ids(alice)
+            alice.checked("shell", "am", "force-stop", "org.pqchat.dht")
+            alice.checked("shell", "svc", "wifi", "disable")
+            alice.checked("shell", "svc", "data", "disable")
+            evict_res = self.dht_cluster.evict_all()
+            evicted_at_ms = int(evict_res.get("evicted_at_ms", int(time.time() * 1000)))
+            post_evict_status = self.dht_cluster.get_control_status()
+            if post_evict_status.get("stored_targets"):
+                raise RuntimeError("Emulated DHT cluster still contained records immediately after eviction")
+
+            self.log_step(
+                "Alice Offline & DHT Storage Evicted",
+                "PASS",
+                f"Alice force-stopped/disconnected and {int(evict_res.get('evicted_records', 0))} DHT record(s) evicted",
+            )
+
+            # Wait for Charlie's shortened Poisson generator (lambda=1/12 Hz) to blindly republish back to cluster
+            republish_deadline = time.monotonic() + 300.0
+            republish_confirmed = False
+            forbidden_ids = alice_ids | read_node_ids(bob)
+            while time.monotonic() < republish_deadline:
+                charlie_ids = read_node_ids(charlie)
+                status = self.dht_cluster.get_control_status()
+                cluster_ok, _ = verify_charlie_republish(
+                    status=status,
+                    alice_records=alice_records,
+                    charlie_node_ids=charlie_ids,
+                    forbidden_node_ids=forbidden_ids,
+                    evicted_at_ms=evicted_at_ms,
+                )
+                log_out = charlie.checked("logcat", "-d", "-v", "brief", "-s", "BlindRepublishE2E:I", "*:S")
+                _, republished_logs = parse_blind_republish_probe_logs(log_out)
+                if cluster_ok and slot_tokens <= republished_logs:
+                    republish_confirmed = True
+                    break
+                self.sleep(3.0)
+            if not republish_confirmed:
+                raise RuntimeError("Charlie did not blindly republish Alice's evicted record(s) within 300s")
+
+            self.log_step(
+                "Charlie Blindly Republished Foreign Packet",
+                "PASS",
+                f"Charlie blindly republished exact pre-signed 900B record(s) (tokens={sorted(slot_tokens)}) after eviction",
+            )
+
+            # Bring Bob back online (Alice remains offline/stopped) and verify autonomous decryption
+            bob.checked("shell", "svc", "wifi", "enable")
+            bob.checked("shell", "svc", "data", "enable")
+            self.sleep(3.0)
+            bob.wake_and_unlock()
+            bob.ensure_app_foreground()
+            if not bob.find_node(test_tag="chat_message_input"):
+                bob.navigate_to_contact_list()
+                bob.click_element(test_tag="contact_item_Alice", text="Alice")
+                bob.wait_for_element(test_tag="chat_message_input", timeout=20)
+            bob.close_keyboard()
+            if not bob.wait_for_element(text=BLIND_REPUBLISH_PROBE_MESSAGE, timeout=180, sync_chip_tag=None):
+                raise RuntimeError("Bob did not autonomously receive and decrypt Charlie-republished message within 180s")
+
+            assert_charlie_isolated()
+            sc_bob = bob.screencap("blind_republish_bob_decrypted")
+            self.log_step(
+                "Bob Decrypted Charlie-Republished Message",
+                "PASS",
+                "Bob autonomously fetched and decrypted the message republished by unrelated Charlie while Alice was offline",
+                sc_bob,
+            )
+
     def _phase_optional_diagnostics(self):
         """Open DiagnosticsScreen on Alice, capture diagnostic screenshots, and navigate back."""
         print("\n--- PHASE: DIAGNOSTICS & TELEMETRY ---", flush=True)
@@ -3858,8 +4261,17 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
                         help="Run the Linux mobile chaos scenario on two disposable emulators")
     parser.add_argument("--transport-faults", action="store_true",
                         help="Cut transport ports and inject coordinate gestures on two disposable rootable emulators")
+    parser.add_argument("--blind-republish", action="store_true",
+                        help="Verify on 3 emulators that unrelated Charlie blindly republishes Alice's packet for offline Bob")
     parser.add_argument("--packet-loss", type=int, default=30, help="Percentage of testbed replies to drop")
     args = parser.parse_args(argv)
+    if args.blind_republish:
+        if (args.nodes != 3 or args.real_dht or args.network_profile or args.transport_faults
+                or (not args.dry_run and len({args.alice, args.bob, args.charlie}) != 3)):
+            parser.error("Blind republish requires 3 distinct emulators and the isolated DHT testbed")
+        args.e2e_fast_mode = False
+        args.no_manual_sync = True
+        args.capture_thesis_screenshots = False
     if args.transport_faults:
         if (args.nodes != 2 or args.real_dht or args.network_profile or args.dry_run
                 or args.alice == args.bob

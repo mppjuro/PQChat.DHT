@@ -253,6 +253,20 @@ sealed class KrpcMessage {
         }
 
         /**
+         * Creates a BEP-51 `sample_infohashes` read-only query requesting stored 20-byte target hashes near [targetId].
+         */
+        fun createSampleInfohashesQuery(
+            myNodeId: ByteArray,
+            targetId: ByteArray = CryptoUtils.secureRandomBytes(20),
+            txId: ByteArray = CryptoUtils.secureRandomBytes(4)
+        ): Query {
+            val args = LinkedHashMap<String, Any>()
+            args["id"] = myNodeId
+            args["target"] = targetId
+            return Query(txId, "sample_infohashes", args, readOnly = true)
+        }
+
+        /**
          * Creates a BEP-44 `get` query for mutable item [targetSha1], optionally filtering by sequence [seq].
          */
         fun createBep44GetQuery(

@@ -563,6 +563,11 @@ jobs:
             nodes: "2"
             fast_mode: true
             manual_sync: false
+          - label: "Blind Cooperative Republish (3 Unrelated Nodes)"
+            mode: blind_republish
+            nodes: "3"
+            fast_mode: false
+            manual_sync: false
 
     steps:
       - name: Checkout repository
@@ -868,7 +873,7 @@ jobs:
             --packet-loss 30 --skip-debloat --emulator-logs-dir /tmp --output-dir build/e2e-chaos
 
       - name: Run Multi-Emulator E2E
-        if: matrix.mode != 'chaos' && matrix.mode != 'transport'
+        if: matrix.mode != 'chaos' && matrix.mode != 'transport' && matrix.mode != 'blind_republish'
         run: |
           export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           export PATH="$ANDROID_HOME/platform-tools:$PATH"
@@ -913,6 +918,19 @@ jobs:
           python3 tools/e2e_emulator_orchestrator.py --nodes 2 --transport-faults \
             --skip-debloat --emulator-logs-dir /tmp --output-dir build/e2e-transport-faults
 
+      - name: Run 3-Emulator Blind Cooperative Republish E2E
+        if: matrix.mode == 'blind_republish'
+        run: |
+          python3 -m pip install -r tools/requirements-e2e.txt
+          python3 -m unittest discover -s tools -p 'test_dht_node_routing.py'
+          python3 -m unittest discover -s tools -p 'test_e2e_blind_republish.py'
+          mkdir -p build/e2e-blind-republish-3nodes
+          python3 tools/e2e_emulator_orchestrator.py --blind-republish --nodes 3 \
+            --alice emulator-5554 --bob emulator-5556 --charlie emulator-5558 \
+            --apk app/build/outputs/apk/debug/app-debug.apk \
+            --output-dir build/e2e-blind-republish-3nodes \
+            --emulator-logs-dir /tmp --skip-debloat
+
       - name: Check pairing audit before publication
         id: pairing_audit
         if: always()
@@ -920,6 +938,7 @@ jobs:
           case "${{ matrix.mode }}" in
             chaos) output_dir="build/e2e-chaos" ;;
             transport) output_dir="build/e2e-transport-faults" ;;
+            blind_republish) output_dir="build/e2e-blind-republish-3nodes" ;;
             real) output_dir="build/e2e-screenshots-real-dht-${{ matrix.nodes }}nodes" ;;
             production) output_dir="build/e2e-screenshots-production-${{ matrix.nodes }}nodes" ;;
             testbed) output_dir="build/e2e-screenshots-dht-testbed-${{ matrix.nodes }}nodes" ;;
@@ -933,6 +952,7 @@ jobs:
           case "${{ matrix.mode }}" in
             chaos) audit_dir="build/e2e-chaos" ;;
             transport) audit_dir="build/e2e-transport-faults" ;;
+            blind_republish) audit_dir="build/e2e-blind-republish-3nodes" ;;
             real) audit_dir="build/e2e-screenshots-real-dht-${{ matrix.nodes }}nodes" ;;
             production) audit_dir="build/e2e-screenshots-production-${{ matrix.nodes }}nodes" ;;
             testbed) audit_dir="build/e2e-screenshots-dht-testbed-${{ matrix.nodes }}nodes" ;;
@@ -1447,7 +1467,7 @@ jobs:
           - **Continuous Fuzzing (Jazzer):** Passed (Bencode, KRPC, BinaryFrameCodec 0x01-0x0E + Cover-ACK, Png8Compressor, KeystoreCrypto)
           - **Network Chaos & Partition Resilience:** Passed (10%-40% UDP loss, mid-transfer partition, PQC rekey outage, CGNAT socket rebind, Tor fail-closed restart)
           - **Dual-Stack libp2p vs Mainline DHT Suite:** Passed (libp2p Kademlia `/ipfs/kad/1.0.0`, Circuit Relay v2, AutoNAT, Tor SOCKS5 fail-closed, Auto-Fallback, Race, and Comparative Telemetry Benchmark)
-          - **Multi-Emulator Real DHT & Physical UI E2E Tests:** Passed (pairwise QR/SAS handshakes, 0x07/0x08/MAGIC_EPHEMERAL/0x09/0x0A messaging, 50-message Epoch 2 rekey, Android Doze deep-idle delivery recovery, DisplayMetrics rotation & Duress PIN checks, `thesis-ui-screenshots.zip`, and automated `audit_logcat_security.py` leak verification)
+          - **Multi-Emulator Real DHT & Physical UI E2E Tests:** Passed (pairwise QR/SAS handshakes, 0x07/0x08/MAGIC_EPHEMERAL/0x09/0x0A messaging, 50-message Epoch 2 rekey, Android Doze deep-idle delivery recovery, 3-emulator unrelated-node blind cooperative republishing, DisplayMetrics rotation & Duress PIN checks, `thesis-ui-screenshots.zip`, and automated `audit_logcat_security.py` leak verification)
 
           ### Build Metadata:
           EOF

@@ -68,6 +68,10 @@ class BlindRepublishPool(
     @Volatile
     var isEnabled: Boolean = true
 
+    /** Optional callback invoked with `(target, seq, poolSize)` whenever a verified entry is cached. */
+    @Volatile
+    var onEntryCached: ((target: ByteArray, seq: Long, poolSize: Int) -> Unit)? = null
+
     private val lock = Any()
 
     // Access-ordered LinkedHashMap for true LRU eviction (accessOrder = true)
@@ -120,7 +124,7 @@ class BlindRepublishPool(
             addedAt = now
         )
 
-        synchronized(lock) {
+        val updatedSize = synchronized(lock) {
             pruneExpiredLocked(now)
 
             val existing = storage[targetHex]
@@ -134,8 +138,10 @@ class BlindRepublishPool(
                 val eldestKey = storage.keys.firstOrNull() ?: break
                 storage.remove(eldestKey)
             }
+            storage.size
         }
 
+        onEntryCached?.invoke(entry.target.copyOf(), entry.seq, updatedSize)
         return true
     }
 

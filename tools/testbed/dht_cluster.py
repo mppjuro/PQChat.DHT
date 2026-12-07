@@ -6,10 +6,14 @@ adversary/Sybil node fraction with malicious observer logging.
 
 import os
 import sys
+import json
+import time
 import random
 import socket
 import asyncio
-from typing import List, Dict, Optional, Tuple
+import hashlib
+from collections import deque
+from typing import List, Dict, Optional, Tuple, Any
 
 if __package__ is None or __package__ == "":
     sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
@@ -144,6 +148,42 @@ class DhtCluster:
             current_time_ms=timestamp_ms
         )
 
+    def evict_all(self) -> int:
+        """Evicts all stored BEP-44 mutable records across every node in the cluster."""
+        evicted = 0
+        for node in self.nodes:
+            evicted += len(node.storage)
+            node.storage.clear()
+        return evicted
+
+    def snapshot_storage(self) -> Dict[str, Dict[str, Any]]:
+        """Returns a redacted snapshot of currently stored BEP-44 target hashes across cluster nodes."""
+        snapshot: Dict[str, Dict[str, Any]] = {}
+        for node in self.nodes:
+            for target_hex, rec in node.storage.items():
+                entry = snapshot.get(target_hex)
+                if entry is None:
+                    snapshot[target_hex] = {
+                        "replicas": 1,
+                        "seq": rec.seq,
+                        "v_size": len(rec.v),
+                        "v_sha256": hashlib.sha256(rec.v).hexdigest(),
+                        "k_sha256": hashlib.sha256(rec.k).hexdigest(),
+                        "sig_sha256": hashlib.sha256(rec.sig).hexdigest(),
+                        "updated_at_ms": rec.updated_at_ms,
+                    }
+                else:
+                    entry["replicas"] += 1
+                    if rec.seq > entry["seq"]:
+                        entry["seq"] = rec.seq
+                        entry["v_size"] = len(rec.v)
+                        entry["v_sha256"] = hashlib.sha256(rec.v).hexdigest()
+                        entry["k_sha256"] = hashlib.sha256(rec.k).hexdigest()
+                        entry["sig_sha256"] = hashlib.sha256(rec.sig).hexdigest()
+                    if rec.updated_at_ms > entry["updated_at_ms"]:
+                        entry["updated_at_ms"] = rec.updated_at_ms
+        return snapshot
+
 
 class UdpClusterServerProtocol(asyncio.DatagramProtocol):
     """Asyncio UDP protocol for running the DHT cluster as a real network service."""
@@ -176,17 +216,100 @@ class UdpClusterServerProtocol(asyncio.DatagramProtocol):
             self.transport.sendto(resp_bytes, addr)
 
 
-async def run_cluster_server(host: str = "0.0.0.0", base_port: int = 30000, num_nodes: int = 50, advertised_ip: str = "10.0.2.2"):
+async def _handle_control_request(
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+    cluster: DhtCluster,
+    put_events: deque,
+    get_events: deque,
+) -> None:
+    """Handles loopback HTTP/1.1 control requests for cluster inspection and eviction."""
+    try:
+        request_line = await asyncio.wait_for(reader.readline(), timeout=2.0)
+        if not request_line:
+            return
+        parts = request_line.decode("ascii", "ignore").strip().split()
+        method = parts[0].upper() if len(parts) >= 1 else ""
+        path = parts[1].split("?", 1)[0] if len(parts) >= 2 else ""
+        while True:
+            header_line = await asyncio.wait_for(reader.readline(), timeout=2.0)
+            if not header_line or header_line in (b"\r\n", b"\n"):
+                break
+
+        now_ms = int(time.time() * 1000)
+        if method == "GET" and path == "/status":
+            status_code = "200 OK"
+            payload = {
+                "now_ms": now_ms,
+                "stored_targets": cluster.snapshot_storage(),
+                "put_events": list(put_events),
+                "get_events": list(get_events),
+            }
+        elif method == "POST" and path == "/evict":
+            status_code = "200 OK"
+            evicted = cluster.evict_all()
+            payload = {
+                "evicted_records": evicted,
+                "evicted_at_ms": now_ms,
+            }
+        else:
+            status_code = "404 Not Found"
+            payload = {"error": "not_found"}
+
+        body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        headers = (
+            f"HTTP/1.1 {status_code}\r\n"
+            f"Content-Type: application/json\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            f"Connection: close\r\n\r\n"
+        ).encode("ascii")
+        writer.write(headers + body)
+        await writer.drain()
+    except Exception:
+        pass
+    finally:
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except Exception:
+            pass
+
+
+async def run_cluster_server(
+    host: str = "0.0.0.0",
+    base_port: int = 30000,
+    num_nodes: int = 50,
+    advertised_ip: str = "10.0.2.2",
+    control_port: int = 0,
+    record_ttl_seconds: float = 0.0,
+):
     """Starts an asyncio UDP server exposing all virtual DHT cluster nodes on consecutive ports."""
     cluster = DhtCluster(num_nodes=num_nodes, base_port=base_port, host=advertised_ip)
     # Disable unbounded in-memory query logging in long-running standalone daemon mode
     # and keep cluster routing tables pinned to advertised cluster endpoints (ignore NATed leaf ports)
     cluster.logger = None
+    put_events: deque = deque(maxlen=4000)
+    get_events: deque = deque(maxlen=4000)
+    ttl_ms = int(record_ttl_seconds * 1000) if record_ttl_seconds > 0 else None
+
+    def _on_bep44_event(evt: Dict[str, Any]) -> None:
+        kind = evt.get("event")
+        if kind == "put":
+            put_events.append(evt)
+        elif kind == "get_hit":
+            get_events.append(evt)
+
     for node in cluster.nodes:
         node.logger = None
         node.allow_dynamic_peers = False
+        if ttl_ms is not None:
+            node.record_ttl_ms = ttl_ms
+        if control_port > 0:
+            node.on_bep44_event = _on_bep44_event
+
     loop = asyncio.get_running_loop()
     transports = []
+    control_server = None
     print(f"[DHT Cluster] Starting UDP cluster with {num_nodes} nodes on {host}:{base_port}..{base_port+num_nodes-1} (advertised: {advertised_ip})", flush=True)
     for node in cluster.nodes:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -203,11 +326,23 @@ async def run_cluster_server(host: str = "0.0.0.0", base_port: int = 30000, num_
             sock=sock
         )
         transports.append(transport)
+
+    if control_port > 0:
+        control_server = await asyncio.start_server(
+            lambda r, w: _handle_control_request(r, w, cluster, put_events, get_events),
+            host="127.0.0.1",
+            port=control_port,
+        )
+        print(f"[DHT Cluster] Loopback control endpoint listening on 127.0.0.1:{control_port}.", flush=True)
+
     print(f"[DHT Cluster] Primary bootstrap node: {advertised_ip}:{base_port}. Cluster fully operational.", flush=True)
     try:
         while True:
             await asyncio.sleep(3600)
     finally:
+        if control_server is not None:
+            control_server.close()
+            await control_server.wait_closed()
         for t in transports:
             t.close()
 
@@ -219,6 +354,15 @@ if __name__ == "__main__":
     parser.add_argument("--advertised-ip", default="10.0.2.2", help="Advertised IP in compact node info for emulators")
     parser.add_argument("--base-port", type=int, default=30000, help="Base UDP port")
     parser.add_argument("--nodes", type=int, default=50, help="Number of virtual DHT nodes")
+    parser.add_argument("--control-port", type=int, default=0, help="Optional loopback HTTP control port (0 disables)")
+    parser.add_argument("--record-ttl-seconds", type=float, default=0.0, help="Optional BEP-44 record TTL in seconds (0 disables)")
     args = parser.parse_args()
-    asyncio.run(run_cluster_server(args.host, args.base_port, args.nodes, args.advertised_ip))
+    asyncio.run(run_cluster_server(
+        args.host,
+        args.base_port,
+        args.nodes,
+        args.advertised_ip,
+        control_port=args.control_port,
+        record_ttl_seconds=args.record_ttl_seconds,
+    ))
 

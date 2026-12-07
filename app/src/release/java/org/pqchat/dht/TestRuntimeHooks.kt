@@ -32,6 +32,9 @@ internal object TestRuntimeHooks {
     /** No-op network chaos probe observer in release builds. */
     fun observeNetworkProbe(app: PQChatApplication, scope: CoroutineScope) = Unit
 
+    /** No-op blind-republish probe observer in release builds. */
+    fun observeBlindRepublishProbe(app: PQChatApplication, scope: CoroutineScope) = Unit
+
     /** Ignores test launch extras and returns `false` in release builds. */
     fun applyLaunchOptions(activity: MainActivity, intent: Intent?): Boolean = false
 }

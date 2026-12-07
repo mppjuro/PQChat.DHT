@@ -35,6 +35,9 @@ internal object TestRuntimeHooks {
     private const val TRANSPORT_PEER_ID = "e2e_transport_peer_id"
     private const val TRANSPORT_RESET = "e2e_transport_reset"
     private const val PROBE_LISTEN_PORT = 19554
+    private const val BLIND_REPUBLISH_PROBE = "blind-republish-e2e"
+    private const val BLIND_REPUBLISH_PROBE_TAG = "BlindRepublishE2E"
+    private val nodeIdFileLock = Any()
     private var transportProbeEnabled = false
 
     /** Configures emulator runs to target the host-forwarded local DHT cluster by default. */
@@ -69,9 +72,12 @@ internal object TestRuntimeHooks {
         )
     }
 
-    /** Returns the accelerated Poisson rate (`0.2 Hz`) when chaos probing is active, otherwise `1/480 Hz`. */
-    fun poissonLambda(context: Context): Double =
-        if (isNetworkProbeEnabled(context)) 1.0 / 5.0 else 1.0 / 480.0
+    /** Returns the accelerated Poisson rate (`0.2 Hz` for chaos, `1/12 Hz` for blind republish, otherwise `1/480 Hz`). */
+    fun poissonLambda(context: Context): Double = when {
+        isNetworkProbeEnabled(context) -> 1.0 / 5.0
+        isBlindRepublishProbeEnabled(context) -> 1.0 / 12.0
+        else -> 1.0 / 480.0
+    }
 
     /** Launches log-only telemetry observers when the debug network-chaos probe marker file exists. */
     fun observeNetworkProbe(app: PQChatApplication, scope: CoroutineScope) {
@@ -88,6 +94,45 @@ internal object TestRuntimeHooks {
             polling.isSyncing.collect { syncing ->
                 if (syncing && polling.activeChatContactId != null) {
                     SecureLog.i("ChaosProbe", "foreground-poll")
+                }
+            }
+        }
+    }
+
+    /** Configures shortened polling/republish timers and logs redacted blind-republish tokens when enabled. */
+    fun observeBlindRepublishProbe(app: PQChatApplication, scope: CoroutineScope) {
+        if (!isBlindRepublishProbeEnabled(app)) return
+        app.settingsManager.setIntervalForegroundChat(5_000L)
+        app.settingsManager.setIntervalAppActive(10_000L)
+        app.settingsManager.setIntervalBackgroundIdle(15_000L)
+        app.settingsManager.setIntervalRepublishTier1(30_000L)
+        app.settingsManager.setCrowdsourcedRepublishEnabled(true)
+        app.pollingScheduler.pollingManager.updateIntervals(5_000L, 10_000L, 15_000L, 60_000L)
+
+        val nodeIdFile = File(app.filesDir, "$BLIND_REPUBLISH_PROBE-node")
+        synchronized(nodeIdFileLock) {
+            nodeIdFile.writeText(CryptoUtils.toHex(app.dhtLeafNode.myNodeId) + "\n")
+        }
+        val previousRotationCallback = app.dhtLeafNode.onNodeIdRotated
+        app.dhtLeafNode.onNodeIdRotated = { newNodeId, reason ->
+            previousRotationCallback?.invoke(newNodeId, reason)
+            synchronized(nodeIdFileLock) {
+                nodeIdFile.appendText(CryptoUtils.toHex(newNodeId) + "\n")
+            }
+        }
+
+        val previousCachedCallback = app.repository.blindRepublishPool.onEntryCached
+        app.repository.blindRepublishPool.onEntryCached = { target, seq, poolSize ->
+            previousCachedCallback?.invoke(target, seq, poolSize)
+            val slot = SecureLog.sha256Token(CryptoUtils.toHex(target)).substringAfter(':').substringBefore('(')
+            SecureLog.i(BLIND_REPUBLISH_PROBE_TAG, "harvested $slot $seq $poolSize")
+        }
+
+        scope.launch {
+            app.trafficGenerator.eventFlow.collect { event ->
+                if (event.isBlindRepublish && event.targetHex.isNotEmpty()) {
+                    val slot = SecureLog.sha256Token(event.targetHex).substringAfter(':').substringBefore('(')
+                    SecureLog.i(BLIND_REPUBLISH_PROBE_TAG, "republished $slot ${event.payloadSize} ${event.success}")
                 }
             }
         }
@@ -139,6 +184,9 @@ internal object TestRuntimeHooks {
 
     private fun isNetworkProbeEnabled(context: Context): Boolean =
         DhtLeafNode.isEmulator() && File(context.filesDir, "network-chaos").isFile
+
+    private fun isBlindRepublishProbeEnabled(context: Context): Boolean =
+        DhtLeafNode.isEmulator() && File(context.filesDir, BLIND_REPUBLISH_PROBE).isFile
 
     private fun enableFastMode(app: PQChatApplication, isRealDht: Boolean, useRealDht: Boolean) {
         val foregroundInterval = if (isRealDht) 3500L else 2000L

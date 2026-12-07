@@ -863,4 +863,7 @@ open class DhtLeafNode(
     override suspend fun sendCoverTrafficDummy(): ByteArray? = bep44Storage.sendCoverTrafficDummy()
 
     override suspend fun sendKeepalivePing(): Boolean = routing.sendKeepalivePing()
+
+    override suspend fun samplePopulatedTargets(maxTargets: Int): List<ByteArray> =
+        bep44Storage.samplePopulatedTargets(maxTargets)
 }

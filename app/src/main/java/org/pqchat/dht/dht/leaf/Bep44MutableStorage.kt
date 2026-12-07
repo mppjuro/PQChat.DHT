@@ -1228,4 +1228,49 @@ class Bep44MutableStorage(
             dummyKeyPair?.seed?.fill(0)
         }
     }
+
+    /**
+     * Queries active routing peers with BEP-51 `sample_infohashes` to discover populated 20-byte
+     * DHT target hashes for decoy target replenishment and blind cooperative republishing.
+     */
+    suspend fun samplePopulatedTargets(maxTargets: Int = 8): List<ByteArray> = withContext(Dispatchers.IO) {
+        if (maxTargets <= 0 || DhtLeafNode.isTestLoopbackMode || transport.torTransportMode == TorTransportMode.BLOCKED_ERROR) {
+            return@withContext emptyList()
+        }
+        val isLocalMode = DhtLeafNode.isLocalTestbedActive()
+        val candidates = (routing.routingTable + if (isLocalMode) routing.getLocalPeers() else emptyList())
+            .distinctBy { it.address }
+            .filter { !routing.isBootstrapRouter(it.address) }
+        if (candidates.isEmpty()) return@withContext emptyList()
+
+        val selected = candidates.shuffled().take(minOf(8, candidates.size))
+        val timeoutMs = if (isLocalMode) 1_500L else 2_500L
+        val discovered = ConcurrentHashMap<String, ByteArray>()
+
+        coroutineScope {
+            selected.map { peer ->
+                launch {
+                    try {
+                        val query = KrpcMessage.createSampleInfohashesQuery(myNodeIdProvider())
+                        val resp = sendQueryProvider(peer.address, query, timeoutMs) ?: return@launch
+                        val nodesBytes = resp.responseData["nodes"] as? ByteArray
+                        if (nodesBytes != null) {
+                            routing.parseCompactNodes(nodesBytes)
+                        }
+                        val samplesBytes = resp.responseData["samples"] as? ByteArray ?: return@launch
+                        val usableLen = (samplesBytes.size / 20) * 20
+                        var offset = 0
+                        while (offset < usableLen && discovered.size < maxTargets * 2) {
+                            val chunk = samplesBytes.copyOfRange(offset, offset + 20)
+                            discovered.putIfAbsent(CryptoUtils.toHex(chunk), chunk)
+                            offset += 20
+                        }
+                    } catch (_: Exception) {
+                    }
+                }
+            }.joinAll()
+        }
+
+        discovered.values.take(maxTargets)
+    }
 }

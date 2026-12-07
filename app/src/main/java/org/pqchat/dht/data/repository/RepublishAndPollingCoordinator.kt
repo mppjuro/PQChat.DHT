@@ -1773,6 +1773,16 @@ internal class RepublishAndPollingCoordinator(
 
             val countNeeded = if (ctx.isFastTestMode) 0 else (batchSize - sampledTasks.size)
             if (countNeeded > 0) {
+                if (ctx.blindRepublishPool.isEnabled) {
+                    try {
+                        val discovered = withTimeoutOrNull(if (ctx.isFastLocalTestbedMode) 3_000L else 5_000L) {
+                            ctx.dhtLeafNode.samplePopulatedTargets(countNeeded)
+                        }.orEmpty()
+                        if (discovered.isNotEmpty()) {
+                            ctx.decoyTargetPool.registerPopulatedTargets(discovered)
+                        }
+                    } catch (_: Exception) {}
+                }
                 val decoyTargets = ctx.decoyTargetPool.getDecoyTargets(countNeeded) {
                     runBlocking { collectExpiringAndPastTargets(focusContactId) }
                 }.toMutableList()

@@ -1018,6 +1018,11 @@ class DualStackDhtClient(
         }
     }
 
+    override suspend fun samplePopulatedTargets(maxTargets: Int): List<ByteArray> = when (_transportMode.value) {
+        TransportMode.LIBP2P_ONLY -> secondaryLibp2p.samplePopulatedTargets(maxTargets)
+        else -> primaryDht.samplePopulatedTargets(maxTargets)
+    }
+
     // ==================== Internal Batch & Priority Execution ====================
 
     private suspend fun putUnitWithTimeout(

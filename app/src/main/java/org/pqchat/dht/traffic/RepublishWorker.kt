@@ -60,6 +60,16 @@ class RepublishWorker(
                 }
             )
 
+            // 3b. Execute blind cooperative republish pass for cached third-party BEP-44 records
+            if (app.dualStackClient.torTransportMode != org.pqchat.dht.dht.leaf.TorTransportMode.BLOCKED_ERROR) {
+                executeBlindRepublishPass(
+                    dhtClient = repository.dhtLeafNode,
+                    blindRepublishPool = repository.blindRepublishPool,
+                    trafficGenerator = app.trafficGenerator,
+                    isCrowdsourcedEnabled = settingsManager.isCrowdsourcedRepublishEnabled.value
+                )
+            }
+
             // 4. Update republish WorkManager schedule (adjust interval or cancel if empty)
             app.pollingScheduler.applyRepublishSchedule(policy = policy)
 
@@ -137,6 +147,51 @@ class RepublishWorker(
             onMessageExpired: (suspend (messageId: Long) -> Unit)? = null
         ): Int {
             return PollingWorker.executeRepublishPass(dhtClient, policy, currentTimeMs, onMessageExpired)
+        }
+
+        /**
+         * Executes a blind cooperative republishing pass for cached third-party BEP-44 entries
+         * in [blindRepublishPool], optionally scheduling the emission through [trafficGenerator]
+         * according to its Poisson inter-arrival distribution.
+         *
+         * @param dhtClient DHT client used when emitting directly without [trafficGenerator].
+         * @param blindRepublishPool Cache of verified third-party BEP-44 mutable records.
+         * @param trafficGenerator Optional Poisson traffic generator used for shaped emission.
+         * @param isCrowdsourcedEnabled Whether blind crowdsourced republishing is enabled.
+         * @param delayBeforeEmit When `true` and [trafficGenerator] is provided, suspends for one
+         * computed Poisson interval before ticking.
+         * @param currentTimeMs Current epoch timestamp in milliseconds for TTL evaluation.
+         * @return `true` if a third-party record was blindly republished, `false` otherwise.
+         */
+        suspend fun executeBlindRepublishPass(
+            dhtClient: DhtClient,
+            blindRepublishPool: BlindRepublishPool,
+            trafficGenerator: PoissonTrafficGenerator? = null,
+            isCrowdsourcedEnabled: Boolean = true,
+            delayBeforeEmit: Boolean = false,
+            currentTimeMs: Long = System.currentTimeMillis()
+        ): Boolean {
+            if (!isCrowdsourcedEnabled || !blindRepublishPool.isEnabled) return false
+            if (blindRepublishPool.size(currentTimeMs) == 0) return false
+            if (trafficGenerator != null) {
+                val delayMs = if (delayBeforeEmit) {
+                    trafficGenerator.computeNextIntervalMs().also { kotlinx.coroutines.delay(it) }
+                } else {
+                    0L
+                }
+                val event = trafficGenerator.processCoverTrafficTick(delayMs = delayMs)
+                return event.isBlindRepublish && event.success && event.payloadSize > 0
+            }
+            val entry = blindRepublishPool.sampleRandomEntry(currentTimeMs) ?: return false
+            return dhtClient.putMutablePreSigned(
+                target = entry.target,
+                v = entry.v,
+                seq = entry.seq,
+                salt = entry.salt,
+                pk = entry.publicKey,
+                sig = entry.sig,
+                skipLocalStore = true
+            )
         }
     }
 }

@@ -246,5 +246,11 @@ interface DhtClient {
      * Sends a lightweight KRPC ping query to maintain carrier NAT mapping tables (20–25s timeout).
      */
     suspend fun sendKeepalivePing(): Boolean = false
+
+    /**
+     * Samples populated 20-byte DHT target hashes via BEP-51 `sample_infohashes` for decoy target
+     * replenishment and blind cooperative republishing discovery.
+     */
+    suspend fun samplePopulatedTargets(maxTargets: Int = 8): List<ByteArray> = emptyList()
 }
 

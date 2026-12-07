@@ -32,6 +32,10 @@ import kotlin.math.ln
  * @property safetyCanaryProvider Optional suspending provider injecting covert `0x0B` Safety Canary frames into dummy slots.
  * @property researchTelemetryProvider Optional provider returning the active [org.pqchat.dht.research.ResearchTelemetryManager].
  * @property random Random source used for exponential inter-arrival sampling and decoy generation.
+ * @property strictShapingEnabled Provider indicating whether outbound frames must wait for Poisson ticks.
+ * @property recordCodingProvider Provider returning the active Reed-Solomon [AttachmentCoding] preset.
+ * @property dispatcher Coroutine dispatcher driving the background Poisson loop.
+ * @property clock Epoch millisecond clock provider used for timestamps and TTL evaluations.
  */
 class PoissonTrafficGenerator(
     private val dhtLeafNode: DhtClient,
@@ -54,7 +58,9 @@ class PoissonTrafficGenerator(
     },
     var random: java.util.Random = CryptoUtils.secureRandom,
     private val strictShapingEnabled: () -> Boolean = { true },
-    private val recordCodingProvider: () -> AttachmentCoding = { AttachmentCoding.OFF }
+    private val recordCodingProvider: () -> AttachmentCoding = { AttachmentCoding.OFF },
+    private val dispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val clock: () -> Long = { System.currentTimeMillis() }
 ) : java.io.Closeable {
     /**
      * Telemetry event emitted whenever a cover or real outbound packet tick completes.
@@ -66,6 +72,7 @@ class PoissonTrafficGenerator(
      * @property isBlindRepublish `true` if this tick republished a cached third-party BEP 44 entry.
      * @property isFirstSend `true` if this tick transmitted an actual queued user/control frame.
      * @property payloadSize Size in bytes of the emitted frame (900 bytes for standard frames, 0 if skipped).
+     * @property success Whether the underlying DHT write succeeded.
      */
     data class CoverEvent(
         val timestamp: Long,
@@ -74,7 +81,8 @@ class PoissonTrafficGenerator(
         val isAck: Boolean = false,
         val isBlindRepublish: Boolean = false,
         val isFirstSend: Boolean = false,
-        val payloadSize: Int = 900
+        val payloadSize: Int = 900,
+        val success: Boolean = true
     )
 
     /** Returns whether blind crowdsourced republishing is currently enabled. */
@@ -85,7 +93,7 @@ class PoissonTrafficGenerator(
     fun areReadReceiptsEnabled(): Boolean =
         readReceiptsEnabledProvider?.invoke() ?: isReadReceiptsEnabled
 
-    private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val scope = CoroutineScope(dispatcher + SupervisorJob())
     private val _eventFlow = MutableSharedFlow<CoverEvent>(replay = 50)
 
     /** Shared flow emitting [CoverEvent] records for diagnostics and network visualization. */
@@ -119,7 +127,7 @@ class PoissonTrafficGenerator(
      */
     suspend fun processCoverTrafficTick(delayMs: Long = 0L): CoverEvent {
         if (dhtLeafNode.torTransportMode == org.pqchat.dht.dht.leaf.TorTransportMode.BLOCKED_ERROR) {
-            return CoverEvent(System.currentTimeMillis(), "", delayMs / 1000.0, payloadSize = 0)
+            return CoverEvent(clock(), "", delayMs / 1000.0, payloadSize = 0, success = false)
         }
 
         if (!strictShapingEnabled()) {
@@ -144,7 +152,7 @@ class PoissonTrafficGenerator(
                     } finally {
                         pendingAck.zeroSensitiveMemory()
                     }
-                    val tStart = System.currentTimeMillis()
+                    val tStart = clock()
                     val ok = try {
                         WholeRecordCoding.put(
                             dht = dhtLeafNode,
@@ -159,7 +167,7 @@ class PoissonTrafficGenerator(
                         ackSeed.fill(0)
                         ackPayload.fill(0)
                     }
-                    val rttMs = System.currentTimeMillis() - tStart
+                    val rttMs = clock() - tStart
                     try {
                         researchTelemetryProvider?.invoke()?.recordPacketEvent(
                             role = org.pqchat.dht.research.PacketRole.COVER_ACK_SENT,
@@ -176,13 +184,14 @@ class PoissonTrafficGenerator(
                     } catch (_: Throwable) {}
                     if (ok) decoyTargetPool.registerPopulatedTarget(ackTarget)
                     val event = CoverEvent(
-                        timestamp = System.currentTimeMillis(),
+                        timestamp = clock(),
                         targetHex = CryptoUtils.toHex(ackTarget),
                         intervalSeconds = delayMs / 1000.0,
                         isAck = true,
                         isBlindRepublish = false,
                         isFirstSend = false,
-                        payloadSize = ackPayload.size
+                        payloadSize = ackPayload.size,
+                        success = ok
                     )
                     _eventFlow.emit(event)
                     return event
@@ -277,8 +286,9 @@ class PoissonTrafficGenerator(
                     shards.forEach { it.close() }
                 }
             }
-            if (!isFastMode && isCrowdsourcedEnabled() && blindRepublishPool.size() > 0) {
-                val entry = blindRepublishPool.sampleRandomEntry()
+            val now = clock()
+            if (!isFastMode && isCrowdsourcedEnabled() && blindRepublishPool.size(now) > 0) {
+                val entry = blindRepublishPool.sampleRandomEntry(now)
                 if (entry != null) {
                     return@cover OutboundPoissonFrame(
                         target = entry.target,
@@ -305,7 +315,7 @@ class PoissonTrafficGenerator(
         val queueDelayNanos = queuedFrame?.enqueuedAtNanos?.let { System.nanoTime() - it }
         val outboundFrame = queuedFrame ?: coverProvider()
         val event = if (outboundFrame != null) {
-            val tStart = System.currentTimeMillis()
+            val tStart = clock()
             if (outboundFrame.beforeSend?.invoke() == false) {
                 outboundFrame.onSent?.invoke(false)
                 outboundFrame.sk.fill(0)
@@ -327,7 +337,7 @@ class PoissonTrafficGenerator(
             if (isFirstSend && queueDelayNanos != null) {
                 researchTelemetryProvider?.invoke()?.recordCoverQueueDelay(outboundFrame.transportPacketType, queueDelayNanos)
             }
-            val rttMs = System.currentTimeMillis() - tStart
+            val rttMs = clock() - tStart
             val telemetryRole = when {
                 isAck -> org.pqchat.dht.research.PacketRole.COVER_ACK_SENT
                 isRepublish -> org.pqchat.dht.research.PacketRole.CROWD_REPUBLISH
@@ -351,13 +361,14 @@ class PoissonTrafficGenerator(
             } catch (_: Throwable) {}
             decoyTargetPool.registerPopulatedTarget(outboundFrame.target)
             CoverEvent(
-                timestamp = System.currentTimeMillis(),
+                timestamp = clock(),
                 targetHex = CryptoUtils.toHex(outboundFrame.target),
                 intervalSeconds = delayMs / 1000.0,
                 isAck = isAck,
                 isBlindRepublish = isRepublish,
                 isFirstSend = isFirstSend,
-                payloadSize = outboundFrame.payload.size
+                payloadSize = outboundFrame.payload.size,
+                success = ok
             )
         } else {
             emitDummyCover(delayMs)
@@ -394,7 +405,7 @@ class PoissonTrafficGenerator(
     private suspend fun emitDummyCover(delayMs: Long): CoverEvent {
         val canaryFrame = safetyCanaryProvider?.invoke()
         if (canaryFrame != null) {
-            val tStart = System.currentTimeMillis()
+            val tStart = clock()
             val ok = try {
                 dhtLeafNode.putMutable(
                     target = canaryFrame.target,
@@ -407,7 +418,7 @@ class PoissonTrafficGenerator(
             } finally {
                 canaryFrame.sk.fill(0)
             }
-            val rttMs = System.currentTimeMillis() - tStart
+            val rttMs = clock() - tStart
             try {
                 researchTelemetryProvider?.invoke()?.recordPacketEvent(
                     role = org.pqchat.dht.research.PacketRole.FIRST_SEND,
@@ -427,18 +438,19 @@ class PoissonTrafficGenerator(
                 canaryFrame.onSent?.invoke(ok)
             } catch (_: Throwable) {}
             return CoverEvent(
-                timestamp = System.currentTimeMillis(),
+                timestamp = clock(),
                 targetHex = CryptoUtils.toHex(canaryFrame.target),
                 intervalSeconds = delayMs / 1000.0,
                 isAck = false,
                 isBlindRepublish = false,
                 isFirstSend = true,
-                payloadSize = canaryFrame.payload.size
+                payloadSize = canaryFrame.payload.size,
+                success = ok
             )
         }
 
         if (isFastMode || !strictShapingEnabled()) {
-            return CoverEvent(System.currentTimeMillis(), "", delayMs / 1000.0, payloadSize = 0)
+            return CoverEvent(clock(), "", delayMs / 1000.0, payloadSize = 0, success = false)
         }
 
         val publishedTarget = dhtLeafNode.sendCoverTrafficDummy()
@@ -456,13 +468,14 @@ class PoissonTrafficGenerator(
         } catch (_: Throwable) {}
         decoyTargetPool.registerPopulatedTarget(actualTarget)
         return CoverEvent(
-            timestamp = System.currentTimeMillis(),
+            timestamp = clock(),
             targetHex = CryptoUtils.toHex(actualTarget),
             intervalSeconds = delayMs / 1000.0,
             isAck = false,
             isBlindRepublish = false,
             isFirstSend = false,
-            payloadSize = 900
+            payloadSize = 900,
+            success = publishedTarget != null
         )
     }
 
@@ -474,10 +487,10 @@ class PoissonTrafficGenerator(
         scope.launch {
             while (isRunning) {
                 val delayMs = computeNextIntervalMs()
-                val sleepStartMs = System.currentTimeMillis()
+                val sleepStartMs = clock()
                 delay(delayMs)
                 if (!isRunning) break
-                val actualDelayMs = (System.currentTimeMillis() - sleepStartMs).coerceAtLeast(0L)
+                val actualDelayMs = (clock() - sleepStartMs).coerceAtLeast(0L)
                 val jitterMs = (actualDelayMs - delayMs).coerceAtLeast(0L)
 
                 try {

@@ -36,6 +36,8 @@ class FakeDht(
         get() = dropProbability
         set(value) { dropProbability = value }
 
+    var enableTargetSampling: Boolean = false
+
     val keepalivePingCalls = AtomicInteger(0)
 
     override suspend fun sendKeepalivePing(): Boolean {
@@ -363,5 +365,16 @@ class FakeDht(
     }
 
     fun getStoredCount(): Int = storage.size
+
+    override suspend fun samplePopulatedTargets(maxTargets: Int): List<ByteArray> {
+        if (!enableTargetSampling || maxTargets <= 0) return emptyList()
+        val now = System.currentTimeMillis()
+        return storage.entries
+            .asSequence()
+            .filter { !it.value.isExpired(now) && it.key.length == 40 }
+            .map { CryptoUtils.fromHex(it.key) }
+            .take(maxTargets)
+            .toList()
+    }
 }
 

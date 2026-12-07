@@ -9,7 +9,7 @@ import time
 import socket
 import hashlib
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple, Any, Set
+from typing import Dict, List, Optional, Tuple, Any, Set, Callable
 
 from . import bencode
 from . import ed25519
@@ -141,7 +141,9 @@ class DhtNode:
         is_malicious: bool = False,
         logger: Optional[TelemetryLogger] = None,
         byzantine_behavior: Optional[str] = None,
-        allow_dynamic_peers: bool = True
+        allow_dynamic_peers: bool = True,
+        record_ttl_ms: Optional[int] = None,
+        on_bep44_event: Optional[Callable[[Dict[str, Any]], None]] = None
     ):
         """Initializes a virtual BEP 5/BEP 44 DHT node with routing table and mutable storage."""
         #: 20-byte Kademlia identifier of this node.
@@ -158,6 +160,10 @@ class DhtNode:
         self.byzantine_behavior = byzantine_behavior
         #: Whether non-read-only senders are automatically added to the routing table.
         self.allow_dynamic_peers = allow_dynamic_peers
+        #: Optional retention TTL in milliseconds before stored mutable records expire.
+        self.record_ttl_ms = record_ttl_ms
+        #: Optional callback invoked with redacted event dicts for verified BEP-44 get hits and puts.
+        self.on_bep44_event = on_bep44_event
 
         # Routing table: list of known DhtPeers
         #: Routing table mapping 20-byte peer IDs to DhtPeer records.
@@ -264,6 +270,19 @@ class DhtNode:
         expected = self._generate_token(sender_ip)
         return token == expected
 
+    def _prune_expired(self, current_time_ms: int) -> int:
+        """Evicts stored BEP-44 mutable records whose age exceeds record_ttl_ms."""
+        if self.record_ttl_ms is None:
+            return 0
+        expired_keys = [
+            key
+            for key, rec in self.storage.items()
+            if (current_time_ms - rec.updated_at_ms) > self.record_ttl_ms
+        ]
+        for key in expired_keys:
+            del self.storage[key]
+        return len(expired_keys)
+
     def handle_krpc_message(
         self,
         raw_bytes: bytes,
@@ -327,8 +346,28 @@ class DhtNode:
                         compact_nodes = b"".join(p.to_compact() for p in closest)
                         resp_data["nodes"] = compact_nodes
 
+            elif q_method == "sample_infohashes":
+                # BEP 51 sample_infohashes query returning stored 20-byte target hashes
+                self._prune_expired(current_time_ms)
+                target = args.get("target")
+                if isinstance(target, bytes) and len(target) == 20:
+                    target_hex = target.hex()
+                    closest = self.find_closest_nodes(target, count=self.K)
+                else:
+                    closest = list(self.peers.values())[:self.K]
+                resp_data["nodes"] = b"".join(p.to_compact() for p in closest)
+                stored_targets = [
+                    bytes.fromhex(h)
+                    for h in self.storage.keys()
+                    if len(h) == 40
+                ]
+                resp_data["interval"] = 60
+                resp_data["num"] = len(stored_targets)
+                resp_data["samples"] = b"".join(stored_targets[:20])
+
             elif q_method == "get":
                 # BEP 44 get query
+                self._prune_expired(current_time_ms)
                 target = args.get("target")
                 if isinstance(target, bytes) and len(target) == 20:
                     target_hex = target.hex()
@@ -395,6 +434,16 @@ class DhtNode:
                         seq_val = seq_out
                         if salt_out:
                             resp_data["salt"] = salt_out
+                        if self.on_bep44_event is not None and self.byzantine_behavior is None:
+                            self.on_bep44_event({
+                                "event": "get_hit",
+                                "timestamp_ms": current_time_ms,
+                                "node_port": self.port,
+                                "sender_node_id": sender_node_id.hex() if isinstance(sender_node_id, bytes) else "",
+                                "target_hex": target_hex,
+                                "seq": seq_out,
+                                "v_size": len(v_out),
+                            })
                     else:
                         closest = self.find_closest_nodes(target, count=self.K)
                         compact_nodes = b"".join(p.to_compact() for p in closest)
@@ -402,6 +451,7 @@ class DhtNode:
 
             elif q_method == "put":
                 # BEP 44 put query
+                self._prune_expired(current_time_ms)
                 v = args.get("v")
                 k = args.get("k")
                 sig = args.get("sig")
@@ -449,6 +499,19 @@ class DhtNode:
                                     salt=salt_bytes,
                                     updated_at_ms=current_time_ms
                                 )
+                                if self.on_bep44_event is not None:
+                                    self.on_bep44_event({
+                                        "event": "put",
+                                        "timestamp_ms": current_time_ms,
+                                        "node_port": self.port,
+                                        "sender_node_id": sender_node_id.hex() if isinstance(sender_node_id, bytes) else "",
+                                        "target_hex": target_hex,
+                                        "seq": seq_val,
+                                        "v_size": len(v),
+                                        "v_sha256": hashlib.sha256(v).hexdigest(),
+                                        "k_sha256": hashlib.sha256(k).hexdigest(),
+                                        "sig_sha256": hashlib.sha256(sig).hexdigest(),
+                                    })
 
             # Log event if malicious or observer logging enabled
             if (self.is_malicious or (self.logger is not None)) and self.logger is not None:

@@ -44,6 +44,7 @@ DEFAULT_FORBIDDEN_PLAINTEXTS: Tuple[str, ...] = (
     "Mobile_network_delivery_probe",
     "Rotation_Crypto_State_Probe",
     "Post_Doze_Wake_Verified",
+    "BlindRepublish_Relay_PQC_Probe",
 )
 
 #: Compiled regex matching PEM-encoded private key headers in log lines.

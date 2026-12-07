@@ -200,6 +200,7 @@ class PQChatApplication : Application() {
             repository.flushOutboundPoissonQueueOnChanges(settingsManager.isStrictPoissonShapingEnabled)
         }
         TestRuntimeHooks.observeNetworkProbe(this, appScope)
+        TestRuntimeHooks.observeBlindRepublishProbe(this, appScope)
         appScope.launch {
             settingsManager.transportMode.collect { mode ->
                 dualStackClient.setTransportMode(mode)

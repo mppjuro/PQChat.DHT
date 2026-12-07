@@ -86,6 +86,8 @@ class TestE2eOrchestratorAndWorkflows(unittest.TestCase):
 
         self.assertNotIn("Multi-Emulator ${{ matrix.mode }}", nightly)
         self.assertIn("Multi-Emulator E2E — ${{ matrix.label }}", nightly)
+        self.assertIn("mode: blind_republish", nightly)
+        self.assertIn("--blind-republish", nightly)
         self.assertIn("--no-fast-mode --no-manual-sync", nightly)
         self.assertIn("junit-e2e.xml", nightly)
         self.assertIn("anonymized_screenshots/", nightly)
