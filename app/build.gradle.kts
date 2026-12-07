@@ -291,7 +291,7 @@ dependencies {
     implementation("androidx.activity:activity-compose:1.9.0")
 
     // Compose
-    val composeBom = platform("androidx.compose:compose-bom:2026.11.01")
+    val composeBom = platform("androidx.compose:compose-bom:2026.12.00")
     implementation(composeBom)
     androidTestImplementation(composeBom)
     implementation("androidx.compose.ui:ui")
@@ -319,7 +319,7 @@ dependencies {
     implementation("com.google.zxing:core:3.5.4")
 
     // Biometric Authentication (Optional App Lock)
-    implementation("androidx.biometric:biometric:1.4.0-rc01")
+    implementation("androidx.biometric:biometric:1.4.0")
 
 
     // CameraX (16 KB page-size aligned since 1.4.0+)
