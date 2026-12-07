@@ -62,6 +62,9 @@ fun DiagnosticsScreen(
     val isProfiling by viewModel.isProfiling.collectAsState()
     val sampleCount by viewModel.profileSampleCount.collectAsState()
     val latestSample by viewModel.latestResourceSample.collectAsState()
+    val isSqiSignBenchmarkRunning by viewModel.isSqiSignBenchmarkRunning.collectAsState()
+    val sqiSignBenchmarkResult by viewModel.sqiSignBenchmarkResult.collectAsState()
+    val sqiSignBenchmarkError by viewModel.sqiSignBenchmarkError.collectAsState()
     var sessionLabelInput by remember { mutableStateOf("thesis_run_1") }
     var lastExportStatus by remember { mutableStateOf<String?>(null) }
 
@@ -422,6 +425,18 @@ fun DiagnosticsScreen(
                             fontFamily = FontFamily.Monospace
                         )
                     }
+                }
+            }
+
+            item {
+                Spacer(modifier = Modifier.height(14.dp))
+                SectionCard(title = "SQIsign Level 3 Benchmark") {
+                    SqiSignBenchmarkControl(
+                        isRunning = isSqiSignBenchmarkRunning,
+                        result = sqiSignBenchmarkResult,
+                        error = sqiSignBenchmarkError,
+                        onRunClick = { viewModel.runSqiSignBenchmark() }
+                    )
                 }
             }
         }

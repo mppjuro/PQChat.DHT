@@ -1,5 +1,6 @@
 package org.pqchat.dht.crypto
 
+import kotlinx.coroutines.runBlocking
 import org.junit.AfterClass
 import org.junit.Assert.*
 import org.junit.Test
@@ -81,6 +82,36 @@ class SqiSignEngineTest {
         val decoded = BinaryFrameCodec.unpackAeadFrame(key, frame, aad).payload as BinaryFrameCodec.DecodedPayload.TextMessage
         assertEquals(text, decoded.text)
         assertNull(decoded.sqiSignPublicKey)
+    }
+
+    @Test
+    fun `benchmark measures positive keygen sign and verify averages`() = runBlocking {
+        val result = SqiSignEngine.runBenchmark(iterations = 2)
+        assertEquals(2, result.iterations)
+        assertTrue(result.avgKeyGenMs > 0.0)
+        assertTrue(result.avgSignMs > 0.0)
+        assertTrue(result.avgVerifyMs > 0.0)
+        val summary = result.formatSummary()
+        assertTrue(summary.contains("Avg KeyGen:"))
+        assertTrue(summary.contains("Sign:"))
+        assertTrue(summary.contains("Verify:"))
+        assertTrue(summary.contains("(2 runs)"))
+    }
+
+    @Test
+    fun `benchmark rejects non-positive iteration counts`() {
+        assertThrows(IllegalArgumentException::class.java) {
+            runBlocking { SqiSignEngine.runBenchmark(iterations = 0) }
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            runBlocking { SqiSignEngine.runBenchmark(iterations = -2) }
+        }
+    }
+
+    @Test
+    fun `benchmark summary uses deterministic US number formatting`() {
+        val summary = SqiSignBenchmarkResult(5, 1234.4, 3500.6, 45.2).formatSummary()
+        assertEquals("Avg KeyGen: 1234 ms, Sign: 3501 ms, Verify: 45.2 ms (5 runs)", summary)
     }
 
     private fun signedText(text: String, aad: ByteArray) = BinaryFrameCodec.encodeTextMessage(

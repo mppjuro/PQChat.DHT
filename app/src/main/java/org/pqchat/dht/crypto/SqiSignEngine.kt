@@ -1,5 +1,9 @@
 package org.pqchat.dht.crypto
 
+import java.util.Locale
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import org.bouncycastle.crypto.params.ParametersWithRandom
 import org.bouncycastle.pqc.crypto.sqisign.SQIsignKeyGenerationParameters
 import org.bouncycastle.pqc.crypto.sqisign.SQIsignKeyPairGenerator
@@ -7,6 +11,31 @@ import org.bouncycastle.pqc.crypto.sqisign.SQIsignParameters
 import org.bouncycastle.pqc.crypto.sqisign.SQIsignPrivateKeyParameters
 import org.bouncycastle.pqc.crypto.sqisign.SQIsignPublicKeyParameters
 import org.bouncycastle.pqc.crypto.sqisign.SQIsignSigner
+
+/**
+ * Average timings from a local SQIsign Level 3 benchmark.
+ *
+ * @property iterations Number of measured iterations.
+ * @property avgKeyGenMs Mean key-pair generation time in milliseconds.
+ * @property avgSignMs Mean signing time in milliseconds.
+ * @property avgVerifyMs Mean signature verification time in milliseconds.
+ */
+data class SqiSignBenchmarkResult(
+    val iterations: Int,
+    val avgKeyGenMs: Double,
+    val avgSignMs: Double,
+    val avgVerifyMs: Double
+) {
+    /** Formats mean key generation, signing, and verification times for UI display. */
+    fun formatSummary(): String = String.format(
+        Locale.US,
+        "Avg KeyGen: %.0f ms, Sign: %.0f ms, Verify: %.1f ms (%d runs)",
+        avgKeyGenMs,
+        avgSignMs,
+        avgVerifyMs,
+        iterations
+    )
+}
 
 /** Detached SQIsign Level 3 signatures for direct text frames. */
 object SqiSignEngine {
@@ -61,5 +90,46 @@ object SqiSignEngine {
         } catch (_: RuntimeException) {
             false
         }
+    }
+
+    /** Measures mean key generation, signing, and verification times on [Dispatchers.Default]. */
+    suspend fun runBenchmark(iterations: Int = 5): SqiSignBenchmarkResult = withContext(Dispatchers.Default) {
+        require(iterations > 0) { "Benchmark iterations must be positive" }
+        val message = "PQChat SQIsign Level 3 benchmark payload".toByteArray(Charsets.UTF_8)
+        var keyGenNanos = 0L
+        var signNanos = 0L
+        var verifyNanos = 0L
+
+        repeat(iterations) {
+            ensureActive()
+            var keyPair: ByteArray? = null
+            try {
+                val keyGenStart = System.nanoTime()
+                val generated = generateKeyPair()
+                keyGenNanos += System.nanoTime() - keyGenStart
+                keyPair = generated
+
+                ensureActive()
+                val signStart = System.nanoTime()
+                val signature = sign(generated, message)
+                signNanos += System.nanoTime() - signStart
+
+                val pubKey = publicKey(generated)
+                ensureActive()
+                val verifyStart = System.nanoTime()
+                check(verify(pubKey, message, signature)) { "SQIsign benchmark signature verification failed" }
+                verifyNanos += System.nanoTime() - verifyStart
+            } finally {
+                keyPair?.fill(0)
+            }
+        }
+
+        val divisor = iterations * 1_000_000.0
+        SqiSignBenchmarkResult(
+            iterations = iterations,
+            avgKeyGenMs = keyGenNanos / divisor,
+            avgSignMs = signNanos / divisor,
+            avgVerifyMs = verifyNanos / divisor
+        )
     }
 }

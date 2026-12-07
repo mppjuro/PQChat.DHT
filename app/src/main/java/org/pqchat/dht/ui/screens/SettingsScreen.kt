@@ -54,6 +54,7 @@ import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.core.content.FileProvider
 import kotlin.math.roundToInt
 import kotlinx.coroutines.launch
+import org.pqchat.dht.crypto.SqiSignBenchmarkResult
 import org.pqchat.dht.media.StegoIdentityBackup
 import org.pqchat.dht.ui.viewmodel.ChatViewModel
 
@@ -128,6 +129,9 @@ fun SettingsScreen(
     val isReadReceiptsEnabled by viewModel.isReadReceiptsEnabled.collectAsState()
     val signDirectText by viewModel.settingsManager.signDirectText.collectAsState()
     val signDirectSketch by viewModel.settingsManager.signDirectSketch.collectAsState()
+    val isSqiSignBenchmarkRunning by viewModel.isSqiSignBenchmarkRunning.collectAsState()
+    val sqiSignBenchmarkResult by viewModel.sqiSignBenchmarkResult.collectAsState()
+    val sqiSignBenchmarkError by viewModel.sqiSignBenchmarkError.collectAsState()
     val torState by viewModel.torState.collectAsState()
     val transportMode by viewModel.transportMode.collectAsState()
     val transportPriorityPolicy by viewModel.transportPriorityPolicy.collectAsState()
@@ -1462,6 +1466,12 @@ fun SettingsScreen(
                                 Text(label, color = appColors.textPrimary)
                             }
                         }
+                        SqiSignBenchmarkControl(
+                            isRunning = isSqiSignBenchmarkRunning,
+                            result = sqiSignBenchmarkResult,
+                            error = sqiSignBenchmarkError,
+                            onRunClick = { viewModel.runSqiSignBenchmark() }
+                        )
                     }
 
                     // DHT latency tradeoff info
@@ -3456,4 +3466,57 @@ internal fun formatTransportComparisonLine(
     avgRttMs,
     optimalRepublishMin
 )
+
+/** Button and status readout for running the on-device SQIsign Level 3 benchmark. */
+@Composable
+internal fun SqiSignBenchmarkControl(
+    isRunning: Boolean,
+    result: SqiSignBenchmarkResult?,
+    error: String?,
+    onRunClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val appColors = LocalAppColors.current
+    Column(modifier = modifier.fillMaxWidth()) {
+        OutlinedButton(
+            onClick = onRunClick,
+            enabled = !isRunning,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 8.dp)
+                .testTag("sqisign_benchmark_button")
+        ) {
+            if (isRunning) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(16.dp),
+                    strokeWidth = 2.dp,
+                    color = appColors.primary
+                )
+                Spacer(Modifier.width(8.dp))
+                Text("Running SQIsign Benchmark...", color = appColors.primary)
+            } else {
+                Text("Run SQIsign Benchmark", color = appColors.primary)
+            }
+        }
+        result?.let {
+            Text(
+                text = it.formatSummary(),
+                style = MaterialTheme.typography.bodySmall,
+                color = appColors.primary,
+                fontFamily = FontFamily.Monospace,
+                modifier = Modifier
+                    .padding(top = 6.dp)
+                    .testTag("sqisign_benchmark_result")
+            )
+        }
+        error?.let {
+            Text(
+                text = "Benchmark error: $it",
+                style = MaterialTheme.typography.bodySmall,
+                color = CrimsonDanger,
+                modifier = Modifier.padding(top = 6.dp)
+            )
+        }
+    }
+}
 

@@ -3,6 +3,7 @@ package org.pqchat.dht.ui.viewmodel
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -17,6 +18,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import org.pqchat.dht.crypto.CryptoUtils
+import org.pqchat.dht.crypto.SqiSignBenchmarkResult
+import org.pqchat.dht.crypto.SqiSignEngine
 import org.pqchat.dht.protocol.KeyRevocationManager
 import org.pqchat.dht.data.db.AppDatabase
 import org.pqchat.dht.data.db.ContactEntity
@@ -129,6 +132,38 @@ class ChatViewModel @JvmOverloads constructor(
      */
     fun exportProfilingCsvFile(): java.io.File {
         return resourceProfiler.exportToCsvFile()
+    }
+
+    private val _isSqiSignBenchmarkRunning = MutableStateFlow(false)
+
+    /** Observable flag indicating whether a local SQIsign benchmark is running. */
+    val isSqiSignBenchmarkRunning: StateFlow<Boolean> = _isSqiSignBenchmarkRunning.asStateFlow()
+
+    private val _sqiSignBenchmarkResult = MutableStateFlow<SqiSignBenchmarkResult?>(null)
+
+    /** Most recent [SqiSignBenchmarkResult] produced on this device, or `null`. */
+    val sqiSignBenchmarkResult: StateFlow<SqiSignBenchmarkResult?> = _sqiSignBenchmarkResult.asStateFlow()
+
+    private val _sqiSignBenchmarkError = MutableStateFlow<String?>(null)
+
+    /** Error message from the most recent failed SQIsign benchmark run, or `null`. */
+    val sqiSignBenchmarkError: StateFlow<String?> = _sqiSignBenchmarkError.asStateFlow()
+
+    /** Runs [SqiSignEngine.runBenchmark] in the background and publishes progress and results. */
+    fun runSqiSignBenchmark(iterations: Int = 5) {
+        if (!_isSqiSignBenchmarkRunning.compareAndSet(expect = false, update = true)) return
+        _sqiSignBenchmarkError.value = null
+        viewModelScope.launch {
+            try {
+                _sqiSignBenchmarkResult.value = SqiSignEngine.runBenchmark(iterations)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _sqiSignBenchmarkError.value = e.message ?: "Benchmark failed"
+            } finally {
+                _isSqiSignBenchmarkRunning.value = false
+            }
+        }
     }
 
     /** Observable list of all paired contacts (including Self-Notes loopback). */
