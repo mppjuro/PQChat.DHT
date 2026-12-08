@@ -51,6 +51,18 @@ buildscript {
                     because("Upgrade jose4j to >= 0.9.6 for compressed JWE DoS advisory")
                 }
             }
+            if (g == "org.apache.commons" && n == "commons-lang3") {
+                if (isVersionOlderThan(v, "3.22.0")) {
+                    useVersion("3.22.0")
+                    because("Upgrade Commons Lang3 to >= 3.18.0 for uncontrolled recursion advisory")
+                }
+            }
+            if (g == "org.apache.httpcomponents" && n == "httpclient") {
+                if (isVersionOlderThan(v, "4.5.14")) {
+                    useVersion("4.5.14")
+                    because("Upgrade Apache HttpClient to >= 4.5.13 for XSS advisory")
+                }
+            }
         }
     }
 }
@@ -114,6 +126,18 @@ allprojects {
                 if (isVersionOlderThan(v, "0.9.7")) {
                     useVersion("0.9.7")
                     because("Upgrade jose4j to >= 0.9.6 for compressed JWE DoS advisory")
+                }
+            }
+            if (g == "org.apache.commons" && n == "commons-lang3") {
+                if (isVersionOlderThan(v, "3.22.0")) {
+                    useVersion("3.22.0")
+                    because("Upgrade Commons Lang3 to >= 3.18.0 for uncontrolled recursion advisory")
+                }
+            }
+            if (g == "org.apache.httpcomponents" && n == "httpclient") {
+                if (isVersionOlderThan(v, "4.5.14")) {
+                    useVersion("4.5.14")
+                    because("Upgrade Apache HttpClient to >= 4.5.13 for XSS advisory")
                 }
             }
         }
