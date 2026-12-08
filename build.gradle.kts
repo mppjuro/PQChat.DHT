@@ -1,9 +1,65 @@
+buildscript {
+    fun isVersionOlderThan(current: String?, minimum: String): Boolean {
+        if (current.isNullOrBlank()) return false
+        val currentParts = current.substringBefore("-").split(".").map { it.toIntOrNull() ?: return false }
+        val minParts = minimum.substringBefore("-").split(".").map { it.toIntOrNull() ?: return false }
+        for (i in 0 until maxOf(currentParts.size, minParts.size)) {
+            val c = currentParts.getOrElse(i) { 0 }
+            val m = minParts.getOrElse(i) { 0 }
+            if (c != m) return c < m
+        }
+        return false
+    }
+
+    configurations.configureEach {
+        resolutionStrategy.eachDependency {
+            val g = requested.group
+            val n = requested.name
+            val v = requested.version
+            if (g == "org.bouncycastle" && n in setOf("bcprov-jdk18on", "bcpkix-jdk18on", "bcutil-jdk18on")) {
+                if (isVersionOlderThan(v, "1.87")) {
+                    useVersion("1.87")
+                    because("Upgrade Bouncy Castle to >= 1.85 / 1.84 for Dependabot security advisories")
+                }
+            }
+        }
+    }
+}
+
 plugins {
     id("com.android.application") version "9.5.3" apply false
     id("org.jetbrains.kotlin.plugin.compose") version "2.5.0" apply false
     id("com.google.devtools.ksp") version "2.3.15" apply false
     id("com.google.gms.google-services") version "4.6.0" apply false
     id("org.jetbrains.dokka") version "2.3.0" apply false
+}
+
+private fun isVersionOlderThan(current: String?, minimum: String): Boolean {
+    if (current.isNullOrBlank()) return false
+    val currentParts = current.substringBefore("-").split(".").map { it.toIntOrNull() ?: return false }
+    val minParts = minimum.substringBefore("-").split(".").map { it.toIntOrNull() ?: return false }
+    for (i in 0 until maxOf(currentParts.size, minParts.size)) {
+        val c = currentParts.getOrElse(i) { 0 }
+        val m = minParts.getOrElse(i) { 0 }
+        if (c != m) return c < m
+    }
+    return false
+}
+
+allprojects {
+    configurations.configureEach {
+        resolutionStrategy.eachDependency {
+            val g = requested.group
+            val n = requested.name
+            val v = requested.version
+            if (g == "org.bouncycastle" && n in setOf("bcprov-jdk18on", "bcpkix-jdk18on", "bcutil-jdk18on")) {
+                if (isVersionOlderThan(v, "1.87")) {
+                    useVersion("1.87")
+                    because("Upgrade Bouncy Castle to >= 1.85 / 1.84 for Dependabot security advisories")
+                }
+            }
+        }
+    }
 }
 
 tasks.register<Exec>("generateChangelog") {
