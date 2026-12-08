@@ -1,5 +1,5 @@
 # Dockerfile for Isolated BEP 5 / BEP 44 DHT Testbed & Correlation Suite
-FROM python:3.12-slim
+FROM python:3.15-slim
 
 WORKDIR /app
 
