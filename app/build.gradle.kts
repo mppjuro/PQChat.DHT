@@ -178,6 +178,10 @@ android {
                 }
                 it.systemProperty("junit.jupiter.execution.timeout.default", "5m")
                 it.systemProperty("junit.jupiter.execution.timeout.testable.method.default", "5m")
+                it.systemProperty(
+                    "pqchat.disableDebugMessageLogger",
+                    System.getProperty("pqchat.disableDebugMessageLogger") ?: "true"
+                )
                 val isJazzerFuzzMode = System.getenv("JAZZER_FUZZ") == "1" || System.getProperty("jazzer.fuzz") == "true"
                 val jazzerInstrumentPackages = System.getProperty("jazzer.instrument") ?: if (isJazzerFuzzMode) {
                     "org.pqchat.dht.dht.bencode.**,org.pqchat.dht.dht.krpc.**,org.pqchat.dht.dht.fuzz.**,org.pqchat.dht.crypto.**,org.pqchat.dht.media.**,org.pqchat.dht.protocol.**"
@@ -186,7 +190,7 @@ android {
                 }
                 it.systemProperty("jazzer.instrument", jazzerInstrumentPackages)
                 it.testLogging {
-                    events("passed", "skipped", "failed", "standardOut", "standardError")
+                    events("passed", "skipped", "failed")
                     showExceptions = true
                     showCauses = true
                     showStackTraces = true
@@ -215,6 +219,10 @@ tasks.withType<Test>().configureEach {
     }
     systemProperty("junit.jupiter.execution.timeout.default", "5m")
     systemProperty("junit.jupiter.execution.timeout.testable.method.default", "5m")
+    systemProperty(
+        "pqchat.disableDebugMessageLogger",
+        System.getProperty("pqchat.disableDebugMessageLogger") ?: "true"
+    )
     val isJazzerFuzzMode = System.getenv("JAZZER_FUZZ") == "1" || System.getProperty("jazzer.fuzz") == "true"
     val jazzerInstrumentPackages = System.getProperty("jazzer.instrument") ?: if (isJazzerFuzzMode) {
         "org.pqchat.dht.dht.bencode.**,org.pqchat.dht.dht.krpc.**,org.pqchat.dht.dht.fuzz.**,org.pqchat.dht.crypto.**,org.pqchat.dht.media.**,org.pqchat.dht.protocol.**"
@@ -223,7 +231,7 @@ tasks.withType<Test>().configureEach {
     }
     systemProperty("jazzer.instrument", jazzerInstrumentPackages)
     testLogging {
-        events("passed", "skipped", "failed", "standardOut", "standardError")
+        events("passed", "skipped", "failed")
         showExceptions = true
         showCauses = true
         showStackTraces = true

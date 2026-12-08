@@ -30,7 +30,8 @@ import java.util.concurrent.atomic.AtomicLong
 object MessageDebugLogger {
 
     /** Enables or disables structured debug logging and traffic timeline recording. */
-    var isEnabled: Boolean = BuildConfig.DEBUG
+    var isEnabled: Boolean = BuildConfig.DEBUG &&
+        System.getProperty("pqchat.disableDebugMessageLogger") != "true"
 
     /** Total number of structured log banners emitted since process start. */
     val emitCount = AtomicInteger(0)
