@@ -22,6 +22,13 @@ buildscript {
                     because("Upgrade Bouncy Castle to >= 1.85 / 1.84 for Dependabot security advisories")
                 }
             }
+            if (g == "com.google.guava" && n == "guava") {
+                val target = if (v?.endsWith("-android") == true) "33.7.2-android" else "33.7.2-jre"
+                if (isVersionOlderThan(v, target)) {
+                    useVersion(target)
+                    because("Upgrade Guava to >= 33.7.2 for deserialization DoS advisory")
+                }
+            }
         }
     }
 }
@@ -56,6 +63,13 @@ allprojects {
                 if (isVersionOlderThan(v, "1.87")) {
                     useVersion("1.87")
                     because("Upgrade Bouncy Castle to >= 1.85 / 1.84 for Dependabot security advisories")
+                }
+            }
+            if (g == "com.google.guava" && n == "guava") {
+                val target = if (v?.endsWith("-android") == true) "33.7.2-android" else "33.7.2-jre"
+                if (isVersionOlderThan(v, target)) {
+                    useVersion(target)
+                    because("Upgrade Guava to >= 33.7.2 for deserialization DoS advisory")
                 }
             }
         }
