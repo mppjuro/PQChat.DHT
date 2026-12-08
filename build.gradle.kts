@@ -29,6 +29,16 @@ buildscript {
                     because("Upgrade Guava to >= 33.7.2 for deserialization DoS advisory")
                 }
             }
+            if ((g == "com.fasterxml.jackson" && n == "jackson-bom") ||
+                (g == "com.fasterxml.jackson.core" && n in setOf("jackson-core", "jackson-databind")) ||
+                (g == "com.fasterxml.jackson.module" && n == "jackson-module-kotlin") ||
+                (g == "com.fasterxml.jackson.dataformat" && n == "jackson-dataformat-xml")
+            ) {
+                if (isVersionOlderThan(v, "2.22.4")) {
+                    useVersion("2.22.4")
+                    because("Upgrade Jackson to >= 2.22.3 for ReDoS and databind advisories")
+                }
+            }
         }
     }
 }
@@ -70,6 +80,16 @@ allprojects {
                 if (isVersionOlderThan(v, target)) {
                     useVersion(target)
                     because("Upgrade Guava to >= 33.7.2 for deserialization DoS advisory")
+                }
+            }
+            if ((g == "com.fasterxml.jackson" && n == "jackson-bom") ||
+                (g == "com.fasterxml.jackson.core" && n in setOf("jackson-core", "jackson-databind")) ||
+                (g == "com.fasterxml.jackson.module" && n == "jackson-module-kotlin") ||
+                (g == "com.fasterxml.jackson.dataformat" && n == "jackson-dataformat-xml")
+            ) {
+                if (isVersionOlderThan(v, "2.22.4")) {
+                    useVersion("2.22.4")
+                    because("Upgrade Jackson to >= 2.22.3 for ReDoS and databind advisories")
                 }
             }
         }
