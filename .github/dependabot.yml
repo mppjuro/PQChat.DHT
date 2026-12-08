@@ -1,27 +1,106 @@
 version: 2
 updates:
+  # --- ANDROID / GRADLE ---
   - package-ecosystem: "gradle"
     directory: "/"
     schedule:
       interval: "daily"
     open-pull-requests-limit: 10
+    reviewers:
+      - "mppjuro"
+    commit-message:
+      prefix: "build(deps)"
     groups:
       androidx-and-compose:
         patterns:
           - "androidx.*"
           - "*compose*"
+      testing-libs:
+        patterns:
+          - "junit:*"
+          - "androidx.test.*"
+      kotlin-and-coroutines:
+        patterns:
+          - "org.jetbrains.kotlin.*"
+          - "org.jetbrains.kotlinx.*"
     ignore:
       - dependency-name: "org.bouncycastle:*"
         update-types: ["version-update:semver-major"]
 
+  # --- GITHUB ACTIONS ---
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "daily"
     open-pull-requests-limit: 10
+    reviewers:
+      - "mppjuro"
+    commit-message:
+      prefix: "ci(deps)"
+    groups:
+      actions:
+        patterns:
+          - "*" # Group all GitHub Actions workflow updates into a single PR
+
+  # --- PYTHON (Root project, scripts, and tools) ---
+  - package-ecosystem: "pip"
+    directory: "/"
+    schedule:
+      interval: "daily"
+    open-pull-requests-limit: 5
+    reviewers:
+      - "mppjuro"
+    commit-message:
+      prefix: "build(deps)"
+
+  - package-ecosystem: "pip"
+    directory: "/scripts"
+    schedule:
+      interval: "daily"
+    open-pull-requests-limit: 5
+    reviewers:
+      - "mppjuro"
+    commit-message:
+      prefix: "build(deps)"
+
+  - package-ecosystem: "pip"
+    directory: "/tools"
+    schedule:
+      interval: "daily"
+    open-pull-requests-limit: 5
+    reviewers:
+      - "mppjuro"
+    commit-message:
+      prefix: "build(deps)"
 
   - package-ecosystem: "pip"
     directory: "/tools/threat_sim"
     schedule:
       interval: "daily"
     open-pull-requests-limit: 5
+    reviewers:
+      - "mppjuro"
+    commit-message:
+      prefix: "build(deps)"
+
+  # --- GO (libp2p interop) ---
+  - package-ecosystem: "gomod"
+    directory: "/tools/libp2p_interop"
+    schedule:
+      interval: "daily"
+    open-pull-requests-limit: 5
+    reviewers:
+      - "mppjuro"
+    commit-message:
+      prefix: "build(deps)"
+
+  # --- DOCKER (Testbed) ---
+  - package-ecosystem: "docker"
+    directory: "/tools/testbed"
+    schedule:
+      interval: "daily"
+    open-pull-requests-limit: 5
+    reviewers:
+      - "mppjuro"
+    commit-message:
+      prefix: "ci(deps)"
