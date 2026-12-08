@@ -311,7 +311,6 @@ func startGoLibp2pHost(ctx context.Context, listenPort int, bootstrapAddr string
 		pqchatNamespace: pqchatRecordValidator{},
 	}
 	kad, err := dht.New(
-		ctx,
 		h,
 		dht.Mode(dht.ModeServer),
 		dht.ProtocolPrefix("/pqchat"),
