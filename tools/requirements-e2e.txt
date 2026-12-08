@@ -1,2 +1,2 @@
 Pillow>=13.0.0,<14
-zxing-cpp>=3,<4
+zxing-cpp>=3.2.1,<4
