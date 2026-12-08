@@ -39,6 +39,18 @@ buildscript {
                     because("Upgrade Jackson to >= 2.22.3 for ReDoS and databind advisories")
                 }
             }
+            if (g == "org.jdom" && n == "jdom2") {
+                if (isVersionOlderThan(v, "2.0.6.1")) {
+                    useVersion("2.0.6.1")
+                    because("Upgrade JDOM2 to >= 2.0.6.1 for XXE advisory")
+                }
+            }
+            if (g == "org.bitbucket.b_c" && n == "jose4j") {
+                if (isVersionOlderThan(v, "0.9.7")) {
+                    useVersion("0.9.7")
+                    because("Upgrade jose4j to >= 0.9.6 for compressed JWE DoS advisory")
+                }
+            }
         }
     }
 }
@@ -90,6 +102,18 @@ allprojects {
                 if (isVersionOlderThan(v, "2.22.4")) {
                     useVersion("2.22.4")
                     because("Upgrade Jackson to >= 2.22.3 for ReDoS and databind advisories")
+                }
+            }
+            if (g == "org.jdom" && n == "jdom2") {
+                if (isVersionOlderThan(v, "2.0.6.1")) {
+                    useVersion("2.0.6.1")
+                    because("Upgrade JDOM2 to >= 2.0.6.1 for XXE advisory")
+                }
+            }
+            if (g == "org.bitbucket.b_c" && n == "jose4j") {
+                if (isVersionOlderThan(v, "0.9.7")) {
+                    useVersion("0.9.7")
+                    because("Upgrade jose4j to >= 0.9.6 for compressed JWE DoS advisory")
                 }
             }
         }
