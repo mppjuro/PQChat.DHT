@@ -310,7 +310,7 @@ class KrpcUdpTransport(
         query: KrpcMessage.Query,
         timeoutMs: Long = DhtLeafNode.TIMEOUT_MS
     ): DhtLeafNode.QueryResult = withContext(Dispatchers.IO) {
-        maybeRotateNodeId()
+        maybeRotateNodeId().let {}
         val deferred = CompletableDeferred<KrpcMessage.Response>()
         val txKey = CryptoUtils.toHex(query.transactionId)
         pendingTransactions[txKey] = deferred

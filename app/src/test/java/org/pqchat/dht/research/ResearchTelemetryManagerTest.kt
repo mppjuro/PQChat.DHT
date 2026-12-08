@@ -167,7 +167,8 @@ class ResearchTelemetryManagerTest {
             }
             net.lingala.zip4j.ZipFile(archive, "incorrect".toCharArray()).use { zip ->
                 assertThrows(java.io.IOException::class.java) {
-                    zip.getInputStream(zip.fileHeaders.first()).use { it.readBytes() }
+                    val bytes = zip.getInputStream(zip.fileHeaders.first()).use { it.readBytes() }
+                    fail("Expected IOException when decrypting with wrong password, read ${bytes.size} bytes")
                 }
             }
         } finally {

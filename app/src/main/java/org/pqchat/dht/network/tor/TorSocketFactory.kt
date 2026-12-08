@@ -18,7 +18,9 @@ class TorSocketFactory(
 
     /** Verifies that the Tor SOCKS5 proxy is connected and returns an unbound [Socket]. */
     override fun createSocket(): Socket {
-        proxyAddressProvider() ?: throw IOException("Tor SOCKS5 proxy is not currently connected")
+        if (proxyAddressProvider() == null) {
+            throw IOException("Tor SOCKS5 proxy is not currently connected")
+        }
         // Return unbound socket; will be handled when connected or caller uses custom connection
         return Socket()
     }

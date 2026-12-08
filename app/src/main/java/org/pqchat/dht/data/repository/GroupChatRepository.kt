@@ -452,7 +452,7 @@ internal class GroupChatRepository(
                 remaining.addAll(0, actions.subList(idx, actions.size))
                 break
             }
-            when (val action = actions[idx]) {
+            when (val action = actions[idx] ?: continue) {
                 is ChatRepositoryContext.DeferredGroupControlAction.Invite -> {
                     sendGroupControlInviteInternal(
                         contactId = contactId,

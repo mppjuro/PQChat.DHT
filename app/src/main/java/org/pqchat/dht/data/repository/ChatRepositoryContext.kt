@@ -176,7 +176,7 @@ internal class ChatRepositoryContext(
     fun loadPersistedRevocations() {
         val raw = settingsManager?.loadVerifiedRevocationAlertsJson() ?: return
         if (raw.isBlank()) return
-        runCatching {
+        try {
             val arr = org.json.JSONArray(raw)
             val map = LinkedHashMap<String, KeyRevocationManager.VerifiedRevocationAlert>()
             for (i in 0 until arr.length()) {
@@ -198,12 +198,13 @@ internal class ChatRepositoryContext(
             if (map.isNotEmpty()) {
                 verifiedRevocationAlertsFlow.value = map
             }
+        } catch (_: Throwable) {
         }
     }
 
     private fun persistRevocations(map: Map<String, KeyRevocationManager.VerifiedRevocationAlert>) {
         val sm = settingsManager ?: return
-        runCatching {
+        try {
             val arr = org.json.JSONArray()
             for (alert in map.values) {
                 val obj = org.json.JSONObject()
@@ -220,6 +221,7 @@ internal class ChatRepositoryContext(
                 arr.put(obj)
             }
             sm.saveVerifiedRevocationAlertsJson(arr.toString())
+        } catch (_: Throwable) {
         }
     }
 

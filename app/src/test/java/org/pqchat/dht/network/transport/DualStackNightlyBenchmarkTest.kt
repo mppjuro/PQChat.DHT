@@ -76,9 +76,9 @@ class DualStackNightlyBenchmarkTest {
 
     @AfterEach
     fun restoreDhtFlags() {
-        mainNodes.forEach { runCatching { it.stop() } }
+        mainNodes.forEach { try { it.stop() } catch (_: Throwable) {} }
         mainNodes.clear()
-        libp2pNodes.forEach { runCatching { it.stop() } }
+        libp2pNodes.forEach { try { it.stop() } catch (_: Throwable) {} }
         libp2pNodes.clear()
         DhtLeafNode.isLocalTestbedMode = savedLocalTestbed
         DhtLeafNode.isTestLoopbackMode = savedLoopbackMode
@@ -492,8 +492,8 @@ class DualStackNightlyBenchmarkTest {
                 assertTrue(fallbackVoice.usedFragmentedDhtFallback)
                 assertEquals(TransportBackend.MAINLINE_BEP44, fallbackVoice.finalBackend)
             } finally {
-                runCatching { blackhole.close() }
-                blackholeSockets.forEach { runCatching { it.close() } }
+                try { blackhole.close() } catch (_: Throwable) {}
+                blackholeSockets.forEach { try { it.close() } catch (_: Throwable) {} }
                 bhThread.join(500)
             }
 

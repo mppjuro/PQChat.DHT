@@ -430,7 +430,7 @@ class KademliaRoutingTable(
             launch {
                 try {
                     val query = KrpcMessage.createFindNodeQuery(myNodeIdProvider(), randomTarget)
-                    sendQueryProvider(node, query, if (isLocal) 500L else 1000L)
+                    sendQueryProvider(node, query, if (isLocal) 500L else 1000L).let {}
                 } catch (_: Exception) {
                 }
             }
@@ -442,7 +442,7 @@ class KademliaRoutingTable(
                 launch {
                     try {
                         val query = KrpcMessage.createFindNodeQuery(myNodeIdProvider(), randomTarget)
-                        sendQueryProvider(peer.address, query, if (isLocal) 500L else DhtLeafNode.TIMEOUT_MS)
+                        sendQueryProvider(peer.address, query, if (isLocal) 500L else DhtLeafNode.TIMEOUT_MS).let {}
                     } catch (_: Exception) {
                     }
                 }
@@ -454,7 +454,7 @@ class KademliaRoutingTable(
             launch {
                 try {
                     val query = KrpcMessage.createFindNodeQuery(myNodeIdProvider(), randomTarget)
-                    sendQueryProvider(bootstrapNode, query, DhtLeafNode.BOOTSTRAP_TIMEOUT_MS)
+                    sendQueryProvider(bootstrapNode, query, DhtLeafNode.BOOTSTRAP_TIMEOUT_MS).let {}
                 } catch (_: Exception) {
                 }
             }
@@ -477,7 +477,7 @@ class KademliaRoutingTable(
                         launch {
                             try {
                                 val query = KrpcMessage.createFindNodeQuery(myNodeIdProvider(), secondTarget)
-                                sendQueryProvider(node, query, DhtLeafNode.BOOTSTRAP_TIMEOUT_MS)
+                                sendQueryProvider(node, query, DhtLeafNode.BOOTSTRAP_TIMEOUT_MS).let {}
                             } catch (_: Exception) {
                             }
                         }
@@ -491,7 +491,7 @@ class KademliaRoutingTable(
                 launch {
                     try {
                         val query = KrpcMessage.createFindNodeQuery(myNodeIdProvider(), randomTarget)
-                        sendQueryProvider(peer.address, query, if (isLocal) 500L else DhtLeafNode.TIMEOUT_MS)
+                        sendQueryProvider(peer.address, query, if (isLocal) 500L else DhtLeafNode.TIMEOUT_MS).let {}
                     } catch (_: Exception) {
                     }
                 }
@@ -669,7 +669,7 @@ class KademliaRoutingTable(
         if (DhtLeafNode.isFastTestMode) return CompletableDeferred<Unit>().apply { complete(Unit) }
         return scope.launch {
             try {
-                preWarmTargetProvider(target)
+                preWarmTargetProvider(target).let {}
             } catch (_: Exception) {
             }
         }

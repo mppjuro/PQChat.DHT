@@ -58,7 +58,7 @@ class Libp2pKademliaTransportTest {
 
     @AfterEach
     fun restoreState() {
-        activeTransports.forEach { runCatching { it.stop() } }
+        activeTransports.forEach { try { it.stop() } catch (_: Throwable) {} }
         activeTransports.clear()
         DhtLeafNode.isTestLoopbackMode = savedLoopbackMode
     }
@@ -279,11 +279,11 @@ class Libp2pKademliaTransportTest {
                 assertTrue(proxiedConnections.get() >= 2)
             } finally {
                 socksRunning.set(false)
-                runCatching { socksServer.close() }
+                try { socksServer.close() } catch (_: Throwable) {}
                 socksThread.join(1000)
             }
         } finally {
-            runCatching { canaryServer.close() }
+            try { canaryServer.close() } catch (_: Throwable) {}
             canaryThread.join(1000)
         }
     }
@@ -333,18 +333,18 @@ class Libp2pKademliaTransportTest {
 
             val t1 = Thread {
                 copyQuiet(cIn, upstream.getOutputStream())
-                runCatching { upstream.shutdownOutput() }
+                try { upstream.shutdownOutput() } catch (_: Throwable) {}
             }.apply { isDaemon = true; start() }
             val t2 = Thread {
                 copyQuiet(upstream.getInputStream(), cOut)
-                runCatching { clientSock.shutdownOutput() }
+                try { clientSock.shutdownOutput() } catch (_: Throwable) {}
             }.apply { isDaemon = true; start() }
             t1.join(3000)
             t2.join(3000)
         } catch (_: Exception) {
         } finally {
-            runCatching { upstream?.close() }
-            runCatching { clientSock.close() }
+            try { upstream?.close() } catch (_: Throwable) {}
+            try { clientSock.close() } catch (_: Throwable) {}
         }
     }
 

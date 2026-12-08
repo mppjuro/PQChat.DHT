@@ -105,7 +105,7 @@ class Libp2pInteropAndTorTransportTest {
 
     @AfterEach
     fun tearDown() {
-        activeTransports.forEach { runCatching { it.stop() } }
+        activeTransports.forEach { try { it.stop() } catch (_: Throwable) {} }
         activeTransports.clear()
         DhtLeafNode.isTestLoopbackMode = savedLoopbackMode
     }
@@ -199,7 +199,7 @@ class Libp2pInteropAndTorTransportTest {
 
         fun stop() {
             running.set(false)
-            runCatching { server.close() }
+            try { server.close() } catch (_: Throwable) {}
         }
     }
 
@@ -262,7 +262,7 @@ class Libp2pInteropAndTorTransportTest {
             while (canaryRunning.get()) {
                 val s = try { clearnetCanary.accept() } catch (_: Exception) { break }
                 directLeakHits.incrementAndGet()
-                runCatching { s.close() }
+                try { s.close() } catch (_: Throwable) {}
             }
         }.apply { isDaemon = true; start() }
 
@@ -315,8 +315,8 @@ class Libp2pInteropAndTorTransportTest {
             localConformanceRows.add("| Tor Failure Zero Clearnet Leak | PASS | Fail-closed enforced with 0 direct packets to clearnet canary |")
         } finally {
             canaryRunning.set(false)
-            runCatching { clearnetCanary.close() }
-            runCatching { socksProxy.stop() }
+            try { clearnetCanary.close() } catch (_: Throwable) {}
+            try { socksProxy.stop() } catch (_: Throwable) {}
             canaryThread.join(500)
         }
     }

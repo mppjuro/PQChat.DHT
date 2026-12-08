@@ -353,11 +353,8 @@ class FakeDht(
      */
     fun simulateChurn(fraction: Double = 0.3): Int {
         var evicted = 0
-        val it = storage.entries.iterator()
-        while (it.hasNext()) {
-            it.next()
-            if (Math.random() < fraction) {
-                it.remove()
+        for (key in storage.keys.toList()) {
+            if (Math.random() < fraction && storage.remove(key) != null) {
                 evicted++
             }
         }

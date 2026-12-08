@@ -727,7 +727,8 @@ class TrafficThreatModelStatisticalTest {
         for ((scenarioName, pollAction) in testScenarios) {
             for (cycle in 1..25) {
                 fakeDht.startCycle()
-                pollAction()
+                val receivedAny = pollAction()
+                assertFalse("[$scenarioName cycle #$cycle] Decoy budget test should not receive real messages", receivedAny)
                 fakeDht.endCycle()
                 val countInCycle = fakeDht.cycleCounts.last()
                 assertEquals(

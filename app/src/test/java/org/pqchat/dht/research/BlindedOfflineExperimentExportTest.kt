@@ -353,7 +353,8 @@ class BlindedOfflineExperimentExportTest {
             // Wrong password must fail decryption
             ZipFile(result.archiveFile, "WrongPassword12345".toCharArray()).use { wrongZip ->
                 assertThrows(IOException::class.java) {
-                    wrongZip.getInputStream(wrongZip.fileHeaders.first()).use { it.readBytes() }
+                    val bytes = wrongZip.getInputStream(wrongZip.fileHeaders.first()).use { it.readBytes() }
+                    assertTrue("Expected IOException when decrypting with wrong password, read ${bytes.size} bytes", false)
                 }
             }
         } finally {

@@ -265,7 +265,7 @@ class Libp2pKademliaTransport(
                     }
                     synchronized(this@Libp2pKademliaTransport) {
                         if (serverSocket !== ss || torProxyConfig?.bridgeOnly == true) {
-                            runCatching { client.close() }
+                            try { client.close() } catch (_: Throwable) {}
                         } else {
                             routeSockets.removeAll { it.isClosed }
                             routeSockets.add(client)
@@ -278,14 +278,14 @@ class Libp2pKademliaTransport(
     }
 
     private fun closeListener() {
-        runCatching { serverSocket?.close() }
+        try { serverSocket?.close() } catch (_: Throwable) {}
         serverSocket = null
         acceptJob?.cancel()
         acceptJob = null
     }
 
     private fun closeRouteSockets() {
-        routeSockets.forEach { runCatching { it.close() } }
+        routeSockets.forEach { try { it.close() } catch (_: Throwable) {} }
         routeSockets.clear()
         relayStandbySockets.clear()
         relayReservations.clear()
@@ -448,7 +448,7 @@ class Libp2pKademliaTransport(
             socket.connect(InetSocketAddress(host, port), connectTimeoutOverrideMs)
             socket
         } catch (error: Exception) {
-            runCatching { socket.close() }
+            try { socket.close() } catch (_: Throwable) {}
             throw error
         }
     }
@@ -456,7 +456,7 @@ class Libp2pKademliaTransport(
     @Synchronized
     private fun registerRouteSocket(socket: Socket, generation: Long) {
         if (generation != socketRouteGeneration) {
-            runCatching { socket.close() }
+            try { socket.close() } catch (_: Throwable) {}
             throw IOException("libp2p route changed during connection setup")
         }
         routeSockets.removeAll { it.isClosed }
@@ -1165,7 +1165,7 @@ class Libp2pKademliaTransport(
                 }
             } catch (_: Exception) {
             }
-            runCatching { dialSock?.close() }
+            try { dialSock?.close() } catch (_: Throwable) {}
         }
         return null
     }
@@ -1706,20 +1706,20 @@ class Libp2pKademliaTransport(
                     }
                     lastErr.set("Direct media stream rejected with status=${ack.status}")
                 } catch (ce: CancellationException) {
-                    runCatching { sock?.close() }
+                    try { sock?.close() } catch (_: Throwable) {}
                     throw ce
                 } catch (e: Exception) {
                     lastErr.set(e.message ?: "Direct libp2p media stream failed")
                 } finally {
                     activeSocket.compareAndSet(sock, null)
-                    runCatching { sock?.close() }
+                    try { sock?.close() } catch (_: Throwable) {}
                 }
             }
             false
         }
 
         if (completedWithinTimeout == null) {
-            runCatching { activeSocket.getAndSet(null)?.close() }
+            try { activeSocket.getAndSet(null)?.close() } catch (_: Throwable) {}
             val err = "Timeout waiting for direct libp2p media stream (${effectiveTimeout}ms)"
             lastDirectStreamError = err
             _lastOperationMetrics.set(
@@ -1919,20 +1919,20 @@ class Libp2pKademliaTransport(
                     }
                     lastErr.set("Direct stream rejected with status=${ack.status}")
                 } catch (ce: CancellationException) {
-                    runCatching { sock?.close() }
+                    try { sock?.close() } catch (_: Throwable) {}
                     throw ce
                 } catch (e: Exception) {
                     lastErr.set(e.message ?: "Direct libp2p stream failed")
                 } finally {
                     activeSocket.compareAndSet(sock, null)
-                    runCatching { sock?.close() }
+                    try { sock?.close() } catch (_: Throwable) {}
                 }
             }
             false
         }
 
         if (completedWithinTimeout == null) {
-            runCatching { activeSocket.getAndSet(null)?.close() }
+            try { activeSocket.getAndSet(null)?.close() } catch (_: Throwable) {}
             val err = "Timeout waiting for direct libp2p stream (${effectiveTimeout}ms)"
             lastDirectStreamError = err
             _lastOperationMetrics.set(

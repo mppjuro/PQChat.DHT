@@ -305,9 +305,9 @@ class TransportPriorityFallbackTest {
 
     @AfterEach
     fun tearDown() {
-        activeLibp2pNodes.forEach { runCatching { it.stop() } }
+        activeLibp2pNodes.forEach { try { it.stop() } catch (_: Throwable) {} }
         activeLibp2pNodes.clear()
-        openSockets.forEach { runCatching { it.close() } }
+        openSockets.forEach { try { it.close() } catch (_: Throwable) {} }
         openSockets.clear()
         DhtLeafNode.isTestLoopbackMode = savedLoopbackMode
     }
@@ -568,8 +568,8 @@ class TransportPriorityFallbackTest {
                 }
             }
         } finally {
-            runCatching { blackholeServer.close() }
-            acceptedBlackholeSockets.forEach { runCatching { it.close() } }
+            try { blackholeServer.close() } catch (_: Throwable) {}
+            acceptedBlackholeSockets.forEach { try { it.close() } catch (_: Throwable) {} }
             blackholeThread.join(500)
         }
     }
@@ -796,7 +796,7 @@ class TransportPriorityFallbackTest {
             assertEquals(TransportFailureReason.TOR_BLOCKED, torRes.primaryFailureReason)
             assertEquals(0, canaryAccepts.get(), "Zero direct TCP connections permitted when Tor proxy is offline")
         } finally {
-            runCatching { canaryServer.close() }
+            try { canaryServer.close() } catch (_: Throwable) {}
             canaryThread.join(500)
         }
 

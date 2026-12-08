@@ -3264,7 +3264,7 @@ private fun TorBridgeOptions(
                 )
                 TextButton(
                     enabled = validBridge != null && validBridge != settings.obfs4Bridge,
-                    onClick = { onBridgeSaved(bridge) }
+                    onClick = { onBridgeSaved(bridge).let {} }
                 ) { Text("Save bridge") }
             }
             TorBridgeMode.SNOWFLAKE -> Text(
