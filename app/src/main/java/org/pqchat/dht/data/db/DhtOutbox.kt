@@ -104,18 +104,23 @@ interface DhtOutboxDao {
     @Insert
     suspend fun insertAll(records: List<DhtOutboxRecord>)
 
-    /** Returns up to `limit` eligible outbox records ordered by packet priority class, `nextAttemptAt`, and `id`. */
+    /** Returns up to `limit` eligible outbox records ordered by packet priority class, active group epoch, `nextAttemptAt`, and `id`. */
     @Query("""
         SELECT * FROM dht_outbox
         WHERE nextAttemptAt <= :now AND deadline > :now AND remainingAttempts > 0
           AND (:poissonOnly IS NULL OR (id LIKE 'out/%/poisson/%') = :poissonOnly)
         ORDER BY
-            CASE packetClass
-                WHEN 'URGENT_CONTROL' THEN 0
-                WHEN 'DIRECT_MESSAGE' THEN 1
-                WHEN 'GROUP_MESSAGE' THEN 2
-                WHEN 'IMAGE_CHUNK' THEN 3
-                ELSE 4
+            CASE
+                WHEN packetClass = 'URGENT_CONTROL' THEN 0
+                WHEN packetClass = 'DIRECT_MESSAGE' THEN 1
+                WHEN packetClass = 'GROUP_MESSAGE' AND EXISTS (
+                    SELECT 1 FROM groups g
+                    WHERE substr(dht_outbox.id, 1, 11 + length(g.groupId) + 1) = ('group-data/' || g.groupId || '/')
+                      AND substr(dht_outbox.id, 1, 11 + length(g.groupId) + 1 + length(CAST(g.groupEpoch AS TEXT)) + 1) != ('group-data/' || g.groupId || '/' || CAST(g.groupEpoch AS TEXT) || '/')
+                ) THEN 4
+                WHEN packetClass = 'GROUP_MESSAGE' THEN 2
+                WHEN packetClass = 'IMAGE_CHUNK' THEN 3
+                ELSE 5
             END,
             nextAttemptAt,
             id

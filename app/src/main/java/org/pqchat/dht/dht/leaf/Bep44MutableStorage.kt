@@ -1111,7 +1111,7 @@ class Bep44MutableStorage(
                             salt = salt,
                             readOnly = false
                         )
-                        when (val res = sendQueryWithResultProvider(peer.address, putQuery, if (isLocalMode) 1000L else 3000L)) {
+                        when (val res = sendQueryWithResultProvider(peer.address, putQuery, if (isLocalMode) 2000L else 3000L)) {
                             is DhtLeafNode.QueryResult.Success -> {
                                 ackedAddresses.add(peer.address)
                                 putAcks.incrementAndGet()
@@ -1142,7 +1142,7 @@ class Bep44MutableStorage(
             }
 
             val startPut = System.currentTimeMillis()
-            val maxPutWait = if (isLocalMode) 1000L else 4500L
+            val maxPutWait = if (isLocalMode) 2500L else 4500L
             val requiredAcks = when {
                 isLocalMode -> minOf(8, targetPutNodes.size)
                 isLiveNetwork -> minOf(12, targetPutNodes.size)
@@ -1159,8 +1159,9 @@ class Bep44MutableStorage(
         }
 
         val putOkCount = putAcks.get()
+        val hasTop3LocalAck = !isLocalMode || top3LocalAddrs.isEmpty() || top3LocalAddrs.any { it in ackedAddresses }
         val putSuccess = if (!allowLocalStore || isLiveNetwork) {
-            putOkCount >= 1
+            putOkCount >= 1 && hasTop3LocalAck
         } else {
             true
         }
@@ -1172,11 +1173,11 @@ class Bep44MutableStorage(
             tokensReceived = tokenMap.size,
             putNodesAttempted = putNodesAttemptedCount,
             putNodesSucceeded = putOkCount,
-            dhtError = if (putOkCount > 0) null else (lastOpError ?: lastDhtError.get()),
+            dhtError = if (putSuccess) null else (lastOpError ?: if (putOkCount > 0) "Local testbed PUT missed top-3 closest nodes" else lastDhtError.get()),
             isLiveNetwork = isLiveNetwork
         )
         lastOperationMetrics.set(finalMetrics)
-        if (putOkCount > 0) {
+        if (putSuccess) {
             lastDhtError.set(null)
         } else if (finalMetrics.dhtError != null) {
             lastDhtError.set(finalMetrics.dhtError)

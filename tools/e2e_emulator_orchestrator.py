@@ -4172,7 +4172,7 @@ class MultiEmulatorOrchestrator:
                 return
             self.sleep(1.0)
 
-            for _ in range(10):
+            for _ in range(22):
                 if self.bob.find_node(test_tag="settings_pin_setup_button"):
                     break
                 self.bob.scroll_down()
@@ -4189,7 +4189,7 @@ class MultiEmulatorOrchestrator:
             self.bob.click_element(test_tag="pin_dialog_confirm_button", auto_scroll=False)
             self.sleep(0.6)
 
-            for _ in range(6):
+            for _ in range(10):
                 if self.bob.find_node(test_tag="settings_duress_pin_setup_button"):
                     break
                 self.bob.scroll_down()

@@ -27,6 +27,8 @@ import org.pqchat.dht.data.db.AppDatabase
 import org.pqchat.dht.data.db.ContactEntity
 import org.pqchat.dht.data.db.DirectSignatureKey
 import org.pqchat.dht.data.db.DhtOutboxRecord
+import org.pqchat.dht.data.db.GroupEntity
+import org.pqchat.dht.data.db.GroupMemberEntity
 import org.pqchat.dht.data.settings.AppSettingsManager
 import org.pqchat.dht.data.settings.AttachmentCoding
 import org.pqchat.dht.dht.bencode.Bencode
@@ -39,6 +41,7 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import java.util.Collections
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import javax.crypto.spec.SecretKeySpec
@@ -416,6 +419,176 @@ class DirectDhtOutboxRestartTest {
             repo.closeAndJoin()
             db.close()
             context.deleteDatabase(dbName)
+        }
+    }
+
+    @Test
+    fun `superseded epoch records sort below active epoch even after defer expires`() = runBlocking {
+        val dbName = "epoch-sort.db"
+        val db = Room.databaseBuilder(context, AppDatabase::class.java, dbName).build()
+        val now = System.currentTimeMillis()
+        val groupId = "g-sort"
+        val payload = ByteArray(BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES) { 0x42 }
+        fun groupRecord(epoch: Int, counter: Int, nextAttemptAt: Long): DhtOutboxRecord {
+            val seed = CryptoUtils.secureRandomBytes(32)
+            val pair = Ed25519Engine.generateKeyPairFromSeed(seed)
+            try {
+                return DhtOutboxRecord.signed(
+                    id = "group-data/$groupId/$epoch/$counter/0",
+                    messageId = null,
+                    target = Ed25519Engine.computeTarget(pair.publicKey),
+                    value = payload,
+                    seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                    seed = seed,
+                    packetClass = PacketClass.GROUP_MESSAGE.name,
+                    nextAttemptAt = nextAttemptAt,
+                    deadline = now + 120_000L,
+                    remainingAttempts = 4
+                )
+            } finally {
+                pair.seed.fill(0)
+                seed.fill(0)
+            }
+        }
+
+        val putOrder = Collections.synchronizedList(mutableListOf<String>())
+        val recordingTransport = object : DhtClient by dht {
+            override suspend fun putMutablePreSigned(
+                target: ByteArray,
+                v: ByteArray,
+                seq: Long,
+                salt: ByteArray?,
+                pk: ByteArray,
+                sig: ByteArray,
+                skipLocalStore: Boolean
+            ): Boolean {
+                putOrder.add(CryptoUtils.toHex(target))
+                return dht.putMutablePreSigned(target, v, seq, salt, pk, sig, skipLocalStore)
+            }
+        }
+        val repo = ChatRepository(db, recordingTransport, isStrictPoissonShapingEnabled = false).apply {
+            enableDecoyGets = false
+            researchTelemetryProvider = { null }
+        }
+        try {
+            delay(100)
+            db.groupDao().insertOrUpdate(
+                GroupEntity(
+                    groupId = groupId,
+                    groupName = "Epoch Sort Group",
+                    myMemberId = UUID.randomUUID().toString(),
+                    myChainKeyOut = CryptoUtils.secureRandomBytes(64),
+                    myCounterOut = 0,
+                    groupEpoch = 2L,
+                    createdAt = now,
+                    lastActive = now,
+                    isActive = true
+                )
+            )
+            // Epoch 1 records have older nextAttemptAt and lexicographically smaller IDs than Epoch 2,
+            // simulating an expired defer window after rekey.
+            val epoch1Records = List(60) { counter -> groupRecord(1, counter, now - 10_000L) }
+            val epoch2Records = List(3) { counter -> groupRecord(2, counter, now) }
+            val epoch2Targets = epoch2Records.map { CryptoUtils.toHex(it.target) }.toSet()
+            db.dhtOutboxDao().insertAll(epoch1Records + epoch2Records)
+
+            repo.publishPendingDhtWrites()
+
+            assertEquals(63, putOrder.size)
+            assertEquals(
+                "Active epoch 2 records must drain before superseded epoch 1 records",
+                epoch2Targets,
+                putOrder.take(3).toSet()
+            )
+        } finally {
+            repo.closeAndJoin()
+            db.close()
+            context.deleteDatabase(dbName)
+        }
+    }
+
+    @Test
+    fun `durable group poll close retries transient put failure`() = runBlocking {
+        val dbAliceName = "poll-retry-alice.db"
+        val dbBobName = "poll-retry-bob.db"
+        val aliceDb = Room.databaseBuilder(context, AppDatabase::class.java, dbAliceName).build()
+        val bobDb = Room.databaseBuilder(context, AppDatabase::class.java, dbBobName).build()
+
+        val failNextPut = AtomicBoolean(false)
+        val flakyAliceDht = object : DhtClient by dht {
+            override suspend fun putMutablePreSigned(
+                target: ByteArray,
+                v: ByteArray,
+                seq: Long,
+                salt: ByteArray?,
+                pk: ByteArray,
+                sig: ByteArray,
+                skipLocalStore: Boolean
+            ): Boolean {
+                if (failNextPut.compareAndSet(true, false)) {
+                    return false
+                }
+                return dht.putMutablePreSigned(target, v, seq, salt, pk, sig, skipLocalStore)
+            }
+        }
+        val aliceRepo = ChatRepository(aliceDb, flakyAliceDht, isStrictPoissonShapingEnabled = false).apply {
+            isFastTestMode = true
+            enableDecoyGets = false
+            researchTelemetryProvider = { null }
+        }
+        val bobRepo = ChatRepository(bobDb, dht, isStrictPoissonShapingEnabled = false).apply {
+            isFastTestMode = true
+            enableDecoyGets = false
+            researchTelemetryProvider = { null }
+        }
+        try {
+            val now = System.currentTimeMillis()
+            val groupId = UUID.randomUUID().toString()
+            val aliceMemberId = UUID.randomUUID().toString()
+            val bobMemberId = UUID.randomUUID().toString()
+            val aliceKey = CryptoUtils.secureRandomBytes(64)
+            val bobKey = CryptoUtils.secureRandomBytes(64)
+
+            aliceDb.groupDao().insertOrUpdate(
+                GroupEntity(groupId, "Poll Retry Group", aliceMemberId, aliceKey.copyOf(), 0, 1L, now, now, true)
+            )
+            aliceDb.groupMemberDao().insertOrUpdate(
+                GroupMemberEntity(groupId, bobMemberId, null, "Bob", bobKey.copyOf(), 0, joinedAt = now, isActive = true)
+            )
+            bobDb.groupDao().insertOrUpdate(
+                GroupEntity(groupId, "Poll Retry Group", bobMemberId, bobKey.copyOf(), 0, 1L, now, now, true)
+            )
+            bobDb.groupMemberDao().insertOrUpdate(
+                GroupMemberEntity(groupId, aliceMemberId, null, "Alice", aliceKey.copyOf(), 0, joinedAt = now, isActive = true)
+            )
+
+            val pollId = aliceRepo.createGroupPoll(groupId, "Ship fix?", listOf("Yes", "No"), isMultiChoice = false)
+            assertNotNull(pollId)
+            bobRepo.pollGroupIncoming(groupId)
+            val createdPoll = bobDb.pollDao().getPoll(pollId!!)
+            assertNotNull("Bob must receive initial GroupPollCreate", createdPoll)
+            assertFalse(createdPoll!!.isClosed)
+
+            failNextPut.set(true)
+            assertTrue(aliceRepo.closeGroupPoll(groupId, pollId))
+
+            bobRepo.pollGroupIncoming(groupId)
+            assertFalse("Poll close has not yet reached DHT after transient failure", bobDb.pollDao().getPoll(pollId)!!.isClosed)
+
+            aliceDb.openHelper.writableDatabase.execSQL(
+                "UPDATE dht_outbox SET nextAttemptAt = 0 WHERE id LIKE ?",
+                arrayOf("group-data/$groupId/%/poll-close")
+            )
+            aliceRepo.publishPendingDhtWrites()
+            bobRepo.pollGroupIncoming(groupId)
+            assertTrue("Bob must observe Closed poll after durable outbox retry", bobDb.pollDao().getPoll(pollId)!!.isClosed)
+        } finally {
+            aliceRepo.closeAndJoin()
+            bobRepo.closeAndJoin()
+            aliceDb.close()
+            bobDb.close()
+            context.deleteDatabase(dbAliceName)
+            context.deleteDatabase(dbBobName)
         }
     }
 

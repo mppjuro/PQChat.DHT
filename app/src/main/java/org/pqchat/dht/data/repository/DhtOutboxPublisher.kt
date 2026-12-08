@@ -1,6 +1,7 @@
 package org.pqchat.dht.data.repository
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
@@ -8,6 +9,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 import org.pqchat.dht.data.db.DhtOutboxDao
 import org.pqchat.dht.data.db.DhtOutboxRecord
 import org.pqchat.dht.dht.leaf.TorTransportMode
@@ -16,6 +18,7 @@ import org.pqchat.dht.traffic.OutboundPoissonFrame
 import org.pqchat.dht.traffic.PacketClass
 import org.pqchat.dht.traffic.putScheduledFrame
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Claims due records from the persistent DHT outbox and dispatches them either into the strict
@@ -24,20 +27,21 @@ import java.util.concurrent.ConcurrentHashMap
 internal class DhtOutboxPublisher(private val ctx: ChatRepositoryContext) {
     private val lock = Mutex()
     private val directSendSemaphore = Semaphore(DIRECT_SEND_CONCURRENCY)
-    private val attachmentSendSemaphore = Semaphore(DIRECT_SEND_CONCURRENCY - 1)
+    private val activeAttachmentSends = AtomicInteger(0)
     private val queuedIds = ConcurrentHashMap.newKeySet<String>()
 
     private fun buildFrame(
         dao: DhtOutboxDao,
         record: DhtOutboxRecord,
-        synchronizeDbAccess: Boolean
+        synchronizeDbAccess: Boolean,
+        preClaimed: Boolean = false
     ): OutboundPoissonFrame {
         val retryGapMs = if (ctx.isFastTestMode) FAST_RETRY_GAP_MS else RETRY_GAP_MS
         val packetClass = PacketClass.valueOf(record.packetClass)
         val isDhtFallback = record.id.contains("/dht-fallback/")
         val telemetry = ctx.researchTelemetry
         val messageId = record.messageId
-        var claimed = false
+        var claimed = preClaimed
         val inferredPacketType = when {
             record.id.contains("/vector") || record.id.startsWith("out/") -> TransportPacketType.VECTOR_GRAPHIC
             record.id.contains("/voice") -> TransportPacketType.VOICE_NOTE_LPC10
@@ -61,13 +65,15 @@ internal class DhtOutboxPublisher(private val ctx: ChatRepositoryContext) {
                 { telemetry.mediaFallbackTiming(messageId, System.nanoTime()) }
             } else null,
             onDhtFallbackCompleted = telemetry?.let { it::recordFallbackTiming },
-            beforeSend = {
-                suspend fun claimRecord(): Boolean {
-                    val attemptAt = System.currentTimeMillis()
-                    claimed = dao.claim(record.id, attemptAt, attemptAt + retryGapMs) == 1
-                    return claimed
+            beforeSend = if (preClaimed) null else {
+                suspend {
+                    suspend fun claimRecord(): Boolean {
+                        val attemptAt = System.currentTimeMillis()
+                        claimed = dao.claim(record.id, attemptAt, attemptAt + retryGapMs) == 1
+                        return claimed
+                    }
+                    if (synchronizeDbAccess) lock.withLock { claimRecord() } else claimRecord()
                 }
-                if (synchronizeDbAccess) lock.withLock { claimRecord() } else claimRecord()
             },
             onSent = { sent ->
                 try {
@@ -99,6 +105,42 @@ internal class DhtOutboxPublisher(private val ctx: ChatRepositoryContext) {
         )
     }
 
+    private suspend fun claimNextDirectRecord(
+        dao: DhtOutboxDao,
+        retryGapMs: Long
+    ): DhtOutboxRecord? = lock.withLock {
+        if (ctx.isStrictPoissonShaping() || ctx.dhtLeafNode.torTransportMode == TorTransportMode.BLOCKED_ERROR) {
+            return@withLock null
+        }
+        val now = System.currentTimeMillis()
+        dao.purgeUnavailable(now)
+        val fetchLimit = minOf(MAX_PER_PASS, DIRECT_SEND_CONCURRENCY + queuedIds.size + 4)
+        val due = dao.getDue(now, fetchLimit, poissonOnly = false)
+        var selected: DhtOutboxRecord? = null
+        try {
+            for (record in due) {
+                if (record.id in queuedIds) continue
+                val isAttachment = record.packetClass == PacketClass.IMAGE_CHUNK.name
+                if (isAttachment && activeAttachmentSends.get() >= DIRECT_SEND_CONCURRENCY - 1) {
+                    // Higher-priority classes precede IMAGE_CHUNK in getDue; keep 1 permit free for chat.
+                    break
+                }
+                if (dao.claim(record.id, now, now + retryGapMs) != 1) continue
+                queuedIds.add(record.id)
+                if (isAttachment) activeAttachmentSends.incrementAndGet()
+                selected = record
+                break
+            }
+            selected
+        } finally {
+            for (record in due) {
+                if (record !== selected) {
+                    record.value.zeroSensitiveMemory()
+                }
+            }
+        }
+    }
+
     /**
      * Purges expired outbox records and publishes due records either by enqueueing them into
      * `OutboundPoissonQueue` (when strict Poisson shaping is active) or by executing bounded
@@ -121,67 +163,46 @@ internal class DhtOutboxPublisher(private val ctx: ChatRepositoryContext) {
         }
         if (strict) return
 
-        for (pass in 0 until MAX_DIRECT_PASSES) {
-            var dueCount = 0
-            val batch = lock.withLock {
-                if (ctx.isStrictPoissonShaping() || ctx.dhtLeafNode.torTransportMode == TorTransportMode.BLOCKED_ERROR) {
-                    return@withLock emptyList()
-                }
-                val now = System.currentTimeMillis()
-                dao.purgeUnavailable(now)
-                val due = dao.getDue(now, DIRECT_BATCH_SIZE, poissonOnly = false)
-                dueCount = due.size
-                due.filter { record ->
-                    val queued = queuedIds.add(record.id)
-                    if (!queued) {
-                        record.value.zeroSensitiveMemory()
-                    }
-                    queued
-                }
-            }
-            if (batch.isEmpty()) break
-
-            coroutineScope {
-                batch.map { record ->
-                    launch {
-                        val frame = buildFrame(dao, record, synchronizeDbAccess = true)
-                        var sent = false
-                        try {
-                            suspend fun publish() {
-                                directSendSemaphore.withPermit {
-                                    if (!ctx.isStrictPoissonShaping() &&
-                                        ctx.dhtLeafNode.torTransportMode != TorTransportMode.BLOCKED_ERROR
-                                    ) {
-                                        // The claim checks the current schedule after waiting for a send permit.
-                                        sent = ctx.dhtLeafNode.putScheduledFrame(frame)
-                                    }
-                                    if (sent) ctx.decoyTargetPool.registerPopulatedTarget(frame.target)
+        val retryGapMs = if (ctx.isFastTestMode) FAST_RETRY_GAP_MS else RETRY_GAP_MS
+        coroutineScope {
+            List(DIRECT_SEND_CONCURRENCY) {
+                launch {
+                    for (processed in 0 until MAX_DIRECT_RECORDS_PER_WORKER) {
+                        val continueLoop = directSendSemaphore.withPermit {
+                            val record = claimNextDirectRecord(dao, retryGapMs) ?: return@withPermit false
+                            val isAttachment = record.packetClass == PacketClass.IMAGE_CHUNK.name
+                            val frame = buildFrame(dao, record, synchronizeDbAccess = true, preClaimed = true)
+                            var sent = false
+                            try {
+                                if (!ctx.isStrictPoissonShaping() &&
+                                    ctx.dhtLeafNode.torTransportMode != TorTransportMode.BLOCKED_ERROR
+                                ) {
+                                    sent = ctx.dhtLeafNode.putScheduledFrame(frame)
+                                }
+                                if (sent) ctx.decoyTargetPool.registerPopulatedTarget(frame.target)
+                            } catch (error: CancellationException) {
+                                throw error
+                            } catch (e: Exception) {
+                                org.pqchat.dht.debug.SecureLog.w("DhtOutboxPublisher", "Outbox publish failed (${e.javaClass.simpleName}: ${e.message})")
+                            } finally {
+                                if (isAttachment) activeAttachmentSends.decrementAndGet()
+                                withContext(NonCancellable) {
+                                    frame.onSent?.invoke(sent)
                                 }
                             }
-                            if (frame.packetClass == PacketClass.IMAGE_CHUNK) {
-                                attachmentSendSemaphore.withPermit { publish() }
-                            } else {
-                                publish()
-                            }
-                        } catch (error: CancellationException) {
-                            throw error
-                        } catch (e: Exception) {
-                            org.pqchat.dht.debug.SecureLog.w("DhtOutboxPublisher", "Outbox publish failed (${e.javaClass.simpleName}: ${e.message})")
-                        } finally {
-                            frame.onSent?.invoke(sent)
+                            true
                         }
+                        if (!continueLoop) break
                     }
-                }.joinAll()
-            }
-            if (dueCount < DIRECT_BATCH_SIZE) break
+                }
+            }.joinAll()
         }
     }
 
     /** Batching, concurrency, retry backoff, and refresh interval constants for outbox publishing. */
     companion object {
         private const val MAX_PER_PASS = 128
-        private const val DIRECT_BATCH_SIZE = 24
-        private const val MAX_DIRECT_PASSES = 32
+        private const val MAX_DIRECT_RECORDS_PER_WORKER = 128
         private const val DIRECT_SEND_CONCURRENCY = 6
         private const val RETRY_GAP_MS = 15_000L
         private const val FAST_RETRY_GAP_MS = 2_000L

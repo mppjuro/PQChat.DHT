@@ -1273,6 +1273,12 @@ class ChatViewModel @JvmOverloads constructor(
                                         } catch (_: Exception) {
                                         }
                                     }
+                                    val publishOutboxJob = async {
+                                        try {
+                                            repository.publishPendingDhtWrites()
+                                        } catch (_: Exception) {
+                                        }
+                                    }
                                     repository.pollGroupIncoming(group.groupId)
                                     val updatedMembers = repository.getGroupMembers(group.groupId)
                                     val hasMissingKeys = updatedMembers.any {
@@ -1281,6 +1287,7 @@ class ChatViewModel @JvmOverloads constructor(
                                     repository.relayMissingGroupKeys(group.groupId, force = hasMissingKeys)
                                     republishJob.await()
                                     retransmitJob.await()
+                                    publishOutboxJob.await()
                                 }
                             } else {
                                 repository.pollContactIncoming(currentSelectedId)
