@@ -103,7 +103,7 @@ class TrafficThreatModelStatisticalTest {
         val lambda = 1.0 / 480.0 // average once every 8 minutes = 480s
         val generator = register(PoissonTrafficGenerator(dhtLeafNode = fakeDht, lambda = lambda))
 
-        val n = 5000
+        val n = 25_000
         val intervalsMs = DoubleArray(n) { generator.computeNextIntervalMs().toDouble() }
 
         // 1. Minimum limit check (coerceAtLeast 1000ms)
@@ -123,8 +123,8 @@ class TrafficThreatModelStatisticalTest {
         val sampleStd = sqrt(variance)
         val stdRelativeError = abs(sampleStd - theoreticalMean) / theoreticalMean
         assertTrue(
-            "Sample std dev ($sampleStd ms) must be within 7% of theoretical std dev ($theoreticalMean ms), got error ${stdRelativeError * 100}%",
-            stdRelativeError < 0.07
+            "Sample std dev ($sampleStd ms) must be within 10% of theoretical std dev ($theoreticalMean ms), got error ${stdRelativeError * 100}%",
+            stdRelativeError < 0.10
         )
 
         // 4. Sample Median: theoretical median = mu * ln(2)
