@@ -13,6 +13,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
@@ -1715,7 +1716,8 @@ class ChatViewModel @JvmOverloads constructor(
      */
     private var aliceHandshakeJob: Job? = null
     private var bobHandshakeJob: Job? = null
-    private var bobRepublishJob: Job? = null
+    private var bobRetryJob: Job? = null
+    private var bobPostSuccessRepublishJob: Job? = null
     private val handshakeRepublishScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
     /**
@@ -1751,7 +1753,7 @@ class ChatViewModel @JvmOverloads constructor(
                     if (attempts % 2 == 0) {
                         dhtLeafNode.targetRouteCache.remove(aliceInit.target0)
                     }
-                    if (isLive && attempts % 4 == 0 && transportClient.getActivePeerCount() < org.pqchat.dht.dht.leaf.DhtLeafNode.MIN_HEALTHY_ROUTING_TABLE_SIZE) {
+                    if (attempts % 4 == 0 && transportClient.getActivePeerCount() < org.pqchat.dht.dht.leaf.DhtLeafNode.MIN_HEALTHY_ROUTING_TABLE_SIZE) {
                         transportClient.rebootstrap(force = true)
                     }
                     val coding = settingsManager.attachmentCoding.value
@@ -1760,7 +1762,7 @@ class ChatViewModel @JvmOverloads constructor(
                         baseTarget = aliceInit.target0,
                         baseSeed = target0Seed,
                         discoveryEnabled = coding != AttachmentCoding.OFF,
-                        timeoutMs = if (isLive) 3000L else org.pqchat.dht.dht.leaf.DhtLeafNode.FAST_GET_TIMEOUT_MS,
+                        timeoutMs = if (isLive) 3000L else 1500L,
                         packetType = org.pqchat.dht.network.transport.TransportPacketType.HANDSHAKE
                     )
                     if (record != null) {
@@ -1865,6 +1867,8 @@ class ChatViewModel @JvmOverloads constructor(
             org.pqchat.dht.debug.SecureLog.w("BobHandshake", "Bob handshake is already running, ignoring duplicate invocation")
             return
         }
+        bobRetryJob?.cancel()
+        bobRetryJob = null
         bobHandshakeJob?.cancel()
         bobHandshakeJob = viewModelScope.launch(Dispatchers.IO) {
             _isHandshaking.value = true
@@ -2029,8 +2033,8 @@ class ChatViewModel @JvmOverloads constructor(
                         val target0Copy = bobResult.target0.copyOf()
                         val frameCopy = bobResult.frame.copyOf()
                         val edPrivateKeySeedCopy = bobResult.edPrivateKeySeed.copyOf()
-                        bobRepublishJob?.cancel()
-                        bobRepublishJob = handshakeRepublishScope.launch {
+                        bobPostSuccessRepublishJob?.cancel()
+                        bobPostSuccessRepublishJob = handshakeRepublishScope.launch {
                             try {
                                 val delays = if (org.pqchat.dht.dht.leaf.DhtLeafNode.isFastTestMode) {
                                     listOf(2000L, 5000L, 9000L, 14000L, 20000L, 30000L)
@@ -2090,12 +2094,14 @@ class ChatViewModel @JvmOverloads constructor(
         intervalMs: Long = 15_000L,
         coding: AttachmentCoding = settingsManager.attachmentCoding.value
     ) {
-        bobRepublishJob?.cancel()
-        bobRepublishJob = handshakeRepublishScope.launch {
+        bobRetryJob?.cancel()
+        val effectiveIntervalMs = if (DhtLeafNode.isFastTestMode) minOf(intervalMs, 3_000L) else intervalMs
+        bobRetryJob = handshakeRepublishScope.launch {
+            val myRetryJob = coroutineContext.job
             try {
                 var republishCount = 0
                 while (isActive && republishCount < 40) {
-                    delay(intervalMs)
+                    delay(effectiveIntervalMs)
                     if (!isActive) break
                     republishCount++
                     if (transportClient.getActivePeerCount() < 16) {
@@ -2198,8 +2204,10 @@ class ChatViewModel @JvmOverloads constructor(
                 }
             } finally {
                 bobResult.destroySensitiveKeys()
-                bobRepublishJob = null
-                isBobHandshakeProcessing.set(false)
+                if (bobRetryJob === myRetryJob) {
+                    bobRetryJob = null
+                    isBobHandshakeProcessing.set(false)
+                }
             }
         }
     }
@@ -2306,7 +2314,9 @@ class ChatViewModel @JvmOverloads constructor(
         aliceHandshakeJob = null
         bobHandshakeJob?.cancel()
         bobHandshakeJob = null
-        // bobRepublishJob is preserved across resetHandshakeState to complete background republishes to DHT
+        bobRetryJob?.cancel()
+        bobRetryJob = null
+        // bobPostSuccessRepublishJob is preserved across resetHandshakeState to complete background replica refreshes for Alice
         isBobHandshakeProcessing.set(false)
         _bobHandshakeDetail.value = null
         setBobHandshakeStatus(BobHandshakeStatus.IDLE)
@@ -2513,7 +2523,10 @@ class ChatViewModel @JvmOverloads constructor(
         super.onCleared()
         voiceRecorder.cancel()
         voicePlayer.stop()
-        bobRepublishJob?.cancel()
+        bobRetryJob?.cancel()
+        bobRetryJob = null
+        bobPostSuccessRepublishJob?.cancel()
+        bobPostSuccessRepublishJob = null
         handshakeRepublishScope.cancel()
         resetHandshakeState()
         if (app == null) {

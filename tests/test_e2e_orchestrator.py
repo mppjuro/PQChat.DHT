@@ -98,6 +98,110 @@ class TestE2eOrchestratorAndWorkflows(unittest.TestCase):
         self.assertIn("pull_request:", commit_wf)
         self.assertIn("junit-e2e.xml", commit_wf)
         self.assertIn("scripts/audit_logcat_security.py", commit_wf)
+        self.assertIn("./gradlew --stop", commit_wf)
+        self.assertIn("--skip-debloat", commit_wf)
+
+    def test_handshake_diag_redaction_and_node_state_helpers(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dev = e2e.AdbDevice("emulator-5560", "Dave", Path(tmpdir), dry_run=True)
+            dev.dry_run = False
+            xml_tree = ET.fromstring(
+                '<hierarchy>'
+                '<node resource-id="handshake_encapsulate_button" enabled="false" text="Encapsulate" />'
+                '<node resource-id="bob_handshake_status" enabled="true">'
+                '<node text="Put failed target=0123456789abcdef0123456789abcdef sas=1234-5678" />'
+                '</node>'
+                '</hierarchy>'
+            )
+            with patch.object(dev, "dump_ui", return_value=xml_tree):
+                self.assertFalse(dev.is_node_enabled("handshake_encapsulate_button"))
+                self.assertTrue(dev.is_node_enabled("bob_handshake_status"))
+                self.assertIsNone(dev.is_node_enabled("missing_tag"))
+                status_text = dev.get_node_subtree_text("bob_handshake_status")
+                sanitized = e2e._sanitize_handshake_diag(status_text)
+                self.assertIn("<hex>", sanitized)
+                self.assertIn("<sas>", sanitized)
+                self.assertNotIn("0123456789abcdef0123456789abcdef", sanitized)
+                self.assertNotIn("1234-5678", sanitized)
+            self.assertEqual(e2e._sanitize_handshake_diag(None), "<none>")
+
+    def test_perform_pair_handshake_retaps_dropped_encapsulate_tap(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            args = e2e.parse_args(["--nodes", "4", "--dry-run", "--full", "--output-dir", tmpdir])
+            orch = e2e.MultiEmulatorOrchestrator(args)
+            orch.args.dry_run = False
+            orch.dry_run = False
+            for dev in (orch.alice, orch.dave):
+                dev.dry_run = False
+
+            taps = []
+
+            def fake_click(dev):
+                def _click(**kwargs):
+                    taps.append((dev.name, kwargs.get("test_tag") or kwargs.get("text")))
+                    return True
+                return _click
+
+            # Simulate: first 1 check finds no SAS & button still enabled without status -> triggers re-tap -> then SAS appears on both
+            poll_count = {"dave_status_checks": 0}
+
+            def dave_find_node(**kwargs):
+                tag = kwargs.get("test_tag")
+                text = kwargs.get("text")
+                if tag == "handshake_bob_tab":
+                    return (0, 0, 10, 10)
+                if tag == "bob_handshake_status":
+                    poll_count["dave_status_checks"] += 1
+                    return None
+                if tag == "handshake_confirm_verified_button" or text == "Confirm identity":
+                    return (0, 0, 10, 10) if poll_count["dave_status_checks"] >= 1 else None
+                return (0, 0, 10, 10)
+
+            monotonic_values = iter([
+                0.0,   # encapsulate_tap_time initial
+                0.0,   # deadline = now + 90
+                9.0,   # first while check -> elapsed since tap >= 8.0 -> triggers re-tap!
+                9.0,   # encapsulate_tap_time reset
+                11.0,  # second while check -> SAS ready
+                11.0,
+            ])
+            from contextlib import ExitStack
+            patches = [
+                patch.object(orch, "sleep"),
+                patch.object(orch, "_transfer_pairing_image", return_value=True),
+                patch.object(orch.alice, "wake_and_unlock"),
+                patch.object(orch.alice, "ensure_app_foreground", return_value=True),
+                patch.object(orch.alice, "find_node", return_value=(0, 0, 10, 10)),
+                patch.object(orch.alice, "wait_for_element", return_value=True),
+                patch.object(orch.alice, "click_element", side_effect=fake_click(orch.alice)),
+                patch.object(orch.alice, "clear_focused_text"),
+                patch.object(orch.alice, "type_text"),
+                patch.object(orch.alice, "navigate_to_contact_list", return_value=True),
+                patch.object(orch.alice, "shell", return_value=(0, "", "")),
+                patch.object(orch.alice, "extract_sas_8_digits", return_value="12345678"),
+                patch.object(orch.dave, "wake_and_unlock"),
+                patch.object(orch.dave, "ensure_app_foreground", return_value=True),
+                patch.object(orch.dave, "find_node", side_effect=dave_find_node),
+                patch.object(orch.dave, "is_node_enabled", return_value=True),
+                patch.object(orch.dave, "wait_for_element", return_value=True),
+                patch.object(orch.dave, "click_element", side_effect=fake_click(orch.dave)),
+                patch.object(orch.dave, "clear_focused_text"),
+                patch.object(orch.dave, "type_text"),
+                patch.object(orch.dave, "close_keyboard"),
+                patch.object(orch.dave, "scroll_up"),
+                patch.object(orch.dave, "navigate_to_contact_list", return_value=True),
+                patch.object(orch.dave, "shell", return_value=(0, "", "")),
+                patch.object(orch.dave, "extract_sas_8_digits", return_value="12345678"),
+                patch("tools.e2e_emulator_orchestrator.time.monotonic", side_effect=lambda: next(monotonic_values, 12.0)),
+            ]
+            with ExitStack() as stack:
+                for p in patches:
+                    stack.enter_context(p)
+                ok = orch._perform_pair_handshake(orch.alice, orch.dave, "alice_dave", is_retryable=True)
+
+            self.assertTrue(ok)
+            dave_encap_taps = [t for t in taps if t == ("Dave", "handshake_encapsulate_button")]
+            self.assertGreaterEqual(len(dave_encap_taps), 2)
 
     def test_find_gallery_image_node_supports_photopicker_and_documentsui(self):
         with tempfile.TemporaryDirectory() as tmpdir:

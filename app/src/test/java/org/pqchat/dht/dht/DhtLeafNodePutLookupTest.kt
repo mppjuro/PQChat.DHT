@@ -423,4 +423,94 @@ class DhtLeafNodePutLookupTest {
             nodeB.stop()
         }
     }
+
+    @Test
+    fun testPutMutableRetriesTransientTimeoutOnClosestLocalNode() = runBlocking {
+        val seed = CryptoUtils.secureRandomBytes(32)
+        val keyPair = Ed25519Engine.generateKeyPairFromSeed(seed)
+        val target = Ed25519Engine.computeTarget(keyPair.publicKey)
+        val payload = CryptoUtils.secureRandomBytes(BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES)
+
+        val farId = target.copyOf().apply { this[0] = (this[0].toInt() xor 0x80).toByte() }
+        val nodeA = DhtLeafNode(autoBootstrap = false)
+        val farNode = DhtLeafNode(myNodeId = farId, autoBootstrap = false)
+
+        val closestSock = java.net.DatagramSocket(0, java.net.InetAddress.getByName("127.0.0.1"))
+        val closestToken = "closest_tok".toByteArray(Charsets.US_ASCII)
+        val getCount = java.util.concurrent.atomic.AtomicInteger(0)
+        val putReceived = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        val closestThread = Thread {
+            val buf = ByteArray(2048)
+            while (!closestSock.isClosed) {
+                try {
+                    val p = java.net.DatagramPacket(buf, buf.size)
+                    closestSock.receive(p)
+                    val msg = org.pqchat.dht.dht.krpc.KrpcMessage.parse(p.data.copyOf(p.length))
+                    if (msg is org.pqchat.dht.dht.krpc.KrpcMessage.Query) {
+                        when (msg.method) {
+                            "get" -> {
+                                // Drop only the first GET to simulate transient local UDP congestion
+                                if (getCount.incrementAndGet() == 1) continue
+                                val resp = org.pqchat.dht.dht.krpc.KrpcMessage.Response(
+                                    transactionId = msg.transactionId,
+                                    responseData = mapOf(
+                                        "id" to target.copyOf(),
+                                        "token" to closestToken,
+                                        "nodes" to ByteArray(0)
+                                    )
+                                )
+                                val b = resp.toBencoded()
+                                closestSock.send(java.net.DatagramPacket(b, b.size, p.socketAddress))
+                            }
+                            "put" -> {
+                                val tok = msg.arguments["token"] as? ByteArray
+                                if (tok != null && tok.contentEquals(closestToken)) {
+                                    putReceived.set(true)
+                                    val resp = org.pqchat.dht.dht.krpc.KrpcMessage.Response(
+                                        transactionId = msg.transactionId,
+                                        responseData = mapOf("id" to target.copyOf())
+                                    )
+                                    val b = resp.toBencoded()
+                                    closestSock.send(java.net.DatagramPacket(b, b.size, p.socketAddress))
+                                }
+                            }
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+            }
+        }.apply {
+            isDaemon = true
+            start()
+        }
+
+        try {
+            nodeA.initSocket()
+            val farPort = farNode.initSocket().localPort
+            nodeA.start()
+            farNode.start()
+
+            nodeA.addPeer(target.copyOf(), InetSocketAddress("127.0.0.1", closestSock.localPort))
+            nodeA.addPeer(farNode.myNodeId, InetSocketAddress("127.0.0.1", farPort))
+
+            val putSuccess = nodeA.putMutable(
+                target = target,
+                v = payload,
+                seq = 1L,
+                salt = null,
+                sk = seed,
+                skipLocalStore = true
+            )
+
+            assertTrue("putMutable must succeed after retrying timed-out closest local node", putSuccess)
+            assertTrue("Closest node must have received retry GET (>=2)", getCount.get() >= 2)
+            assertTrue("Closest node must receive and store PUT after token retry", putReceived.get())
+        } finally {
+            closestSock.close()
+            closestThread.interrupt()
+            nodeA.stop()
+            farNode.stop()
+        }
+    }
 }

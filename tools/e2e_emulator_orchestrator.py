@@ -92,6 +92,15 @@ def redacted_slot_token(target_hex: str) -> str:
     return hashlib.sha256(target_hex.encode("utf-8")).hexdigest()[:16]
 
 
+def _sanitize_handshake_diag(text: Optional[str]) -> str:
+    """Redact hex identifiers (>=16 chars) and 8-digit SAS strings from handshake UI status."""
+    if not text:
+        return "<none>"
+    redacted = re.sub(r"\b[0-9a-fA-F]{16,}\b", "<hex>", text)
+    redacted = re.sub(r"\b\d{4}[\s\-]?\d{4}\b", "<sas>", redacted)
+    return redacted[:160]
+
+
 def parse_blind_republish_probe_logs(output: str) -> Tuple[Set[str], Set[str]]:
     """Extract redacted slot tokens harvested and blindly republished from BlindRepublishE2E logs."""
     harvested: Set[str] = set()
@@ -1098,6 +1107,51 @@ logcat -c
         if m:
             return int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))
         return None
+
+    def _find_xml_node_by_tag(self, test_tag: str) -> Optional[ET.Element]:
+        """Locate the first UIAutomator XML element matching an exact test_tag or resource-id."""
+        root = self.dump_ui()
+        if root is None:
+            return None
+        for node in root.iter("node"):
+            n_id = node.attrib.get("resource-id", "")
+            n_desc = node.attrib.get("content-desc", "")
+            n_text = node.attrib.get("text", "")
+            if (
+                n_id == test_tag
+                or n_id.endswith(f":id/{test_tag}")
+                or n_id.endswith(f"/{test_tag}")
+                or n_desc == test_tag
+                or n_text == test_tag
+            ):
+                return node
+        return None
+
+    def is_node_enabled(self, test_tag: str) -> Optional[bool]:
+        """Return whether the XML node matching test_tag is enabled, or None if not present."""
+        if self.dry_run:
+            return True
+        node = self._find_xml_node_by_tag(test_tag)
+        if node is None:
+            return None
+        val = node.attrib.get("enabled")
+        if val is None:
+            return None
+        return val.lower() == "true"
+
+    def get_node_subtree_text(self, test_tag: str) -> Optional[str]:
+        """Collect concatenated non-empty text attributes inside the XML node matching test_tag."""
+        if self.dry_run:
+            return None
+        node = self._find_xml_node_by_tag(test_tag)
+        if node is None:
+            return None
+        parts = []
+        for elem in node.iter():
+            t = (elem.attrib.get("text") or "").strip()
+            if t:
+                parts.append(t)
+        return " | ".join(parts) if parts else ""
 
     def find_node(
         self,
@@ -2455,6 +2509,9 @@ class MultiEmulatorOrchestrator:
             if self.args.real_dht:
                 peers = dev.wait_for_dht_peers(min_peers=4, timeout=20.0)
                 peer_info = f" (DHT peers={peers})"
+            elif not self.dry_run:
+                peers = dev.wait_for_dht_peers(min_peers=4, timeout=15.0)
+                peer_info = f" (DHT peers={peers})"
             dev.shell("logcat -G 16M")
             sc = dev.screencap(f"00_{dev.name.lower()}_started")
             if ready:
@@ -2569,11 +2626,20 @@ class MultiEmulatorOrchestrator:
                 self.log_step(f"Encapsulate Clicked ({pair_label})", fail_status, f"Failed to locate and click 'handshake_encapsulate_button'{retry_note}")
                 return False
 
+            encapsulate_tap_time = time.monotonic()
+            encapsulate_retaps = 0
             self.sleep(2.0)
 
             # 4. Concurrent SAS verification polling on both devices
             slow_network = self.args.real_dht or getattr(self.args, "network_profile", None)
-            sas_timeout = 150 if slow_network else 60
+            if slow_network:
+                sas_timeout = 150
+            elif self.nodes_count >= 4:
+                sas_timeout = 90
+            elif self.nodes_count == 3:
+                sas_timeout = 75
+            else:
+                sas_timeout = 60
             print(f"[Orchestrator] Concurrently polling SAS verification on {initiator.name} and {responder.name} (timeout={sas_timeout}s)...", flush=True)
             deadline = time.monotonic() + sas_timeout
             init_sas_digits: Optional[str] = None
@@ -2593,6 +2659,24 @@ class MultiEmulatorOrchestrator:
                     responder.ensure_app_foreground()
                     if responder.find_node(test_tag="handshake_confirm_verified_button") or responder.find_node(text="Confirm identity"):
                         resp_sas_digits = responder.extract_sas_8_digits()
+
+                if (
+                    not self.args.dry_run
+                    and resp_sas_digits is None
+                    and encapsulate_retaps < 2
+                    and (time.monotonic() - encapsulate_tap_time) >= 8.0
+                ):
+                    if (
+                        responder.find_node(test_tag="bob_handshake_status") is None
+                        and responder.is_node_enabled("handshake_encapsulate_button") is True
+                    ):
+                        print(
+                            f"[{responder.name}] Encapsulate button still idle/enabled without handshake status; re-tapping...",
+                            flush=True,
+                        )
+                        responder.click_element(test_tag="handshake_encapsulate_button", text="Encapsulate & Put to DHT")
+                        encapsulate_tap_time = time.monotonic()
+                        encapsulate_retaps += 1
 
                 if not (init_sas_digits and resp_sas_digits):
                     self.sleep(2.0)
@@ -2623,6 +2707,16 @@ class MultiEmulatorOrchestrator:
                     "Verified chat opened on both devices" if handshake_ok else f"Verified chat did not open on both devices{retry_note}"
                 )
             else:
+                if not self.args.dry_run:
+                    responder.invalidate_ui_cache()
+                    bob_status = _sanitize_handshake_diag(responder.get_node_subtree_text("bob_handshake_status"))
+                    btn_enabled = responder.is_node_enabled("handshake_encapsulate_button")
+                    cluster_ok = self.dht_cluster.is_healthy()
+                    print(
+                        f"[Orchestrator] Handshake failure diagnostics ({pair_label}): "
+                        f"bob_status={bob_status!r}, encapsulate_enabled={btn_enabled}, cluster_healthy={cluster_ok}",
+                        flush=True,
+                    )
                 self.log_step(
                     f"SAS 8-Digit Match ({proof_label})",
                     fail_status,

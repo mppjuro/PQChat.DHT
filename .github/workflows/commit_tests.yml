@@ -458,7 +458,9 @@ jobs:
           done
 
       - name: Build Debug APK
-        run: ./gradlew assembleDebug
+        run: |
+          ./gradlew assembleDebug
+          ./gradlew --stop
 
       - name: Launch Android Emulators Headless
         run: |
@@ -596,7 +598,8 @@ jobs:
             --emulator-logs-dir /tmp \
             --full \
             --e2e-fast-mode \
-            --verify-cover-ack
+            --verify-cover-ack \
+            --skip-debloat
 
       - name: Check pairing audit before publication
         id: pairing_audit

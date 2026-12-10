@@ -274,4 +274,50 @@ class BobHandshakeStatusTest {
             observedCompletedBeforePlaced.all { it == null }
         )
     }
+
+    @Test
+    fun testResetHandshakeStateCancelsPreSuccessRetryLoopAndAllowsFreshRetry() = runBlocking {
+        val fakeDht = FakeDhtLeafNode(dropProbability = 1.0)
+        val viewModel = createTestViewModel(fakeDht)
+
+        val attempt1Init = HandshakeManager.aliceCreateHandshake()
+        viewModel.processBobHandshake(attempt1Init.qrBytes, "AliceAttempt1", intervalMs = 40L)
+
+        withTimeout(5_000L) {
+            while (viewModel.bobHandshakeStatus.value != BobHandshakeStatus.PUT_FAILED_RETRYING) {
+                delay(20L)
+            }
+        }
+
+        // Navigating back cancels Attempt 1's pre-success retry loop and clears state
+        viewModel.resetHandshakeState()
+        assertEquals(BobHandshakeStatus.IDLE, viewModel.bobHandshakeStatus.value)
+        assertNull(viewModel.handshakeCompleted.value)
+
+        // Restore network and confirm Attempt 1's cancelled retry loop does not resurrect
+        fakeDht.dropProbability = 0.0
+        delay(200L)
+        assertEquals(BobHandshakeStatus.IDLE, viewModel.bobHandshakeStatus.value)
+        assertNull(viewModel.handshakeCompleted.value)
+        assertFalse(
+            "Cancelled Attempt 1 retry loop must not publish to dead Target_0",
+            fakeDht.networkStorage.containsKey(CryptoUtils.toHex(attempt1Init.target0))
+        )
+
+        // Attempt 2 proceeds cleanly without interference
+        val attempt2Init = HandshakeManager.aliceCreateHandshake()
+        viewModel.processBobHandshake(attempt2Init.qrBytes, "AliceAttempt2", intervalMs = 40L)
+
+        withTimeout(10_000L) {
+            while (viewModel.bobHandshakeStatus.value != BobHandshakeStatus.AWAITING_ALICE) {
+                delay(20L)
+            }
+        }
+
+        assertEquals("AliceAttempt2", viewModel.handshakeCompleted.value?.contactName)
+        assertTrue(
+            "Attempt 2 must publish to its own Target_0",
+            fakeDht.networkStorage.containsKey(CryptoUtils.toHex(attempt2Init.target0))
+        )
+    }
 }

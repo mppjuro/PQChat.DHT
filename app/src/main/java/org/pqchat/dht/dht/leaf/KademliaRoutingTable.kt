@@ -430,7 +430,7 @@ class KademliaRoutingTable(
             launch {
                 try {
                     val query = KrpcMessage.createFindNodeQuery(myNodeIdProvider(), randomTarget)
-                    sendQueryProvider(node, query, if (isLocal) 500L else 1000L).let {}
+                    sendQueryProvider(node, query, if (isLocal) 1200L else 1000L).let {}
                 } catch (_: Exception) {
                 }
             }
@@ -442,7 +442,7 @@ class KademliaRoutingTable(
                 launch {
                     try {
                         val query = KrpcMessage.createFindNodeQuery(myNodeIdProvider(), randomTarget)
-                        sendQueryProvider(peer.address, query, if (isLocal) 500L else DhtLeafNode.TIMEOUT_MS).let {}
+                        sendQueryProvider(peer.address, query, if (isLocal) 1200L else DhtLeafNode.TIMEOUT_MS).let {}
                     } catch (_: Exception) {
                     }
                 }
@@ -490,8 +490,9 @@ class KademliaRoutingTable(
             val waveJobs = peersToQuery.map { peer ->
                 launch {
                     try {
-                        val query = KrpcMessage.createFindNodeQuery(myNodeIdProvider(), randomTarget)
-                        sendQueryProvider(peer.address, query, if (isLocal) 500L else DhtLeafNode.TIMEOUT_MS).let {}
+                        val waveTarget = if (isLocal) CryptoUtils.secureRandomBytes(20) else randomTarget
+                        val query = KrpcMessage.createFindNodeQuery(myNodeIdProvider(), waveTarget)
+                        sendQueryProvider(peer.address, query, if (isLocal) 1200L else DhtLeafNode.TIMEOUT_MS).let {}
                     } catch (_: Exception) {
                     }
                 }
@@ -580,7 +581,7 @@ class KademliaRoutingTable(
                         launch {
                             try {
                                 val query = KrpcMessage.createFindNodeQuery(myNodeIdProvider(), target)
-                                val resp = sendQueryProvider(peer.address, query, if (isLocalMode) 500L else 2500L)
+                                val resp = sendQueryProvider(peer.address, query, if (isLocalMode) 1200L else 2500L)
                                 if (resp != null) {
                                     val respId = resp.responseData["id"] as? ByteArray
                                     if (respId != null && respId.size == 20 && !isBootstrapRouter(peer.address)) {

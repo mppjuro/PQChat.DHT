@@ -177,6 +177,53 @@ class DhtNodeRoutingTest(unittest.TestCase):
         self.assertEqual(cluster.evict_all(), 1)
         self.assertEqual(len(cluster.snapshot_storage()), 0)
 
+    def test_get_peers_returns_valid_token_and_closest_nodes_without_polluting_peers(self):
+        """Verify BEP-5 get_peers returns a valid write token and closest nodes while ignoring ro=1."""
+        node = self._make_node(allow_dynamic_peers=True)
+        cluster_peer_id = b"\x44" * 20
+        node.add_peer(cluster_peer_id, "10.0.2.2", 30001)
+
+        pk, sk = ed25519.generate_keypair(b"\x03" * 32)
+        target = ed25519.compute_target(pk)
+        caller_id = b"\x88" * 20
+        get_peers_raw = node.handle_krpc_message(
+            bencode.bencode({
+                "t": b"gp1",
+                "y": b"q",
+                "q": b"get_peers",
+                "ro": 1,
+                "a": {"id": caller_id, "info_hash": target},
+            }),
+            "127.0.0.1",
+            52001,
+            1000,
+        )
+        self.assertIsNotNone(get_peers_raw)
+        self.assertNotIn(caller_id, node.peers)
+
+        resp = bencode.bdecode(get_peers_raw)["r"]
+        token = resp.get("token")
+        self.assertIsInstance(token, bytes)
+        self.assertTrue(1 <= len(token) <= 64)
+        self.assertEqual(len(resp["nodes"]), 26)
+        self.assertEqual(resp["nodes"][:20], cluster_peer_id)
+
+        # Token issued by get_peers must authorize a subsequent BEP-44 put
+        v = b"C" * 900
+        sig = ed25519.sign(sk, bencode.encode_bep44_sign_data(v, 1, None))
+        node.handle_krpc_message(
+            bencode.bencode({
+                "t": b"p2",
+                "y": b"q",
+                "q": b"put",
+                "a": {"id": caller_id, "token": token, "v": v, "k": pk, "sig": sig, "seq": 1},
+            }),
+            "127.0.0.1",
+            52001,
+            1100,
+        )
+        self.assertIn(target.hex(), node.storage)
+
 
 if __name__ == "__main__":
     unittest.main()

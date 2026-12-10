@@ -346,6 +346,24 @@ class DhtNode:
                         compact_nodes = b"".join(p.to_compact() for p in closest)
                         resp_data["nodes"] = compact_nodes
 
+            elif q_method == "get_peers":
+                # BEP 5 / BEP 44 token-harvesting fallback query: {"id": node_id, "token": token, "nodes": compact_nodes}
+                info_hash = args.get("info_hash")
+                if isinstance(info_hash, bytes) and len(info_hash) == 20:
+                    target_hex = info_hash.hex()
+                    if self.byzantine_behavior in ("poison_token_and_mitm", "poison_token_oversized"):
+                        token = b"\xaa" * 256
+                    elif self.byzantine_behavior == "poison_token_empty":
+                        token = b""
+                    else:
+                        token = self._generate_token(sender_ip)
+                    resp_data["token"] = token
+                    if self.byzantine_behavior == "poison_routing_table":
+                        resp_data["nodes"] = self._build_poisoned_compact_nodes(info_hash)
+                    else:
+                        closest = self.find_closest_nodes(info_hash, count=self.K)
+                        resp_data["nodes"] = b"".join(p.to_compact() for p in closest)
+
             elif q_method == "sample_infohashes":
                 # BEP 51 sample_infohashes query returning stored 20-byte target hashes
                 self._prune_expired(current_time_ms)
