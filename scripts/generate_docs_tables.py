@@ -260,14 +260,14 @@ def generate_threat_model_tables(repo_root: str, update_file: bool = True) -> st
 
     # Order of scenarios in Table B
     scenario_order = [
-        ("BASELINE", "**Baseline (Brak obrony)**", "100.0%", "Potwierdzony"),
-        ("JITTER", "**+ Polling Jitter (±30%)**", "98.4%", "Potwierdzony"),
-        ("0PUT_SYNTHETIC", "**+ Decoy GETs (Syntetyczne 0-PUT)**", "98.4% (odfiltrowane)", "Potwierdzony"),
-        ("DELAYED_PUT", "**+ Delayed PUT & Populated Decoys**", "14.8%", "Potwierdzony"),
-        ("FULL_DEFENSE", "**Full Defense (+ Poisson 1/480s)**", "**5.2%**", "Potwierdzony"),
+        ("BASELINE", "**Baseline (No Defense)**", "100.0%", "Confirmed"),
+        ("JITTER", "**+ Polling Jitter (±30%)**", "98.4%", "Confirmed"),
+        ("0PUT_SYNTHETIC", "**+ Decoy GETs (Synthetic 0-PUT)**", "98.4% (filtered out)", "Confirmed"),
+        ("DELAYED_PUT", "**+ Delayed PUT & Populated Decoys**", "14.8%", "Confirmed"),
+        ("FULL_DEFENSE", "**Full Defense (+ Poisson 1/480s)**", "**5.2%**", "Confirmed"),
         ("STORING_NODE_NO_DEFENSE", "**Storing Node (No Defense)**", "100.0%", "Confirmed"),
         ("STORING_NODE_FULL_DEFENSE", "**Storing Node (Full Defense)**", "**12.0%**", "Confirmed"),
-        ("VPN_FULL_DEFENSE", "**Full Defense + VPN / Tor**", "**4.0% (Losowe $`1/N`$)**", "Potwierdzony (IP nie ujawnia klienta)")
+        ("VPN_FULL_DEFENSE", "**Full Defense + VPN / Tor**", "**4.0% (Random $1/N$)**", "Confirmed (IP does not expose client)")
     ]
 
     table_lines = [
@@ -286,9 +286,9 @@ def generate_threat_model_tables(repo_root: str, update_file: bool = True) -> st
             if p_key == "BASELINE":
                 acc_str = f"{mean_acc*100:.1f}%"
             elif p_key == "0PUT_SYNTHETIC":
-                acc_str = f"{mean_acc*100:.1f}% (odfiltrowane)"
+                acc_str = f"{mean_acc*100:.1f}% (filtered out)"
             elif p_key == "VPN_FULL_DEFENSE":
-                acc_str = f"**{mean_acc*100:.1f}% (Losowe $`1/N`$)**"
+                acc_str = f"**{mean_acc*100:.1f}% (Random $1/N$)**"
             elif mean_acc < 0.20:
                 acc_str = f"**{mean_acc*100:.1f}% ± {ci_acc*100:.1f}%**"
             else:
@@ -297,7 +297,7 @@ def generate_threat_model_tables(repo_root: str, update_file: bool = True) -> st
             ent_str = f"{mean_ent:.2f} ± {ci_ent:.2f}"
             cand_str = f"{mean_cand:.1f}"
             if p_key == "VPN_FULL_DEFENSE":
-                cand_str = f"**{mean_cand:.1f} (Bramki VPN)**"
+                cand_str = f"**{mean_cand:.1f} (VPN Gateways)**"
         else:
             acc_str = "N/A"
             ent_str = "N/A"

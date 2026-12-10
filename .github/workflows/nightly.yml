@@ -1244,8 +1244,8 @@ jobs:
   generate-thesis-artifacts:
     name: Generate Master's Thesis LaTeX & Charts
     runs-on: ubuntu-latest
-    needs: [real-dht-measurements, dht-testbed, adversarial-dht-simulation]
-    if: always() && (needs.real-dht-measurements.result == 'success' || needs.dht-testbed.result == 'success' || needs.adversarial-dht-simulation.result == 'success')
+    needs: [real-dht-measurements, dht-testbed, adversarial-dht-simulation, dual-stack-libp2p-tests]
+    if: always() && (needs.real-dht-measurements.result == 'success' || needs.dht-testbed.result == 'success' || needs.adversarial-dht-simulation.result == 'success' || needs.dual-stack-libp2p-tests.result == 'success')
     timeout-minutes: 15
     steps:
       - name: Checkout repository
@@ -1283,26 +1283,50 @@ jobs:
           name: adversarial-simulation-results
           path: build/ci_telemetry/adversarial
 
+      - name: Download Dual-Stack Benchmark Artifacts
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          name: dual-stack-libp2p-test-results
+          path: build/ci_telemetry/dual_stack
+
       - name: Generate LaTeX Tables, 300 DPI Charts, and Markdown Summaries
         run: |
-          mkdir -p build/thesis_bundle/tables build/thesis_bundle/charts build/thesis_bundle/summaries build/thesis_bundle/raw_csv build/thesis_bundle/analysis
+          mkdir -p build/ci_telemetry_clean build/thesis_bundle/tables build/thesis_bundle/charts build/thesis_bundle/summaries build/thesis_bundle/raw_csv build/thesis_bundle/analysis
 
           if [ -s build/ci_telemetry/real_dht/docs/metrics_dht_loopback_measured.csv ]; then
-            cp build/ci_telemetry/real_dht/docs/metrics_dht_loopback_measured.csv docs/measurements/loopback_all.csv
+            cp build/ci_telemetry/real_dht/docs/metrics_dht_loopback_measured.csv build/ci_telemetry_clean/metrics_dht_loopback_measured.csv
           elif [ -s build/ci_telemetry/real_dht/metrics_dht_loopback_measured.csv ]; then
-            cp build/ci_telemetry/real_dht/metrics_dht_loopback_measured.csv docs/measurements/loopback_all.csv
+            cp build/ci_telemetry/real_dht/metrics_dht_loopback_measured.csv build/ci_telemetry_clean/metrics_dht_loopback_measured.csv
           fi
 
           if [ -s build/ci_telemetry/testbed/tools/testbed/metrics_testbed_correlation.csv ]; then
-            cp build/ci_telemetry/testbed/tools/testbed/metrics_testbed_correlation.csv docs/measurements/metrics_testbed_correlation.csv
+            cp build/ci_telemetry/testbed/tools/testbed/metrics_testbed_correlation.csv build/ci_telemetry_clean/metrics_testbed_correlation.csv
           elif [ -s build/ci_telemetry/testbed/metrics_testbed_correlation.csv ]; then
-            cp build/ci_telemetry/testbed/metrics_testbed_correlation.csv docs/measurements/metrics_testbed_correlation.csv
+            cp build/ci_telemetry/testbed/metrics_testbed_correlation.csv build/ci_telemetry_clean/metrics_testbed_correlation.csv
           fi
 
+          if [ -s build/ci_telemetry/adversarial/docs/adversarial_simulation_results.csv ]; then
+            cp build/ci_telemetry/adversarial/docs/adversarial_simulation_results.csv build/ci_telemetry_clean/adversarial_simulation_results.csv
+          elif [ -s build/ci_telemetry/adversarial/adversarial_simulation_results.csv ]; then
+            cp build/ci_telemetry/adversarial/adversarial_simulation_results.csv build/ci_telemetry_clean/adversarial_simulation_results.csv
+          fi
+
+          if [ -s build/ci_telemetry/dual_stack/app/build/reports/dual_stack_benchmark.csv ]; then
+            cp build/ci_telemetry/dual_stack/app/build/reports/dual_stack_benchmark.csv build/ci_telemetry_clean/dual_stack_benchmark.csv
+          elif [ -s build/ci_telemetry/dual_stack/dual_stack_benchmark.csv ]; then
+            cp build/ci_telemetry/dual_stack/dual_stack_benchmark.csv build/ci_telemetry_clean/dual_stack_benchmark.csv
+          fi
+
+          [ -s docs/measurements/retention_measured.csv ] && cp docs/measurements/retention_measured.csv build/ci_telemetry_clean/retention_measured.csv
+          [ -s docs/measurements/blinded_private_dht_experiment.csv ] && cp docs/measurements/blinded_private_dht_experiment.csv build/ci_telemetry_clean/blinded_private_dht_experiment.csv
+
           python3 tools/research_analyzer.py \
-            --input-dir build/ci_telemetry \
-            --input-dir docs/measurements \
+            --input-dir build/ci_telemetry_clean \
             --output-dir build/thesis_bundle/analysis
+
+          [ -s build/ci_telemetry_clean/metrics_dht_loopback_measured.csv ] && cp build/ci_telemetry_clean/metrics_dht_loopback_measured.csv docs/measurements/loopback_all.csv
+          [ -s build/ci_telemetry_clean/metrics_testbed_correlation.csv ] && cp build/ci_telemetry_clean/metrics_testbed_correlation.csv docs/measurements/metrics_testbed_correlation.csv
 
           python3 scripts/generate_docs_tables.py
 

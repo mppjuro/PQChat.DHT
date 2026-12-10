@@ -280,6 +280,58 @@ class ResearchAnalyzerLibp2pBep44Test(unittest.TestCase):
         self.assertIn("chunk_propagation_correlation", summary)
         self.assertIn("oob_vs_dht_convergence", summary)
 
+    def test_empty_telemetry_does_not_fabricate_correlation_matrix(self):
+        """Verify empirical emission correlation matrix returns None instead of hardcoded fake values when empty."""
+        ds = ResearchDataset()
+        analyzer = ResearchAnalyzer(ds, os.path.join(self.root, "empty_out"))
+        self.assertIsNone(analyzer._compute_empirical_emission_correlation_matrix())
+
+    def test_loopback_and_republish_do_not_create_simpsons_paradox(self):
+        """Verify 900B public loopback rows stay separate from local BEP44 chunk transfers."""
+        mix_dir = os.path.join(self.root, "mixed_layers")
+        os.makedirs(mix_dir, exist_ok=True)
+        with open(os.path.join(mix_dir, "loopback_all.csv"), "w", encoding="utf-8", newline="") as lf:
+            w = csv.writer(lf)
+            w.writerow(["measurement_id", "timestamp_epoch_ms", "data_source", "network_environment", "rtt_total_ms", "delivery_success"])
+            for i in range(10):
+                w.writerow([i + 1, 1796937428000 + i * 1000, "MEASURED", "WIFI", 17500 + i * 20, "true"])
+        with open(os.path.join(mix_dir, "republish_observations.csv"), "w", encoding="utf-8", newline="") as rf:
+            w = csv.writer(rf)
+            w.writerow(["trial_id", "block_id", "profile", "offline_hours", "phone_delivered", "delivery_latency_ms", "network_cost_bytes"])
+            w.writerow([1, 1, "CONTROL", 0.5, "True", 450.0, 14464])
+            w.writerow([2, 2, "CONTROL", 0.5, "True", 620.0, 28928])
+
+        ds = ResearchDataset()
+        ds.load_from_directory_or_zip(mix_dir)
+        analyzer = ResearchAnalyzer(ds, os.path.join(self.root, "mixed_out"))
+        corr = analyzer.analyze_chunk_propagation_correlation()
+        bep_frag = corr["by_layer"]["BEP44_DHT_FRAGMENTATION"]
+        bep_pub = corr["by_layer"]["BEP44_PUBLIC_LOOPBACK"]
+        self.assertEqual(bep_frag["sample_count"], 2)
+        self.assertEqual(bep_pub["sample_count"], 10)
+        self.assertGreaterEqual(bep_frag["pearson"]["r"], 0.0)
+
+    def test_retention_measured_csv_populates_latex_table(self):
+        """Verify retention_measured.csv populates table_retention_survival.tex instead of leaving dashes."""
+        ret_dir = os.path.join(self.root, "ret_inputs")
+        os.makedirs(ret_dir, exist_ok=True)
+        with open(os.path.join(ret_dir, "retention_measured.csv"), "w", encoding="utf-8", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["horizon_hours", "republish_enabled", "data_source", "survival_rate_percent", "tested_records", "surviving_records", "mean_retrieve_rtt_ms"])
+            w.writerow(["1.00", "False", "MEASURED", "89.00", "100", "89", "142.50"])
+            w.writerow(["1.00", "True", "MEASURED", "97.00", "100", "97", "138.20"])
+            w.writerow(["24.00", "False", "MEASURED", "0.00", "100", "0", "0.00"])
+            w.writerow(["24.00", "True", "MEASURED", "83.00", "100", "83", "152.40"])
+
+        out_dir = os.path.join(self.root, "ret_out")
+        rc = analyzer_main(["--input-dir", ret_dir, "--output-dir", out_dir, "--no-plots"])
+        self.assertEqual(rc, 0)
+        with open(os.path.join(out_dir, "table_retention_survival.tex"), "r", encoding="utf-8") as tf:
+            tex = tf.read()
+        self.assertIn("89.0", tex)
+        self.assertIn("97.0", tex)
+        self.assertIn("83.0", tex)
+
 
 if __name__ == "__main__":
     unittest.main()

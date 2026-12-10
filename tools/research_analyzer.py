@@ -1458,6 +1458,10 @@ class ResearchDataset:
         self.testbed_correlation_rows: List[Dict[str, Any]] = []
         #: Parsed adversarial simulation result rows.
         self.adversarial_sim_rows: List[Dict[str, Any]] = []
+        #: Parsed summary retention rows (e.g. retention_measured.csv).
+        self.retention_summary_rows: List[Dict[str, Any]] = []
+        #: Parsed dual-stack summary benchmark rows (dual_stack_benchmark.csv).
+        self.dual_stack_summary_rows: List[Dict[str, Any]] = []
         #: Parsed transport comparison and dual-stack benchmark rows.
         self.transport_benchmarks: List[Dict[str, Any]] = []
         #: Parsed libp2p correlation log entries.
@@ -1881,11 +1885,20 @@ class ResearchDataset:
             for idx, row in enumerate(reader):
                 key = (
                     f"{row.get('data_source', '')}|{row.get('network_environment', '')}|"
-                    f"{row.get('measurement_id') or row.get('iteration') or row.get('timestamp_epoch_ms') or idx}"
+                    f"{row.get('timestamp_epoch_ms', '')}|{row.get('measurement_id') or row.get('iteration') or idx}"
                 )
                 if key not in self._seen_keys["loopback_rows"]:
                     self._seen_keys["loopback_rows"].add(key)
                     self.loopback_rows.append(row)
+        elif "retention_measured" in filename or "metrics_dht_retention_measured" in filename:
+            for idx, row in enumerate(reader):
+                key = (
+                    f"{row.get('horizon_hours') or row.get('retention_hours', '')}|"
+                    f"{row.get('republish_enabled', '')}|{row.get('data_source', '')}|{idx if 'measurement_id' in row else ''}"
+                )
+                if key not in self._seen_keys["retention_summary_rows"]:
+                    self._seen_keys["retention_summary_rows"].add(key)
+                    self.retention_summary_rows.append(row)
         elif "metrics_testbed_correlation" in filename:
             for idx, row in enumerate(reader):
                 key = (
@@ -1901,6 +1914,15 @@ class ResearchDataset:
                 if key not in self._seen_keys["adversarial_sim_rows"]:
                     self._seen_keys["adversarial_sim_rows"].add(key)
                     self.adversarial_sim_rows.append(row)
+        elif "dual_stack_benchmark" in filename:
+            for idx, row in enumerate(reader):
+                if row.get("backend") and row.get("optimal_republish_min") is not None:
+                    key = f"{row.get('backend', '')}|{row.get('environment', '')}|{row.get('total_ops', idx)}"
+                    if key not in self._seen_keys["dual_stack_summary_rows"]:
+                        self._seen_keys["dual_stack_summary_rows"].add(key)
+                        self.dual_stack_summary_rows.append(row)
+                elif row.get("event_id") or row.get("eventId"):
+                    self._append_unique("transport_benchmarks", self.transport_benchmarks, row, ("event_id", "eventId"))
         elif "transport_benchmark" in filename or "transport_comparison" in filename or "dual_stack" in filename:
             for idx, row in enumerate(reader):
                 if row.get("event_id") or row.get("eventId"):
@@ -2492,8 +2514,10 @@ class ResearchAnalyzer:
             if lat <= 0.0:
                 continue
             env = str(row.get("network_environment") or "UNKNOWN")
+            # Keep single-frame public Mainline DHT loopback separate from local testbed chunk transfers
+            # to avoid Simpson's paradox in chunk-size regression and scaling curves.
             records.append({
-                "layer": "BEP44_DHT_FRAGMENTATION",
+                "layer": "BEP44_PUBLIC_LOOPBACK",
                 "node_id": f"loopback_{env}",
                 "payload_bytes": BEP44_FRAME_BYTES,
                 "chunk_count": 1,
@@ -2529,7 +2553,7 @@ class ResearchAnalyzer:
             inter_node_cv = 0.0
             inter_node_spread = 0.0
 
-        layers_order = ["LIBP2P_OOB", "LIBP2P_KADEMLIA", "BEP44_DHT_FRAGMENTATION"]
+        layers_order = ["LIBP2P_OOB", "LIBP2P_KADEMLIA", "BEP44_DHT_FRAGMENTATION", "BEP44_PUBLIC_LOOPBACK"]
         by_layer: Dict[str, Dict[str, Any]] = {}
 
         for layer in layers_order:
@@ -2631,6 +2655,11 @@ class ResearchAnalyzer:
                 oob_effective_layer = "LIBP2P_KADEMLIA_FALLBACK"
 
         dht_recs = [r for r in records if r["layer"] == "BEP44_DHT_FRAGMENTATION"]
+        dht_layer_key = "BEP44_DHT_FRAGMENTATION"
+        if not dht_recs:
+            dht_recs = [r for r in records if r["layer"] == "BEP44_PUBLIC_LOOPBACK"]
+            if dht_recs:
+                dht_layer_key = "BEP44_PUBLIC_LOOPBACK"
 
         oob_lats = [float(r["latency_ms"]) for r in oob_recs]
         dht_lats = [float(r["latency_ms"]) for r in dht_recs]
@@ -2660,7 +2689,7 @@ class ResearchAnalyzer:
         oob_layer_stats = corr["by_layer"].get("LIBP2P_OOB", {})
         if not oob_layer_stats.get("sample_count"):
             oob_layer_stats = corr["by_layer"].get("LIBP2P_KADEMLIA", {})
-        dht_layer_stats = corr["by_layer"].get("BEP44_DHT_FRAGMENTATION", {})
+        dht_layer_stats = corr["by_layer"].get(dht_layer_key, {})
 
         def _project_or_measure(layer_recs: List[Dict[str, Any]], layer_stats: Dict[str, Any], n_chunks: int) -> Dict[str, Any]:
             target_bytes = n_chunks * BEP44_FRAME_BYTES
@@ -2686,13 +2715,23 @@ class ResearchAnalyzer:
                     "ci95_half_ms": None,
                     "source": "NO_SAMPLES",
                 }
+            distinct_payloads = {r["payload_bytes"] for r in layer_recs}
             pearson = layer_stats.get("pearson", {})
             slope_kb = float(pearson.get("slope_ms_per_kb", 0.0))
+            if len(distinct_payloads) < 2 or slope_kb <= 0.0:
+                return {
+                    "sample_count": 0,
+                    "p50_ms": None,
+                    "p95_ms": None,
+                    "mean_ms": None,
+                    "ci95_half_ms": None,
+                    "source": "NO_SAMPLES",
+                }
             intercept = float(pearson.get("intercept_ms", 0.0))
             base_p50 = float(layer_stats.get("latency_percentiles", {}).get("p50", 0.0))
             base_p95 = float(layer_stats.get("latency_percentiles", {}).get("p95", 0.0))
             payload_kb = target_bytes / 1024.0
-            est_mean = max(1.0, intercept + max(0.0, slope_kb) * payload_kb) if slope_kb > 0.0 else max(1.0, base_p50 * n_chunks)
+            est_mean = max(1.0, intercept + slope_kb * payload_kb)
             ratio_95 = (base_p95 / base_p50) if base_p50 > 0.0 else 1.5
             return {
                 "sample_count": 0,
@@ -2721,6 +2760,10 @@ class ResearchAnalyzer:
             })
 
         thresholds = [50.0, 100.0, 200.0, 350.0, 500.0, 750.0, 1000.0, 1500.0, 2500.0, 5000.0, 10000.0]
+        max_observed_ms = max([0.0] + oob_lats + dht_lats)
+        for extra_t in (15000.0, 20000.0, 25000.0):
+            if max_observed_ms > thresholds[-1]:
+                thresholds.append(extra_t)
         return {
             "oob_effective_layer": oob_effective_layer,
             "cdf_curves": {
@@ -2834,9 +2877,10 @@ class ResearchAnalyzer:
             "LIBP2P_OOB": "libp2p OOB",
             "LIBP2P_KADEMLIA": "libp2p Kademlia",
             "BEP44_DHT_FRAGMENTATION": "BEP-44 DHT Frag.",
+            "BEP44_PUBLIC_LOOPBACK": "BEP-44 Public DHT (900 B)",
         }
         has_rows = False
-        for layer_key in ("LIBP2P_OOB", "LIBP2P_KADEMLIA", "BEP44_DHT_FRAGMENTATION"):
+        for layer_key in ("LIBP2P_OOB", "LIBP2P_KADEMLIA", "BEP44_DHT_FRAGMENTATION", "BEP44_PUBLIC_LOOPBACK"):
             l_stats = chunk_corr.get("by_layer", {}).get(layer_key, {})
             if not l_stats or l_stats.get("sample_count", 0) == 0:
                 continue
@@ -3014,6 +3058,89 @@ class ResearchAnalyzer:
         """
         parsed_samples = self._parse_ttl_samples()
         results = []
+
+        if not parsed_samples and self.dataset.retention_summary_rows:
+            # Fallback to aggregated retention_measured.csv rows when raw per-probe ttl_samples are absent.
+            summary_by_key: Dict[Tuple[float, str], Dict[str, Any]] = {}
+            for row in self.dataset.retention_summary_rows:
+                h_val = _safe_float(row.get("horizon_hours") or row.get("retention_hours"), -1.0)
+                if h_val < 0.0:
+                    continue
+                repub = _parse_bool(row.get("republish_enabled"), False)
+                mode = "OWN_REPUBLISH" if repub else "NO_REPUBLISH"
+                tested = max(0, _safe_int(row.get("tested_records"), 0))
+                surv = max(0, _safe_int(row.get("surviving_records"), 0))
+                rate_pct = _safe_float(row.get("survival_rate_percent"), (surv / tested * 100.0) if tested > 0 else 0.0)
+                if tested == 0 and rate_pct > 0.0:
+                    tested = 100
+                    surv = int(round(rate_pct))
+                summary_by_key[(round(h_val, 2), mode)] = {
+                    "hours": h_val,
+                    "mode": mode,
+                    "tested": tested,
+                    "surv": surv,
+                    "rate_pct": rate_pct,
+                }
+
+            all_horizons = list(CANONICAL_HORIZONS)
+            existing_h = {round(h[1], 2) for h in all_horizons}
+            for h_rounded, _ in sorted(summary_by_key.keys()):
+                if all(abs(h_rounded - eh) > 0.15 for eh in existing_h):
+                    lbl = f"{int(round(h_rounded * 60))}m" if h_rounded < 1.0 else f"{int(round(h_rounded))}h"
+                    all_horizons.append((lbl, h_rounded, h_rounded - 0.15, h_rounded + 0.15))
+            all_horizons.sort(key=lambda x: x[1])
+
+            for label, target_h, _, _ in all_horizons:
+                for mode in REPUBLISH_MODES:
+                    matched = None
+                    for (h_r, m_k), rec in summary_by_key.items():
+                        if m_k == mode and abs(h_r - target_h) <= 0.15:
+                            matched = rec
+                            break
+                    if matched and matched["tested"] > 0:
+                        total = matched["tested"]
+                        alive = matched["surv"]
+                        wilson = compute_wilson_ci95(alive, total)
+                        ratio = wilson["rate"]
+                        half = (wilson["ci95_high"] - wilson["ci95_low"]) / 2.0
+                        results.append({
+                            "horizon_label": label,
+                            "horizon_hours": target_h,
+                            "republish_mode": mode,
+                            "republish_active": mode != "NO_REPUBLISH",
+                            "total_samples": total,
+                            "alive_samples": alive,
+                            "survival_rate_pct": wilson["rate"] * 100.0,
+                            "binary_ci95_low_pct": wilson["ci95_low"] * 100.0,
+                            "binary_ci95_high_pct": wilson["ci95_high"] * 100.0,
+                            "mean_replica_survival_ratio": ratio,
+                            "replica_ci95_half": half,
+                            "replica_ci95_low": wilson["ci95_low"],
+                            "replica_ci95_high": wilson["ci95_high"],
+                            "mean_k_alive": ratio * 8.0,
+                            "avg_nodes_queried": 8.0,
+                            "avg_nodes_responded": ratio * 8.0,
+                        })
+                    else:
+                        results.append({
+                            "horizon_label": label,
+                            "horizon_hours": target_h,
+                            "republish_mode": mode,
+                            "republish_active": mode != "NO_REPUBLISH",
+                            "total_samples": 0,
+                            "alive_samples": 0,
+                            "survival_rate_pct": 0.0,
+                            "binary_ci95_low_pct": 0.0,
+                            "binary_ci95_high_pct": 0.0,
+                            "mean_replica_survival_ratio": 0.0,
+                            "replica_ci95_half": 0.0,
+                            "replica_ci95_low": 0.0,
+                            "replica_ci95_high": 0.0,
+                            "mean_k_alive": 0.0,
+                            "avg_nodes_queried": 0.0,
+                            "avg_nodes_responded": 0.0,
+                        })
+            return results
 
         for label, target_h, min_h, max_h in CANONICAL_HORIZONS:
             for mode in REPUBLISH_MODES:
@@ -3523,10 +3650,18 @@ class ResearchAnalyzer:
             f.write("\\begin{tabular}{lrrrr}\n\\toprule\n")
             f.write("\\textbf{Horizon} & \\textbf{Time [h]} & \\textbf{No Republish} & \\textbf{Own Republish} & \\textbf{Crowd Republish} \\\\\n\\midrule\n")
             by_label: Dict[str, Dict[str, Dict[str, Any]]] = defaultdict(dict)
+            ordered_horizons: List[Tuple[str, float]] = []
+            seen_labels = set()
             for r in retention:
-                by_label[r["horizon_label"]][r["republish_mode"]] = r
+                lbl = r["horizon_label"]
+                by_label[lbl][r["republish_mode"]] = r
+                if lbl not in seen_labels:
+                    seen_labels.add(lbl)
+                    ordered_horizons.append((lbl, r["horizon_hours"]))
+            if not ordered_horizons:
+                ordered_horizons = [(lbl, th) for lbl, th, _, _ in CANONICAL_HORIZONS]
 
-            for label, target_h, _, _ in CANONICAL_HORIZONS:
+            for label, target_h in ordered_horizons:
                 row_modes = by_label.get(label, {})
                 cells = []
                 for mode in REPUBLISH_MODES:
@@ -3620,8 +3755,8 @@ class ResearchAnalyzer:
                     f.write(f"- **Adversarial Simulation Metrics:** `{len(self.dataset.adversarial_sim_rows)}`\n")
                 f.write("\n")
 
-        # 10. Optional CI Empirical Benchmarks LaTeX table (Loopback, 150-Node Testbed, Adversarial Suite)
-        if self.dataset.loopback_rows or self.dataset.testbed_correlation_rows or self.dataset.adversarial_sim_rows:
+        # 10. Optional CI Empirical Benchmarks LaTeX table (Loopback, 150-Node Testbed, Adversarial Suite, Dual-Stack)
+        if self.dataset.loopback_rows or self.dataset.testbed_correlation_rows or self.dataset.adversarial_sim_rows or self.dataset.dual_stack_summary_rows:
             table_ci = os.path.join(self.output_dir, "table_ci_empirical_benchmarks.tex")
             with open(table_ci, "w", encoding="utf-8") as f:
                 f.write("% Requires \\usepackage{booktabs} in LaTeX preamble\n")
@@ -3643,6 +3778,14 @@ class ResearchAnalyzer:
                         safe_env = env.replace("_", "\\_")
                         rate = (succ / len(rows) * 100.0) if rows else 0.0
                         f.write(f"Live DHT Loopback & {safe_env} ({rate:.1f}\\% succ.) & {len(rows)} & {_format_ci95(rtt_ci['mean'], rtt_ci['ci95_half'], 1, 'ms')} \\\\\n")
+
+                for row in self.dataset.dual_stack_summary_rows:
+                    backend = str(row.get("backend") or "UNKNOWN").replace("_", "\\_")
+                    env_lbl = str(row.get("environment") or "LOCAL\\_CLUSTER").replace("_", "\\_")
+                    ops = _safe_int(row.get("total_ops"), 0)
+                    succ_pct = _safe_float(row.get("success_rate_pct"), 0.0)
+                    p50_put = _safe_float(row.get("put_rtt_p50_ms"), 0.0)
+                    f.write(f"Dual-Stack ({env_lbl}) & {backend} ({succ_pct:.1f}\\% succ.) & {ops} & PUT $p_{{50}}={p50_put:.0f}$ ms \\\\\n")
 
                 if self.dataset.testbed_correlation_rows:
                     by_posture: Dict[str, List[float]] = defaultdict(list)
@@ -3668,6 +3811,41 @@ class ResearchAnalyzer:
         with open(table_libp2p_bep44, "w", encoding="utf-8") as f:
             f.write("% Requires \\usepackage{booktabs} in LaTeX preamble\n")
             f.write(self.build_libp2p_bep44_latex_tables(chunk_corr_data, oob_conv_data))
+
+    def _compute_empirical_emission_correlation_matrix(self) -> Optional[List[List[float]]]:
+        """Computes a 4x4 Pearson correlation matrix across 10s emission bins from empirical packet events."""
+        if len(self.dataset.packet_events) < 20:
+            return None
+        bins: Dict[int, List[float]] = defaultdict(lambda: [0.0, 0.0, 0.0, 0.0])
+        for p in self.dataset.packet_events:
+            ts = _safe_int(p.get("timestampEpochMs") or p.get("timestamp_epoch_ms"), -1)
+            if ts < 0:
+                continue
+            bucket = ts // 10000
+            role = (p.get("role") or p.get("packet_role") or "").upper()
+            if "COVER_ACK" in role or "ACK" in role:
+                bins[bucket][3] += 1.0
+            elif "DUMMY" in role or "COVER" in role:
+                bins[bucket][2] += 1.0
+            elif "INBOUND" in role or "POLL" in role or "DELIVER" in role:
+                bins[bucket][1] += 1.0
+            else:
+                bins[bucket][0] += 1.0
+        if len(bins) < 5:
+            return None
+        series = [[bins[b][idx] for b in sorted(bins.keys())] for idx in range(4)]
+        if sum(sum(s) for s in series) <= 0.0:
+            return None
+        matrix: List[List[float]] = []
+        for i in range(4):
+            row_vals: List[float] = []
+            for j in range(4):
+                if i == j:
+                    row_vals.append(1.0)
+                else:
+                    row_vals.append(compute_pearson_correlation(series[i], series[j])["r"])
+            matrix.append(row_vals)
+        return matrix
 
     def _save_figure(self, fig: Any, base_name: str) -> List[str]:
         """Saves a matplotlib figure in both vector PDF and 300 DPI PNG formats."""
@@ -3881,40 +4059,48 @@ class ResearchAnalyzer:
             ax_left.annotate(f"1/{int(round(1.0/lam))}s", (x, y), textcoords="offset points", xytext=(0, 8), ha="center", fontsize=8)
 
         oh_msg = hardware.get("energy_overhead_uah_per_delivered_msg", 0.0)
+        deliv_msgs = hardware.get("delivered_real_messages", 0)
+        overhead_label = f"Measured Overhead: {oh_msg:.1f} uAh/msg" if deliv_msgs > 0 else "Model Curve (No Empirical Overhead Samples)"
         ax_left.set_title(
-            f"Privacy vs Battery Trade-Off (Measured Overhead: {oh_msg:.1f} uAh/msg)",
+            f"Privacy vs Battery Trade-Off ({overhead_label})",
             fontsize=11,
             fontweight="bold",
         )
         lines = l1 + l2
         labels = [ln.get_label() for ln in lines]
-        ax_left.legend(lines, labels, loc="center right", fontsize=8.5, frameon=True)
+        ax_left.legend(lines, labels, loc="upper right", fontsize=8.5, frameon=True)
         plt.tight_layout()
         generated_files.extend(self._save_figure(fig, "fig_privacy_vs_battery_tradeoff"))
 
         # 4. Group Masking Coefficient & Traffic Decorrelation
         fig, (ax_corr, ax_grp) = plt.subplots(1, 2, figsize=(11.5, 4.6))
-        corr_matrix = [
-            [1.000, 0.012, 0.008, -0.004],
-            [0.012, 1.000, -0.015, 0.003],
-            [0.008, -0.015, 1.000, 0.011],
-            [-0.004, 0.003, 0.011, 1.000],
-        ]
+        corr_matrix = self._compute_empirical_emission_correlation_matrix()
         labels_corr = ["Sender (Out)", "Receiver (In)", "Dummy Traffic", "Cover ACK"]
-        cax = ax_corr.matshow(corr_matrix, cmap="coolwarm", vmin=-1.0, vmax=1.0)
-        fig.colorbar(cax, ax=ax_corr, fraction=0.046, pad=0.04)
-        for i in range(4):
-            for j in range(4):
-                ax_corr.text(
-                    j, i, f"{corr_matrix[i][j]:.3f}",
-                    ha="center", va="center",
-                    color="black" if abs(corr_matrix[i][j]) < 0.5 else "white",
-                    fontweight="bold",
-                )
-        ax_corr.set_xticks(range(4))
-        ax_corr.set_yticks(range(4))
-        ax_corr.set_xticklabels(labels_corr, rotation=30, ha="left", fontsize=8.5)
-        ax_corr.set_yticklabels(labels_corr, fontsize=8.5)
+        if corr_matrix is not None:
+            cax = ax_corr.matshow(corr_matrix, cmap="coolwarm", vmin=-1.0, vmax=1.0)
+            fig.colorbar(cax, ax=ax_corr, fraction=0.046, pad=0.04)
+            for i in range(4):
+                for j in range(4):
+                    ax_corr.text(
+                        j, i, f"{corr_matrix[i][j]:.3f}",
+                        ha="center", va="center",
+                        color="black" if abs(corr_matrix[i][j]) < 0.5 else "white",
+                        fontweight="bold",
+                    )
+            ax_corr.set_xticks(range(4))
+            ax_corr.set_yticks(range(4))
+            ax_corr.set_xticklabels(labels_corr, rotation=30, ha="left", fontsize=8.5)
+            ax_corr.set_yticklabels(labels_corr, fontsize=8.5)
+        else:
+            ax_corr.set_xticks([])
+            ax_corr.set_yticks([])
+            ax_corr.text(
+                0.5, 0.5,
+                "No empirical emission telemetry available\n(Provide Android/Firebase session export)",
+                ha="center", va="center", transform=ax_corr.transAxes,
+                fontsize=9.5, color="#555555",
+                bbox=dict(boxstyle="round,pad=0.6", facecolor="#F5F5F5", edgecolor="#BDBDBD"),
+            )
         ax_corr.set_title("A. Emission Decorrelation Matrix", fontsize=10.5, fontweight="bold", pad=16)
 
         mask_by_sz = group.get("masking_by_group_size", {})
@@ -3923,8 +4109,16 @@ class ResearchAnalyzer:
             m_vals = [mask_by_sz[s]["mean"] * 100.0 for s in sizes]
             m_errs = [mask_by_sz[s]["ci95_half"] * 100.0 for s in sizes]
             ax_grp.bar([str(s) for s in sizes], m_vals, yerr=m_errs, capsize=4, color="#1E88E5", alpha=0.88)
-        else:
+        elif group.get("total_group_events", 0) > 0:
             ax_grp.bar(["All"], [group.get("group_masking_pct", 0.0)], color="#1E88E5", alpha=0.88)
+        else:
+            ax_grp.text(
+                0.5, 0.5,
+                "No empirical group telemetry available",
+                ha="center", va="center", transform=ax_grp.transAxes,
+                fontsize=9.5, color="#555555",
+                bbox=dict(boxstyle="round,pad=0.6", facecolor="#F5F5F5", edgecolor="#BDBDBD"),
+            )
         ax_grp.set_ylim(0, 110)
         ax_grp.set_xlabel("Group Size M [recipients]", fontsize=9.5, fontweight="bold")
         ax_grp.set_ylabel("Group Masking Coefficient [%]", fontsize=9.5, fontweight="bold")
@@ -3962,18 +4156,21 @@ class ResearchAnalyzer:
                 linestyle="--",
                 linewidth=2.2,
                 color="#C62828",
-                label=f"BEP-44 DHT Fragmentation (n={conv_data['milestones']['bep44_dht_fragmentation']['sample_count']})",
+                label=f"BEP-44 DHT (n={conv_data['milestones']['bep44_dht_fragmentation']['sample_count']})",
             )
             ax_cdf_c.set_xscale("log")
+            max_cdf_x = max([10000.0] + [p["threshold_ms"] for p in dht_cdf] + [p["threshold_ms"] for p in oob_cdf])
+            ax_cdf_c.set_xlim(40.0, max_cdf_x * 1.15)
             ax_cdf_c.set_xlabel("Latency Threshold [ms, log scale]", fontsize=10, fontweight="bold")
             ax_cdf_c.set_ylabel("Converged Transfers [%]", fontsize=10, fontweight="bold")
             ax_cdf_c.set_title("A. Latency Convergence CDF (libp2p OOB vs BEP-44)", fontsize=10.5, fontweight="bold")
             ax_cdf_c.set_ylim(-5, 105)
             ax_cdf_c.grid(True, linestyle=":", alpha=0.6)
-            ax_cdf_c.legend(loc="lower right", fontsize=8.5, frameon=True)
+            ax_cdf_c.legend(loc="upper left", fontsize=8.5, frameon=True)
 
             oob_pts = [r for r in recs if r["layer"] in ("LIBP2P_OOB", "LIBP2P_KADEMLIA")]
             dht_pts = [r for r in recs if r["layer"] == "BEP44_DHT_FRAGMENTATION"]
+            pub_pts = [r for r in recs if r["layer"] == "BEP44_PUBLIC_LOOPBACK"]
             if oob_pts:
                 ax_scale.scatter(
                     [r["payload_bytes"] / 1024.0 for r in oob_pts],
@@ -3991,13 +4188,23 @@ class ResearchAnalyzer:
                     s=24,
                     color="#C62828",
                     marker="^",
-                    label="BEP-44 DHT Samples",
+                    label="BEP-44 DHT Frag. Samples",
+                )
+            if pub_pts:
+                ax_scale.scatter(
+                    [r["payload_bytes"] / 1024.0 for r in pub_pts],
+                    [r["latency_ms"] for r in pub_pts],
+                    alpha=0.55,
+                    s=24,
+                    color="#EF6C00",
+                    marker="d",
+                    label="BEP-44 Public Loopback (900 B)",
                 )
             ax_scale.set_xlabel("Packet / Payload Size [KB]", fontsize=10, fontweight="bold")
             ax_scale.set_ylabel("Propagation Latency [ms]", fontsize=10, fontweight="bold")
             ax_scale.set_title("B. Chunk Propagation vs Packet Size", fontsize=10.5, fontweight="bold")
             ax_scale.grid(True, linestyle=":", alpha=0.6)
-            ax_scale.legend(loc="upper left", fontsize=8.5, frameon=True)
+            ax_scale.legend(loc="upper right", fontsize=8.5, frameon=True)
 
             plt.tight_layout()
             generated_files.extend(self._save_figure(fig, "fig_libp2p_oob_vs_dht_convergence"))
