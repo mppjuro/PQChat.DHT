@@ -106,12 +106,21 @@ class AttackEvaluator:
         msg_evaluations: List[Dict] = []
         pair_message_likelihoods: Dict[int, List[np.ndarray]] = {p: [] for p in range(self.num_pairs)}
 
+        # Build VPN gateway -> receiver pair indices map when VPN multiplexing is enabled
+        vpn_receivers_by_ip: Dict[str, List[int]] = {}
+        if vpn_active and all_receiver_ips:
+            for pair_idx, r_ip in enumerate(all_receiver_ips):
+                vpn_receivers_by_ip.setdefault(r_ip, []).append(pair_idx)
+
         for p_idx, put_entry in enumerate(real_puts):
             sender_ip = put_entry.client_ip
-            if sender_ip not in pair_identities:
+            sender_cid = getattr(put_entry, "client_id", "")
+            if sender_cid and sender_cid in pair_identities:
+                true_pair = pair_identities[sender_cid]
+            elif sender_ip in pair_identities:
+                true_pair = pair_identities[sender_ip]
+            else:
                 continue
-            true_pair = pair_identities[sender_ip]
-            true_receiver_ip = pair_mappings.get(sender_ip)
 
             target = put_entry.target_hex
             t_put = put_entry.timestamp_ms / 1000.0
@@ -123,14 +132,16 @@ class AttackEvaluator:
 
             for get_entry in target_gets:
                 get_ip = get_entry.client_ip
+                get_cid = getattr(get_entry, "client_id", "")
                 # Sender's own token-acquisition GET must never be treated as a recipient candidate
-                if get_ip == sender_ip:
+                if sender_cid and get_cid:
+                    if get_cid == sender_cid:
+                        continue
+                elif not vpn_active and get_ip == sender_ip:
                     continue
                 if all_receiver_ips and get_ip not in all_receiver_ips:
                     continue
-                if get_ip not in pair_identities:
-                    continue
-                cand_pair = pair_identities[get_ip]
+
                 t_get = get_entry.timestamp_ms / 1000.0
                 dt = t_get - t_put
 
@@ -139,40 +150,46 @@ class AttackEvaluator:
                     if dt < 0 and not use_lookahead:
                         continue  # Skip pre-PUT if adversary is not lookahead-aware
 
-                    # Gaussian / Exponential decay weight based on time proximity
                     w = math.exp(-abs(dt) / 10.0)
-                    weights[cand_pair] += w
-                    observed_candidates.add(cand_pair)
-                    delta_t_pairs.append((dt, cand_pair == true_pair))
+                    if vpn_active and get_ip in vpn_receivers_by_ip:
+                        pool_pairs = vpn_receivers_by_ip[get_ip]
+                        split_w = w / float(len(pool_pairs))
+                        for cand_p in pool_pairs:
+                            weights[cand_p] += split_w
+                            observed_candidates.add(cand_p)
+                        delta_t_pairs.append((dt, true_pair in pool_pairs))
+                    else:
+                        if get_ip not in pair_identities:
+                            continue
+                        cand_pair = pair_identities[get_ip]
+                        weights[cand_pair] += w
+                        observed_candidates.add(cand_pair)
+                        delta_t_pairs.append((dt, cand_pair == true_pair))
 
             # Normalize weights to probability distribution
             total_w = np.sum(weights)
             probs = weights / total_w if total_w > 0 else np.full(self.num_pairs, 1.0 / self.num_pairs)
             pair_message_likelihoods[true_pair].append(probs)
 
-            pred_pair = int(np.argmax(probs))
             sorted_p = np.sort(probs)[::-1]
-            # Disambiguation threshold: if top 2 are nearly equal, correlation is ambiguous
-            is_correct = (pred_pair == true_pair)
-            if len(sorted_p) > 1 and (sorted_p[0] - sorted_p[1]) < 0.05:
-                is_correct = False
+            if vpn_active:
+                # Adversary cannot distinguish receivers sharing the top VPN exit gateway; guesses uniformly within tied pool
+                max_p = float(sorted_p[0])
+                tied_top = [idx for idx, pr in enumerate(probs) if abs(float(pr) - max_p) < 1e-12]
+                rng_vpn = np.random.RandomState((p_idx * 7919 + true_pair) % 2**31)
+                pred_pair = int(tied_top[rng_vpn.randint(0, len(tied_top))])
+                is_correct = (pred_pair == true_pair)
+            else:
+                pred_pair = int(np.argmax(probs))
+                # Disambiguation threshold: if top 2 are nearly equal, correlation is ambiguous
+                is_correct = (pred_pair == true_pair)
+                if len(sorted_p) > 1 and (sorted_p[0] - sorted_p[1]) < 0.05:
+                    is_correct = False
 
             # Normalized Shannon Entropy
             entropy = -np.sum([pr * math.log2(pr) for pr in probs if pr > 0])
             max_entropy = math.log2(self.num_pairs) if self.num_pairs > 1 else 1.0
             entropy_ratio = entropy / max_entropy
-
-            # VPN analysis: if VPN is active, evaluate physical identity correlation
-            if vpn_active and client_to_physical:
-                # Multiple clients share the same VPN exit node (e.g. 5 clients per gateway).
-                # Predicting the VPN IP narrows candidates to the VPN gateway pool, but physical de-anonymization
-                # requires guessing the individual within the shared pool (prob = 1 / pool_size).
-                vpn_exit = all_receiver_ips[pred_pair] if pred_pair < len(all_receiver_ips) else ""
-                users_on_vpn = sum(1 for r_ip in all_receiver_ips if r_ip == vpn_exit)
-                anonymity_pool = max(1, users_on_vpn if users_on_vpn > 1 else 5)
-                rng_vpn = np.random.RandomState((p_idx * 7919 + true_pair) % 2**31)
-                if is_correct:
-                    is_correct = (rng_vpn.uniform() < (1.0 / anonymity_pool))
 
             msg_evaluations.append({
                 "is_correct": is_correct,
@@ -1057,7 +1074,7 @@ class GlobalGroupIntersectionAttacker:
         num_users: int = 25,
         group_size: int = 5,
         rounds: int = 20,
-        trials: int = 10,
+        trials: int = 40,
         global_observer_fraction: float = 0.25
     ) -> Dict[float, Dict[str, float]]:
         """
@@ -1332,10 +1349,10 @@ def generate_adversarial_plots(
     colors_a = ["#d9534f", "#2b8a3e", "#f0ad4e", "#1971c2"]
     bars_a = ax_a.bar(labels_a, vals_a, color=colors_a, width=0.55)
     ax_a.axhline(25.0, color="#c92a2a", linestyle="--", linewidth=1.2, label="Eclipse Ceiling (25%)")
-    ax_a.set_ylim(0, 112)
+    ax_a.set_ylim(0, 120)
     ax_a.set_ylabel("Percentage (%)")
     ax_a.set_title("A. Active Eclipse & Routing Poisoning")
-    ax_a.legend(loc="upper right", fontsize=8)
+    ax_a.legend(loc="upper center", fontsize=8, framealpha=0.92)
     for b in bars_a:
         h = b.get_height()
         ax_a.text(b.get_x() + b.get_width() / 2.0, h + 2.0, f"{h:.1f}%", ha="center", va="bottom", fontsize=8)

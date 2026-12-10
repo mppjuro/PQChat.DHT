@@ -157,14 +157,16 @@ class TestbedController:
         alices: List[HeadlessPqClient] = []
         bobs: List[HeadlessPqClient] = []
 
-        vpn_pool = [f"198.51.100.{10 + (i % 5)}" for i in range(self.num_pairs * 2)]
+        vpn_gateways = [f"198.51.100.{10 + g}" for g in range(5)]
         shared_decoy_pool = DecoyTargetPoolModel()
 
         for p in range(self.num_pairs):
             alice_ip = f"192.168.1.{100 + p}"
             bob_ip = f"192.168.2.{100 + p}"
-            alice_vpn = vpn_pool[p] if posture.vpn_enabled else None
-            bob_vpn = vpn_pool[self.num_pairs + p] if posture.vpn_enabled else None
+            # Assign VPN gateways independently across the shared 5-gateway anonymity pool
+            # so multiple clients share each gateway without collapsing Alice_p == Bob_p deterministically.
+            alice_vpn = vpn_gateways[p % len(vpn_gateways)] if posture.vpn_enabled else None
+            bob_vpn = vpn_gateways[(p * 2 + 1) % len(vpn_gateways)] if posture.vpn_enabled else None
 
             effective_alice_ip = alice_vpn if posture.vpn_enabled else alice_ip
             effective_bob_ip = bob_vpn if posture.vpn_enabled else bob_ip
@@ -173,16 +175,18 @@ class TestbedController:
             pair_mappings[effective_alice_ip] = effective_bob_ip
             pair_identities[alice_ip] = p
             pair_identities[bob_ip] = p
+            pair_identities[f"Alice_{p}".encode("utf-8")[:20].ljust(20, b"0").hex()] = p
+            pair_identities[f"Bob_{p}".encode("utf-8")[:20].ljust(20, b"0").hex()] = p
 
             # Shared initial 64-byte KDF chain key per pair
             chain_seed = f"chain_pair_{p}_{seed}".encode("utf-8")
             init_chain_key = hashlib.sha512(chain_seed).digest()
 
             if posture.vpn_enabled:
-                client_to_physical[alice_vpn] = alice_ip
-                client_to_physical[bob_vpn] = bob_ip
-                pair_identities[alice_vpn] = p
-                pair_identities[bob_vpn] = p
+                client_to_physical[f"Alice_{p}"] = alice_vpn
+                client_to_physical[f"Bob_{p}"] = bob_vpn
+                pair_identities.setdefault(alice_vpn, p)
+                pair_identities.setdefault(bob_vpn, p)
 
             alice = HeadlessPqClient(
                 client_id=f"Alice_{p}",
@@ -296,14 +300,17 @@ class TestbedController:
                 # Bob executes lookahead polling (W=5 slots: n..n+4)
                 bob.execute_lookahead_poll(timestamp_ms=ev_time, window_size=4)
 
-                # Decoy GETs
+                # Decoy GETs with stochastic rounding for fractional ratios (e.g. 1.5 -> 50% 1, 50% 2)
                 if posture.cover_get_ratio > 0:
-                    decoy_count = int(posture.cover_get_ratio)
-                    bob.execute_decoy_gets(
-                        count=decoy_count,
-                        timestamp_ms=ev_time,
-                        use_populated_pool=posture.use_populated_decoys
-                    )
+                    base_decoy = int(posture.cover_get_ratio)
+                    frac_decoy = posture.cover_get_ratio - base_decoy
+                    decoy_count = base_decoy + (1 if rng.random() < frac_decoy else 0)
+                    if decoy_count > 0:
+                        bob.execute_decoy_gets(
+                            count=decoy_count,
+                            timestamp_ms=ev_time,
+                            use_populated_pool=posture.use_populated_decoys
+                        )
 
             elif ev_type == "POISSON_PUT":
                 client.execute_poisson_cover_put(timestamp_ms=ev_time)
@@ -726,8 +733,8 @@ def generate_testbed_plots(all_results: Dict, sybil_results: Dict, baseline_gues
     ax_syb.set_xlabel(r"Adversary Sybil Fraction in DHT $f$ (%)", fontsize=9.5, fontweight="bold")
     ax_syb.set_ylabel("Metric Score (%)", fontsize=9.5, fontweight="bold")
     ax_syb.set_title("D. Sybil Resistance in 150-Node DHT Swarm (K=8) [MEASURED]", fontsize=11, fontweight="bold")
-    ax_syb.set_ylim(-5, 105)
-    ax_syb.legend(loc="upper left", fontsize=8.2, framealpha=0.92)
+    ax_syb.set_ylim(-5, 112)
+    ax_syb.legend(loc="lower right", fontsize=8.2, framealpha=0.92)
     ax_syb.grid(True, linestyle="--", alpha=0.5)
 
     plt.tight_layout()

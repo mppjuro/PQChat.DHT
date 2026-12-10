@@ -104,6 +104,8 @@ class QueryLogEntry:
     is_malicious: bool
     #: Provenance label for the logged event (MEASURED or SIMULATED).
     data_source: str = "MEASURED"
+    #: Hex-encoded 20-byte sender node ID from KRPC args (used only to exclude self token-acquisition GETs).
+    client_id: str = ""
 
 
 class TelemetryLogger:
@@ -544,7 +546,8 @@ class DhtNode:
                     payload_size=payload_size,
                     seq=seq_val,
                     is_malicious=self.is_malicious,
-                    data_source="SIMULATED" if ed25519.is_fast_mode() else "MEASURED"
+                    data_source="SIMULATED" if ed25519.is_fast_mode() else "MEASURED",
+                    client_id=sender_node_id.hex() if isinstance(sender_node_id, bytes) else ""
                 )
                 self.logger.log(entry)
 
