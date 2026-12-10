@@ -53,6 +53,7 @@ import org.pqchat.dht.traffic.PollingWorker
 import org.pqchat.dht.traffic.putScheduledFrame
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Handles 1-on-1 message encryption, outbox queuing/draining, resends, read receipts,
@@ -276,7 +277,8 @@ internal class DirectMessageRepository(
         timestampUtc: Long = System.currentTimeMillis(),
         senderMemberId: String? = null,
         senderName: String? = null,
-        signerIdentifier: String? = null
+        signerIdentifier: String? = null,
+        deferredGroupRotations: MutableList<String>? = null
     ): Boolean {
         return when (val verification = ctx.keyRevocationManager.verifyKeyRevocationFrame(payload, contactId, groupId, signerIdentifier)) {
             is KeyRevocationManager.FrameRevocationVerification.Rejected -> {
@@ -325,9 +327,15 @@ internal class DirectMessageRepository(
                                 )
                             }
                         }
-                        try {
-                            ctx.groupChatRepo.rotateGroupSenderKey(g.groupId)
-                        } catch (_: Exception) {}
+                        if (deferredGroupRotations != null) {
+                            deferredGroupRotations.add(g.groupId)
+                        } else {
+                            try {
+                                ctx.groupChatRepo.rotateGroupSenderKey(g.groupId)
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (_: Exception) {}
+                        }
                     }
                 }
 
@@ -2556,14 +2564,21 @@ internal class DirectMessageRepository(
                 BinaryFrameCodec.TYPE_KEY_REVOCATION -> {
                     val revPayload = frameMsg.payload as BinaryFrameCodec.DecodedPayload.KeyRevocation
                     bitmap.markReceived(slot.counter)
+                    val deferredRotations = mutableListOf<String>()
                     handleIncomingKeyRevocation(
                         contactId = contactId,
                         payload = revPayload,
                         groupId = null,
                         seqNum = slot.counter,
                         ackNum = frameMsg.ackNum,
-                        timestampUtc = frameMsg.timestampUTC
+                        timestampUtc = frameMsg.timestampUTC,
+                        deferredGroupRotations = deferredRotations
                     )
+                    if (deferredRotations.isNotEmpty()) {
+                        ctx.pendingPostUnlockGroupLeaveRotations
+                            .computeIfAbsent(contactId) { ConcurrentHashMap.newKeySet() }
+                            .addAll(deferredRotations)
+                    }
                     ctx.contactDao.updateIncomingStateWithBitmap(
                         id = contactId,
                         counterIn = slot.counter + 1,

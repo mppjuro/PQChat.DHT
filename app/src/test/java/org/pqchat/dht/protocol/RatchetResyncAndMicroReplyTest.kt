@@ -60,11 +60,15 @@ class RatchetResyncAndMicroReplyTest {
         sharedDht = FakeDht(minDelayMs = 0L, maxDelayMs = 0L).apply { start() }
         aliceRepo = ChatRepository(database = aliceDb, dhtLeafNode = sharedDht).apply {
             isFastTestMode = true
+            delayedPutMaxMs = 0L
+            decoyPutSlotsCount = 0
             enableDecoyGets = false
             researchTelemetryProvider = { null }
         }
         bobRepo = ChatRepository(database = bobDb, dhtLeafNode = sharedDht).apply {
             isFastTestMode = true
+            delayedPutMaxMs = 0L
+            decoyPutSlotsCount = 0
             enableDecoyGets = false
             researchTelemetryProvider = { null }
         }

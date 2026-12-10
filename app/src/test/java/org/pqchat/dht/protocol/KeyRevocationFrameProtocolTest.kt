@@ -319,57 +319,61 @@ class KeyRevocationFrameProtocolTest {
         val (aliceRepo, _, _) = createRepo()
         val (bobRepo, _, bobMsgs) = createRepo()
 
-        val ckAtoB = CryptoUtils.secureRandomBytes(64)
-        val ckBtoA = CryptoUtils.secureRandomBytes(64)
-        aliceRepo.addContact(ContactEntity(id = "bob", name = "Bob", chainKeyOut = ckAtoB, chainKeyIn = ckBtoA, counterOut = 0, counterIn = 0, isInitiator = true))
-        bobRepo.addContact(ContactEntity(id = "alice", name = "Alice", chainKeyOut = ckBtoA, chainKeyIn = ckAtoB, counterOut = 0, counterIn = 0, isInitiator = false))
-
         val aliceMasterSeed = CryptoUtils.secureRandomBytes(32)
         val aliceOfflineKp = KeyRevocationManager.deriveOfflineMasterKeyPair(aliceMasterSeed)
-        bobRepo.registerContactOfflineMasterKey("alice", aliceOfflineKp.publicKey)
+        try {
+            val ckAtoB = CryptoUtils.secureRandomBytes(64)
+            val ckBtoA = CryptoUtils.secureRandomBytes(64)
+            aliceRepo.addContact(ContactEntity(id = "bob", name = "Bob", chainKeyOut = ckAtoB, chainKeyIn = ckBtoA, counterOut = 0, counterIn = 0, isInitiator = true))
+            bobRepo.addContact(ContactEntity(id = "alice", name = "Alice", chainKeyOut = ckBtoA, chainKeyIn = ckAtoB, counterOut = 0, counterIn = 0, isInitiator = false))
 
-        // Alice broadcasts 0x0F key revocation over DHT
-        val sent = aliceRepo.sendKeyRevocationFrame(
-            contactId = "bob",
-            revokedIdentifier = "alice",
-            reasonCode = BinaryFrameCodec.REVOCATION_REASON_DEVICE_COMPROMISED,
-            offlineMasterSeed = aliceOfflineKp.seed,
-            note = "Lost hardware device"
-        )
-        assertTrue(sent)
+            bobRepo.registerContactOfflineMasterKey("alice", aliceOfflineKp.publicKey)
 
-        // Bob polls DHT and verifies 0x0F frame
-        assertTrue(bobRepo.pollContactIncoming("alice"))
-        assertTrue("Bob must flag alice as revoked", bobRepo.isIdentifierRevoked("alice"))
-        val alert = bobRepo.getRevocationAlert("alice")
-        assertNotNull(alert)
-        assertEquals("Lost hardware device", alert!!.note)
+            // Alice broadcasts 0x0F key revocation over DHT
+            val sent = aliceRepo.sendKeyRevocationFrame(
+                contactId = "bob",
+                revokedIdentifier = "alice",
+                reasonCode = BinaryFrameCodec.REVOCATION_REASON_DEVICE_COMPROMISED,
+                offlineMasterSeed = aliceOfflineKp.seed,
+                note = "Lost hardware device"
+            )
+            assertTrue(sent)
 
-        val msgs = bobMsgs.getMessagesForContactFlow("alice").first()
-        assertTrue(msgs.any { it.rawTextContent?.startsWith("[VERIFIED KEY REVOCATION]") == true })
+            // Bob polls DHT and verifies 0x0F frame
+            assertTrue(bobRepo.pollContactIncoming("alice"))
+            assertTrue("Bob must flag alice as revoked", bobRepo.isIdentifierRevoked("alice"))
+            val alert = bobRepo.getRevocationAlert("alice")
+            assertNotNull(alert)
+            assertEquals("Lost hardware device", alert!!.note)
 
-        // Fail-closed blocking: Bob cannot send messages to revoked contact
-        assertFalse(
-            "Outbound text to revoked contact must be blocked fail-closed",
-            bobRepo.sendTextMessage("alice", "Should be blocked")
-        )
+            val msgs = bobMsgs.getMessagesForContactFlow("alice").first()
+            assertTrue(msgs.any { it.rawTextContent?.startsWith("[VERIFIED KEY REVOCATION]") == true })
 
-        // Incoming message from compromised Alice is also dropped
-        assertTrue(aliceRepo.sendTextMessage("bob", "Attacker injected message"))
-        bobRepo.pollContactIncoming("alice")
-        val msgsAfterAttack = bobMsgs.getMessagesForContactFlow("alice").first()
-        assertFalse(
-            "Messages from compromised device must not be stored",
-            msgsAfterAttack.any { it.rawTextContent == "Attacker injected message" }
-        )
+            // Fail-closed blocking: Bob cannot send messages to revoked contact
+            assertFalse(
+                "Outbound text to revoked contact must be blocked fail-closed",
+                bobRepo.sendTextMessage("alice", "Should be blocked")
+            )
 
-        // Completing a fresh QR handshake clears the revocation lock
-        bobRepo.clearRevocationAfterQrRehandshake("alice")
-        assertFalse(bobRepo.isIdentifierRevoked("alice"))
-        assertTrue(bobRepo.sendTextMessage("alice", "Fresh post-QR message"))
+            // Incoming message from compromised Alice is also dropped
+            assertTrue(aliceRepo.sendTextMessage("bob", "Attacker injected message"))
+            bobRepo.pollContactIncoming("alice")
+            val msgsAfterAttack = bobMsgs.getMessagesForContactFlow("alice").first()
+            assertFalse(
+                "Messages from compromised device must not be stored",
+                msgsAfterAttack.any { it.rawTextContent == "Attacker injected message" }
+            )
 
-        aliceOfflineKp.seed.fill(0)
-        aliceMasterSeed.fill(0)
+            // Completing a fresh QR handshake clears the revocation lock
+            bobRepo.clearRevocationAfterQrRehandshake("alice")
+            assertFalse(bobRepo.isIdentifierRevoked("alice"))
+            assertTrue(bobRepo.sendTextMessage("alice", "Fresh post-QR message"))
+        } finally {
+            aliceOfflineKp.seed.fill(0)
+            aliceMasterSeed.fill(0)
+            aliceRepo.close()
+            bobRepo.close()
+        }
     }
 
     @Test
@@ -378,62 +382,68 @@ class KeyRevocationFrameProtocolTest {
         val (bobRepo, _, bobMsgs) = createRepo()
         val (charlieRepo, _, charlieMsgs) = createRepo()
 
-        // Establish pairwise 1-on-1 channels: Alice<->Bob and Alice<->Charlie
-        val abOut = CryptoUtils.secureRandomBytes(64)
-        val abIn = CryptoUtils.secureRandomBytes(64)
-        val acOut = CryptoUtils.secureRandomBytes(64)
-        val acIn = CryptoUtils.secureRandomBytes(64)
-
-        aliceRepo.addContact(ContactEntity(id = "bob_c", name = "Bob", chainKeyOut = abOut, chainKeyIn = abIn, counterOut = 0, counterIn = 0, isInitiator = true))
-        bobRepo.addContact(ContactEntity(id = "alice_c", name = "Alice", chainKeyOut = abIn, chainKeyIn = abOut, counterOut = 0, counterIn = 0, isInitiator = false))
-
-        aliceRepo.addContact(ContactEntity(id = "charlie_c", name = "Charlie", chainKeyOut = acOut, chainKeyIn = acIn, counterOut = 0, counterIn = 0, isInitiator = true))
-        charlieRepo.addContact(ContactEntity(id = "alice_c", name = "Alice", chainKeyOut = acIn, chainKeyIn = acOut, counterOut = 0, counterIn = 0, isInitiator = false))
-
-        // Alice creates 3-node group and invites Bob & Charlie
-        val group = aliceRepo.createGroup("IncidentOps", listOf("bob_c", "charlie_c"))
-        assertTrue(bobRepo.pollContactIncoming("alice_c"))
-        assertTrue(charlieRepo.pollContactIncoming("alice_c"))
-
-        val charlieMemberId = aliceRepo.getGroupMembers(group.groupId).first { it.contactId == "charlie_c" }.memberId
-
-        // Alice rejects Charlie via Type 0x0F Group Key Revocation signed with Offline Master Key
         val aliceMasterSeed = CryptoUtils.secureRandomBytes(32)
         val aliceOfflineKp = KeyRevocationManager.deriveOfflineMasterKeyPair(aliceMasterSeed)
-        val revokedOk = aliceRepo.broadcastGroupKeyRevocation(
-            groupId = group.groupId,
-            revokedMemberId = charlieMemberId,
-            revokedContactId = "charlie_c",
-            offlineMasterSeed = aliceOfflineKp.seed,
-            note = "Charlie phone compromised"
-        )
-        assertTrue(revokedOk)
-        assertTrue(aliceRepo.isIdentifierRevoked(charlieMemberId))
-        assertTrue(aliceRepo.isIdentifierRevoked("charlie_c"))
+        try {
+            // Establish pairwise 1-on-1 channels: Alice<->Bob and Alice<->Charlie
+            val abOut = CryptoUtils.secureRandomBytes(64)
+            val abIn = CryptoUtils.secureRandomBytes(64)
+            val acOut = CryptoUtils.secureRandomBytes(64)
+            val acIn = CryptoUtils.secureRandomBytes(64)
 
-        // Bob polls 1-on-1 (receives rekey) and group (receives 0x0F revocation frame)
-        bobRepo.pollContactIncoming("alice_c")
-        bobRepo.pollGroupIncoming(group.groupId)
+            aliceRepo.addContact(ContactEntity(id = "bob_c", name = "Bob", chainKeyOut = abOut, chainKeyIn = abIn, counterOut = 0, counterIn = 0, isInitiator = true))
+            bobRepo.addContact(ContactEntity(id = "alice_c", name = "Alice", chainKeyOut = abIn, chainKeyIn = abOut, counterOut = 0, counterIn = 0, isInitiator = false))
 
-        assertTrue("Bob must block compromised memberId", bobRepo.isIdentifierRevoked(charlieMemberId))
-        val bobGroupMsgs = bobMsgs.getMessagesForContactFlow(group.groupId).first()
-        assertTrue(bobGroupMsgs.any { it.rawTextContent?.startsWith("[VERIFIED KEY REVOCATION]") == true })
+            aliceRepo.addContact(ContactEntity(id = "charlie_c", name = "Charlie", chainKeyOut = acOut, chainKeyIn = acIn, counterOut = 0, counterIn = 0, isInitiator = true))
+            charlieRepo.addContact(ContactEntity(id = "alice_c", name = "Alice", chainKeyOut = acIn, chainKeyIn = acOut, counterOut = 0, counterIn = 0, isInitiator = false))
 
-        // Alice sends a confidential post-revocation group message; Bob receives it, compromised Charlie CANNOT
-        assertTrue(aliceRepo.sendGroupMessage(group.groupId, "Post-revocation secret coordinate"))
-        bobRepo.pollGroupIncoming(group.groupId)
-        val bobAfter = bobMsgs.getMessagesForContactFlow(group.groupId).first()
-        assertTrue(bobAfter.any { it.rawTextContent == "Post-revocation secret coordinate" })
+            // Alice creates 3-node group and invites Bob & Charlie
+            val group = aliceRepo.createGroup("IncidentOps", listOf("bob_c", "charlie_c"))
+            assertTrue(bobRepo.pollContactIncoming("alice_c"))
+            assertTrue(charlieRepo.pollContactIncoming("alice_c"))
 
-        charlieRepo.pollContactIncoming("alice_c")
-        charlieRepo.pollGroupIncoming(group.groupId)
-        val charlieAfter = charlieMsgs.getMessagesForContactFlow(group.groupId).first()
-        assertFalse(
-            "Compromised member Charlie must NOT receive post-revocation group messages",
-            charlieAfter.any { it.rawTextContent == "Post-revocation secret coordinate" }
-        )
+            val charlieMemberId = aliceRepo.getGroupMembers(group.groupId).first { it.contactId == "charlie_c" }.memberId
 
-        aliceOfflineKp.seed.fill(0)
-        aliceMasterSeed.fill(0)
+            // Alice rejects Charlie via Type 0x0F Group Key Revocation signed with Offline Master Key
+            val revokedOk = aliceRepo.broadcastGroupKeyRevocation(
+                groupId = group.groupId,
+                revokedMemberId = charlieMemberId,
+                revokedContactId = "charlie_c",
+                offlineMasterSeed = aliceOfflineKp.seed,
+                note = "Charlie phone compromised"
+            )
+            assertTrue(revokedOk)
+            assertTrue(aliceRepo.isIdentifierRevoked(charlieMemberId))
+            assertTrue(aliceRepo.isIdentifierRevoked("charlie_c"))
+
+            // Bob polls 1-on-1 (receives rekey) and group (receives 0x0F revocation frame)
+            assertTrue(bobRepo.pollContactIncoming("alice_c"))
+            assertTrue("Bob group poll must complete cleanly without mutex deadlock", bobRepo.pollGroupIncoming(group.groupId))
+            assertEquals("Bob must rotate his own group sender key epoch after revocation", 2L, bobRepo.getGroup(group.groupId)?.groupEpoch)
+
+            assertTrue("Bob must block compromised memberId", bobRepo.isIdentifierRevoked(charlieMemberId))
+            val bobGroupMsgs = bobMsgs.getMessagesForContactFlow(group.groupId).first()
+            assertTrue(bobGroupMsgs.any { it.rawTextContent?.startsWith("[VERIFIED KEY REVOCATION]") == true })
+
+            // Alice sends a confidential post-revocation group message; Bob receives it, compromised Charlie CANNOT
+            assertTrue(aliceRepo.sendGroupMessage(group.groupId, "Post-revocation secret coordinate"))
+            assertTrue(bobRepo.pollGroupIncoming(group.groupId))
+            val bobAfter = bobMsgs.getMessagesForContactFlow(group.groupId).first()
+            assertTrue(bobAfter.any { it.rawTextContent == "Post-revocation secret coordinate" })
+
+            charlieRepo.pollContactIncoming("alice_c")
+            charlieRepo.pollGroupIncoming(group.groupId)
+            val charlieAfter = charlieMsgs.getMessagesForContactFlow(group.groupId).first()
+            assertFalse(
+                "Compromised member Charlie must NOT receive post-revocation group messages",
+                charlieAfter.any { it.rawTextContent == "Post-revocation secret coordinate" }
+            )
+        } finally {
+            aliceOfflineKp.seed.fill(0)
+            aliceMasterSeed.fill(0)
+            aliceRepo.close()
+            bobRepo.close()
+            charlieRepo.close()
+        }
     }
 }

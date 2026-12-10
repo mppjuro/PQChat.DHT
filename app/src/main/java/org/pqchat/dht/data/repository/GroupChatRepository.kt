@@ -3735,7 +3735,8 @@ internal class GroupChatRepository(
         groupId: String,
         senderMember: GroupMemberEntity,
         slot: RatchetChain.SlotParameters,
-        frameMsg: BinaryFrameCodec.FrameMessage
+        frameMsg: BinaryFrameCodec.FrameMessage,
+        deferredGroupRotations: MutableList<String>? = null
     ): Pair<String, Boolean>? {
         if (isGroupMemberRevoked(senderMember) && frameMsg.msgType != BinaryFrameCodec.TYPE_KEY_REVOCATION) {
             ctx.logW("KeyRevocation", "Dropped group frame msgType=${frameMsg.msgType} from revoked member=${senderMember.memberId}")
@@ -3959,7 +3960,8 @@ internal class GroupChatRepository(
                     timestampUtc = frameMsg.timestampUTC,
                     senderMemberId = senderMember.memberId,
                     senderName = senderMember.rawMemberName,
-                    signerIdentifier = signerId
+                    signerIdentifier = signerId,
+                    deferredGroupRotations = deferredGroupRotations
                 )
                 if (accepted) {
                     return Pair("[VERIFIED KEY REVOCATION] ${revPayload.revokedIdentifier}", false)
@@ -4105,6 +4107,7 @@ internal class GroupChatRepository(
         val slotHex = CryptoUtils.toHex(slot.target)
         var deliveryNotification: Pair<String, Boolean>? = null
         var updatedMemberAfterStep: GroupMemberEntity? = null
+        val postUnlockRotations = mutableListOf<String>()
         val stepStatus = ctx.getGroupMutex(groupId).withLock {
             ctx.getGroupMemberStateLock(groupId).withLock {
                 val freshMember = ctx.groupMemberDao?.getMember(groupId, memberId)
@@ -4144,7 +4147,8 @@ internal class GroupChatRepository(
                             groupId = groupId,
                             senderMember = freshMember,
                             slot = slot,
-                            frameMsg = frameMsg
+                            frameMsg = frameMsg,
+                            deferredGroupRotations = postUnlockRotations
                         )
                     }
 
@@ -4167,6 +4171,14 @@ internal class GroupChatRepository(
         }
         if (stepStatus == GroupSlotStepStatus.STALE_RETRY) {
             return Pair(GroupSlotStepStatus.STALE_RETRY, updatedMemberAfterStep)
+        }
+
+        for (rotateGroupId in postUnlockRotations.distinct()) {
+            try {
+                rotateGroupSenderKey(rotateGroupId)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {}
         }
 
         deliveryNotification?.let { (text, isImage) ->

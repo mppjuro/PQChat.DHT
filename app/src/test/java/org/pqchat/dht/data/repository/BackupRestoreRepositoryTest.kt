@@ -204,7 +204,11 @@ class BackupRestoreRepositoryTest {
     private suspend fun withRepository(dht: FakeDht, block: suspend (AppDatabase, ChatRepository) -> Unit) {
         val database = Room.inMemoryDatabaseBuilder(RuntimeEnvironment.getApplication(), AppDatabase::class.java).build()
         try {
-            val repository = ChatRepository(database, dht)
+            val repository = ChatRepository(database, dht).apply {
+                delayedPutMaxMs = 0L
+                decoyPutSlotsCount = 0
+                enableDecoyGets = false
+            }
             try {
                 block(database, repository)
             } finally {

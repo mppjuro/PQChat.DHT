@@ -42,8 +42,16 @@ class ChatRepositoryReactionTest {
         val bobMessages = BaseFakeMessageDao()
         FakeDht().use { dht ->
             dht.start()
-            ChatRepository(BaseFakeContactDao(), aliceMessages, BaseFakeChunkDao(), dht).use { alice ->
-                ChatRepository(BaseFakeContactDao(), bobMessages, BaseFakeChunkDao(), dht).use { bob ->
+            ChatRepository(BaseFakeContactDao(), aliceMessages, BaseFakeChunkDao(), dht).apply {
+                delayedPutMaxMs = 0L
+                decoyPutSlotsCount = 0
+                enableDecoyGets = false
+            }.use { alice ->
+                ChatRepository(BaseFakeContactDao(), bobMessages, BaseFakeChunkDao(), dht).apply {
+                    delayedPutMaxMs = 0L
+                    decoyPutSlotsCount = 0
+                    enableDecoyGets = false
+                }.use { bob ->
                     val aliceToBob = CryptoUtils.secureRandomBytes(64)
                     val bobToAlice = CryptoUtils.secureRandomBytes(64)
                     alice.addContact(ContactEntity("bob", "Bob", aliceToBob, bobToAlice, seqNum, seqNum))

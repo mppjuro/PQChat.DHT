@@ -198,7 +198,7 @@ android {
                 }
                 it.useJUnitPlatform {
                     if (System.getenv("RUN_SLOW_TESTS") != "true" && System.getProperty("runSlowTests") != "true") {
-                        excludeTags("slow")
+                        excludeTags("slow", "org.pqchat.dht.SlowTest")
                     }
                     if (System.getenv("RUN_REAL_DHT_TESTS") != "true" && System.getProperty("runRealDhtTests") != "true") {
                         excludeTags("real-dht")
@@ -251,7 +251,7 @@ afterEvaluate {
             systemProperty("useFakeDht", System.getProperty("useFakeDht")!!)
         }
         useJUnitPlatform {
-            includeTags("slow")
+            includeTags("slow", "org.pqchat.dht.SlowTest")
         }
     }
 

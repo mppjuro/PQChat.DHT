@@ -9,8 +9,9 @@ import org.junit.Assert.*
 import org.junit.Before
 import org.junit.BeforeClass
 import org.junit.Test
+import org.junit.experimental.categories.Category
 import org.junit.runner.RunWith
-import org.junit.jupiter.api.Tag
+import org.pqchat.dht.SlowTest
 import org.pqchat.dht.crypto.BinaryFrameCodec
 import org.pqchat.dht.crypto.CryptoUtils
 import org.pqchat.dht.crypto.KeystoreCrypto
@@ -42,7 +43,7 @@ import javax.crypto.spec.SecretKeySpec
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
-@Tag("slow")
+@Category(SlowTest::class)
 class TwoDevicesE2EIntegrationTest {
 
     companion object {

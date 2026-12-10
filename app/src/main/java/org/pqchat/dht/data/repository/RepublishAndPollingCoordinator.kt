@@ -38,6 +38,7 @@ import org.pqchat.dht.research.PacketRole
 import org.pqchat.dht.traffic.PollingWorker
 import org.pqchat.dht.traffic.RepublishPolicy
 import org.pqchat.dht.traffic.putScheduledFrame
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Coordinates cover-traffic ACKs, cyclic BEP-44 message republishing, decoy GET/PUT traffic,
@@ -1101,14 +1102,21 @@ internal class RepublishAndPollingCoordinator(
                         }
                         BinaryFrameCodec.TYPE_KEY_REVOCATION -> {
                             val revPayload = frameMsg.payload as BinaryFrameCodec.DecodedPayload.KeyRevocation
+                            val deferredRotations = mutableListOf<String>()
                             ctx.directMessageRepo.handleIncomingKeyRevocation(
                                 contactId = contactId,
                                 payload = revPayload,
                                 groupId = null,
                                 seqNum = skippedKey.slotIndex,
                                 ackNum = frameMsg.ackNum,
-                                timestampUtc = frameMsg.timestampUTC
+                                timestampUtc = frameMsg.timestampUTC,
+                                deferredGroupRotations = deferredRotations
                             )
+                            if (deferredRotations.isNotEmpty()) {
+                                ctx.pendingPostUnlockGroupLeaveRotations
+                                    .computeIfAbsent(contactId) { ConcurrentHashMap.newKeySet() }
+                                    .addAll(deferredRotations)
+                            }
                             bitmap.markReceived(skippedKey.slotIndex)
                             ctx.contactDao.updateIncomingStateWithBitmap(
                                 id = contactId,
@@ -1187,6 +1195,7 @@ internal class RepublishAndPollingCoordinator(
             if (!preValid) return false
 
             var deliveryNotification: Pair<String, Boolean>? = null
+            val postUnlockRotations = mutableListOf<String>()
             val committed = ctx.getGroupMutex(groupId).withLock {
                 try {
                     val frameMsg = BinaryFrameCodec.unpackGroupAeadFrame(
@@ -1226,7 +1235,8 @@ internal class RepublishAndPollingCoordinator(
                                 groupId = groupId,
                                 senderMember = freshMember,
                                 slot = slot,
-                                frameMsg = frameMsg
+                                frameMsg = frameMsg,
+                                deferredGroupRotations = postUnlockRotations
                             )
                         }
                         ctx.groupChatRepo.advanceGroupMemberIncomingState(
@@ -1245,6 +1255,13 @@ internal class RepublishAndPollingCoordinator(
                 }
             }
             if (committed) {
+                for (rotateGroupId in postUnlockRotations.distinct()) {
+                    try {
+                        ctx.groupChatRepo.rotateGroupSenderKey(rotateGroupId)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {}
+                }
                 deliveryNotification?.let { (text, isImage) ->
                     ctx.onIncomingMessageDelivered?.invoke(groupId, text, isImage)
                 }
