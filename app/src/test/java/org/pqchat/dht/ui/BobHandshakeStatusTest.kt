@@ -75,6 +75,7 @@ class BobHandshakeStatusTest {
         val networkStorage = ConcurrentHashMap<String, MutableItem>()
         var putCallCount = 0
         var getCallCount = 0
+        var dropGetsRemaining = 0
 
         override fun start() {}
         override fun stop() {}
@@ -116,6 +117,10 @@ class BobHandshakeStatusTest {
             minSeq: Long
         ): MutableItem? {
             getCallCount++
+            if (dropGetsRemaining > 0) {
+                dropGetsRemaining--
+                return null
+            }
             val targetHex = CryptoUtils.toHex(target)
             return networkStorage[targetHex]
         }
@@ -319,5 +324,31 @@ class BobHandshakeStatusTest {
             "Attempt 2 must publish to its own Target_0",
             fakeDht.networkStorage.containsKey(CryptoUtils.toHex(attempt2Init.target0))
         )
+    }
+
+    @Test
+    fun testTransientGetVerificationLossRecoversWithoutEnteringRetryLoop() = runBlocking {
+        val fakeDht = FakeDhtLeafNode(dropProbability = 0.0).apply {
+            dropGetsRemaining = 1
+        }
+        val viewModel = createTestViewModel(fakeDht)
+        val recordedStatuses = CopyOnWriteArrayList<BobHandshakeStatus>()
+        viewModel.onBobStatusChangedForTesting = { recordedStatuses.add(it) }
+
+        val aliceInit = HandshakeManager.aliceCreateHandshake()
+        viewModel.processBobHandshake(aliceInit.qrBytes, "Alice", intervalMs = 50L)
+
+        withTimeout(10_000L) {
+            while (viewModel.bobHandshakeStatus.value != BobHandshakeStatus.AWAITING_ALICE) {
+                delay(20L)
+            }
+        }
+
+        assertFalse(
+            "Single transient GET verification drop must recover via immediate retry without PUT_FAILED_RETRYING",
+            recordedStatuses.contains(BobHandshakeStatus.PUT_FAILED_RETRYING)
+        )
+        assertTrue("Expected at least 2 GET calls for verification retry", fakeDht.getCallCount >= 2)
+        assertNotNull(viewModel.handshakeCompleted.value)
     }
 }

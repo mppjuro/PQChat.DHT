@@ -1750,7 +1750,7 @@ class ChatViewModel @JvmOverloads constructor(
                     val delayMs = if (org.pqchat.dht.dht.leaf.DhtLeafNode.isFastTestMode) (if (isLive) 3000L else 1500L) else 2500L
                     delay(delayMs)
                     attempts++
-                    if (attempts % 2 == 0) {
+                    if (attempts % 3 == 0) {
                         dhtLeafNode.targetRouteCache.remove(aliceInit.target0)
                     }
                     if (attempts % 4 == 0 && transportClient.getActivePeerCount() < org.pqchat.dht.dht.leaf.DhtLeafNode.MIN_HEALTHY_ROUTING_TABLE_SIZE) {
@@ -1762,7 +1762,7 @@ class ChatViewModel @JvmOverloads constructor(
                         baseTarget = aliceInit.target0,
                         baseSeed = target0Seed,
                         discoveryEnabled = coding != AttachmentCoding.OFF,
-                        timeoutMs = if (isLive) 3000L else 1500L,
+                        timeoutMs = if (isLive) 3500L else 2500L,
                         packetType = org.pqchat.dht.network.transport.TransportPacketType.HANDSHAKE
                     )
                     if (record != null) {
@@ -1962,7 +1962,7 @@ class ChatViewModel @JvmOverloads constructor(
                     setBobHandshakeStatus(BobHandshakeStatus.DHT_SENT_UNVERIFIED)
                     setBobHandshakeStatus(BobHandshakeStatus.VERIFYING_DHT)
 
-                    val verified = WholeRecordCoding.get(
+                    var verified = WholeRecordCoding.get(
                         dht = transportClient,
                         baseTarget = bobResult.target0,
                         baseSeed = bobResult.edPrivateKeySeed,
@@ -1970,6 +1970,18 @@ class ChatViewModel @JvmOverloads constructor(
                         timeoutMs = 8_000L,
                         packetType = org.pqchat.dht.network.transport.TransportPacketType.HANDSHAKE
                     )
+                    if (verified == null) {
+                        // Retry verification once after transient reply loss before entering full republish backoff.
+                        delay(minOf(1000L, intervalMs))
+                        verified = WholeRecordCoding.get(
+                            dht = transportClient,
+                            baseTarget = bobResult.target0,
+                            baseSeed = bobResult.edPrivateKeySeed,
+                            discoveryEnabled = coding != AttachmentCoding.OFF,
+                            timeoutMs = 8_000L,
+                            packetType = org.pqchat.dht.network.transport.TransportPacketType.HANDSHAKE
+                        )
+                    }
 
                     val isGetLive = transportClient.isLastOperationOnLiveNetwork
                     val isShallowFalsePositive = !publication.directDeliveryConfirmed && isGetLive &&
@@ -2096,12 +2108,18 @@ class ChatViewModel @JvmOverloads constructor(
     ) {
         bobRetryJob?.cancel()
         val effectiveIntervalMs = if (DhtLeafNode.isFastTestMode) minOf(intervalMs, 3_000L) else intervalMs
+        val initialBackoffs = listOf(
+            minOf(effectiveIntervalMs, 3_000L),
+            minOf(effectiveIntervalMs, 5_000L),
+            minOf(effectiveIntervalMs, 8_000L)
+        )
         bobRetryJob = handshakeRepublishScope.launch {
             val myRetryJob = coroutineContext.job
             try {
                 var republishCount = 0
                 while (isActive && republishCount < 40) {
-                    delay(effectiveIntervalMs)
+                    val waitMs = initialBackoffs.getOrElse(republishCount) { effectiveIntervalMs }
+                    delay(waitMs)
                     if (!isActive) break
                     republishCount++
                     if (transportClient.getActivePeerCount() < 16) {
