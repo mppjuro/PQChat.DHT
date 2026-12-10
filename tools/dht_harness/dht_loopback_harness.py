@@ -514,6 +514,7 @@ def run_full_harness(
 
     # RTT percentiles require at least one successful measured trial in a profile.
     meas_rtt_keys = [key for key, stats in meas_results.items() if stats["tot_rtts"]]
+    meas_p99: List[float] = []
     if meas_rtt_keys:
         x_rtt = np.array([env_keys.index(key) for key in meas_rtt_keys])
         meas_p50 = [meas_results[key]["tot_p50"] for key in meas_rtt_keys]
@@ -523,8 +524,9 @@ def run_full_harness(
         ax_lat.bar(x_rtt + 1.5 * bar_w, meas_p90, bar_w, label='MEAS Tail p90', color='#e65100', alpha=0.95)
         ax_lat.bar(x_rtt + 2.5 * bar_w, meas_p99, bar_w, label='MEAS Worst 1% p99', color='#c62828', alpha=0.95)
 
+    max_bar_y = max(sim_p99 + meas_p99) if (sim_p99 or meas_p99) else 10000.0
     ax_lat.set_yscale('log')
-    ax_lat.set_ylim(10, 30000)
+    ax_lat.set_ylim(10, max(50000.0, max_bar_y * 4.5))
     ax_lat.set_xticks(x)
     ax_lat.set_xticklabels(
         [f"{l}\n[SIM | MEASURED]" for l in labels],
@@ -579,15 +581,24 @@ def run_full_harness(
     sim_with_rep = [r["survival_rate"] for r in retention_results if r["republish"]]
 
     meas_retention_points: Dict[Tuple[float, bool], List[float]] = {}
+    if not os.path.isfile(retention_csv_path):
+        fallback_ret_csv = os.path.join(docs_dir, "measurements", "retention_measured.csv")
+        if os.path.isfile(fallback_ret_csv):
+            retention_csv_path = fallback_ret_csv
     if os.path.isfile(retention_csv_path):
         with open(retention_csv_path, mode="r", encoding="utf-8") as f:
             rdr = csv.DictReader(f)
             for row in rdr:
-                if row.get("data_source") == "MEASURED" and row.get("network_environment") != "MOCK_CLUSTER":
-                    h = float(row.get("retention_hours", 0.0))
+                if row.get("data_source", "").strip().upper() == "MEASURED" and row.get("network_environment") != "MOCK_CLUSTER":
                     repub = (row.get("republish_enabled", "").strip().lower() == "true")
-                    succ = (row.get("delivery_success", "").strip().lower() == "true")
-                    meas_retention_points.setdefault((round(h, 2), repub), []).append(1.0 if succ else 0.0)
+                    if "retention_hours" in row and "delivery_success" in row:
+                        h = float(row.get("retention_hours", 0.0))
+                        succ = (row.get("delivery_success", "").strip().lower() == "true")
+                        meas_retention_points.setdefault((round(h, 2), repub), []).append(1.0 if succ else 0.0)
+                    elif "horizon_hours" in row and "survival_rate_percent" in row:
+                        h = float(row.get("horizon_hours", 0.0))
+                        rate = float(row.get("survival_rate_percent", 0.0)) / 100.0
+                        meas_retention_points.setdefault((round(h, 2), repub), []).append(rate)
 
     # Plot SIMULATED reference curves
     ax_ret.plot(h_vals, sim_with_rep, marker='s', markersize=6, linewidth=2.0, linestyle='--', color='#00acc1', label='With refresh (~1.5h refresh) [SIMULATED]')
@@ -637,22 +648,26 @@ def run_full_harness(
     meas_colors = {'WIFI': '#1565c0', 'LTE': '#e65100', 'RESTRICTIVE_NAT': '#c62828'}
     sim_colors = {'WIFI': '#64b5f6', 'LTE': '#ffb74d', 'RESTRICTIVE_NAT': '#e57373'}
 
+    all_rtts: List[float] = []
     # Plot MEASURED CDF curves (solid lines)
     for env_key in meas_rtt_keys:
         sorted_m = np.sort(meas_results[env_key]["tot_rtts"])
+        all_rtts.extend(sorted_m.tolist())
         yvals_m = np.arange(1, len(sorted_m) + 1) / len(sorted_m)
         ax_cdf.plot(sorted_m, yvals_m * 100, marker='o' if len(sorted_m) == 1 else None, linewidth=2.6, color=meas_colors[env_key], label=f'{PROFILES[env_key].display_name} [MEASURED]')
 
     # Plot SIMULATED CDF curves (dashed lines)
     for env_key in env_keys:
         sorted_s = np.sort(sim_results[env_key]["tot_rtts"])
+        all_rtts.extend(sorted_s.tolist())
         yvals_s = np.arange(1, len(sorted_s) + 1) / len(sorted_s)
         ax_cdf.plot(sorted_s, yvals_s * 100, linewidth=1.8, linestyle='--', color=sim_colors[env_key], label=f'{PROFILES[env_key].display_name} [SIMULATED]')
 
+    max_rtt = max(all_rtts) if all_rtts else 16000.0
     ax_cdf.set_xlabel('Total Latency (ms, log scale)', fontsize=10, fontweight='bold')
     ax_cdf.set_ylabel('Cumulative Probability (%)', fontsize=10, fontweight='bold')
     ax_cdf.set_title('D. Cumulative Distribution Function (CDF) of Total RTT [MEASURED vs SIMULATED]', fontsize=11, fontweight='bold')
-    ax_cdf.set_xlim(20, 16000)
+    ax_cdf.set_xlim(20, max(16000, int(max_rtt * 1.25)))
     ax_cdf.set_ylim(-2, 105)
     ax_cdf.legend(loc='lower right', fontsize=8, framealpha=0.95)
     ax_cdf.grid(True, which="both", linestyle='--', alpha=0.4)

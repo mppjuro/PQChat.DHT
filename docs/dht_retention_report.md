@@ -100,9 +100,9 @@ The table gives the sample counts for the model and live Mainline DHT measuremen
 | **Restrictive NAT / CGNAT** | **MEASURED** | 100 | **73.0%** | 0.27 | **6420.0 ms** | 7656.0 ms | 8151.5 ms |
 
 ### Latency Distribution and Model Comparison Takeaways:
-1. **Single-Hop UDP vs Full Kademlia Routing:** In the simulation model (evaluating link and radio modem delay), median latency ranges from 56–313 ms. In the live public Mainline DHT (MEASURED), median loopback latency increases to 5824–7380 ms ($\approx 6\text{--}7$ seconds). This gap reflects multi-hop Kademlia lookup routing, acquiring BEP 44 write tokens from a quorum of $K=8$ nodes, and wide-area KRPC packet propagation.
-2. **Delivery Success Rate:** In simulation, success reaches 97.8–100%, whereas on the live public DHT it measures 72.0–75.8%. Unanswered queries stem from natural peer churn, restrictive intermediate firewalls, and ISP-level UDP packet drops.
-3. **Retransmissions under CGNAT:** Both in simulation (0.16) and empirical trials (0.27), restrictive NAT / CGNAT generates significantly more retransmissions due to premature UDP port mapping expiry before KRPC responses return.
+1. **Single-Hop UDP vs Full Kademlia Routing:** In the simulation model (evaluating link and radio modem delay), median latency ranges from 56–313 ms. In the live public Mainline DHT (MEASURED), median loopback latency is 6420–7154 ms. This gap reflects multi-hop Kademlia lookup routing, acquiring BEP 44 write tokens from a quorum of $K$ nodes, and wide-area KRPC packet propagation. Note that CI profile runs adjust `replicationK` and `getTimeout` on a single runner without kernel `tc netem` shaping.
+2. **Delivery Success Rate:** In simulation, success reaches 97.8–100.0%, whereas on the live public DHT it measures 73.0–75.0%. Unanswered queries stem from natural peer churn, restrictive intermediate firewalls, and wide-area UDP packet drops.
+3. **Retransmissions by Profile:** In simulation, retransmissions rise from 0.03 (Wi-Fi) to 0.16 (CGNAT); in the measured dataset they average 0.00 (Wi-Fi), 0.00 (LTE), and 0.27 (Restrictive NAT / CGNAT).
 
 ---
 

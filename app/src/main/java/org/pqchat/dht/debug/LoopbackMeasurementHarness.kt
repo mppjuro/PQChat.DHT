@@ -538,6 +538,14 @@ class LoopbackMeasurementHarness(
                 if (delayProvider != null) {
                     val horizonMs = (hours * 3600 * 1000).toLong()
                     delayProvider(horizonMs)
+                } else if (
+                    dhtClient is DhtLeafNode &&
+                    !DhtLeafNode.isTestLoopbackMode &&
+                    !DhtLeafNode.isLocalTestbedActive() &&
+                    hours > 0.0
+                ) {
+                    val horizonMs = (hours * 3600.0 * 1000.0).toLong().coerceAtMost(300_000L)
+                    delay(horizonMs)
                 }
 
                 // Concurrent republication refresh if enabled

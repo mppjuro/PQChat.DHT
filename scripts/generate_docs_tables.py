@@ -175,7 +175,7 @@ def generate_dht_retention_tables(
 
     sec1_table_text = (
         "| Network Environment | Source | Trials | Success Rate | PUT p50 | PUT p90 | PUT p99 | GET p50 | GET p90 | GET p99 | TOTAL p50 | TOTAL p90 | TOTAL p99 | Avg. Retransmissions |\n"
-        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |\n"
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |\n"
         + "\n".join(rows_sec1)
     )
 
@@ -208,6 +208,22 @@ def generate_dht_retention_tables(
         with open(md_path, "r", encoding="utf-8") as f:
             content = f.read()
 
+        # Update reported sample size line dynamically
+        ordered_items = [(k, rows_sec4[k]) for k in ["WIFI", "LTE", "RESTRICTIVE_NAT"] if k in rows_sec4]
+        trial_counts = [item["n_total"] for _, item in ordered_items]
+        if trial_counts:
+            if len(set(trial_counts)) == 1:
+                sample_line = f"* **Reported sample size:** {trial_counts[0]} PUT/GET trials per profile in the table below."
+            else:
+                breakdown = ", ".join(f"{env_labels[k].strip('*')}: {item['n_total']}" for k, item in ordered_items)
+                sample_line = f"* **Reported sample size:** PUT/GET trials per profile in the table below ({breakdown})."
+            content = re.sub(
+                r"^\* \*\*Reported sample size:\*\* .*$",
+                sample_line,
+                content,
+                flags=re.MULTILINE,
+            )
+
         # Replace Section 1.1 Table
         sec1_pattern = re.compile(
             r"(### 1\.1\. Latency and Delivery Success Results Table \(MEASURED\)\s*\n\n)(?:\|.*?\n)+",
@@ -221,6 +237,31 @@ def generate_dht_retention_tables(
             re.MULTILINE
         )
         content = sec4_pattern.sub(lambda match: match[1] + sec4_table_text + "\n", content)
+
+        # Update Section 4 Takeaways dynamically
+        if ordered_items:
+            p50_vals = [item["p50_tot"] for _, item in ordered_items]
+            succ_vals = [item["succ_rate"] for _, item in ordered_items]
+            wifi_ret = rows_sec4["WIFI"]["avg_retrans"] if "WIFI" in rows_sec4 else 0.0
+            lte_ret = rows_sec4["LTE"]["avg_retrans"] if "LTE" in rows_sec4 else 0.0
+            nat_ret = rows_sec4["RESTRICTIVE_NAT"]["avg_retrans"] if "RESTRICTIVE_NAT" in rows_sec4 else 0.0
+            takeaways_text = (
+                f"1. **Single-Hop UDP vs Full Kademlia Routing:** In the simulation model (evaluating link and radio modem delay), "
+                f"median latency ranges from 56–313 ms. In the live public Mainline DHT (MEASURED), median loopback latency is "
+                f"{min(p50_vals):.0f}–{max(p50_vals):.0f} ms. This gap reflects multi-hop Kademlia lookup routing, acquiring BEP 44 "
+                f"write tokens from a quorum of $K$ nodes, and wide-area KRPC packet propagation. Note that CI profile runs adjust "
+                f"`replicationK` and `getTimeout` on a single runner without kernel `tc netem` shaping.\n"
+                f"2. **Delivery Success Rate:** In simulation, success reaches 97.8–100.0%, whereas on the live public DHT it "
+                f"measures {min(succ_vals):.1f}–{max(succ_vals):.1f}%. Unanswered queries stem from natural peer churn, "
+                f"restrictive intermediate firewalls, and wide-area UDP packet drops.\n"
+                f"3. **Retransmissions by Profile:** In simulation, retransmissions rise from 0.03 (Wi-Fi) to 0.16 (CGNAT); in the "
+                f"measured dataset they average {wifi_ret:.2f} (Wi-Fi), {lte_ret:.2f} (LTE), and {nat_ret:.2f} (Restrictive NAT / CGNAT)."
+            )
+            takeaways_pattern = re.compile(
+                r"(### Latency Distribution and Model Comparison Takeaways:\s*\n)(?:[1-3]\. .*\n)+",
+                re.MULTILINE,
+            )
+            content = takeaways_pattern.sub(lambda match: match[1] + takeaways_text + "\n", content)
 
         with open(md_path, "w", encoding="utf-8") as f:
             f.write(content)

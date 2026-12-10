@@ -32,36 +32,17 @@ class RealBep44RemoteIntegrationTest {
         private const val EXTENDED_GET_TIMEOUT_MS = 25_000L
         private const val MAX_RETRIEVAL_ATTEMPTS = 8
         private const val RETRY_DELAY_MS = 3_000L
-        private var companionHarnessNode: DhtLeafNode? = null
 
         @JvmStatic
         @BeforeClass
         fun setup() {
             Security.removeProvider(BouncyCastleProvider.PROVIDER_NAME)
             Security.insertProviderAt(BouncyCastleProvider(), 1)
-            if (isRemoteDhtTestEnabled()) {
-                try {
-                    val companion = DhtLeafNode(port = 0, autoBootstrap = false)
-                    companion.start()
-                    companionHarnessNode = companion
-                    val port = companion.localPort
-                    if (port > 0) {
-                        val addr = java.net.InetSocketAddress(java.net.InetAddress.getByName("127.0.0.1"), port)
-                        DhtLeafNode.sharedLivePeerCache.add(DhtLeafNode.DhtPeer(companion.myNodeId, addr))
-                    }
-                } catch (e: Exception) {
-                    println("[Live DHT] Could not start companion harness node: ${e.message}")
-                }
-            }
         }
 
         @JvmStatic
         @org.junit.AfterClass
         fun tearDown() {
-            try {
-                companionHarnessNode?.stop()
-            } catch (_: Exception) {}
-            companionHarnessNode = null
             DhtLeafNode.sharedLivePeerCache.clear()
         }
 
@@ -286,8 +267,9 @@ class RealBep44RemoteIntegrationTest {
             val harness = LoopbackMeasurementHarness(dhtClient = node)
             val results = harness.evaluateRetentionScenarios(
                 networkEnv = LoopbackMeasurementHarness.NetworkEnvironment.WIFI,
-                horizonsHours = listOf(5.0 / 60.0), // 5-minute horizon probe
-                sampleSizePerHorizon = 2
+                horizonsHours = listOf(15.0 / 3600.0), // 15-second real wait horizon probe
+                sampleSizePerHorizon = 2,
+                delayProvider = { ms -> delay(ms) }
             )
 
             assertEquals(2, results.size) // with republish and without republish
