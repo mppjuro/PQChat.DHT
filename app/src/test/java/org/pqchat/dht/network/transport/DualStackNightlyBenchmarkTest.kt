@@ -147,7 +147,8 @@ class DualStackNightlyBenchmarkTest {
         )
 
         val tempDir = Files.createTempDirectory("dual_stack_nightly_bench").toFile()
-        val fakeClock = AtomicLong(System.currentTimeMillis())
+        val clockOffsetMs = AtomicLong(0L)
+        val benchClock = { System.currentTimeMillis() + clockOffsetMs.get() }
         val settings = AppSettingsManager().apply {
             setAnonymousStatsEnabled(true)
             setTransportMode(TransportMode.MAINLINE_BEP44_ONLY)
@@ -158,13 +159,13 @@ class DualStackNightlyBenchmarkTest {
             initialMode = TransportMode.MAINLINE_BEP44_ONLY,
             failoverThreshold = 2,
             primaryProbeIntervalMs = 5_000L,
-            clockProvider = { fakeClock.get() }
+            clockProvider = benchClock
         )
         val telemetry = ResearchTelemetryManager(
             settingsManager = settings,
             dhtClient = dualClient,
             baseDir = tempDir,
-            clockProvider = { fakeClock.get() }
+            clockProvider = benchClock
         )
         dualClient.onTransportOperation = { sample -> telemetry.recordTransportOperation(sample) }
 
@@ -175,30 +176,32 @@ class DualStackNightlyBenchmarkTest {
             var libSuccess = 0
 
             dualClient.setTransportMode(TransportMode.MAINLINE_BEP44_ONLY)
-            repeat(burstCount) { i ->
+            repeat(burstCount) {
                 val kp = Ed25519Engine.generateEphemeralKeyPair()
                 val target = Ed25519Engine.computeTarget(kp.publicKey)
                 val frame = CryptoUtils.secureRandomBytes(BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES)
-                fakeClock.addAndGet(25L)
+                val opStart = benchClock()
                 val putOk = dualClient.putMutable(target, frame, DhtClient.DEFAULT_MUTABLE_SEQ, null, kp.seed, skipLocalStore = true)
                 val got = if (putOk) dualClient.getMutable(target, null, skipLocalStore = true, timeoutMs = 2000L) else null
+                val opElapsedMs = (benchClock() - opStart).coerceAtLeast(1L)
                 if (putOk && got != null && got.v.contentEquals(frame)) {
                     mainSuccess++
-                    telemetry.recordTransportDeliveryOutcome(target, TransportBackend.MAINLINE_BEP44, true, 40L + i, 0)
+                    telemetry.recordTransportDeliveryOutcome(target, TransportBackend.MAINLINE_BEP44, true, opElapsedMs, 0)
                 }
             }
 
             dualClient.setTransportMode(TransportMode.LIBP2P_ONLY)
-            repeat(burstCount) { i ->
+            repeat(burstCount) {
                 val kp = Ed25519Engine.generateEphemeralKeyPair()
                 val target = Ed25519Engine.computeTarget(kp.publicKey)
                 val frame = CryptoUtils.secureRandomBytes(BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES)
-                fakeClock.addAndGet(25L)
+                val opStart = benchClock()
                 val putOk = dualClient.putMutable(target, frame, DhtClient.DEFAULT_MUTABLE_SEQ, null, kp.seed, skipLocalStore = true)
                 val got = if (putOk) dualClient.getMutable(target, null, skipLocalStore = true, timeoutMs = 2000L) else null
+                val opElapsedMs = (benchClock() - opStart).coerceAtLeast(1L)
                 if (putOk && got != null && got.v.contentEquals(frame)) {
                     libSuccess++
-                    telemetry.recordTransportDeliveryOutcome(target, TransportBackend.LIBP2P_KADEMLIA, true, 20L + i, 0)
+                    telemetry.recordTransportDeliveryOutcome(target, TransportBackend.LIBP2P_KADEMLIA, true, opElapsedMs, 0)
                 }
             }
 
@@ -221,7 +224,7 @@ class DualStackNightlyBenchmarkTest {
             mainClient.stop()
 
             repeat(3) {
-                fakeClock.addAndGet(500L)
+                clockOffsetMs.addAndGet(500L)
                 val kp = Ed25519Engine.generateEphemeralKeyPair()
                 val target = Ed25519Engine.computeTarget(kp.publicKey)
                 val frame = CryptoUtils.secureRandomBytes(BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES)
@@ -270,40 +273,48 @@ class DualStackNightlyBenchmarkTest {
             val summary = telemetry.computeTransportComparisonStats()
             assertTrue(summary.mainlineBep44.totalOps >= burstCount)
             assertTrue(summary.libp2pKademlia.totalOps >= burstCount)
+            assertTrue(
+                summary.mainlineBep44.putRttP50Ms > 0L || summary.mainlineBep44.putRttP95Ms > 0L,
+                "Mainline local cluster benchmark must record non-zero PUT RTT (p50=${summary.mainlineBep44.putRttP50Ms}, p95=${summary.mainlineBep44.putRttP95Ms})"
+            )
             assertTrue(summary.mainlineBep44.recommendedOptimalRepublishIntervalMinutes > 0.0)
             assertTrue(summary.libp2pKademlia.recommendedOptimalRepublishIntervalMinutes > 0.0)
 
-            // Write CI benchmark report CSV inside build/reports/
+            // Write CI benchmark report CSV inside build/reports/ with explicit environment and provenance tags
             val outCsv = File("build/reports/dual_stack_benchmark.csv").apply { parentFile?.mkdirs() }
             outCsv.writeText(
                 buildString {
-                    appendLine("backend,total_ops,success_rate_pct,put_rtt_p50_ms,put_rtt_p95_ms,get_rtt_p50_ms,failovers,optimal_republish_min")
+                    appendLine("backend,environment,total_ops,success_rate_pct,put_rtt_p50_ms,put_rtt_p95_ms,get_rtt_p50_ms,failovers,optimal_republish_min,republish_calibration_source")
                     appendLine(
                         String.format(
                             Locale.US,
-                            "%s,%d,%.2f,%d,%d,%d,%d,%.2f",
+                            "%s,%s,%d,%.2f,%d,%d,%d,%d,%.2f,%s",
                             summary.mainlineBep44.backend,
+                            "LOCAL_CLUSTER_LOOPBACK",
                             summary.mainlineBep44.totalOps,
                             summary.mainlineBep44.successRatePercent,
                             summary.mainlineBep44.putRttP50Ms,
                             summary.mainlineBep44.putRttP95Ms,
                             summary.mainlineBep44.getRttP50Ms,
                             summary.totalFailoversToLibp2p,
-                            summary.mainlineBep44.recommendedOptimalRepublishIntervalMinutes
+                            summary.mainlineBep44.recommendedOptimalRepublishIntervalMinutes,
+                            "SIMULATED_TTL_PROBES"
                         )
                     )
                     appendLine(
                         String.format(
                             Locale.US,
-                            "%s,%d,%.2f,%d,%d,%d,%d,%.2f",
+                            "%s,%s,%d,%.2f,%d,%d,%d,%d,%.2f,%s",
                             summary.libp2pKademlia.backend,
+                            "LOCAL_CLUSTER_LOOPBACK",
                             summary.libp2pKademlia.totalOps,
                             summary.libp2pKademlia.successRatePercent,
                             summary.libp2pKademlia.putRttP50Ms,
                             summary.libp2pKademlia.putRttP95Ms,
                             summary.libp2pKademlia.getRttP50Ms,
                             summary.libp2pKademlia.fallbackTriggeredCount,
-                            summary.libp2pKademlia.recommendedOptimalRepublishIntervalMinutes
+                            summary.libp2pKademlia.recommendedOptimalRepublishIntervalMinutes,
+                            "SIMULATED_TTL_PROBES"
                         )
                     )
                 },
