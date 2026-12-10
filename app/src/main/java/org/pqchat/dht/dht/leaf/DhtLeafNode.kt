@@ -597,9 +597,8 @@ open class DhtLeafNode(
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
     private fun logInfo(tag: String, msg: String) {
-        val safeMsg = org.pqchat.dht.debug.SecureLog.redactAndHash(msg)
-        println("[$tag] $safeMsg")
-        org.pqchat.dht.debug.SecureLog.i(tag, safeMsg)
+        val cleaned = msg.removePrefix("[$tag] ").trimStart()
+        org.pqchat.dht.debug.SecureLog.i(tag, cleaned)
     }
 
     @Volatile

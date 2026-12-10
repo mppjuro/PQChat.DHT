@@ -819,16 +819,18 @@ class Bep44MutableStorage(
         val isLiveNetwork = !isLocalMode && candidatePool.values.any { !DhtLeafNode.isLoopbackOrLocal(it.address) }
         val maxLookupHops = if (isLiveNetwork) 6 else 5
         val maxLookupQueries = if (isLiveNetwork) 64 else if (isLocalMode) 32 else 48
-        val queryTimeoutMs = if (isLocalMode) 1200L else 2500L
+        val queryTimeoutMs = if (isLocalMode) 1200L else 1800L
         val repK = replicationKProvider()
+        val desiredTokenCount = maxOf(16, repK)
 
-        suspend fun queryPeerForToken(peer: DhtLeafNode.DhtPeer) {
+        suspend fun queryPeerForToken(peer: DhtLeafNode.DhtPeer, hopResponses: AtomicInteger? = null) {
             try {
                 queriesSent.incrementAndGet()
                 val getQuery = KrpcMessage.createBep44GetQuery(myNodeIdProvider(), target)
                 when (val res = sendQueryWithResultProvider(peer.address, getQuery, queryTimeoutMs)) {
                     is DhtLeafNode.QueryResult.Success -> {
                         responsesReceived.incrementAndGet()
+                        hopResponses?.incrementAndGet()
                         val resp = res.response
                         val respId = resp.responseData["id"] as? ByteArray
                         if (respId != null && respId.size == 20 && !routing.isBootstrapRouter(peer.address)) {
@@ -849,6 +851,7 @@ class Bep44MutableStorage(
                         }
                     }
                     is DhtLeafNode.QueryResult.Error -> {
+                        hopResponses?.incrementAndGet()
                         lastOpError = "[${res.code}] ${res.message}"
                     }
                     is DhtLeafNode.QueryResult.Failure -> {
@@ -857,6 +860,39 @@ class Bep44MutableStorage(
                 }
             } catch (e: Exception) {
                 if (lastOpError == null) lastOpError = e.message ?: e.javaClass.simpleName
+            }
+        }
+
+        suspend fun executeTokenHop(peers: List<DhtLeafNode.DhtPeer>) {
+            // Cut off unresponsive stragglers once a healthy hop quorum responds so dead DHT peers do not stall PUTs.
+            coroutineScope {
+                val hopResponses = AtomicInteger(0)
+                val hopJobs = peers.map { peer ->
+                    launch { queryPeerForToken(peer, hopResponses) }
+                }
+                val minHopResponses = minOf(peers.size, maxOf(3, peers.size / 2))
+                val hopMaxWaitMs = if (isLocalMode) 1200L else 900L
+                val hopStartMs = System.currentTimeMillis()
+                var quorumReachedAtMs = -1L
+                while (hopJobs.any { it.isActive }) {
+                    val now = System.currentTimeMillis()
+                    val elapsed = now - hopStartMs
+                    val respCount = hopResponses.get()
+                    if (respCount >= minHopResponses) {
+                        if (quorumReachedAtMs < 0L) {
+                            quorumReachedAtMs = now
+                        }
+                        if (now - quorumReachedAtMs >= 250L) {
+                            break
+                        }
+                    } else if (respCount > 0 && elapsed >= hopMaxWaitMs) {
+                        break
+                    } else if (elapsed >= queryTimeoutMs + 50L) {
+                        break
+                    }
+                    delay(15L)
+                }
+                hopJobs.forEach { it.cancel() }
             }
         }
 
@@ -873,12 +909,20 @@ class Bep44MutableStorage(
                     )
                 }
 
-            if (isLiveNetwork && hop > 4 && tokenMap.size >= 16) {
+            if (isLiveNetwork && hop >= 2 && tokenMap.size >= desiredTokenCount) {
                 val targetTopCount = maxOf(8, repK)
                 val closestTokenPeers = tokenMap.keys.mapNotNull { addr ->
                     candidatePool[addr]?.takeIf { it.nodeId.any { b -> b != 0.toByte() } }
                 }.sortedWith { a, b ->
                     DhtLeafNode.compareBytes(DhtLeafNode.xorDistance(a.nodeId, target), DhtLeafNode.xorDistance(b.nodeId, target))
+                }
+                val diversifiedTokenCount = DhtLeafNode.diversifyCandidatesBySubnet(
+                    closestTokenPeers,
+                    count = desiredTokenCount,
+                    maxPerSubnet = 2
+                ).size
+                if (hop >= 3 && diversifiedTokenCount >= desiredTokenCount) {
+                    break
                 }
                 if (closestTokenPeers.size >= targetTopCount) {
                     val kthBestDist = DhtLeafNode.xorDistance(closestTokenPeers[targetTopCount - 1].nodeId, target)
@@ -925,15 +969,11 @@ class Bep44MutableStorage(
 
             currentHopNodes.forEach { queriedAddresses.add(it.address) }
             hopsExecuted = hop
-
-            coroutineScope {
-                currentHopNodes.map { peer ->
-                    launch { queryPeerForToken(peer) }
-                }.joinAll()
-            }
+            executeTokenHop(currentHopNodes)
         }
 
-        if (queriesSent.get() < maxLookupQueries) {
+        val minDesiredTokens = if (isLocalMode) 8 else desiredTokenCount
+        if (queriesSent.get() < maxLookupQueries && tokenMap.size < minDesiredTokens) {
             val unqueriedCandidates = candidatePool.values
                 .filter { it.address !in queriedAddresses && !routing.isBootstrapRouter(it.address) }
                 .sortedWith { a, b ->
@@ -948,11 +988,7 @@ class Bep44MutableStorage(
 
             if (unqueriedFinal.isNotEmpty()) {
                 unqueriedFinal.forEach { queriedAddresses.add(it.address) }
-                coroutineScope {
-                    unqueriedFinal.map { peer ->
-                        launch { queryPeerForToken(peer) }
-                    }.joinAll()
-                }
+                executeTokenHop(unqueriedFinal)
             }
         }
 

@@ -513,4 +513,67 @@ class DhtLeafNodePutLookupTest {
             farNode.stop()
         }
     }
+
+    @Test
+    fun testPutMutableCutsOffDeadStragglersAndAvoidsDuplicateLogPrefix() = runBlocking {
+        val seed = CryptoUtils.secureRandomBytes(32)
+        val keyPair = Ed25519Engine.generateKeyPairFromSeed(seed)
+        val target = Ed25519Engine.computeTarget(keyPair.publicKey)
+        val payload = CryptoUtils.secureRandomBytes(BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES)
+
+        val capturedLogs = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val testTree = object : org.pqchat.dht.debug.LogTree() {
+            override fun emit(priority: Int, tag: String, sanitizedMessage: String, sanitizedThrowable: Throwable?) {
+                capturedLogs.add("[$tag] $sanitizedMessage")
+            }
+        }
+        org.pqchat.dht.debug.SecureLog.plant(testTree)
+
+        val nodeA = DhtLeafNode(autoBootstrap = false)
+        val responsiveNodes = List(6) { DhtLeafNode(autoBootstrap = false) }
+        val blackholeSockets = List(4) { java.net.DatagramSocket(0, java.net.InetAddress.getByName("127.0.0.1")) }
+
+        try {
+            nodeA.initSocket()
+            nodeA.start()
+
+            responsiveNodes.forEach { peer ->
+                val port = peer.initSocket().localPort
+                peer.start()
+                nodeA.addPeer(peer.myNodeId, InetSocketAddress("127.0.0.1", port))
+            }
+            blackholeSockets.forEach { sock ->
+                val blackholeId = target.copyOf().also { it[19] = (sock.localPort and 0xFF).toByte() }
+                nodeA.addPeer(blackholeId, InetSocketAddress("127.0.0.1", sock.localPort))
+            }
+
+            val startMs = System.currentTimeMillis()
+            val putSuccess = nodeA.putMutable(
+                target = target,
+                v = payload,
+                seq = 1L,
+                salt = null,
+                sk = seed,
+                skipLocalStore = true
+            )
+            val elapsedMs = System.currentTimeMillis() - startMs
+
+            assertTrue("putMutable must succeed with responsive quorum despite blackhole stragglers", putSuccess)
+            assertTrue("putMutable must complete promptly without stalling on stragglers (took ${elapsedMs}ms)", elapsedMs < 4000L)
+            assertFalse(
+                "Logs must not contain duplicated [PQChat] [PQChat] prefix",
+                capturedLogs.any { it.contains("[PQChat] [PQChat]") }
+            )
+            assertEquals(
+                "PUT success log must be emitted exactly once",
+                1,
+                capturedLogs.count { it.contains("PUT success=true") }
+            )
+        } finally {
+            org.pqchat.dht.debug.SecureLog.uproot(testTree)
+            blackholeSockets.forEach { it.close() }
+            responsiveNodes.forEach { it.stop() }
+            nodeA.stop()
+        }
+    }
 }
