@@ -1092,18 +1092,84 @@ jobs:
         env:
           JAZZER_FUZZ: "1"
         run: |
-          mkdir -p app/.cifuzz-corpus
-          ./gradlew testDebugUnitTest \
-            --tests "org.pqchat.dht.dht.fuzz.JazzerFuzzTest" \
-            -Djazzer.max_duration=15s
+          mkdir -p app/.cifuzz-corpus build/jazzer-xml
+          TARGETS=(
+            fuzzBencode
+            fuzzKrpcMessage
+            fuzzBinaryFrameCodec
+            fuzzPng8Compressor
+            fuzzKeystoreCrypto
+          )
+          for target in "${TARGETS[@]}"; do
+            echo "=== Fuzzing target: ${target} ==="
+            rm -f app/build/test-results/testDebugUnitTest/TEST-org.pqchat.dht.dht.fuzz.JazzerFuzzTest.xml
+            ./gradlew testDebugUnitTest \
+              --tests "org.pqchat.dht.dht.fuzz.JazzerFuzzTest.${target}" \
+              -Djazzer.max_duration=15s
+            cp app/build/test-results/testDebugUnitTest/TEST-org.pqchat.dht.dht.fuzz.JazzerFuzzTest.xml \
+              "build/jazzer-xml/TEST-${target}.xml"
+          done
 
-      - name: Publish Continuous Fuzzing Summary to GitHub Job Summary
+          echo "=== Running deterministic extensive fuzz harness ==="
+          rm -f app/build/test-results/testDebugUnitTest/TEST-org.pqchat.dht.dht.fuzz.JazzerFuzzTest.xml
+          JAZZER_FUZZ=0 ./gradlew testDebugUnitTest \
+            --tests "org.pqchat.dht.dht.fuzz.JazzerFuzzTest.testExtensiveFuzzHarness"
+          cp app/build/test-results/testDebugUnitTest/TEST-org.pqchat.dht.dht.fuzz.JazzerFuzzTest.xml \
+            "build/jazzer-xml/TEST-testExtensiveFuzzHarness.xml"
+
+      - name: Verify Zero Skipped Fuzz Targets & Publish Summary
         if: always()
         run: |
-          echo "## Continuous Fuzzing Summary (Jazzer)" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "- **Targets Verified:** \`BencodeFuzzTarget\`, \`KrpcMessageFuzzTarget\`, \`BinaryFrameCodecFuzzTarget\` (0x01..0x0E + Cover-ACK), \`Png8CompressorFuzzTarget\`, \`KeystoreCryptoFuzzTarget\`" >> $GITHUB_STEP_SUMMARY
-          echo "- **Corpus Directory:** \`app/.cifuzz-corpus\` (cached via \`actions/cache@v6\`)" >> $GITHUB_STEP_SUMMARY
+          python3 - << 'EOF'
+          import os
+          import sys
+          import xml.etree.ElementTree as ET
+
+          expected = [
+              "fuzzBencode",
+              "fuzzKrpcMessage",
+              "fuzzBinaryFrameCodec",
+              "fuzzPng8Compressor",
+              "fuzzKeystoreCrypto",
+              "testExtensiveFuzzHarness",
+          ]
+          summary_lines = [
+              "## Continuous Fuzzing Summary (Jazzer)",
+              "",
+              "| Target | Tests | Skipped | Failures | Errors | Duration (s) | Status |",
+              "| :--- | ---: | ---: | ---: | ---: | ---: | :---: |",
+          ]
+          failed = False
+          for target in expected:
+              xml_path = os.path.join("build", "jazzer-xml", f"TEST-{target}.xml")
+              if not os.path.isfile(xml_path):
+                  summary_lines.append(f"| `{target}` | 0 | 0 | 0 | 1 | 0.00 | MISSING |")
+                  failed = True
+                  continue
+              root = ET.parse(xml_path).getroot()
+              tests = int(root.attrib.get("tests", 0))
+              skipped = int(root.attrib.get("skipped", 0))
+              failures = int(root.attrib.get("failures", 0))
+              errors = int(root.attrib.get("errors", 0))
+              elapsed = float(root.attrib.get("time", 0.0))
+              ok = (tests > 0 and skipped == 0 and failures == 0 and errors == 0)
+              if not ok:
+                  failed = True
+              status = "PASSED" if ok else "FAILED"
+              summary_lines.append(f"| `{target}` | {tests} | {skipped} | {failures} | {errors} | {elapsed:.2f} | {status} |")
+
+          summary_lines.extend([
+              "",
+              "- **Corpus Directory:** `app/.cifuzz-corpus` (cached via `actions/cache@v6`)",
+          ])
+          step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if step_summary:
+              with open(step_summary, "a", encoding="utf-8") as fh:
+                  fh.write("\n".join(summary_lines) + "\n")
+          print("\n".join(summary_lines))
+          if failed:
+              sys.exit(1)
+          EOF
 
       - name: Upload Jazzer Fuzzing Report
         if: always()
@@ -1111,6 +1177,7 @@ jobs:
         with:
           name: jazzer-fuzzing-report
           path: |
+            build/jazzer-xml/*.xml
             app/build/reports/tests/testDebugUnitTest/
             app/build/test-results/testDebugUnitTest/*.xml
           if-no-files-found: ignore
