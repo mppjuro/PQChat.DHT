@@ -73,6 +73,7 @@
         <!-- The opt-in Firebase exporter initializes its SDK on demand. -->
         <provider
             android:name="com.google.firebase.provider.FirebaseInitProvider"
+            tools:ignore-warning="true"
             tools:node="remove" />
 
         <provider
