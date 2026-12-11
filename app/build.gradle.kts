@@ -357,7 +357,7 @@ dependencies {
     androidTestImplementation("androidx.test.uiautomator:uiautomator:2.4.1")
 
     // Documentation (Dokka Android rendering)
-    dokkaPlugin("org.jetbrains.dokka:android-documentation-plugin:2.3.0")
+    dokkaPlugin("org.jetbrains.dokka:android-documentation-plugin:2.3.1")
 }
 
 dokka {
