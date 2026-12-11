@@ -1,6 +1,7 @@
 package org.pqchat.dht.traffic
 
 import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
@@ -102,9 +103,17 @@ class PoissonTrafficGenerator(
     /** Accelerates inter-arrival intervals and disables dummy noise when enabled for tests. */
     @Volatile
     var isFastMode: Boolean = false
+        set(value) {
+            if (field != value) {
+                field = value
+                rescheduleSignal.trySend(Unit)
+            }
+        }
 
     @Volatile
     private var isRunning = false
+
+    private val rescheduleSignal = Channel<Unit>(Channel.CONFLATED)
 
     /**
      * Compute next Poisson interval delta_t in milliseconds.
@@ -488,7 +497,11 @@ class PoissonTrafficGenerator(
             while (isRunning) {
                 val delayMs = computeNextIntervalMs()
                 val sleepStartMs = clock()
-                delay(delayMs)
+                val rescheduled = withTimeoutOrNull(delayMs) {
+                    rescheduleSignal.receive()
+                    true
+                } ?: false
+                if (rescheduled) continue
                 if (!isRunning) break
                 val actualDelayMs = (clock() - sleepStartMs).coerceAtLeast(0L)
                 val jitterMs = (actualDelayMs - delayMs).coerceAtLeast(0L)

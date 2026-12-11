@@ -378,6 +378,42 @@ class RepublishMaskingTest {
     }
 
     @Test
+    fun testFastModeChangeReschedulesAlreadyWaitingPoissonTick() = runTest {
+        val testDispatcher = StandardTestDispatcher(testScheduler)
+        val pendingAcks = PendingAckQueue()
+        val generator = PoissonTrafficGenerator(
+            dhtLeafNode = fakeDht,
+            pendingAckQueue = pendingAcks,
+            random = object : java.util.Random() {
+                override fun nextDouble(): Double = 1e-10
+            },
+            dispatcher = testDispatcher,
+            clock = { testScheduler.currentTime }
+        )
+
+        try {
+            generator.start()
+            runCurrent()
+            assertEquals(0, fakeDht.putCalls.get())
+
+            generator.isFastMode = true
+            pendingAcks.enqueue(PendingAck("bob", "0", ByteArray(32) { 0x42 }, 0))
+            runCurrent()
+            advanceTimeBy(49L)
+            runCurrent()
+            assertEquals("The accelerated tick must still respect its 50 ms interval", 0, fakeDht.putCalls.get())
+
+            advanceTimeBy(1L)
+            runCurrent()
+            assertTrue("The queued ACK must be emitted after the mode change", generator.eventFlow.replayCache.last().isAck)
+            assertTrue(generator.eventFlow.replayCache.last().success)
+            assertTrue(pendingAcks.isEmpty())
+        } finally {
+            generator.close()
+        }
+    }
+
+    @Test
     fun testMixnetLiteTemporalOriginErasure_BurstArrivalDecoupledFromEmission() = runTest {
         val testDispatcher = StandardTestDispatcher(testScheduler)
         val pool = BlindRepublishPool(maxCapacity = 50, ttlMs = BlindRepublishPool.DEFAULT_TTL_MS)
