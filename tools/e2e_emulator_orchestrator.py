@@ -4267,7 +4267,10 @@ class MultiEmulatorOrchestrator:
             self.sleep(1.0)
 
             for _ in range(22):
-                if self.bob.find_node(test_tag="settings_pin_setup_button"):
+                pin_bounds = self.bob.find_node(test_tag="settings_pin_setup_button")
+                if pin_bounds:
+                    if pin_bounds[3] > int(self.bob.screen_height * 0.88):
+                        self.bob.scroll_down()
                     break
                 self.bob.scroll_down()
             if not self.bob.click_element(test_tag="settings_pin_setup_button", auto_scroll=False):
@@ -4284,7 +4287,10 @@ class MultiEmulatorOrchestrator:
             self.sleep(0.6)
 
             for _ in range(10):
-                if self.bob.find_node(test_tag="settings_duress_pin_setup_button"):
+                duress_bounds = self.bob.find_node(test_tag="settings_duress_pin_setup_button")
+                if duress_bounds:
+                    if duress_bounds[3] > int(self.bob.screen_height * 0.88):
+                        self.bob.scroll_down()
                     break
                 self.bob.scroll_down()
             if not self.bob.click_element(test_tag="settings_duress_pin_setup_button", auto_scroll=False):

@@ -304,6 +304,71 @@ class TestResearchAnalyzer(unittest.TestCase):
             self.assertIn("\\pqchatMwuDeliveryU", tex)
             self.assertIn("\\pqchatRocAucFullDefense", tex)
 
+    def test_deduplicates_matching_packet_and_interval_timestamps_and_excludes_key_rotation_latency(self):
+        """Matching packet_events and traffic_intervals timestamps must not double-count intervals, and KEY_ROTATION must not pollute group fan-out latency."""
+        ds = ra.ResearchDataset()
+        base = 1_760_000_000_000
+        delays = [10_000, 20_000, 30_000, 15_000]
+        ts = base
+        for i, d in enumerate(delays):
+            ts += d
+            ds.packet_events.append(
+                {
+                    "event_id": f"pe_{i}",
+                    "session_id": "s_dedup",
+                    "device_id": "dev_1",
+                    "lambda_epoch": "lambda_0.002083",
+                    "role": "COVER_DUMMY_SENT",
+                    "timestamp_epoch_ms": ts,
+                }
+            )
+            ds.traffic_intervals.append(
+                {
+                    "event_id": f"ti_{i}",
+                    "session_id": "s_dedup",
+                    "device_id": "dev_1",
+                    "lambda_epoch": "lambda_0.033333",
+                    "scheduled_delay_ms": float(d),
+                    "actual_delay_ms": float(d),
+                    "timestamp_epoch_ms": ts,
+                }
+            )
+
+        ds.group_events.extend(
+            [
+                {
+                    "event_id": "g1",
+                    "event_type": "FAN_OUT_SKEW",
+                    "group_size_m": 3,
+                    "latency_ms": 130.0,
+                    "fan_out_skew_ms": 2.0,
+                    "unique_target_count": 3,
+                    "interleaved_cover_count": 2,
+                },
+                {
+                    "event_id": "g2",
+                    "event_type": "KEY_ROTATION",
+                    "group_size_m": 3,
+                    "latency_ms": 1.0,
+                    "key_rotation_convergence_ms": 1.0,
+                    "unique_target_count": 3,
+                    "interleaved_cover_count": 0,
+                },
+            ]
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            analyzer = ra.ResearchAnalyzer(ds, tmpdir)
+            traffic = analyzer.analyze_traffic_shaping()
+            group = analyzer.analyze_group_chat()
+
+        # Should count the 4 direct intervals once (NOT 4 + 3 = 7)
+        self.assertEqual(traffic["by_observation_type"]["PUT_EMISSION"]["sample_intervals_count"], 4)
+        # Group size M=3 fan-out latency should reflect only FAN_OUT_SKEW (130 ms), not KEY_ROTATION (1 ms)
+        self.assertEqual(group["latency_by_group_size"][3]["count"], 1)
+        self.assertAlmostEqual(group["latency_by_group_size"][3]["avg_ms"], 130.0, places=6)
+        self.assertEqual(group["key_rotation_convergence"]["count"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

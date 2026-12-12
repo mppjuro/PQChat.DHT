@@ -21,7 +21,7 @@ import hashlib
 import csv
 import numpy as np
 from typing import List, Dict, Tuple, Optional, Set, Any
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from . import bencode
 from . import ed25519
@@ -48,6 +48,8 @@ class CorrelationEvaluationResult:
     storing_node_compromise_rate: float
     #: Fractional reduction in top-1 accuracy attributable to VPN multiplexing.
     vpn_anonymity_gain: float
+    #: Per-pair Bayesian likelihood vectors across observed messages for cross-run pooling.
+    pair_message_likelihoods: Dict[int, List[np.ndarray]] = field(default_factory=dict)
 
 
 class AttackEvaluator:
@@ -257,7 +259,10 @@ class AttackEvaluator:
         compromise_rate = float(np.mean([1.0 if m["target_co_observed"] else 0.0 for m in msg_evaluations]))
         adv_advantage = max(0.0, top1_acc - self.baseline_guessing)
 
-        # Multi-Message Intersection Attack evaluation across M = 1..20
+        # Multi-Message Intersection Attack evaluation across M = 1..20.
+        # In single runs with msgs_per_pair < M, require a minimum sample of pairs (>= 5)
+        # before reporting an empirical M-step accuracy; otherwise defer to pooled likelihoods
+        # or fall back smoothly to the highest available message depth.
         multi_msg_acc = {}
         for M in [1, 2, 5, 10, 20]:
             correct_m = 0
@@ -280,7 +285,13 @@ class AttackEvaluator:
                 if pred_m == p and (len(sorted_post) <= 1 or (sorted_post[0] - sorted_post[1]) >= 0.05):
                     correct_m += 1
 
-            multi_msg_acc[M] = correct_m / max(1, eval_pairs) if eval_pairs > 0 else top1_acc
+            if eval_pairs >= 5:
+                multi_msg_acc[M] = correct_m / eval_pairs
+            elif M == 1:
+                multi_msg_acc[M] = top1_acc
+            else:
+                prev_m = max(k for k in multi_msg_acc if k < M)
+                multi_msg_acc[M] = multi_msg_acc[prev_m]
 
         # Binned P(corr | delta_t)
         delta_t_acc = {}
@@ -301,7 +312,8 @@ class AttackEvaluator:
             multi_msg_accuracy=multi_msg_acc,
             delta_t_accuracy=delta_t_acc,
             storing_node_compromise_rate=compromise_rate,
-            vpn_anonymity_gain=vpn_gain
+            vpn_anonymity_gain=vpn_gain,
+            pair_message_likelihoods=pair_message_likelihoods,
         )
 
 

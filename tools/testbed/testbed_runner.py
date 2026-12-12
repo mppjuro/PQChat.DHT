@@ -502,6 +502,7 @@ def run_full_testbed_suite(
             entropy_list = []
             candidates_list = []
             multi_msg_runs = {M: [] for M in [1, 2, 5, 10, 20]}
+            pooled_pair_likes: Dict[int, List[np.ndarray]] = {p: [] for p in range(controller.num_pairs)}
             delta_t_accum: Dict[float, List[float]] = {}
 
             t_start = time.time()
@@ -526,6 +527,10 @@ def run_full_testbed_suite(
 
                 for M, val in res.multi_msg_accuracy.items():
                     multi_msg_runs[M].append(val)
+
+                for p_idx, likes in res.pair_message_likelihoods.items():
+                    if likes:
+                        pooled_pair_likes.setdefault(p_idx, []).extend(likes)
 
                 for dt, val in res.delta_t_accuracy.items():
                     delta_t_accum.setdefault(dt, []).append(val)
@@ -552,7 +557,40 @@ def run_full_testbed_suite(
             stat_top1 = compute_metric_stats(top1_list)
             stat_entropy = compute_metric_stats(entropy_list)
             stat_candidates = compute_metric_stats(candidates_list)
-            stat_multi = {M: compute_metric_stats(multi_msg_runs[M]) for M in [1, 2, 5, 10, 20]}
+            # Compute genuine M=1..20 Bayesian intersection across pooled cross-run messages when available
+            pooled_multi_runs: Dict[int, List[float]] = {M: [] for M in [1, 2, 5, 10, 20]}
+            for M in [1, 2, 5, 10, 20]:
+                # Window across consecutive blocks of M messages per pair across the Monte Carlo pool
+                max_windows = min(
+                    (len(pooled_pair_likes[p]) // M for p in range(controller.num_pairs) if len(pooled_pair_likes[p]) >= M),
+                    default=0,
+                )
+                if max_windows >= 1:
+                    for w_idx in range(max_windows):
+                        correct_w = 0
+                        eval_w = 0
+                        for p in range(controller.num_pairs):
+                            likes = pooled_pair_likes[p]
+                            start = w_idx * M
+                            if start + M > len(likes):
+                                continue
+                            eval_w += 1
+                            log_sum = np.zeros(controller.num_pairs)
+                            for m_idx in range(start, start + M):
+                                log_sum += np.log(likes[m_idx] + 1e-9)
+                            max_l = np.max(log_sum)
+                            post_p = np.exp(log_sum - max_l)
+                            post_p = post_p / np.sum(post_p)
+                            pred_m = int(np.argmax(post_p))
+                            sorted_post = np.sort(post_p)[::-1]
+                            if pred_m == p and (len(sorted_post) <= 1 or (sorted_post[0] - sorted_post[1]) >= 0.05):
+                                correct_w += 1
+                        if eval_w >= 5:
+                            pooled_multi_runs[M].append(correct_w / eval_w)
+            stat_multi = {
+                M: compute_metric_stats(pooled_multi_runs[M] if pooled_multi_runs[M] else multi_msg_runs[M])
+                for M in [1, 2, 5, 10, 20]
+            }
             delta_t_mean = {dt: float(np.mean(vals)) for dt, vals in delta_t_accum.items()}
 
             all_results[posture.name] = {

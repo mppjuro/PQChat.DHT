@@ -2494,7 +2494,7 @@ fun SettingsScreen(
     }
 
     if (showShamirRecoverDialog) {
-        var activeShareSlot by remember { mutableStateOf(1) }
+        var activeShareSlot by remember { mutableIntStateOf(1) }
         val qrImagePicker = rememberLauncherForActivityResult(
             contract = ActivityResultContracts.GetContent()
         ) { uri ->
