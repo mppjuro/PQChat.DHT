@@ -785,20 +785,7 @@ class Bep44MutableStorage(
                 val existing = routing.targetRouteCache[target] ?: emptyList()
                 routing.targetRouteCache.put(target, (listOf(respPeer) + existing).distinctBy { it.address }.take(8))
             }
-        } else if (totalResponded >= 3) {
-            val warmEmpty = emptyResponses.mapNotNull { candidatePool[it] }
-                .filter { !routing.isBootstrapRouter(it.address) && it.nodeId.any { b -> b != 0.toByte() } }
-                .sortedWith { a, b ->
-                    DhtLeafNode.compareBytes(
-                        DhtLeafNode.xorDistance(a.nodeId, target),
-                        DhtLeafNode.xorDistance(b.nodeId, target)
-                    )
-                }
-                .take(8)
-            if (warmEmpty.isNotEmpty()) {
-                routing.targetRouteCache.put(target, warmEmpty)
-            }
-        } else if (useStoredShortcuts) {
+        } else {
             routing.targetRouteCache.remove(target)
         }
 
