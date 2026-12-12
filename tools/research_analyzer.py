@@ -75,7 +75,8 @@ STUDENT_T_95_TABLE = [
 #: Canonical offline retention evaluation horizons as (label, nominal_hours, min_hours, max_hours).
 CANONICAL_HORIZONS: List[Tuple[str, float, float, float]] = [
     ("15m", 0.25, 0.0, 0.625),
-    ("1h", 1.0, 0.625, 3.5),
+    ("1h", 1.0, 0.625, 1.5),
+    ("2h", 2.0, 1.5, 3.5),
     ("6h", 6.0, 3.5, 9.0),
     ("12h", 12.0, 9.0, 18.0),
     ("24h", 24.0, 18.0, 36.0),
@@ -1470,6 +1471,10 @@ class ResearchDataset:
         self.transport_republish_calibrations: List[Dict[str, Any]] = []
         #: Parsed offline republish observation rows.
         self.republish_observations: List[Dict[str, Any]] = []
+        #: Parsed threat-model simulator posture rows (metrics_threat_sim.csv).
+        self.threat_sim_rows: List[Dict[str, Any]] = []
+        #: Parsed blinded private-DHT inference rows (blinded_private_dht_experiment.csv).
+        self.blinded_experiment_rows: List[Dict[str, Any]] = []
         #: Parsed JSON reports containing dhtRetentionAndConvergence statistics.
         self.dht_retention_stats_reports: List[Dict[str, Any]] = []
         #: Most recently loaded session manifest JSON object, if any.
@@ -1952,6 +1957,18 @@ class ResearchDataset:
                 if key not in self._seen_keys["republish_observations"]:
                     self._seen_keys["republish_observations"].add(key)
                     self.republish_observations.append(row)
+        elif "metrics_threat_sim" in filename:
+            for idx, row in enumerate(reader):
+                key = f"{row.get('data_source', '')}|{row.get('posture_name', idx)}"
+                if key not in self._seen_keys["threat_sim_rows"]:
+                    self._seen_keys["threat_sim_rows"].add(key)
+                    self.threat_sim_rows.append(row)
+        elif "blinded_private_dht_experiment" in filename:
+            for idx, row in enumerate(reader):
+                key = f"{row.get('regime', '')}|{row.get('policy', '')}|{row.get('perspective', '')}|{row.get('task', idx)}"
+                if key not in self._seen_keys["blinded_experiment_rows"]:
+                    self._seen_keys["blinded_experiment_rows"].add(key)
+                    self.blinded_experiment_rows.append(row)
         elif "master" in filename:
             for row in reader:
                 rec_type = row.get("record_type", "")
@@ -2268,6 +2285,24 @@ class ResearchAnalyzer:
                 subnets_24[prefix[:4]] += max(1, subnet_count)
 
         total_subnet_samples = sum(subnets_24.values())
+        if total_ops == 0 and self.dataset.loopback_rows:
+            for row in self.dataset.loopback_rows:
+                if str(row.get("data_source", "MEASURED")).upper() != "MEASURED":
+                    continue
+                total_ops += 1
+                put_rtt = _safe_float(row.get("rtt_put_ms"), 0.0)
+                get_rtt = _safe_float(row.get("rtt_get_ms"), 0.0)
+                if put_rtt > 0.0:
+                    puts.append(put_rtt)
+                if get_rtt > 0.0:
+                    gets.append(get_rtt)
+                nq = _safe_int(row.get("nodes_queried"), 0)
+                if nq > 0:
+                    nodes_queried.append(float(nq))
+                err = str(row.get("error_code") or "NONE").upper()
+                if not _parse_bool(row.get("delivery_success"), True) or "TIMEOUT" in err:
+                    timeouts_count += 1
+
         subnet_entropy = compute_shannon_entropy_from_counts(subnets_24, total_subnet_samples)
         prewarm_ci = compute_wilson_ci95(pre_warming_hits, pre_warming_total)
         fast_ci = compute_wilson_ci95(fast_term_count, total_ops)
@@ -2293,6 +2328,10 @@ class ResearchAnalyzer:
             counts[anomaly] += 1
 
         total = sum(counts.values())
+        sim_mitigated = sum(
+            1 for r in self.dataset.adversarial_sim_rows
+            if _parse_bool(r.get("mitigated"), False)
+        )
         return {
             "total_adversarial_events": total,
             "counts_by_anomaly": dict(counts),
@@ -2301,6 +2340,8 @@ class ResearchAnalyzer:
             "seq_rollback_attempts": counts.get("SEQ_ROLLBACK", 0) + counts.get("SEQUENCE_ROLLBACK", 0),
             "sliding_window_duplicates": counts.get("BITMAP_DUPLICATE", 0) + counts.get("REPLAY_ATTACK", 0),
             "prevented_tor_cold_start_leaks": counts.get("BLOCKED_TOR_LEAK", 0) + counts.get("TOR_COLD_START_LEAK", 0),
+            "simulated_adversarial_mitigated_checks": sim_mitigated,
+            "simulated_adversarial_total_checks": len(self.dataset.adversarial_sim_rows),
         }
 
     def analyze_network_rtt(self) -> Dict[str, Dict[str, float]]:
@@ -2947,8 +2988,8 @@ class ResearchAnalyzer:
         )
         lines.extend([
             "\\midrule",
-            f"\\multicolumn{{7}}{{l}}{{Empirical CDF Milestones — libp2p OOB ($n={m_oob.get('sample_count', 0)}$): {oob_m_str}}} \\\\",
-            f"\\multicolumn{{7}}{{l}}{{Empirical CDF Milestones — BEP-44 DHT ($n={m_dht.get('sample_count', 0)}$): {dht_m_str}; Mann-Whitney $p={mwu.get('p_value', 1.0):.4g}$}} \\\\",
+            f"\\multicolumn{{7}}{{l}}{{Empirical CDF Milestones --- libp2p OOB ($n={m_oob.get('sample_count', 0)}$): {oob_m_str}}} \\\\",
+            f"\\multicolumn{{7}}{{l}}{{Empirical CDF Milestones --- BEP-44 DHT ($n={m_dht.get('sample_count', 0)}$): {dht_m_str}; Mann-Whitney $p={mwu.get('p_value', 1.0):.4g}$}} \\\\",
             "\\bottomrule",
             "\\end{tabular}",
             "\\end{table}",
@@ -3088,6 +3129,7 @@ class ResearchAnalyzer:
                 if all(abs(h_rounded - eh) > 0.15 for eh in existing_h):
                     lbl = f"{int(round(h_rounded * 60))}m" if h_rounded < 1.0 else f"{int(round(h_rounded))}h"
                     all_horizons.append((lbl, h_rounded, h_rounded - 0.15, h_rounded + 0.15))
+                    existing_h.add(h_rounded)
             all_horizons.sort(key=lambda x: x[1])
 
             for label, target_h, _, _ in all_horizons:
@@ -3191,6 +3233,54 @@ class ResearchAnalyzer:
         for mode in REPUBLISH_MODES:
             mode_samples = [s for s in parsed_samples if s["republish_mode"] == mode]
             if not mode_samples:
+                if self.dataset.retention_summary_rows and mode in ("NO_REPUBLISH", "OWN_REPUBLISH"):
+                    horizon_pts: List[Tuple[float, int, int]] = []
+                    seen_h: set = set()
+                    for row in self.dataset.retention_summary_rows:
+                        h_val = _safe_float(row.get("horizon_hours") or row.get("retention_hours"), -1.0)
+                        if h_val <= 0.0:
+                            continue
+                        repub = _parse_bool(row.get("republish_enabled"), False)
+                        row_mode = "OWN_REPUBLISH" if repub else "NO_REPUBLISH"
+                        if row_mode != mode:
+                            continue
+                        h_key = round(h_val, 4)
+                        if h_key in seen_h:
+                            continue
+                        seen_h.add(h_key)
+                        tested = max(0, _safe_int(row.get("tested_records"), 0))
+                        surv = max(0, _safe_int(row.get("surviving_records"), 0))
+                        if tested > 0:
+                            horizon_pts.append((h_val, tested, min(tested, surv)))
+                    if horizon_pts:
+                        horizon_pts.sort(key=lambda x: x[0])
+                        km_summary = [{
+                            "time_hours": 0.0,
+                            "survival": 1.0,
+                            "ci95_low": 1.0,
+                            "ci95_high": 1.0,
+                            "at_risk": float(horizon_pts[0][1]),
+                            "events": 0.0,
+                        }]
+                        prev_surv_rate = 1.0
+                        prev_surv_count = horizon_pts[0][1]
+                        for h_val, tested, surv in horizon_pts:
+                            wilson = compute_wilson_ci95(surv, tested)
+                            s_val = min(prev_surv_rate, wilson["rate"])
+                            ci_low = min(s_val, wilson["ci95_low"])
+                            ci_high = max(s_val, wilson["ci95_high"])
+                            km_summary.append({
+                                "time_hours": h_val,
+                                "survival": s_val,
+                                "ci95_low": ci_low,
+                                "ci95_high": ci_high,
+                                "at_risk": float(tested),
+                                "events": float(max(0, prev_surv_count - surv)),
+                            })
+                            prev_surv_rate = s_val
+                            prev_surv_count = surv
+                        curves[mode] = km_summary
+                        continue
                 curves[mode] = []
                 continue
 
@@ -3542,7 +3632,21 @@ class ResearchAnalyzer:
         table_traffic = os.path.join(self.output_dir, "table_traffic_shaping.tex")
         iv_ci = traffic["interval_ci95"]
         jit = traffic["wake_up_jitter"]
+        has_iv = traffic["sample_intervals_count"] > 0
+        has_jit = len(traffic.get("jitters_ms", [])) > 0
         with open(table_traffic, "w", encoding="utf-8") as f:
+            s_mean_iv = _format_ci95(iv_ci["mean"], iv_ci["ci95_half"], 2, "s") if has_iv else "--"
+            s_var = f"{traffic['variance_interval_sec']:.2f} s$^2$" if has_iv else "--"
+            s_cv = f"{traffic['cv']:.3f}" if has_iv else "--"
+            s_kl = f"{traffic['kl_divergence_nats']:.4f} nats" if has_iv else "--"
+            s_ad = f"{traffic['anderson_darling_a2']:.4f} ({traffic['anderson_darling_a2_star']:.4f})" if has_iv else "--"
+            s_ad_p = f"{traffic['anderson_darling_p_value']:.4f}" if has_iv else "--"
+            s_ks_d = f"{traffic['kolmogorov_smirnov_d']:.4f}" if has_iv else "--"
+            s_ks_p = f"{traffic['kolmogorov_smirnov_p_value']:.4f}" if has_iv else "--"
+            s_jit = f"{_format_ci95(jit['avg'], jit['ci95_half'], 1, 'ms')} (max {jit['max']:.0f})" if has_jit else "--"
+            s_role_h = f"{traffic['role_entropy_bits']:.3f} bits" if traffic["total_outbound"] > 0 else "--"
+            s_tgt_h = f"{traffic['entropy_bits']:.3f} bits ({traffic['entropy_normalized_pct']:.1f}\\%)" if traffic["unique_target_prefixes"] > 0 else "--"
+            s_nib_h = f"{traffic['nibble_entropy_bits']:.3f} bits ({traffic['nibble_entropy_normalized_pct']:.1f}\\%)" if traffic["unique_target_prefixes"] > 0 else "--"
             f.write("% Requires \\usepackage{booktabs} in LaTeX preamble\n")
             f.write("\\begin{table}[htbp]\n\\centering\\small\n")
             f.write("\\caption{Poisson traffic shaping, goodness-of-fit, and DHT target entropy (with 95\\% CI)}\n")
@@ -3550,18 +3654,18 @@ class ResearchAnalyzer:
             f.write("\\begin{tabular}{llr}\n\\toprule\n")
             f.write("\\textbf{Research Metric} & \\textbf{Target / Reference} & \\textbf{Empirical Result (95\\% CI)} \\\\\n\\midrule\n")
             f.write(f"Total outbound packets & -- & {traffic['total_outbound']} \\\\\n")
-            f.write(f"Mean inter-packet interval $\\Delta t$ & $\\lambda^{{-1}}$ & {_format_ci95(iv_ci['mean'], iv_ci['ci95_half'], 2, 's')} \\\\\n")
-            f.write(f"Interval variance $\\sigma^2$ & $\\lambda^{{-2}}$ & {traffic['variance_interval_sec']:.2f} s$^2$ \\\\\n")
-            f.write(f"Coefficient of variation (CV) & $1.000$ (Exp) & {traffic['cv']:.3f} \\\\\n")
-            f.write(f"Kullback-Leibler divergence $D_{{KL}}$ & $\\to 0$ nats & {traffic['kl_divergence_nats']:.4f} nats \\\\\n")
-            f.write(f"Anderson-Darling statistic $A^2$ ($A^{{*2}}$) & $A^{{*2}} < 1.341$ ($\\alpha=0.05$) & {traffic['anderson_darling_a2']:.4f} ({traffic['anderson_darling_a2_star']:.4f}) \\\\\n")
-            f.write(f"Anderson-Darling $p$-value & $p > 0.05$ & {traffic['anderson_darling_p_value']:.4f} \\\\\n")
-            f.write(f"Kolmogorov-Smirnov $D_{{KS}}$ & $D \\to 0$ & {traffic['kolmogorov_smirnov_d']:.4f} \\\\\n")
-            f.write(f"Kolmogorov-Smirnov $p$-value & $p > 0.05$ & {traffic['kolmogorov_smirnov_p_value']:.4f} \\\\\n")
-            f.write(f"Doze wake-up jitter & $\\Delta t_{{actual}} - \\Delta t_{{sched}}$ & {_format_ci95(jit['avg'], jit['ci95_half'], 1, 'ms')} (max {jit['max']:.0f}) \\\\\n")
-            f.write(f"Packet role entropy $H_{{role}}$ & -- & {traffic['role_entropy_bits']:.3f} bits \\\\\n")
-            f.write(f"DHT target byte-0 entropy $H_{{target}}$ & $8.000$ bits & {traffic['entropy_bits']:.3f} bits ({traffic['entropy_normalized_pct']:.1f}\\%) \\\\\n")
-            f.write(f"DHT target nibble entropy $H_{{nibble}}$ & $4.000$ bits & {traffic['nibble_entropy_bits']:.3f} bits ({traffic['nibble_entropy_normalized_pct']:.1f}\\%) \\\\\n")
+            f.write(f"Mean inter-packet interval $\\Delta t$ & $\\lambda^{{-1}}$ & {s_mean_iv} \\\\\n")
+            f.write(f"Interval variance $\\sigma^2$ & $\\lambda^{{-2}}$ & {s_var} \\\\\n")
+            f.write(f"Coefficient of variation (CV) & $1.000$ (Exp) & {s_cv} \\\\\n")
+            f.write(f"Kullback-Leibler divergence $D_{{KL}}$ & $\\to 0$ nats & {s_kl} \\\\\n")
+            f.write(f"Anderson-Darling statistic $A^2$ ($A^{{*2}}$) & $A^{{*2}} < 1.341$ ($\\alpha=0.05$) & {s_ad} \\\\\n")
+            f.write(f"Anderson-Darling $p$-value & $p > 0.05$ & {s_ad_p} \\\\\n")
+            f.write(f"Kolmogorov-Smirnov $D_{{KS}}$ & $D \\to 0$ & {s_ks_d} \\\\\n")
+            f.write(f"Kolmogorov-Smirnov $p$-value & $p > 0.05$ & {s_ks_p} \\\\\n")
+            f.write(f"Doze wake-up jitter & $\\Delta t_{{actual}} - \\Delta t_{{sched}}$ & {s_jit} \\\\\n")
+            f.write(f"Packet role entropy $H_{{role}}$ & -- & {s_role_h} \\\\\n")
+            f.write(f"DHT target byte-0 entropy $H_{{target}}$ & $8.000$ bits & {s_tgt_h} \\\\\n")
+            f.write(f"DHT target nibble entropy $H_{{nibble}}$ & $4.000$ bits & {s_nib_h} \\\\\n")
             f.write("\\bottomrule\n\\end{tabular}\n\\end{table}\n")
 
         # 2. Kademlia Convergence & Routing Table
@@ -3608,20 +3712,27 @@ class ResearchAnalyzer:
         table_hw = os.path.join(self.output_dir, "table_hardware_battery.tex")
         drain_ci = hardware["battery_drain_ci95"]
         oh_ci = hardware["energy_overhead_ci95"]
+        has_hw = hardware["sample_count"] > 0 or hardware["total_energy_drain_uah"] > 0.0
         with open(table_hw, "w", encoding="utf-8") as f:
+            s_drain = _format_ci95(hardware["battery_drain_uah_per_hour"], drain_ci["ci95_half"], 1) if has_hw else "--"
+            s_pct_h = f"{hardware['battery_pct_per_hour']:.2f}\\%" if has_hw else "--"
+            s_tot_e = f"{hardware['total_energy_drain_uah']:.1f}" if has_hw else "--"
+            s_oh = _format_ci95(hardware["energy_overhead_uah_per_delivered_msg"], oh_ci["ci95_half"], 2) if (has_hw and hardware["delivered_real_messages"] > 0) else "--"
+            s_tx = f"{hardware['udp_tx_bytes_per_hour']:.0f}" if has_hw else "--"
+            s_rx = f"{hardware['udp_rx_bytes_per_hour']:.0f}" if has_hw else "--"
             f.write("% Requires \\usepackage{booktabs} in LaTeX preamble\n")
             f.write("\\begin{table}[htbp]\n\\centering\\small\n")
             f.write("\\caption{Energy overhead per delivered message and mobile resource usage (with 95\\% CI)}\n")
             f.write("\\label{tab:hardware_battery_impact}\n")
             f.write("\\begin{tabular}{llr}\n\\toprule\n")
             f.write("\\textbf{Resource / Energy Metric} & \\textbf{Unit} & \\textbf{Empirical Result (95\\% CI)} \\\\\n\\midrule\n")
-            f.write(f"Battery drain rate & $\\mu$Ah / h & {_format_ci95(hardware['battery_drain_uah_per_hour'], drain_ci['ci95_half'], 1)} \\\\\n")
-            f.write(f"Battery level drop & \\% / h & {hardware['battery_pct_per_hour']:.2f}\\% \\\\\n")
-            f.write(f"Total session energy drain & $\\mu$Ah & {hardware['total_energy_drain_uah']:.1f} \\\\\n")
+            f.write(f"Battery drain rate & $\\mu$Ah / h & {s_drain} \\\\\n")
+            f.write(f"Battery level drop & \\% / h & {s_pct_h} \\\\\n")
+            f.write(f"Total session energy drain & $\\mu$Ah & {s_tot_e} \\\\\n")
             f.write(f"Delivered real messages & count & {hardware['delivered_real_messages']} \\\\\n")
-            f.write(f"Energy overhead per delivered real message & $\\mu$Ah / msg & {_format_ci95(hardware['energy_overhead_uah_per_delivered_msg'], oh_ci['ci95_half'], 2)} \\\\\n")
-            f.write(f"Outbound UDP bandwidth (DHT TX) & B / h & {hardware['udp_tx_bytes_per_hour']:.0f} \\\\\n")
-            f.write(f"Inbound UDP bandwidth (DHT RX) & B / h & {hardware['udp_rx_bytes_per_hour']:.0f} \\\\\n")
+            f.write(f"Energy overhead per delivered real message & $\\mu$Ah / msg & {s_oh} \\\\\n")
+            f.write(f"Outbound UDP bandwidth (DHT TX) & B / h & {s_tx} \\\\\n")
+            f.write(f"Inbound UDP bandwidth (DHT RX) & B / h & {s_rx} \\\\\n")
             for pname, pstats in sorted(hardware.get("profiles", {}).items()):
                 f.write(f"Current draw ($\\lambda={pstats['lambda']:.5f}$) & $\\mu$A & {_format_ci95(pstats['avg_current_ua'], pstats['ci95_half_ua'], 1)} \\\\\n")
             f.write("\\bottomrule\n\\end{tabular}\n\\end{table}\n")
@@ -3728,24 +3839,40 @@ class ResearchAnalyzer:
 
         # 9. Comprehensive Markdown Documentation
         md_file = os.path.join(self.output_dir, "markdown_summary.md")
+        has_iv = traffic["sample_intervals_count"] > 0
+        has_jit = len(traffic.get("jitters_ms", [])) > 0
+        has_hw = hardware["sample_count"] > 0 or hardware["total_energy_drain_uah"] > 0.0
         with open(md_file, "w", encoding="utf-8") as f:
             f.write("# Empirical Research Telemetry Report for PQChat DHT\n\n")
             f.write(f"- **Total recorded outbound packets:** `{traffic['total_outbound']}`\n")
-            f.write(f"- **Mean Poisson inter-packet interval:** `{iv_ci['mean']:.2f} +/- {iv_ci['ci95_half']:.2f} s` (95% CI)\n")
-            f.write(f"- **Coefficient of variation (CV):** `{traffic['cv']:.3f}` (Poisson target = 1.000)\n")
-            f.write(f"- **Empirical KL divergence (vs Exp):** `{traffic['kl_divergence_nats']:.4f} nats`\n")
-            f.write(f"- **Anderson-Darling statistic:** `A^2 = {traffic['anderson_darling_a2']:.4f}` (`A*^2 = {traffic['anderson_darling_a2_star']:.4f}`, `p = {traffic['anderson_darling_p_value']:.4f}`)\n")
-            f.write(f"- **Kolmogorov-Smirnov statistic:** `D_KS = {traffic['kolmogorov_smirnov_d']:.4f}`, `p = {traffic['kolmogorov_smirnov_p_value']:.4f}`\n")
-            f.write(f"- **Mean wake-up timer jitter (Doze Mode):** `{jit['avg']:.1f} +/- {jit['ci95_half']:.1f} ms` (max: `{jit['max']:.1f} ms`)\n")
-            f.write(f"- **DHT target byte-0 entropy:** `{traffic['entropy_bits']:.3f} / 8.000 bits` ({traffic['entropy_normalized_pct']:.1f}%)\n")
-            f.write(f"- **DHT target nibble entropy:** `{traffic['nibble_entropy_bits']:.3f} / 4.000 bits` ({traffic['nibble_entropy_normalized_pct']:.1f}%)\n")
+            if has_iv:
+                f.write(f"- **Mean Poisson inter-packet interval:** `{iv_ci['mean']:.2f} +/- {iv_ci['ci95_half']:.2f} s` (95% CI)\n")
+                f.write(f"- **Coefficient of variation (CV):** `{traffic['cv']:.3f}` (Poisson target = 1.000)\n")
+                f.write(f"- **Empirical KL divergence (vs Exp):** `{traffic['kl_divergence_nats']:.4f} nats`\n")
+                f.write(f"- **Anderson-Darling statistic:** `A^2 = {traffic['anderson_darling_a2']:.4f}` (`A*^2 = {traffic['anderson_darling_a2_star']:.4f}`, `p = {traffic['anderson_darling_p_value']:.4f}`)\n")
+                f.write(f"- **Kolmogorov-Smirnov statistic:** `D_KS = {traffic['kolmogorov_smirnov_d']:.4f}`, `p = {traffic['kolmogorov_smirnov_p_value']:.4f}`\n")
+            else:
+                f.write("- **Poisson inter-packet intervals:** `N/A (no interval samples)`\n")
+            if has_jit:
+                f.write(f"- **Mean wake-up timer jitter (Doze Mode):** `{jit['avg']:.1f} +/- {jit['ci95_half']:.1f} ms` (max: `{jit['max']:.1f} ms`)\n")
+            else:
+                f.write("- **Mean wake-up timer jitter (Doze Mode):** `N/A (no jitter samples)`\n")
+            if traffic["unique_target_prefixes"] > 0:
+                f.write(f"- **DHT target byte-0 entropy:** `{traffic['entropy_bits']:.3f} / 8.000 bits` ({traffic['entropy_normalized_pct']:.1f}%)\n")
+                f.write(f"- **DHT target nibble entropy:** `{traffic['nibble_entropy_bits']:.3f} / 4.000 bits` ({traffic['nibble_entropy_normalized_pct']:.1f}%)\n")
+            else:
+                f.write("- **DHT target entropy:** `N/A (no target prefix samples)`\n")
             f.write(f"- **Group Masking Coefficient:** `{group['group_masking_coefficient']:.3f}` ({group['group_masking_pct']:.1f}%, recipient correlation `r = {group['recipient_count_correlation']:.3f}`)\n")
             f.write(f"- **Subnet /24 entropy of storing nodes:** `{convergence['subnet_24_entropy_bits']:.3f} bits`\n")
             f.write(f"- **Neutralized anomalies and attack attempts:** `{adversarial['total_adversarial_events']}`\n")
-            f.write(f"- **Battery energy drain:** `{hardware['battery_drain_uah_per_hour']:.1f} uAh/h` (`{hardware['battery_pct_per_hour']:.2f}%/h`)\n")
-            f.write(f"- **Energy overhead per delivered real message:** `{hardware['energy_overhead_uah_per_delivered_msg']:.2f} +/- {oh_ci['ci95_half']:.2f} uAh/msg`\n\n")
+            if has_hw:
+                f.write(f"- **Battery energy drain:** `{hardware['battery_drain_uah_per_hour']:.1f} uAh/h` (`{hardware['battery_pct_per_hour']:.2f}%/h`)\n")
+                f.write(f"- **Energy overhead per delivered real message:** `{hardware['energy_overhead_uah_per_delivered_msg']:.2f} +/- {oh_ci['ci95_half']:.2f} uAh/msg`\n\n")
+            else:
+                f.write("- **Battery energy drain:** `N/A (no Android hardware battery sensor samples)`\n")
+                f.write("- **Energy overhead per delivered real message:** `N/A`\n\n")
 
-            if self.dataset.loopback_rows or self.dataset.testbed_correlation_rows or self.dataset.adversarial_sim_rows:
+            if self.dataset.loopback_rows or self.dataset.testbed_correlation_rows or self.dataset.adversarial_sim_rows or self.dataset.threat_sim_rows or self.dataset.blinded_experiment_rows:
                 f.write("## CI Empirical & Simulation Benchmarks\n\n")
                 if self.dataset.loopback_rows:
                     f.write(f"- **Real DHT Loopback Samples:** `{len(self.dataset.loopback_rows)}`\n")
@@ -3753,6 +3880,10 @@ class ResearchAnalyzer:
                     f.write(f"- **Testbed Correlation Trials (150 Nodes):** `{len(self.dataset.testbed_correlation_rows)}`\n")
                 if self.dataset.adversarial_sim_rows:
                     f.write(f"- **Adversarial Simulation Metrics:** `{len(self.dataset.adversarial_sim_rows)}`\n")
+                if self.dataset.threat_sim_rows:
+                    f.write(f"- **Threat Model Simulation Postures:** `{len(self.dataset.threat_sim_rows)}`\n")
+                if self.dataset.blinded_experiment_rows:
+                    f.write(f"- **Blinded Private DHT Experiment Evaluations:** `{len(self.dataset.blinded_experiment_rows)}`\n")
                 f.write("\n")
 
         # 10. Optional CI Empirical Benchmarks LaTeX table (Loopback, 150-Node Testbed, Adversarial Suite, Dual-Stack)
@@ -3913,7 +4044,11 @@ class ResearchAnalyzer:
             for r in retention:
                 by_label[r["horizon_label"]][r["republish_mode"]] = r
 
-            horizons_labels = [h[0] for h in CANONICAL_HORIZONS]
+            horizon_pairs = sorted(
+                {(r["horizon_label"], r["horizon_hours"]) for r in retention},
+                key=lambda item: item[1],
+            )
+            horizons_labels = [hl for hl, _ in horizon_pairs] if horizon_pairs else [h[0] for h in CANONICAL_HORIZONS]
             x_idx = list(range(len(horizons_labels)))
             width = 0.25
             offsets = {"NO_REPUBLISH": -width, "OWN_REPUBLISH": 0.0, "CROWD_REPUBLISH": width}
@@ -4008,7 +4143,7 @@ class ResearchAnalyzer:
         # 3. Privacy vs Battery Trade-off
         fig, ax_left = plt.subplots(figsize=(7.8, 4.8))
         lambdas = [1.0 / 960.0, 1.0 / 480.0, 1.0 / 240.0, 1.0 / 120.0, 1.0 / 60.0]
-        mean_delays_s = [1.0 / (2.0 * lam) for lam in lambdas]
+        mean_delays_s = [1.0 / lam for lam in lambdas]
         # Normalized privacy/indistinguishability index anchored to entropy & Poisson emission rate
         model_privacy_pct = [min(99.0, 55.0 + 42.0 * (1.0 - math.exp(-lam * 360.0))) for lam in lambdas]
         base_uah = hardware.get("battery_drain_uah_per_hour", 0.0)
@@ -4023,8 +4158,9 @@ class ResearchAnalyzer:
             color="#6A1B9A",
             label="Battery Drain [uAh/h] (Model)",
         )
-        ax_left.set_xlabel("Mean Poisson Queueing Delay 1/(2*lambda) [s]", fontsize=10, fontweight="bold")
+        ax_left.set_xlabel("Mean Poisson Interval 1/lambda [s]", fontsize=10, fontweight="bold")
         ax_left.set_ylabel("Battery Drain [uAh / h]", fontsize=10, fontweight="bold", color="#6A1B9A")
+        ax_left.set_ylim(0, max(model_drain_uah) * 1.18)
         ax_left.tick_params(axis="y", labelcolor="#6A1B9A")
         ax_left.grid(True, linestyle=":", alpha=0.6)
 
@@ -4050,7 +4186,7 @@ class ResearchAnalyzer:
             for _, pinfo in profiles.items():
                 lam = pinfo.get("lambda", 0.0)
                 if lam > 0.0:
-                    meas_x.append(1.0 / (2.0 * lam))
+                    meas_x.append(1.0 / lam)
                     meas_y.append(pinfo.get("avg_current_ua", 0.0))
             if meas_x:
                 ax_left.scatter(meas_x, meas_y, color="#D84315", s=70, zorder=5, label="Measured Profile Drain [uA]")
@@ -4060,7 +4196,7 @@ class ResearchAnalyzer:
 
         oh_msg = hardware.get("energy_overhead_uah_per_delivered_msg", 0.0)
         deliv_msgs = hardware.get("delivered_real_messages", 0)
-        overhead_label = f"Measured Overhead: {oh_msg:.1f} uAh/msg" if deliv_msgs > 0 else "Model Curve (No Empirical Overhead Samples)"
+        overhead_label = f"Measured Overhead: {oh_msg:.1f} uAh/msg" if deliv_msgs > 0 else "Model Curve, No Empirical Overhead Samples"
         ax_left.set_title(
             f"Privacy vs Battery Trade-Off ({overhead_label})",
             fontsize=11,

@@ -227,7 +227,7 @@ class LoopbackMeasurementHarness(
                     skipLocalStore = true
                 )
                 if (!ok) {
-                    retransmissions = 1
+                    retransmissions += 1
                     kotlinx.coroutines.delay(1000)
                     ok = dhtClient.putMutable(
                         target = target,
@@ -245,10 +245,17 @@ class LoopbackMeasurementHarness(
             }
             val t1 = System.currentTimeMillis()
             rttPutMs = max(1L, t1 - t0)
+            if (dhtClient.lastNodesQueried > 0) {
+                nodesQueried = dhtClient.lastNodesQueried
+            }
 
             if (putOk) {
                 val storedCount = (dhtClient as? DhtLeafNode)?.remoteStoredPeers?.get(CryptoUtils.toHex(target))?.size
-                nodesResponded = if (storedCount != null && storedCount > 0) storedCount else 4
+                nodesResponded = when {
+                    dhtClient.lastNodesResponded > 0 -> dhtClient.lastNodesResponded
+                    storedCount != null && storedCount > 0 -> storedCount
+                    else -> 4
+                }
                 val t2 = System.currentTimeMillis()
                 val getTimeout = when (networkEnv) {
                     NetworkEnvironment.WIFI -> DhtLeafNode.TIMEOUT_MS
@@ -267,7 +274,7 @@ class LoopbackMeasurementHarness(
                     null
                 }
                 if (retrieved == null) {
-                    retransmissions = 1
+                    retransmissions += 1
                     retrieved = try {
                         dhtClient.getMutable(
                             target = target,

@@ -191,7 +191,7 @@ jobs:
           fi
 
       - name: Run Slow Statistical, Tor & Measurement Tests
-        run: ./gradlew testDebugUnitTest -DrunSlowTests=true -DrunNightlyTests=true --tests "org.pqchat.dht.traffic.TrafficThreatModelStatisticalTest" --tests "org.pqchat.dht.network.tor.DhtClientTorIntegrationTest" --tests "org.pqchat.dht.debug.LoopbackMeasurementHarnessTest"
+        run: ./gradlew testDebugUnitTest -DrunSlowTests=true -DrunNightlyTests=true --tests "org.pqchat.dht.traffic.TrafficThreatModelStatisticalTest" --tests "org.pqchat.dht.network.tor.DhtClientTorIntegrationTest" --tests "org.pqchat.dht.debug.LoopbackMeasurementHarnessTest" --tests "org.pqchat.dht.research.CiResearchTelemetryExportTest"
         env:
           RUN_SLOW_TESTS: "true"
           RUN_NIGHTLY_TESTS: "true"
@@ -201,7 +201,11 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: slow-statistical-test-results
-          path: app/build/reports/tests/testDebugUnitTest/
+          path: |
+            app/build/reports/tests/testDebugUnitTest/
+            app/build/reports/ci_research_telemetry/research_telemetry/*.csv
+            build/reports/ci_research_telemetry/research_telemetry/*.csv
+          if-no-files-found: ignore
 
   remote-dht-tests:
     name: Real BEP 44 Remote Integration Tests
@@ -298,6 +302,7 @@ jobs:
           mkdir -p build/retention-report
           python3 tools/dht_harness/dht_loopback_harness.py \
             --measured-csv docs/metrics_dht_loopback_measured.csv \
+            --retention-csv docs/measurements/retention_measured.csv \
             --output-dir build/retention-report
           python3 scripts/generate_docs_tables.py --measured-csv docs/metrics_dht_loopback_measured.csv
           cp docs/dht_retention_report.md build/retention-report/
@@ -1244,8 +1249,8 @@ jobs:
   generate-thesis-artifacts:
     name: Generate Master's Thesis LaTeX & Charts
     runs-on: ubuntu-latest
-    needs: [real-dht-measurements, dht-testbed, adversarial-dht-simulation, dual-stack-libp2p-tests]
-    if: always() && (needs.real-dht-measurements.result == 'success' || needs.dht-testbed.result == 'success' || needs.adversarial-dht-simulation.result == 'success' || needs.dual-stack-libp2p-tests.result == 'success')
+    needs: [real-dht-measurements, dht-testbed, adversarial-dht-simulation, dual-stack-libp2p-tests, slow-statistical-tests]
+    if: always() && (needs.real-dht-measurements.result == 'success' || needs.dht-testbed.result == 'success' || needs.adversarial-dht-simulation.result == 'success' || needs.dual-stack-libp2p-tests.result == 'success' || needs.slow-statistical-tests.result == 'success')
     timeout-minutes: 15
     steps:
       - name: Checkout repository
@@ -1290,6 +1295,13 @@ jobs:
           name: dual-stack-libp2p-test-results
           path: build/ci_telemetry/dual_stack
 
+      - name: Download Slow Statistical & Telemetry Export Artifacts
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          name: slow-statistical-test-results
+          path: build/ci_telemetry/slow_stats
+
       - name: Generate LaTeX Tables, 300 DPI Charts, and Markdown Summaries
         run: |
           mkdir -p build/ci_telemetry_clean build/thesis_bundle/tables build/thesis_bundle/charts build/thesis_bundle/summaries build/thesis_bundle/raw_csv build/thesis_bundle/analysis
@@ -1312,10 +1324,32 @@ jobs:
             cp build/ci_telemetry/adversarial/adversarial_simulation_results.csv build/ci_telemetry_clean/adversarial_simulation_results.csv
           fi
 
+          find build/ci_telemetry/slow_stats -type f -name 'research_*.csv' -exec sh -c '
+            for f; do
+              if [ "$(wc -l < "$f")" -gt 1 ]; then
+                cp "$f" "build/ci_telemetry_clean/$(basename "$f")"
+              fi
+            done
+          ' sh {} +
+
           if [ -s build/ci_telemetry/dual_stack/app/build/reports/dual_stack_benchmark.csv ]; then
             cp build/ci_telemetry/dual_stack/app/build/reports/dual_stack_benchmark.csv build/ci_telemetry_clean/dual_stack_benchmark.csv
           elif [ -s build/ci_telemetry/dual_stack/dual_stack_benchmark.csv ]; then
             cp build/ci_telemetry/dual_stack/dual_stack_benchmark.csv build/ci_telemetry_clean/dual_stack_benchmark.csv
+          fi
+
+          if [ -s build/ci_telemetry/dual_stack/app/build/reports/research_transport_comparison.csv ]; then
+            cp build/ci_telemetry/dual_stack/app/build/reports/research_transport_comparison.csv build/ci_telemetry_clean/research_transport_comparison.csv
+          elif [ -s build/ci_telemetry/dual_stack/research_transport_comparison.csv ]; then
+            cp build/ci_telemetry/dual_stack/research_transport_comparison.csv build/ci_telemetry_clean/research_transport_comparison.csv
+          fi
+
+          if [ -s build/ci_telemetry/testbed/tools/threat_sim/metrics_threat_sim.csv ]; then
+            cp build/ci_telemetry/testbed/tools/threat_sim/metrics_threat_sim.csv build/ci_telemetry_clean/metrics_threat_sim.csv
+          elif [ -s build/ci_telemetry/testbed/metrics_threat_sim.csv ]; then
+            cp build/ci_telemetry/testbed/metrics_threat_sim.csv build/ci_telemetry_clean/metrics_threat_sim.csv
+          elif [ -s tools/threat_sim/metrics_threat_sim.csv ]; then
+            cp tools/threat_sim/metrics_threat_sim.csv build/ci_telemetry_clean/metrics_threat_sim.csv
           fi
 
           [ -s docs/measurements/retention_measured.csv ] && cp docs/measurements/retention_measured.csv build/ci_telemetry_clean/retention_measured.csv
@@ -1437,6 +1471,8 @@ jobs:
             app/build/test-results/testDebugUnitTest/*.xml
             build/reports/dual_stack_benchmark.csv
             app/build/reports/dual_stack_benchmark.csv
+            build/reports/research_transport_comparison.csv
+            app/build/reports/research_transport_comparison.csv
           if-no-files-found: ignore
 
   nightly-release:

@@ -238,9 +238,27 @@ def generate_dht_retention_tables(
         )
         content = sec4_pattern.sub(lambda match: match[1] + sec4_table_text + "\n", content)
 
-        # Update Section 4 Takeaways dynamically
+        # Update Reference Measurement Timestamp dynamically from measured CSV epochs
+        all_epochs = [
+            int(float(r["timestamp_epoch_ms"]))
+            for recs in env_data.values()
+            for r in recs
+            if r.get("timestamp_epoch_ms")
+        ]
+        if all_epochs:
+            from datetime import datetime, timezone
+            ts_str = datetime.fromtimestamp(max(all_epochs) / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+            content = re.sub(
+                r"^\* \*\*Reference Measurement Timestamp:\*\* .*$",
+                f"* **Reference Measurement Timestamp:** `{ts_str}`",
+                content,
+                flags=re.MULTILINE,
+            )
+
+        # Update Section 4 Takeaways and Section 5 Panel A/B descriptions dynamically
         if ordered_items:
             p50_vals = [item["p50_tot"] for _, item in ordered_items]
+            p99_vals = [item["p99_tot"] for _, item in ordered_items]
             succ_vals = [item["succ_rate"] for _, item in ordered_items]
             wifi_ret = rows_sec4["WIFI"]["avg_retrans"] if "WIFI" in rows_sec4 else 0.0
             lte_ret = rows_sec4["LTE"]["avg_retrans"] if "LTE" in rows_sec4 else 0.0
@@ -262,6 +280,19 @@ def generate_dht_retention_tables(
                 re.MULTILINE,
             )
             content = takeaways_pattern.sub(lambda match: match[1] + takeaways_text + "\n", content)
+
+            panel_a_line = (
+                f"- **Panel A (RTT Percentiles — MEASURED vs SIMULATED):** Displays on a logarithmic scale the $p_{{50}}$, $p_{{90}}$, and $p_{{99}}$ "
+                f"percentiles of total PUT $\\to$ GET latency. Compares single-hop UDP emulation (`SIMULATED`, hatched bars, 50–1200 ms) against "
+                f"full wide-area Kademlia swarm propagation (`MEASURED`, solid bars, {min(p50_vals):.0f}–{max(p99_vals):.0f} ms)."
+            )
+            panel_b_line = (
+                f"- **Panel B (Delivery Success Rate & Retransmissions — MEASURED vs SIMULATED):** Illustrates delivery success rate (green bars) — "
+                f"~98–100% in model vs {min(succ_vals):.1f}–{max(succ_vals):.1f}% on live DHT. The secondary axis (dotted lines) shows average "
+                f"retransmissions, increasing under restrictive NAT/CGNAT."
+            )
+            content = re.sub(r"^- \*\*Panel A \(RTT Percentiles[^\n]*$", panel_a_line, content, flags=re.MULTILINE)
+            content = re.sub(r"^- \*\*Panel B \(Delivery Success Rate[^\n]*$", panel_b_line, content, flags=re.MULTILINE)
 
         with open(md_path, "w", encoding="utf-8") as f:
             f.write(content)

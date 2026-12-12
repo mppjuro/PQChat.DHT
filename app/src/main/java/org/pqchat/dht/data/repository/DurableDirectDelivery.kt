@@ -71,21 +71,54 @@ internal class DurableDirectDelivery(private val ctx: ChatRepositoryContext) {
             val isVector = VectorSketchCodec.isVectorSketchWireText(text)
             val baseId = if (isVector) "direct-message/$contactId/$seq/vector" else "direct-message/$contactId/$seq"
             if (signed && existing != null) database.dhtOutboxDao().deleteForMessage(id)
-            database.dhtOutboxDao().insertAll(
-                ctx.buildCodedOutboxRecords(
-                    baseId = baseId,
-                    messageId = id,
-                    target = slot.target,
-                    frame = frame,
-                    seq = DhtClient.DEFAULT_MUTABLE_SEQ,
-                    seed = slot.edPrivateKeySeed,
-                    packetClass = PacketClass.DIRECT_MESSAGE.name,
-                    nextAttemptAt = now,
-                    deadline = minOf(expiresAt ?: Long.MAX_VALUE, now + DELIVERY_WINDOW_MS),
-                    remainingAttempts = MAX_ATTEMPTS,
-                    coding = if (signed) AttachmentCoding.OFF else ctx.currentRecordCoding()
+            val effectiveCoding = if (signed) AttachmentCoding.OFF else ctx.currentRecordCoding()
+            val deadlineMs = minOf(expiresAt ?: Long.MAX_VALUE, now + DELIVERY_WINDOW_MS)
+            val recordsToInsert = ctx.buildCodedOutboxRecords(
+                baseId = baseId,
+                messageId = id,
+                target = slot.target,
+                frame = frame,
+                seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                seed = slot.edPrivateKeySeed,
+                packetClass = PacketClass.DIRECT_MESSAGE.name,
+                nextAttemptAt = now,
+                deadline = deadlineMs,
+                remainingAttempts = MAX_ATTEMPTS,
+                coding = effectiveCoding
+            ).toMutableList()
+            if (!signed && effectiveCoding == AttachmentCoding.OFF) {
+                val fb1 = org.pqchat.dht.protocol.FallbackSlotDerivation.deriveFallbackSlot(
+                    baseTarget = slot.target,
+                    baseEdSeed = slot.edPrivateKeySeed,
+                    attempt = 1
                 )
-            )
+                try {
+                    val fbFrame = BinaryFrameCodec.repackAeadFrameForTarget(
+                        key = slot.msgKey,
+                        frame = frame,
+                        originalTarget = slot.target,
+                        newTarget = fb1.target,
+                        direction = contact.outboundDirection
+                    )
+                    recordsToInsert.add(
+                        DhtOutboxRecord.signed(
+                            id = "$baseId/fallback-1",
+                            messageId = id,
+                            target = fb1.target,
+                            value = fbFrame,
+                            seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                            seed = fb1.edPrivateKeySeed,
+                            packetClass = PacketClass.DIRECT_MESSAGE.name,
+                            nextAttemptAt = Long.MAX_VALUE,
+                            deadline = deadlineMs,
+                            remainingAttempts = MAX_ATTEMPTS
+                        )
+                    )
+                } finally {
+                    fb1.zeroSensitiveMemory()
+                }
+            }
+            database.dhtOutboxDao().insertAll(recordsToInsert)
             ctx.contactDao.updateOutgoingState(contactId, seq + 1, slot.nextChainKey)
         }
         ctx.pendingAckQueue.removeForContact(contactId, contact.counterIn)

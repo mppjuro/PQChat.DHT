@@ -10,7 +10,7 @@ All telemetry data, CSV files, and charts maintain a strict distinction between 
 
 ## 1. Empirical Measurements in Public BitTorrent Mainline DHT (MEASURED)
 
-* **Reference Measurement Timestamp:** `2026-10-15 21:39:08 UTC`
+* **Reference Measurement Timestamp:** `2026-10-15 21:37:59 UTC`
 * **Reference Active Peer Count:** `140–180` Kademlia nodes
 * **Test Payload:** Exactly 900 bytes of random cryptographic noise (`BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES`), Bencode 904 bytes (compliant with BEP 44 limit $\le 1000$ B)
 * **Local Storage:** Disabled (`skipLocalStore = true`) – every `getMutable` query retrieves data from external public network nodes
@@ -113,8 +113,8 @@ The 4-panel chart below (generated via `tools/dht_harness/dht_loopback_harness.p
 ![DHT Retention and Latency Chart](dht_retention_latency_chart.png)
 
 ### Panel Descriptions:
-- **Panel A (RTT Percentiles — MEASURED vs SIMULATED):** Displays on a logarithmic scale the $p_{50}$, $p_{90}$, and $p_{99}$ percentiles of total PUT $\to$ GET latency. Compares single-hop UDP emulation (`SIMULATED`, hatched bars, 50–1200 ms) against full wide-area Kademlia swarm propagation (`MEASURED`, solid bars, 5800–10050 ms).
-- **Panel B (Delivery Success Rate & Retransmissions — MEASURED vs SIMULATED):** Illustrates delivery success rate (green bars) — ~98–100% in model vs ~72–76% on live DHT due to packet drop and lookup timeouts. The secondary axis (dotted lines) shows average retransmissions, increasing under restrictive NAT/CGNAT.
+- **Panel A (RTT Percentiles — MEASURED vs SIMULATED):** Displays on a logarithmic scale the $p_{50}$, $p_{90}$, and $p_{99}$ percentiles of total PUT $	o$ GET latency. Compares single-hop UDP emulation (`SIMULATED`, hatched bars, 50–1200 ms) against full wide-area Kademlia swarm propagation (`MEASURED`, solid bars, 6420–9512 ms).
+- **Panel B (Delivery Success Rate & Retransmissions — MEASURED vs SIMULATED):** Illustrates delivery success rate (green bars) — ~98–100% in model vs 73.0–75.0% on live DHT. The secondary axis (dotted lines) shows average retransmissions, increasing under restrictive NAT/CGNAT.
 - **Panel C (Retention Curves — MEASURED vs SIMULATED):** Shows decay across 5m, 1h, 2h, 6h, 12h, and 24h horizons, including measured curves when retention telemetry is available. The reference measurements in Section 6.4 drop to 64.0% at 2h, 2.0% at 6h, and 0.0% at 12h/24h without republishing. With active republishing, reference retention is 83.0% at 24 hours (model: 80.7%).
 - **Panel D (Total RTT Empirical CDF — MEASURED vs SIMULATED):** Empirical cumulative distribution function of latencies on a logarithmic scale (20–16000 ms). Solid lines represent empirical measurements across profiles (Wi-Fi, LTE, CGNAT) and dashed lines depict simulation modeling, highlighting the cost of multi-hop XOR routing.
 

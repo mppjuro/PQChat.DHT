@@ -130,12 +130,18 @@ class DualStackNightlyBenchmarkTest {
         val relayInfo = Libp2pKademliaTransport.Libp2pPeer(libRelay.myNodeId, "127.0.0.1", libRelay.localPort)
         assertTrue(natBlockedPeer.reserveCircuitRelay(relayInfo, keepStandbyTunnel = true))
 
+        val directReceiver = Libp2pKademliaTransport(listenPort = 0, autoBootstrap = false).apply {
+            start(); libp2pNodes.add(this)
+        }
         val libClient = Libp2pKademliaTransport(listenPort = -1, autoBootstrap = false).apply {
             start(); libp2pNodes.add(this)
         }
         libPeers.forEach { p ->
             libClient.addPeer(Libp2pKademliaTransport.Libp2pPeer(p.myNodeId, "127.0.0.1", p.localPort))
         }
+        libClient.registerDirectPeer(
+            Libp2pKademliaTransport.Libp2pPeer(directReceiver.myNodeId, "127.0.0.1", directReceiver.localPort)
+        )
         libClient.addPeer(
             Libp2pKademliaTransport.Libp2pPeer(
                 nodeId = natBlockedPeer.myNodeId,
@@ -217,6 +223,59 @@ class DualStackNightlyBenchmarkTest {
 
             assertTrue(mainSuccess >= (burstCount * 0.9).toInt(), "Mainline local cluster success too low: $mainSuccess/$burstCount")
             assertTrue(libSuccess >= (burstCount * 0.9).toInt(), "libp2p local cluster success too low: $libSuccess/$burstCount")
+
+            // Multi-chunk scaling benchmark (1, 2, 4, 8, 16, 32 chunks): Direct libp2p OOB vs Fragmented Mainline BEP-44
+            fun signBenchFrame(frame: ByteArray, target: ByteArray, seed: ByteArray): SignedFrameUnit {
+                val kp = Ed25519Engine.generateKeyPairFromSeed(seed)
+                val sig = Ed25519Engine.sign(seed, Bencode.encodeBep44SignData(frame, DhtClient.DEFAULT_MUTABLE_SEQ, null))
+                val pub = kp.publicKey
+                kp.seed.fill(0)
+                return SignedFrameUnit(target, frame, DhtClient.DEFAULT_MUTABLE_SEQ, null, pub, sig)
+            }
+            for (nChunks in listOf(1, 2, 4, 8, 16, 32)) {
+                repeat(2) {
+                    val oobUnits = List(nChunks) {
+                        val kp = Ed25519Engine.generateEphemeralKeyPair()
+                        val target = Ed25519Engine.computeTarget(kp.publicKey)
+                        val frame = CryptoUtils.secureRandomBytes(BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES)
+                        signBenchFrame(frame, target, kp.seed).also { kp.seed.fill(0) }
+                    }
+                    dualClient.setTransportMode(TransportMode.PRIORITY_ROUTED)
+                    val oobRes = dualClient.putFramesForPacketType(oobUnits, TransportPacketType.VECTOR_GRAPHIC)
+                    assertTrue(oobRes.success, "Direct libp2p OOB $nChunks-chunk send must succeed")
+                    assertTrue(oobRes.usedDirectLibp2p)
+
+                    val dhtUnits = List(nChunks) {
+                        val kp = Ed25519Engine.generateEphemeralKeyPair()
+                        val target = Ed25519Engine.computeTarget(kp.publicKey)
+                        val frame = CryptoUtils.secureRandomBytes(BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES)
+                        signBenchFrame(frame, target, kp.seed).also { kp.seed.fill(0) }
+                    }
+                    dualClient.setTransportMode(TransportMode.MAINLINE_BEP44_ONLY)
+                    val dhtStart = System.nanoTime()
+                    val dhtRes = dualClient.putFramesForPacketType(dhtUnits, TransportPacketType.SMALL_TEXT)
+                    val dhtBatchMs = ((System.nanoTime() - dhtStart) / 1_000_000L).coerceAtLeast(1L)
+                    assertTrue(dhtRes.success, "Fragmented BEP-44 $nChunks-chunk send must succeed")
+                    telemetry.recordTransportOperation(
+                        TransportOperationSample(
+                            operation = "FRAGMENTED_DHT_PUT",
+                            configuredMode = TransportMode.MAINLINE_BEP44_ONLY,
+                            backend = TransportBackend.MAINLINE_BEP44,
+                            targetPrefix = CryptoUtils.toHex(dhtUnits.first().target).take(8),
+                            seqNum = DhtClient.DEFAULT_MUTABLE_SEQ,
+                            payloadBytes = nChunks * BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES,
+                            rttMs = dhtBatchMs,
+                            success = dhtRes.success,
+                            wasFallback = false,
+                            raceWinner = false,
+                            packetType = TransportPacketType.SMALL_TEXT,
+                            usedDirectStream = false,
+                            timestampEpochMs = benchClock()
+                        )
+                    )
+                }
+            }
+            libClient.unregisterDirectPeer(directReceiver.myNodeId)
 
             // Live Mainline outage -> AUTO_FALLBACK to live libp2p -> Mainline recovery
             dualClient.setTransportMode(TransportMode.AUTO_FALLBACK)
@@ -321,6 +380,10 @@ class DualStackNightlyBenchmarkTest {
                 Charsets.UTF_8
             )
             assertTrue(outCsv.exists() && outCsv.length() > 0L)
+            if (telemetry.transportComparisonCsvFile.exists() && telemetry.transportComparisonCsvFile.length() > 0L) {
+                val outTransportCsv = File("build/reports/research_transport_comparison.csv").apply { parentFile?.mkdirs() }
+                telemetry.transportComparisonCsvFile.copyTo(outTransportCsv, overwrite = true)
+            }
         } finally {
             telemetry.stop()
             dualClient.stop()

@@ -279,6 +279,30 @@ class DualStackDhtClient(
         }
     }
 
+    override fun clearTargetShortcuts(target: ByteArray) {
+        primaryDht.clearTargetShortcuts(target)
+        secondaryLibp2p.clearTargetShortcuts(target)
+    }
+
+    override suspend fun verifyMutableStored(
+        target: ByteArray,
+        expectedValue: ByteArray?,
+        minSeq: Long,
+        salt: ByteArray?,
+        timeoutMs: Long
+    ): Boolean {
+        clearTargetShortcuts(target)
+        return when (_transportMode.value) {
+            TransportMode.LIBP2P_ONLY ->
+                secondaryLibp2p.verifyMutableStored(target, expectedValue, minSeq, salt, timeoutMs)
+            TransportMode.MAINLINE_BEP44_ONLY ->
+                primaryDht.verifyMutableStored(target, expectedValue, minSeq, salt, timeoutMs)
+            else ->
+                primaryDht.verifyMutableStored(target, expectedValue, minSeq, salt, timeoutMs) ||
+                    secondaryLibp2p.verifyMutableStored(target, expectedValue, minSeq, salt, timeoutMs)
+        }
+    }
+
     override suspend fun preWarmTarget(target: ByteArray): List<DhtLeafNode.DhtPeer> = when (_transportMode.value) {
         TransportMode.MAINLINE_BEP44_ONLY -> primaryDht.preWarmTarget(target)
         TransportMode.LIBP2P_ONLY -> secondaryLibp2p.preWarmTarget(target)
@@ -1333,14 +1357,26 @@ class DualStackDhtClient(
                 seq = unit.seq,
                 payloadBytes = unit.payload.size,
                 putPrimary = {
-                    primaryDht.putMutablePreSigned(
-                        unit.target, unit.payload, unit.seq, unit.salt, unit.publicKey, unit.signature, skipLocalStore
-                    )
+                    if (unit.signingSeed != null) {
+                        primaryDht.putMutable(
+                            unit.target, unit.payload, unit.seq, unit.salt, unit.signingSeed, skipLocalStore
+                        )
+                    } else {
+                        primaryDht.putMutablePreSigned(
+                            unit.target, unit.payload, unit.seq, unit.salt, unit.publicKey, unit.signature, skipLocalStore
+                        )
+                    }
                 },
                 putSecondary = {
-                    secondaryLibp2p.putMutablePreSigned(
-                        unit.target, unit.payload, unit.seq, unit.salt, unit.publicKey, unit.signature, skipLocalStore
-                    )
+                    if (unit.signingSeed != null) {
+                        secondaryLibp2p.putMutable(
+                            unit.target, unit.payload, unit.seq, unit.salt, unit.signingSeed, skipLocalStore
+                        )
+                    } else {
+                        secondaryLibp2p.putMutablePreSigned(
+                            unit.target, unit.payload, unit.seq, unit.salt, unit.publicKey, unit.signature, skipLocalStore
+                        )
+                    }
                 }
             )
             if (ok) {
@@ -1746,21 +1782,57 @@ class DualStackDhtClient(
         putSecondary: suspend () -> Boolean
     ): Boolean = coroutineScope {
         val tStart = clockProvider()
-        val pDef = async {
+        val pDef = scope.async {
             val s0 = clockProvider()
             val ok = try { putPrimary() } catch (_: Exception) { false }
             val dt = (clockProvider() - s0).coerceAtLeast(0L)
             Triple(ok, dt, primaryDht.lastOperationMetrics)
         }
-        val sDef = async {
+        val sDef = scope.async {
             val s0 = clockProvider()
             val ok = try { putSecondary() } catch (_: Exception) { false }
             val dt = (clockProvider() - s0).coerceAtLeast(0L)
             Triple(ok, dt, secondaryLibp2p.lastOperationMetrics)
         }
 
-        val (pOk, pRtt, pMetrics) = pDef.await()
-        val (sOk, sRtt, sMetrics) = sDef.await()
+        // Wait for the first result, then give the peer backend a brief bounded grace window
+        // so both complete synchronously when fast, while slow timeouts never stall the caller.
+        while (!pDef.isCompleted && !sDef.isCompleted) {
+            delay(5L)
+        }
+        val firstSucceeded = (pDef.isCompleted && pDef.getCompleted().first) ||
+            (sDef.isCompleted && sDef.getCompleted().first)
+        if (firstSucceeded) {
+            withTimeoutOrNull(350L) {
+                if (!pDef.isCompleted) pDef.await()
+                if (!sDef.isCompleted) sDef.await()
+            }
+        } else {
+            pDef.await()
+            sDef.await()
+        }
+
+        val pRes = if (pDef.isCompleted) pDef.getCompleted() else null
+        val sRes = if (sDef.isCompleted) sDef.getCompleted() else null
+        if (pRes == null) {
+            scope.launch {
+                val (pOk, pRtt, pMetrics) = pDef.await()
+                emitSample(TransportBackend.MAINLINE_BEP44, mode, operation, targetPrefix, seq, payloadBytes, pRtt, pOk, wasFallback = false, raceWinner = false, client = primaryDht, metricsOverride = pMetrics, packetType = packetType)
+            }
+        }
+        if (sRes == null) {
+            scope.launch {
+                val (sOk, sRtt, sMetrics) = sDef.await()
+                emitSample(TransportBackend.LIBP2P_KADEMLIA, mode, operation, targetPrefix, seq, payloadBytes, sRtt, sOk, wasFallback = false, raceWinner = false, client = secondaryLibp2p, metricsOverride = sMetrics, packetType = packetType)
+            }
+        }
+
+        val pOk = pRes?.first == true
+        val pRtt = pRes?.second ?: 0L
+        val pMetrics = pRes?.third ?: primaryDht.lastOperationMetrics
+        val sOk = sRes?.first == true
+        val sRtt = sRes?.second ?: 0L
+        val sMetrics = sRes?.third ?: secondaryLibp2p.lastOperationMetrics
 
         val winner: TransportBackend? = when {
             pOk && sOk -> if (pRtt <= sRtt) TransportBackend.MAINLINE_BEP44 else TransportBackend.LIBP2P_KADEMLIA
@@ -1769,8 +1841,12 @@ class DualStackDhtClient(
             else -> null
         }
 
-        emitSample(TransportBackend.MAINLINE_BEP44, mode, operation, targetPrefix, seq, payloadBytes, pRtt, pOk, wasFallback = false, raceWinner = winner == TransportBackend.MAINLINE_BEP44, client = primaryDht, metricsOverride = pMetrics, packetType = packetType)
-        emitSample(TransportBackend.LIBP2P_KADEMLIA, mode, operation, targetPrefix, seq, payloadBytes, sRtt, sOk, wasFallback = false, raceWinner = winner == TransportBackend.LIBP2P_KADEMLIA, client = secondaryLibp2p, metricsOverride = sMetrics, packetType = packetType)
+        if (pRes != null) {
+            emitSample(TransportBackend.MAINLINE_BEP44, mode, operation, targetPrefix, seq, payloadBytes, pRtt, pOk, wasFallback = false, raceWinner = winner == TransportBackend.MAINLINE_BEP44, client = primaryDht, metricsOverride = pMetrics, packetType = packetType)
+        }
+        if (sRes != null) {
+            emitSample(TransportBackend.LIBP2P_KADEMLIA, mode, operation, targetPrefix, seq, payloadBytes, sRtt, sOk, wasFallback = false, raceWinner = winner == TransportBackend.LIBP2P_KADEMLIA, client = secondaryLibp2p, metricsOverride = sMetrics, packetType = packetType)
+        }
 
         when (winner) {
             TransportBackend.MAINLINE_BEP44 -> {

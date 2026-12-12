@@ -492,6 +492,7 @@ class AdaptivePollingManager(
             val myJob = coroutineContext.job
             while (isActive) {
                 _isSyncing.value = true
+                val pollStartMs = System.currentTimeMillis()
                 val cycleTimeout = if (isFastMode) 35_000L else 45_000L
                 try {
                     withTimeoutOrNull(cycleTimeout) {
@@ -504,10 +505,13 @@ class AdaptivePollingManager(
                 } finally {
                     lastPollFinishedTimestamp = System.currentTimeMillis()
                     if (pollingJob == myJob) {
+                        val pollDurationMs = (lastPollFinishedTimestamp - pollStartMs).coerceAtLeast(0L)
                         val base = getCurrentIntervalMs()
                         val scheduledInterval = computeJitteredInterval(base)
-                        currentCycleIntervalMs = scheduledInterval
-                        _nextPollInMs.value = scheduledInterval
+                        val minCooldownMs = if (isFastMode) 500L else 1_000L
+                        val adjustedInterval = (scheduledInterval - pollDurationMs).coerceAtLeast(minCooldownMs)
+                        currentCycleIntervalMs = adjustedInterval
+                        _nextPollInMs.value = adjustedInterval
                         _isSyncing.value = false
                     }
                 }

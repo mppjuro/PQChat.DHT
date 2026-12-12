@@ -226,6 +226,50 @@ object HandshakeManager {
         }
     }
 
+    /** Derives a disjoint-bucket fallback rendezvous slot (`1..FallbackSlotDerivation.MAX_FALLBACK_SLOTS`) from [seedInit]. */
+    fun computeFallbackSlot(seedInit: ByteArray, attempt: Int): FallbackSlotDerivation.FallbackSlot {
+        val baseSeed = computeTarget0Seed(seedInit)
+        val baseTarget = computeTarget0(seedInit)
+        return try {
+            FallbackSlotDerivation.deriveFallbackSlot(baseTarget, baseSeed, attempt)
+        } finally {
+            baseSeed.fill(0)
+        }
+    }
+
+    /**
+     * Re-encrypts Bob's Type `0x01` handshake frame for deterministic fallback slot [attempt]
+     * with a fresh GCM IV and AAD bound to the fallback slot's target.
+     */
+    fun bobBuildFallbackFrame(
+        seedInit: ByteArray,
+        bobResult: BobHandshakeResult,
+        attempt: Int
+    ): Pair<FallbackSlotDerivation.FallbackSlot, ByteArray> {
+        val fallbackSlot = FallbackSlotDerivation.deriveFallbackSlot(
+            baseTarget = bobResult.target0,
+            baseEdSeed = bobResult.edPrivateKeySeed,
+            attempt = attempt
+        )
+        var kHs: ByteArray? = null
+        return try {
+            kHs = HkdfSha512.derive(null, seedInit, HS_ENC_INFO, 32)
+            val fallbackFrame = BinaryFrameCodec.repackAeadFrameForTarget(
+                key = kHs,
+                frame = bobResult.frame,
+                originalTarget = bobResult.target0,
+                newTarget = fallbackSlot.target,
+                direction = "BobToAlice"
+            )
+            fallbackSlot to fallbackFrame
+        } catch (t: Throwable) {
+            fallbackSlot.zeroSensitiveMemory()
+            throw t
+        } finally {
+            kHs?.fill(0)
+        }
+    }
+
     /**
      * Step 2 (Bob): Scans 864-byte QR code from Alice, encapsulates hybrid shared secret,
      * binds transcript (pkA, ctB, seedInit, salt), generates key confirmation tag,
@@ -339,7 +383,8 @@ object HandshakeManager {
         skA: ByteArray,
         pkA: ByteArray,
         seedInit: ByteArray,
-        frame: ByteArray
+        frame: ByteArray,
+        expectedTarget: ByteArray? = null
     ): EstablishedSession {
         var kHs: ByteArray? = null
         var mlKemSk: ByteArray? = null
@@ -350,12 +395,12 @@ object HandshakeManager {
         var expectedConfirmationTag: ByteArray? = null
 
         try {
-            val target0 = computeTarget0(seedInit)
+            val aadTarget = expectedTarget ?: computeTarget0(seedInit)
             kHs = HkdfSha512.derive(null, seedInit, HS_ENC_INFO, 32)
             val frameMsg = BinaryFrameCodec.unpackAeadFrame(
                 key = kHs,
                 frame = frame,
-                target = target0,
+                target = aadTarget,
                 direction = "BobToAlice"
             )
 
