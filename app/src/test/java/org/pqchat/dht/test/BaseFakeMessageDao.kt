@@ -30,7 +30,43 @@ open class BaseFakeMessageDao : MessageDao {
 
     override suspend fun updateMessageStatusAndSeq(id: Long, status: String, seqNum: Int) {
         val idx = messages.indexOfFirst { it.id == id }
-        if (idx >= 0) messages[idx] = messages[idx].copy(status = status, seqNum = seqNum)
+        if (idx >= 0) {
+            val old = messages[idx]
+            if (old.seqNum == seqNum) {
+                messages[idx] = old.copy(status = status)
+                return
+            }
+            messages[idx] = MessageEntity(
+                id = old.id,
+                contactId = old.contactId,
+                isOutgoing = old.isOutgoing,
+                seqEpoch = old.seqEpoch,
+                seqNum = seqNum,
+                ackNum = old.ackNum,
+                timestamp = old.timestamp,
+                textContent = old.rawTextContent,
+                imageBytes = old.rawImageBytes,
+                status = status,
+                retryCount = old.retryCount,
+                lastAttemptTimestamp = old.lastAttemptTimestamp,
+                ackTarget = old.ackTarget,
+                ackRatchetKey = old.rawAckRatchetKey,
+                slotTarget = old.slotTarget,
+                slotEdSeed = old.rawSlotEdSeed,
+                senderMemberId = old.rawSenderMemberId,
+                senderName = old.rawSenderName,
+                ephemeralTtlSeconds = old.rawEphemeralTtlSeconds,
+                expiresAtTimestamp = old.rawExpiresAtTimestamp,
+                reaction = old.rawReaction,
+                voiceBytes = old.rawVoiceBytes,
+                voiceDurationMs = old.voiceDurationMs,
+                pollId = old.pollId,
+                replyToSeqEpoch = old.rawReplyToSeqEpoch,
+                replyToSeqNum = old.rawReplyToSeqNum,
+                sqiSignRequested = old.sqiSignRequested,
+                sqiSignVerified = old.sqiSignVerified
+            )
+        }
     }
 
     override suspend fun updateMessageRetry(id: Long, status: String, retryCount: Int, timestamp: Long) {
@@ -159,6 +195,9 @@ open class BaseFakeMessageDao : MessageDao {
             val updatedReplyNum = replyToSeqNum ?: old.rawReplyToSeqNum?.let {
                 EncryptedLong(it.toLong(), "messages", newRowId, "replyToSeqNum")
             }
+            val updatedVoiceBytes = old.voiceBytes?.raw?.let {
+                EncryptedBlob(it, "messages", newRowId, "voiceBytes")
+            }
             messages[idx] = old.copy(
                 status = status,
                 seqNum = seqNum,
@@ -176,6 +215,7 @@ open class BaseFakeMessageDao : MessageDao {
                 ephemeralTtlSeconds = updatedEphemeralTtl,
                 expiresAtTimestamp = updatedExpiresAt,
                 reaction = updatedReaction,
+                voiceBytes = updatedVoiceBytes,
                 replyToSeqEpoch = updatedReplyEpoch,
                 replyToSeqNum = updatedReplyNum
             )

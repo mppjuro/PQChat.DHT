@@ -153,6 +153,7 @@ internal class DhtOutboxPublisher(private val ctx: ChatRepositoryContext) {
      * concurrent DHT puts in direct mode.
      */
     suspend fun pushDue() {
+        if (org.pqchat.dht.crypto.KeystoreCrypto.isMasterKeyWiped()) return
         val dao = ctx.database?.dhtOutboxDao() ?: return
         val strict = ctx.isStrictPoissonShaping()
         lock.withLock {

@@ -506,12 +506,33 @@ class ChatViewModel @JvmOverloads constructor(
      * deletes the Android Keystore master key, and switches the UI to decoy notes mode.
      */
     fun triggerDuressMode() {
+        var queuedCanary = 0
         try {
             kotlinx.coroutines.runBlocking(Dispatchers.IO) {
-                kotlinx.coroutines.withTimeoutOrNull(2000L) {
+                queuedCanary = kotlinx.coroutines.withTimeoutOrNull(2000L) {
                     repository.triggerSafetyCanary(org.pqchat.dht.crypto.BinaryFrameCodec.CANARY_REASON_DURESS_PIN)
-                }
+                } ?: 0
             }
+        } catch (_: Throwable) {
+        }
+        if (queuedCanary > 0) {
+            try {
+                trafficGenerator.triggerImmediateTick()
+            } catch (_: Throwable) {
+            }
+        }
+        aliceHandshakeJob?.cancel()
+        aliceHandshakeJob = null
+        bobHandshakeJob?.cancel()
+        bobHandshakeJob = null
+        bobRetryJob?.cancel()
+        bobRetryJob = null
+        try {
+            pollingScheduler.stop()
+        } catch (_: Throwable) {
+        }
+        try {
+            app?.let { org.pqchat.dht.traffic.PollingWorker.cancelPeriodicWork(it) }
         } catch (_: Throwable) {
         }
         org.pqchat.dht.crypto.KeystoreCrypto.deleteMasterKey()

@@ -37,6 +37,9 @@ class RepublishWorker(
             SecureLog.e("RepublishWorker", "PQChatApplication repository not initialized, aborting worker")
             return@withContext Result.failure()
         }
+        if (org.pqchat.dht.crypto.KeystoreCrypto.isMasterKeyWiped()) {
+            return@withContext Result.success()
+        }
 
         try {
             val settingsManager = app.settingsManager

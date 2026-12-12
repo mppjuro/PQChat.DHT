@@ -3,11 +3,14 @@ package org.pqchat.dht.crypto
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import java.security.KeyStore
+import java.util.concurrent.locks.ReentrantReadWriteLock
 import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
+import kotlin.concurrent.read
+import kotlin.concurrent.write
 
 /**
  * Android Keystore AES-256-GCM encryption provider for Room database sensitive fields
@@ -45,6 +48,9 @@ object KeystoreCrypto {
 
     @Volatile
     private var isKeyWiped: Boolean = false
+
+    private val keyLock = ReentrantReadWriteLock()
+    private val keyCreationLock = Any()
 
     /**
      * Test-only deterministic AES-256 SecretKey for Android instrumentation tests.
@@ -141,8 +147,10 @@ object KeystoreCrypto {
      */
     fun setTestKeyProvider(provider: (() -> SecretKey)?) {
         enforceTestHookAllowed("setTestKeyProvider")
-        isKeyWiped = false
-        testKeyProvider = provider
+        keyLock.write {
+            isKeyWiped = false
+            testKeyProvider = provider
+        }
     }
 
     /**
@@ -151,8 +159,10 @@ object KeystoreCrypto {
      */
     fun setTestSecretKey(key: SecretKey?) {
         enforceTestHookAllowed("setTestSecretKey")
-        isKeyWiped = false
-        testKeyProvider = if (key != null) { { key } } else null
+        keyLock.write {
+            isKeyWiped = false
+            testKeyProvider = if (key != null) { { key } } else null
+        }
     }
 
     /**
@@ -161,8 +171,10 @@ object KeystoreCrypto {
      */
     fun resetForTesting() {
         enforceTestHookAllowed("resetForTesting")
-        testKeyProvider = null
-        isKeyWiped = false
+        keyLock.write {
+            testKeyProvider = null
+            isKeyWiped = false
+        }
     }
 
     /**
@@ -192,22 +204,24 @@ object KeystoreCrypto {
      */
     fun deleteMasterKey(): Boolean {
         isKeyWiped = true
-        var deleted = false
-        try {
-            val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE)
-            keyStore.load(null)
-            if (keyStore.containsAlias(KEY_ALIAS)) {
-                keyStore.deleteEntry(KEY_ALIAS)
+        return keyLock.write {
+            var deleted = false
+            try {
+                val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE)
+                keyStore.load(null)
+                if (keyStore.containsAlias(KEY_ALIAS)) {
+                    keyStore.deleteEntry(KEY_ALIAS)
+                    deleted = true
+                }
+            } catch (_: Throwable) {
+                // AndroidKeyStore unavailable
+            }
+            if (testKeyProvider != null) {
+                testKeyProvider = null
                 deleted = true
             }
-        } catch (_: Throwable) {
-            // AndroidKeyStore unavailable
+            deleted
         }
-        if (testKeyProvider != null) {
-            testKeyProvider = null
-            deleted = true
-        }
-        return deleted
     }
 
     private fun getOrCreateSecretKey(): SecretKey {
@@ -227,7 +241,19 @@ object KeystoreCrypto {
             if (keyStore.containsAlias(KEY_ALIAS)) {
                 (keyStore.getEntry(KEY_ALIAS, null) as KeyStore.SecretKeyEntry).secretKey
             } else {
-                generateMasterKey()
+                synchronized(keyCreationLock) {
+                    if (isKeyWiped) {
+                        throw IllegalStateException(
+                            "AndroidKeyStore master key was permanently destroyed by Duress wipe. Fail-closed."
+                        )
+                    }
+                    keyStore.load(null)
+                    if (keyStore.containsAlias(KEY_ALIAS)) {
+                        (keyStore.getEntry(KEY_ALIAS, null) as KeyStore.SecretKeyEntry).secretKey
+                    } else {
+                        generateMasterKey()
+                    }
+                }
             }
         } catch (_: Throwable) {
             // AndroidKeyStore unavailable — check injected test provider (JVM / Instrumentation tests only)
@@ -235,6 +261,10 @@ object KeystoreCrypto {
             if (fallbackProvider != null) {
                 enforceTestHookAllowed("testKeyProvider")
                 fallbackProvider.invoke()
+            } else if (isKeyWiped) {
+                throw IllegalStateException(
+                    "AndroidKeyStore master key was permanently destroyed by Duress wipe. Fail-closed."
+                )
             } else {
                 throw IllegalStateException(
                     "AndroidKeyStore is unavailable and no test key provider was registered. Fail-closed."
@@ -396,13 +426,14 @@ object KeystoreCrypto {
      */
     fun encrypt(plaintext: ByteArray?, table: String, id: String, column: String? = null): ByteArray? {
         if (plaintext == null) return null
-        val secretKey = getOrCreateSecretKey()
-        val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
-        cipher.init(Cipher.ENCRYPT_MODE, secretKey)
-        val aad = buildRowAad(table, id, column)
-        cipher.updateAAD(aad)
-        val ciphertext = cipher.doFinal(plaintext)
-        val iv = cipher.iv
+        val (ciphertext, iv) = keyLock.read {
+            val secretKey = getOrCreateSecretKey()
+            val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
+            cipher.init(Cipher.ENCRYPT_MODE, secretKey)
+            val aad = buildRowAad(table, id, column)
+            cipher.updateAAD(aad)
+            cipher.doFinal(plaintext) to cipher.iv
+        }
 
         val tableBytes = table.toByteArray(Charsets.UTF_8)
         val idBytes = id.toByteArray(Charsets.UTF_8)
@@ -465,22 +496,24 @@ object KeystoreCrypto {
                 return encrypt(plaintext, parts[0], parts[1])
             }
         }
-        val secretKey = getOrCreateSecretKey()
-        val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
-        var iv: ByteArray
-        do {
-            iv = CryptoUtils.secureRandomBytes(GCM_IV_LENGTH_BYTES)
-        } while (iv[0] == MAGIC_ROW_BOUND || iv[0] == MAGIC_ROW_BOUND_V2)
-        val spec = GCMParameterSpec(GCM_TAG_LENGTH_BITS, iv)
-        cipher.init(Cipher.ENCRYPT_MODE, secretKey, spec)
-        if (aad != null && aad.isNotEmpty()) {
-            cipher.updateAAD(aad)
+        return keyLock.read {
+            val secretKey = getOrCreateSecretKey()
+            val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
+            var iv: ByteArray
+            do {
+                iv = CryptoUtils.secureRandomBytes(GCM_IV_LENGTH_BYTES)
+            } while (iv[0] == MAGIC_ROW_BOUND || iv[0] == MAGIC_ROW_BOUND_V2)
+            val spec = GCMParameterSpec(GCM_TAG_LENGTH_BITS, iv)
+            cipher.init(Cipher.ENCRYPT_MODE, secretKey, spec)
+            if (aad != null && aad.isNotEmpty()) {
+                cipher.updateAAD(aad)
+            }
+            val ciphertext = cipher.doFinal(plaintext)
+            val result = ByteArray(iv.size + ciphertext.size)
+            System.arraycopy(iv, 0, result, 0, iv.size)
+            System.arraycopy(ciphertext, 0, result, iv.size, ciphertext.size)
+            result
         }
-        val ciphertext = cipher.doFinal(plaintext)
-        val result = ByteArray(iv.size + ciphertext.size)
-        System.arraycopy(iv, 0, result, 0, iv.size)
-        System.arraycopy(ciphertext, 0, result, iv.size, ciphertext.size)
-        return result
     }
 
     /**
@@ -520,6 +553,19 @@ object KeystoreCrypto {
         }
 
         val strictV2 = requireV2 || (expectedColumn != null)
+
+        return keyLock.read {
+            decryptWithRowMetadataLocked(encrypted, expectedTable, expectedId, expectedColumn, strictV2)
+        }
+    }
+
+    private fun decryptWithRowMetadataLocked(
+        encrypted: ByteArray,
+        expectedTable: String?,
+        expectedId: String?,
+        expectedColumn: String?,
+        strictV2: Boolean
+    ): DecryptedRow {
 
         if (encrypted[0] == MAGIC_ROW_BOUND_V2 && encrypted.size >= 1 + 1 + 2 + 1 + GCM_IV_LENGTH_BYTES + 16) {
             try {
@@ -657,12 +703,14 @@ private fun tryDecryptRaw(
     if (expectedTable != null || expectedId != null || expectedColumn != null) return null
     if (encrypted.size < GCM_IV_LENGTH_BYTES + 16) return null
     return try {
-        val secretKey = getOrCreateSecretKey()
-        val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
-        val spec = GCMParameterSpec(GCM_TAG_LENGTH_BITS, encrypted, 0, GCM_IV_LENGTH_BYTES)
-        cipher.init(Cipher.DECRYPT_MODE, secretKey, spec)
-        val plain = cipher.doFinal(encrypted, GCM_IV_LENGTH_BYTES, encrypted.size - GCM_IV_LENGTH_BYTES)
-        DecryptedRow(plain, null, null, null)
+        keyLock.read {
+            val secretKey = getOrCreateSecretKey()
+            val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
+            val spec = GCMParameterSpec(GCM_TAG_LENGTH_BITS, encrypted, 0, GCM_IV_LENGTH_BYTES)
+            cipher.init(Cipher.DECRYPT_MODE, secretKey, spec)
+            val plain = cipher.doFinal(encrypted, GCM_IV_LENGTH_BYTES, encrypted.size - GCM_IV_LENGTH_BYTES)
+            DecryptedRow(plain, null, null, null)
+        }
     } catch (_: Throwable) {
         null
     }
@@ -698,12 +746,14 @@ private fun tryDecryptRaw(
             if (encrypted.size < GCM_IV_LENGTH_BYTES + 16) {
                 throw IllegalArgumentException("Ciphertext too short for IV and GCM tag")
             }
-            val secretKey = getOrCreateSecretKey()
-            val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
-            val spec = GCMParameterSpec(GCM_TAG_LENGTH_BITS, encrypted, 0, GCM_IV_LENGTH_BYTES)
-            cipher.init(Cipher.DECRYPT_MODE, secretKey, spec)
-            cipher.updateAAD(aad)
-            return cipher.doFinal(encrypted, GCM_IV_LENGTH_BYTES, encrypted.size - GCM_IV_LENGTH_BYTES)
+            return keyLock.read {
+                val secretKey = getOrCreateSecretKey()
+                val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
+                val spec = GCMParameterSpec(GCM_TAG_LENGTH_BITS, encrypted, 0, GCM_IV_LENGTH_BYTES)
+                cipher.init(Cipher.DECRYPT_MODE, secretKey, spec)
+                cipher.updateAAD(aad)
+                cipher.doFinal(encrypted, GCM_IV_LENGTH_BYTES, encrypted.size - GCM_IV_LENGTH_BYTES)
+            }
         }
         return decryptWithRowMetadata(encrypted).plaintext
     }

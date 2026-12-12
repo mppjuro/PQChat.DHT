@@ -530,6 +530,7 @@ internal class RepublishAndPollingCoordinator(
         focusContactId: String? = null,
         budget: Int = ctx.pollBatchSize
     ): Int = withContext(Dispatchers.IO) {
+        if (org.pqchat.dht.crypto.KeystoreCrypto.isMasterKeyWiped()) return@withContext 0
         if (ctx.isFastTestMode || DhtLeafNode.isFastTestMode || budget <= 0) {
             return@withContext 0
         }
@@ -1622,6 +1623,9 @@ internal class RepublishAndPollingCoordinator(
         intraBatchJitterMinMs: Long = ctx.intraBatchJitterMinMs,
         intraBatchJitterMaxMs: Long = ctx.intraBatchJitterMaxMs
     ): Boolean = withContext(Dispatchers.IO) {
+        if (org.pqchat.dht.crypto.KeystoreCrypto.isMasterKeyWiped()) {
+            return@withContext false
+        }
         if (!ctx.isPollingBatch.compareAndSet(false, true)) {
             if (ctx.isFastTestMode) {
                 delay(80L)

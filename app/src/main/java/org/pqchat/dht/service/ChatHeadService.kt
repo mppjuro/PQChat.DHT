@@ -77,6 +77,10 @@ class ChatHeadService : Service() {
             }
 
             while (isActive) {
+                if (org.pqchat.dht.crypto.KeystoreCrypto.isMasterKeyWiped()) {
+                    stopSelf()
+                    break
+                }
                 try {
                     acquireWakeLock()
                     repository.pollConstantBatch(null)

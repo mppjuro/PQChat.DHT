@@ -1309,9 +1309,47 @@ interface MessageDao {
     @Query("UPDATE messages SET status = :status WHERE id = :id")
     suspend fun updateStatus(id: Long, status: String)
 
-    /** Updates both `status` and `seqNum` for message `id`. */
-    @Query("UPDATE messages SET status = :status, seqNum = :seqNum WHERE id = :id")
-    suspend fun updateMessageStatusAndSeq(id: Long, status: String, seqNum: Int)
+    /** Updates both `status` and `seqNum` for message `id`, re-binding all encrypted columns if `seqNum` changes. */
+    @Transaction
+    suspend fun updateMessageStatusAndSeq(id: Long, status: String, seqNum: Int) {
+        val existing = getMessageById(id) ?: return
+        if (existing.seqNum == seqNum) {
+            updateStatus(id, status)
+            return
+        }
+        insertMessage(
+            MessageEntity(
+                id = existing.id,
+                contactId = existing.contactId,
+                isOutgoing = existing.isOutgoing,
+                seqEpoch = existing.seqEpoch,
+                seqNum = seqNum,
+                ackNum = existing.ackNum,
+                timestamp = existing.timestamp,
+                textContent = existing.rawTextContent,
+                imageBytes = existing.rawImageBytes,
+                status = status,
+                retryCount = existing.retryCount,
+                lastAttemptTimestamp = existing.lastAttemptTimestamp,
+                ackTarget = existing.ackTarget,
+                ackRatchetKey = existing.rawAckRatchetKey,
+                slotTarget = existing.slotTarget,
+                slotEdSeed = existing.rawSlotEdSeed,
+                senderMemberId = existing.rawSenderMemberId,
+                senderName = existing.rawSenderName,
+                ephemeralTtlSeconds = existing.rawEphemeralTtlSeconds,
+                expiresAtTimestamp = existing.rawExpiresAtTimestamp,
+                reaction = existing.rawReaction,
+                voiceBytes = existing.rawVoiceBytes,
+                voiceDurationMs = existing.voiceDurationMs,
+                pollId = existing.pollId,
+                replyToSeqEpoch = existing.rawReplyToSeqEpoch,
+                replyToSeqNum = existing.rawReplyToSeqNum,
+                sqiSignRequested = existing.sqiSignRequested,
+                sqiSignVerified = existing.sqiSignVerified
+            )
+        )
+    }
 
     /** Updates `status`, `retryCount`, and `lastAttemptTimestamp` for message `id`. */
     @Query("UPDATE messages SET status = :status, retryCount = :retryCount, lastAttemptTimestamp = :timestamp WHERE id = :id")
@@ -1378,7 +1416,7 @@ interface MessageDao {
     suspend fun getMessageById(id: Long): MessageEntity?
 
     /** Updates sequence, slot/ACK cryptographic metadata, and rebound encrypted payloads when resending message `id`. */
-    @Query("UPDATE messages SET status = :status, seqNum = :seqNum, ackNum = :ackNum, timestamp = :timestamp, slotTarget = :slotTarget, slotEdSeed = :slotEdSeed, ackTarget = :ackTarget, ackRatchetKey = :ackRatchetKey, retryCount = :retryCount, textContent = :textContent, imageBytes = :imageBytes, replyToSeqEpoch = :replyToSeqEpoch, replyToSeqNum = :replyToSeqNum WHERE id = :id")
+    @Transaction
     suspend fun updateMessageForResend(
         id: Long,
         status: String,
@@ -1394,7 +1432,41 @@ interface MessageDao {
         imageBytes: EncryptedBlob? = null,
         replyToSeqEpoch: EncryptedLong? = null,
         replyToSeqNum: EncryptedLong? = null
-    )
+    ) {
+        val existing = getMessageById(id) ?: return
+        insertMessage(
+            MessageEntity(
+                id = existing.id,
+                contactId = existing.contactId,
+                isOutgoing = existing.isOutgoing,
+                seqEpoch = existing.seqEpoch,
+                seqNum = seqNum,
+                ackNum = ackNum,
+                timestamp = timestamp,
+                textContent = textContent?.raw ?: existing.rawTextContent,
+                imageBytes = imageBytes?.raw ?: existing.rawImageBytes,
+                status = status,
+                retryCount = retryCount,
+                lastAttemptTimestamp = existing.lastAttemptTimestamp,
+                ackTarget = ackTarget,
+                ackRatchetKey = ackRatchetKey?.raw ?: existing.rawAckRatchetKey,
+                slotTarget = slotTarget,
+                slotEdSeed = slotEdSeed?.raw ?: existing.rawSlotEdSeed,
+                senderMemberId = existing.rawSenderMemberId,
+                senderName = existing.rawSenderName,
+                ephemeralTtlSeconds = existing.rawEphemeralTtlSeconds,
+                expiresAtTimestamp = existing.rawExpiresAtTimestamp,
+                reaction = existing.rawReaction,
+                voiceBytes = existing.rawVoiceBytes,
+                voiceDurationMs = existing.voiceDurationMs,
+                pollId = existing.pollId,
+                replyToSeqEpoch = replyToSeqEpoch?.raw?.toInt() ?: existing.rawReplyToSeqEpoch,
+                replyToSeqNum = replyToSeqNum?.raw?.toInt() ?: existing.rawReplyToSeqNum,
+                sqiSignRequested = existing.sqiSignRequested,
+                sqiSignVerified = existing.sqiSignVerified
+            )
+        )
+    }
 
     /** Returns all messages that have a non-null `expiresAtTimestamp`. */
     @Query("SELECT * FROM messages WHERE expiresAtTimestamp IS NOT NULL")

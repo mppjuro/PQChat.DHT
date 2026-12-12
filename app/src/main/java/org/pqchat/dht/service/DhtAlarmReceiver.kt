@@ -47,6 +47,9 @@ class DhtAlarmReceiver : BroadcastReceiver() {
                     SecureLog.w(TAG, "PQChatApplication repository not initialized, skipping Doze poll")
                     return@launch
                 }
+                if (org.pqchat.dht.crypto.KeystoreCrypto.isMasterKeyWiped()) {
+                    return@launch
+                }
 
                 repository.pollConstantBatch(null)
                 // Coalesce a single Poisson cover/outbound tick into the same radio wake window
@@ -57,10 +60,12 @@ class DhtAlarmReceiver : BroadcastReceiver() {
                 SecureLog.e(TAG, "Error during Doze DHT poll pass", e)
             } finally {
                 // Ensure the next Doze alarm is scheduled even if polling fails or throws
-                try {
-                    app?.pollingScheduler?.scheduleNextDozeAlarm()
-                } catch (e: Exception) {
-                    SecureLog.e(TAG, "Failed to reschedule next Doze alarm in finally", e)
+                if (!org.pqchat.dht.crypto.KeystoreCrypto.isMasterKeyWiped()) {
+                    try {
+                        app?.pollingScheduler?.scheduleNextDozeAlarm()
+                    } catch (e: Exception) {
+                        SecureLog.e(TAG, "Failed to reschedule next Doze alarm in finally", e)
+                    }
                 }
 
                 try {

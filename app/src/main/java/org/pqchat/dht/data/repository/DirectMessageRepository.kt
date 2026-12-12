@@ -149,6 +149,7 @@ internal class DirectMessageRepository(
      * triggered and queues safety-canary frames for trusted contacts.
      */
     suspend fun checkAndTriggerDeadManSwitch(): Boolean = withContext(Dispatchers.IO) {
+        if (org.pqchat.dht.crypto.KeystoreCrypto.isMasterKeyWiped()) return@withContext false
         val sm = ctx.settingsManager ?: return@withContext false
         if (sm.isDeadManSwitchExpired()) {
             sm.setCanaryTriggered(true)

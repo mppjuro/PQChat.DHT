@@ -1,13 +1,31 @@
 package org.pqchat.dht.crypto
 
 import android.content.SharedPreferences
+import android.util.Log
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Before
 import org.junit.Test
+import org.pqchat.dht.data.db.EncryptedBlob
+import org.pqchat.dht.data.db.EncryptedLong
+import org.pqchat.dht.data.db.EncryptedText
+import org.pqchat.dht.data.db.MessageEntity
+import org.pqchat.dht.data.repository.ChatRepository
 import org.pqchat.dht.data.settings.AppSettingsManager
 import org.pqchat.dht.data.settings.PinAuthResult
+import org.pqchat.dht.debug.LogTree
+import org.pqchat.dht.debug.SecureLog
+import org.pqchat.dht.dht.FakeDht
+import org.pqchat.dht.test.BaseFakeChunkDao
+import org.pqchat.dht.test.BaseFakeContactDao
+import org.pqchat.dht.test.BaseFakeMessageDao
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import javax.crypto.AEADBadTagException
 import javax.crypto.spec.SecretKeySpec
 
 class DuressPinKeystoreTest {
@@ -203,6 +221,175 @@ class DuressPinKeystoreTest {
         // Original PINs must no longer validate after duress overwrite
         assertEquals(PinAuthResult.INVALID, settingsManager.verifyPin("1234"))
         assertEquals(PinAuthResult.INVALID, settingsManager.verifyPin("9999"))
+    }
+
+    @Test
+    fun testConcurrentDecryptAndDeleteMasterKeyNeverThrowsAeadBadTag() {
+        val ciphertext = KeystoreCrypto.encrypt(
+            plaintext = "Concurrent duress race payload".toByteArray(Charsets.UTF_8),
+            table = "contacts",
+            id = "peer-1",
+            column = "chainKeyIn"
+        )!!
+
+        val workers = 6
+        val pool = Executors.newFixedThreadPool(workers)
+        val startGate = CountDownLatch(1)
+        val stopFlag = AtomicBoolean(false)
+        val unexpectedErrors = CopyOnWriteArrayList<Throwable>()
+
+        try {
+            val futures = (0 until workers).map {
+                pool.submit {
+                    startGate.await()
+                    while (!stopFlag.get()) {
+                        try {
+                            val row = KeystoreCrypto.decryptRowBoundV2(ciphertext, "contacts", "peer-1", "chainKeyIn")
+                            assertEquals("Concurrent duress race payload", String(row.plaintext!!, Charsets.UTF_8))
+                        } catch (ise: IllegalStateException) {
+                            assertTrue(
+                                "Post-wipe failure must be fail-closed IllegalStateException: ${ise.message}",
+                                ise.message?.contains("wipe", ignoreCase = true) == true ||
+                                    ise.message?.contains("destroy", ignoreCase = true) == true ||
+                                    ise.message?.contains("Fail-closed", ignoreCase = true) == true
+                            )
+                            break
+                        } catch (badTag: AEADBadTagException) {
+                            unexpectedErrors.add(badTag)
+                            break
+                        } catch (t: Throwable) {
+                            unexpectedErrors.add(t)
+                            break
+                        }
+                    }
+                }
+            }
+
+            startGate.countDown()
+            Thread.sleep(15L)
+            assertTrue(KeystoreCrypto.deleteMasterKey())
+            Thread.sleep(20L)
+            stopFlag.set(true)
+            futures.forEach { it.get(5, TimeUnit.SECONDS) }
+
+            assertTrue("Concurrent decrypt + deleteMasterKey threw unexpected errors: $unexpectedErrors", unexpectedErrors.isEmpty())
+        } finally {
+            stopFlag.set(true)
+            pool.shutdownNow()
+        }
+    }
+
+    @Test
+    fun testPollingAndOutboxShortCircuitCleanlyAfterDuressWipe() = runBlocking {
+        val fakeDht = FakeDht()
+        val contactDao = BaseFakeContactDao()
+        val messageDao = BaseFakeMessageDao()
+        val chunkDao = BaseFakeChunkDao()
+        val repository = ChatRepository(
+            contactDao = contactDao,
+            messageDao = messageDao,
+            chunkDao = chunkDao,
+            pendingRekeyOfferDao = null,
+            dhtLeafNode = fakeDht,
+            settingsManager = settingsManager
+        )
+
+        val logEvents = CopyOnWriteArrayList<Triple<Int, String, Throwable?>>()
+        val captureTree = object : LogTree() {
+            override fun emit(priority: Int, tag: String, sanitizedMessage: String, sanitizedThrowable: Throwable?) {
+                logEvents.add(Triple(priority, sanitizedMessage, sanitizedThrowable))
+            }
+        }
+
+        SecureLog.uprootAll()
+        SecureLog.plant(captureTree)
+        try {
+            KeystoreCrypto.deleteMasterKey()
+
+            val polled = repository.pollConstantBatch(null)
+            val dmsTriggered = repository.checkAndTriggerDeadManSwitch()
+            repository.preWarmAllContactsNextTargets()
+
+            assertFalse("pollConstantBatch must short-circuit to false after duress wipe", polled)
+            assertFalse("checkAndTriggerDeadManSwitch must short-circuit to false after duress wipe", dmsTriggered)
+            assertFalse(
+                "No AEADBadTagException may be logged after duress wipe",
+                logEvents.any { (_, msg, tr) ->
+                    msg.contains("AEADBadTagException") || tr is AEADBadTagException ||
+                        tr?.message?.contains("AEADBadTagException") == true
+                }
+            )
+            assertFalse("No ERROR log may be emitted after duress wipe", logEvents.any { it.first >= Log.ERROR })
+        } finally {
+            SecureLog.resetToDefaultTree()
+            repository.close()
+            fakeDht.close()
+        }
+    }
+
+    @Test
+    fun testMessageDaoRebindsAllEncryptedColumnsOnSeqNumChange() = runBlocking {
+        val fakeDao = BaseFakeMessageDao()
+        val initialMsg = MessageEntity(
+            id = 42L,
+            contactId = "peer-rebind",
+            isOutgoing = true,
+            seqEpoch = 0,
+            seqNum = 1,
+            ackNum = 0,
+            timestamp = 1_000L,
+            textContent = "Original message body",
+            status = "QUEUED",
+            ackRatchetKey = ByteArray(32) { 0x11 },
+            slotEdSeed = ByteArray(32) { 0x22 },
+            senderMemberId = "member-1",
+            senderName = "Bob",
+            ephemeralTtlSeconds = 60L,
+            expiresAtTimestamp = 99_000L,
+            reaction = "👍",
+            voiceBytes = byteArrayOf(1, 2, 3, 4),
+            voiceDurationMs = 1500,
+            replyToSeqEpoch = 0,
+            replyToSeqNum = 0
+        )
+        fakeDao.insertMessage(initialMsg)
+
+        fakeDao.updateMessageStatusAndSeq(42L, "PENDING_DELIVERY", 2)
+        val afterSeqUpdate = fakeDao.getMessageById(42L)!!
+        afterSeqUpdate.validateRowBinding()
+        assertEquals(2, afterSeqUpdate.seqNum)
+        assertEquals("peer-rebind_0_2_true", afterSeqUpdate.messageRowId)
+        assertEquals(60L, afterSeqUpdate.rawEphemeralTtlSeconds)
+        assertEquals(99_000L, afterSeqUpdate.rawExpiresAtTimestamp)
+        assertEquals("👍", afterSeqUpdate.rawReaction)
+        assertArrayEquals(byteArrayOf(1, 2, 3, 4), afterSeqUpdate.rawVoiceBytes)
+
+        val newRowId = MessageEntity.computeMessageRowId("peer-rebind", 0, 3, true)
+        fakeDao.updateMessageForResend(
+            id = 42L,
+            status = "SENT_DHT",
+            seqNum = 3,
+            ackNum = 1,
+            timestamp = 2_000L,
+            slotTarget = ByteArray(20) { 0x33 },
+            slotEdSeed = EncryptedBlob(ByteArray(32) { 0x44 }, "messages", newRowId, "slotEdSeed"),
+            ackTarget = ByteArray(20) { 0x55 },
+            ackRatchetKey = EncryptedBlob(ByteArray(32) { 0x66 }, "messages", newRowId, "ackRatchetKey"),
+            retryCount = 1,
+            textContent = EncryptedText("Resent message body", "messages", newRowId, "textContent"),
+            imageBytes = null,
+            replyToSeqEpoch = EncryptedLong(0L, "messages", newRowId, "replyToSeqEpoch"),
+            replyToSeqNum = EncryptedLong(1L, "messages", newRowId, "replyToSeqNum")
+        )
+        val afterResend = fakeDao.getMessageById(42L)!!
+        afterResend.validateRowBinding()
+        assertEquals(3, afterResend.seqNum)
+        assertEquals("peer-rebind_0_3_true", afterResend.messageRowId)
+        assertEquals("Resent message body", afterResend.rawTextContent)
+        assertEquals(60L, afterResend.rawEphemeralTtlSeconds)
+        assertEquals(99_000L, afterResend.rawExpiresAtTimestamp)
+        assertEquals("👍", afterResend.rawReaction)
+        assertArrayEquals(byteArrayOf(1, 2, 3, 4), afterResend.rawVoiceBytes)
     }
 
     private fun hexToBytes(hex: String): ByteArray {

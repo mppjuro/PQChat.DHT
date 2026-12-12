@@ -3,6 +3,7 @@ package org.pqchat.dht.data.repository
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.job
@@ -476,7 +477,8 @@ class ChatRepository(
     /** Returns a cold `Flow` emitting the list of all persisted contacts. */
     fun getAllContactsFlow(): Flow<List<ContactEntity>> = handshakeRepo.getAllContactsFlow()
     /** Returns a cold `Flow` of restored backup peers awaiting re-pairing. */
-    fun getRestoredPeersFlow(): Flow<List<RestoredPeer>> = restoredPeerDao?.observe() ?: flowOf(emptyList())
+    fun getRestoredPeersFlow(): Flow<List<RestoredPeer>> =
+        (restoredPeerDao?.observe() ?: flowOf(emptyList())).catch { emit(emptyList()) }
     /** Imports backed-up contact records into the restored-peers staging table. */
     suspend fun importBackupContacts(contacts: List<ContactBackupRecord>): Int =
         if (contacts.isEmpty()) 0 else checkNotNull(backupContactImporter).importContacts(contacts)

@@ -292,15 +292,15 @@ internal class GroupChatRepository(
 
     /** Returns a cold `Flow` observing the poll identified by `pollId`. */
     fun getPollFlow(pollId: String): Flow<PollEntity?> =
-        ctx.pollDao?.getPollFlow(pollId) ?: flowOf(null)
+        (ctx.pollDao?.getPollFlow(pollId) ?: flowOf(null)).catch { emit(null) }
 
     /** Returns a cold `Flow` observing all recorded votes for `pollId`. */
     fun getPollVotesFlow(pollId: String): Flow<List<PollVoteEntity>> =
-        ctx.pollDao?.getVotesForPollFlow(pollId) ?: flowOf(emptyList())
+        (ctx.pollDao?.getVotesForPollFlow(pollId) ?: flowOf(emptyList())).catch { emit(emptyList()) }
 
     /** Returns a cold `Flow` observing all polls belonging to `groupId`. */
     fun getPollsForGroupFlow(groupId: String): Flow<List<PollEntity>> =
-        ctx.pollDao?.getPollsForGroupFlow(groupId) ?: flowOf(emptyList())
+        (ctx.pollDao?.getPollsForGroupFlow(groupId) ?: flowOf(emptyList())).catch { emit(emptyList()) }
 
     /** Retrieves the poll entity for `pollId`, or `null` if not found. */
     suspend fun getPoll(pollId: String): PollEntity? = withContext(Dispatchers.IO) {
