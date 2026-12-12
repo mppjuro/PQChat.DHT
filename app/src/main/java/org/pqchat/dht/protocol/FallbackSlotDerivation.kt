@@ -26,8 +26,11 @@ object FallbackSlotDerivation {
      * [target], and 32-byte Ed25519 signing seed [edPrivateKeySeed].
      */
     data class FallbackSlot(
+        /** 1-based fallback attempt index (`1..MAX_FALLBACK_SLOTS`). */
         val attempt: Int,
+        /** 20-byte BEP-44 SHA-1 target derived from [edPrivateKeySeed]'s public key. */
         val target: ByteArray,
+        /** 32-byte ephemeral Ed25519 signing seed for publishing at [target]. */
         val edPrivateKeySeed: ByteArray
     ) {
         /** Overwrites the sensitive [edPrivateKeySeed] bytes in memory with zeros. */
@@ -35,6 +38,7 @@ object FallbackSlotDerivation {
             edPrivateKeySeed.fill(0)
         }
 
+        /** Compares two [FallbackSlot] instances by [attempt] and byte-array contents. */
         override fun equals(other: Any?): Boolean {
             if (this === other) return true
             if (other !is FallbackSlot) return false
@@ -43,6 +47,7 @@ object FallbackSlotDerivation {
                 edPrivateKeySeed.contentEquals(other.edPrivateKeySeed)
         }
 
+        /** Computes a content-based hash code across [attempt], [target], and [edPrivateKeySeed]. */
         override fun hashCode(): Int {
             var result = attempt
             result = 31 * result + target.contentHashCode()
