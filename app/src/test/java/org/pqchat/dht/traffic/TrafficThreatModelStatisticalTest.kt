@@ -601,12 +601,16 @@ class TrafficThreatModelStatisticalTest {
             private var currentCount = 0
 
             fun startCycle() {
-                currentCount = 0
-                currentCycleTargets.clear()
+                synchronized(this) {
+                    currentCount = 0
+                    currentCycleTargets.clear()
+                }
             }
 
             fun endCycle() {
-                cycleCounts.add(currentCount)
+                synchronized(this) {
+                    cycleCounts.add(currentCount)
+                }
             }
 
             override suspend fun getMutable(
@@ -618,9 +622,11 @@ class TrafficThreatModelStatisticalTest {
                 minSeq: Long
             ): DhtLeafNode.MutableItem? {
                 val copy = target.copyOf()
-                queriedTargetsInOrder.add(copy)
-                currentCycleTargets.add(copy)
-                currentCount++
+                synchronized(this) {
+                    queriedTargetsInOrder.add(copy)
+                    currentCycleTargets.add(copy)
+                    currentCount++
+                }
                 return delegate.getMutable(target, salt, skipLocalStore, timeoutMs, probeAllReplicas, minSeq)
             }
 
@@ -895,13 +901,17 @@ class TrafficThreatModelStatisticalTest {
             private var currentTimestamps = mutableListOf<Long>()
 
             fun startCycle() {
-                currentCount = 0
-                currentTimestamps = mutableListOf()
+                synchronized(this) {
+                    currentCount = 0
+                    currentTimestamps = mutableListOf()
+                }
             }
 
             fun endCycle() {
-                cycleCounts.add(currentCount)
-                cycleTimestamps.add(currentTimestamps)
+                synchronized(this) {
+                    cycleCounts.add(currentCount)
+                    cycleTimestamps.add(currentTimestamps)
+                }
             }
 
             override suspend fun getMutable(
@@ -912,9 +922,12 @@ class TrafficThreatModelStatisticalTest {
                 probeAllReplicas: Boolean,
                 minSeq: Long
             ): DhtLeafNode.MutableItem? {
-                currentTimestamps.add(System.nanoTime())
-                queriedTargetsInOrder.add(target.copyOf())
-                currentCount++
+                val copy = target.copyOf()
+                synchronized(this) {
+                    currentTimestamps.add(System.nanoTime())
+                    queriedTargetsInOrder.add(copy)
+                    currentCount++
+                }
                 return delegate.getMutable(target, salt, skipLocalStore, timeoutMs, probeAllReplicas, minSeq)
             }
 
