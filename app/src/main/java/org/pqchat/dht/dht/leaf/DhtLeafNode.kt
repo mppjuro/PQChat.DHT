@@ -831,6 +831,16 @@ open class DhtLeafNode(
 
     override fun preWarmTargetAsync(target: ByteArray): Job = routing.preWarmTargetAsync(target)
 
+    override fun clearTargetShortcuts(target: ByteArray) = bep44Storage.clearTargetShortcuts(target)
+
+    override suspend fun verifyMutableStored(
+        target: ByteArray,
+        expectedValue: ByteArray?,
+        minSeq: Long,
+        salt: ByteArray?,
+        timeoutMs: Long
+    ): Boolean = bep44Storage.verifyMutableStored(target, expectedValue, minSeq, salt, timeoutMs)
+
     override suspend fun getMutable(
         target: ByteArray,
         salt: ByteArray?,

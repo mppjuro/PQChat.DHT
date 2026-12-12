@@ -253,6 +253,8 @@ class TestbedController:
         # Sort all scheduled events by timestamp
         all_events.sort(key=lambda ev: ev[0])
 
+        real_target_hexes: Set[str] = set()
+
         # 4. Execute Real KRPC Packets
         for ev_time, ev_type, client, pair_idx in all_events:
             if ev_type == "SEND_MSG":
@@ -260,6 +262,7 @@ class TestbedController:
                 alice = client
                 msg_k, pk, tgt, sk = alice.ratchet.derive_slot(alice.counter_out)
                 alice.counter_out += 1
+                real_target_hexes.add(tgt.hex())
 
                 # Delayed PUT hold
                 put_delay_ms = int(rng.uniform(0, posture.put_delay_max_sec * 1000)) if posture.put_delay_max_sec > 0 else 0
@@ -273,7 +276,7 @@ class TestbedController:
                     payload_900b=payload_900b,
                     pk=pk,
                     sk=sk,
-                    seq=alice.counter_out,
+                    seq=1,
                     timestamp_ms=actual_put_time
                 )
                 shared_decoy_pool.register_populated_target(tgt)
@@ -289,7 +292,7 @@ class TestbedController:
                         payload_900b=d_payload,
                         pk=d_pk,
                         sk=d_sk,
-                        seq=0,
+                        seq=1,
                         timestamp_ms=actual_put_time
                     )
                     shared_decoy_pool.register_populated_target(d_tgt)
@@ -331,7 +334,9 @@ class TestbedController:
             filter_zero_put=posture.adversary_filters_zero_put,
             use_lookahead=posture.adversary_uses_lookahead,
             vpn_active=posture.vpn_enabled,
-            client_to_physical=client_to_physical if posture.vpn_enabled else None
+            client_to_physical=client_to_physical if posture.vpn_enabled else None,
+            sybil_only=posture.name.startswith("SYBIL_"),
+            real_target_hexes=real_target_hexes
         )
         return result
 

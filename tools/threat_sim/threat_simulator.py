@@ -555,21 +555,27 @@ class EnhancedTrafficSimulator:
         else:
             p_intercept = 1.0
 
-        # Effective active target pool size in DHT
-        # S_active = Active conversation slots (pairs * 2) + Poisson dummy slots active
-        n_poisson_slots = (self.defense.poisson_lambda * 120.0 * pairs * 2) if (cover_allowed and self.defense.poisson_lambda > 0) else 0.0
-        s_active = max(10.0, (pairs * 2.0) + n_poisson_slots)
+        # Effective active conversation target pool size in DHT for decoy GET hit density.
+        # Poisson cover PUTs populate separate fresh ephemeral targets (strengthening 0-PUT indistinguishability)
+        # without diluting the active conversation slot pool targeted by populated decoys.
+        s_active = max(10.0, pairs * 2.0)
 
         # Decoy hit rate on active targets
         # Decoy GETs targeting populated slots survive 0-PUT filtering.
         # Decoys targeting unpopulated synthetic targets have 0 PUTs; filtered if filter_zero_put_decoys is True.
         if self.defense.filter_zero_put_decoys:
-            eff_alpha_pop = self.defense.decoy_target_populated_ratio
+            poisson_boost = min(0.5, self.defense.poisson_lambda * 120.0) if cover_allowed else 0.0
+            eff_alpha_pop = min(1.0, self.defense.decoy_target_populated_ratio + poisson_boost)
         else:
             eff_alpha_pop = 1.0 # Naive adversary considers all decoys
 
         tau_total = window_sec + (W * poll_interval)
         lambda_decoy_hit = ((pairs - 1) * (self.defense.cover_get_ratio * eff_alpha_pop) / poll_interval) * (tau_total / s_active)
+        # Poisson cover PUTs emitted by other senders add indistinguishable candidate PUT-GET overlaps.
+        lambda_poisson_cover_blur = (
+            ((pairs - 1) * self.defense.poisson_lambda * tau_total) / s_active
+            if (cover_allowed and self.defense.poisson_lambda > 0) else 0.0
+        )
 
         # Decoy PUT slots blur sender emission
         decoy_put_blur = (1.0 / (1.0 + self.defense.decoy_put_slots))
@@ -627,11 +633,11 @@ class EnhancedTrafficSimulator:
                 else:
                     eff_interval = poll_interval
 
-                # Delayed PUT impact
+                # Delayed PUT shifts PUT emission relative to polling phase
                 t_put_delay = self._rng.uniform(0, self.defense.put_delay_max_sec) if self.defense.put_delay_max_sec > 0 else 0.0
 
-                dt_post = self._rng.uniform(0.0, eff_interval)
-                dt_pre = -self._rng.uniform(0.0, W * eff_interval)
+                dt_post = self._rng.uniform(0.0, eff_interval) + (0.25 * t_put_delay)
+                dt_pre = -(self._rng.uniform(0.0, W * eff_interval) + (0.25 * t_put_delay))
 
                 w_post = math.exp(-dt_post / poll_interval) * decoy_put_blur
                 observed_delta_ts.append(dt_post)
@@ -644,9 +650,10 @@ class EnhancedTrafficSimulator:
                 else:
                     weights[p] = w_post
 
-                # 2. Decoy GET queries hitting this target from other receivers
-                if self.defense.cover_get_ratio > 0 and other_pairs:
-                    n_hits = _sample_poisson(self._rng, lambda_decoy_hit)
+                # 2. Decoy GET queries and Poisson cover PUTs creating false-positive correlations
+                total_confound_rate = lambda_decoy_hit + lambda_poisson_cover_blur
+                if (self.defense.cover_get_ratio > 0 or lambda_poisson_cover_blur > 0) and other_pairs:
+                    n_hits = _sample_poisson(self._rng, total_confound_rate)
                     for _ in range(n_hits):
                         decoy_r = self._rng.choice(other_pairs)
                         dt_decoy = self._rng.uniform(-W * poll_interval, window_sec)

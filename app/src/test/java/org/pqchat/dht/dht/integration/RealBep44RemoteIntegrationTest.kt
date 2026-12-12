@@ -345,6 +345,14 @@ class RealBep44RemoteIntegrationTest {
             assertTrue("DhtLeafNode must discover active peers in BitTorrent DHT swarm", peerCount > 0)
 
             val harness = LoopbackMeasurementHarness(dhtClient = node)
+            // Warm up the routing table and fastest-node cache before measuring WIFI so
+            // profile ordering does not penalize the first profile with cold-start peer discovery.
+            val warmupHarness = LoopbackMeasurementHarness(dhtClient = node)
+            warmupHarness.runConcurrentBenchmarkSuite(
+                networkEnv = LoopbackMeasurementHarness.NetworkEnvironment.WIFI,
+                iterations = 5,
+                concurrency = 5
+            )
             val profiles = listOf(
                 LoopbackMeasurementHarness.NetworkEnvironment.WIFI,
                 LoopbackMeasurementHarness.NetworkEnvironment.LTE,

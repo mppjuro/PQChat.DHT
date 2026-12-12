@@ -72,25 +72,39 @@ class AttackEvaluator:
         filter_zero_put: bool = False,
         use_lookahead: bool = True,
         vpn_active: bool = False,
-        client_to_physical: Optional[Dict[str, str]] = None  # For VPN mapping
+        client_to_physical: Optional[Dict[str, str]] = None,  # For VPN mapping
+        sybil_only: bool = False,
+        real_target_hexes: Optional[Set[str]] = None
     ) -> CorrelationEvaluationResult:
         """
         Analyzes the trace logs to correlate sender and receiver.
-        """
-        # Separate PUTs and GETs
-        all_puts = [e for e in log_entries if e.query_type == "put" and e.target_hex]
-        # Ground truth communication messages: evaluate real message PUTs (seq > 0).
-        # Dummy PUTs (decoy PUT slots and Poisson cover traffic have seq == 0) are traffic defense noise,
-        # not communication messages sent to a recipient in ground truth.
-        real_puts = [p for p in all_puts if p.seq > 0]
-        gets = [e for e in log_entries if e.query_type == "get" and e.target_hex]
 
-        # Targets that ever received a PUT
+        When ``sybil_only`` is true, the adversary only observes KRPC queries
+        logged by malicious Sybil nodes (while still scoring against all
+        ground-truth messages, falling back to uniform random guessing on
+        unintercepted messages).
+        """
+        all_puts_full = [e for e in log_entries if e.query_type == "put" and e.target_hex]
+        if real_target_hexes is not None:
+            seen_real: Set[str] = set()
+            real_puts: List[QueryLogEntry] = []
+            for p in all_puts_full:
+                if p.target_hex in real_target_hexes and p.target_hex not in seen_real:
+                    real_puts.append(p)
+                    seen_real.add(p.target_hex)
+        else:
+            real_puts = [p for p in all_puts_full if p.seq > 0]
+
+        observed_entries = [e for e in log_entries if e.is_malicious] if sybil_only else log_entries
+        all_puts = [e for e in observed_entries if e.query_type == "put" and e.target_hex]
+        gets = [e for e in observed_entries if e.query_type == "get" and e.target_hex]
+
+        # Targets that ever received a PUT observed by the adversary
         put_targets: Set[str] = {p.target_hex for p in all_puts}
 
         # Storing node visibility: targets where a malicious node logged a PUT
-        malicious_put_targets = {p.target_hex for p in all_puts if p.is_malicious}
-        malicious_get_targets = {g.target_hex for g in gets if g.is_malicious}
+        malicious_put_targets = {p.target_hex for p in all_puts_full if p.is_malicious}
+        malicious_get_targets = {g.target_hex for g in log_entries if g.query_type == "get" and g.target_hex and g.is_malicious}
         co_observed_targets = malicious_put_targets.intersection(malicious_get_targets)
 
         # 0-PUT Filtering: filter out GETs on targets with 0 PUTs if adversary is stateful
@@ -124,6 +138,19 @@ class AttackEvaluator:
 
             target = put_entry.target_hex
             t_put = put_entry.timestamp_ms / 1000.0
+
+            if sybil_only and target not in put_targets:
+                uniform_p = np.full(self.num_pairs, 1.0 / self.num_pairs)
+                pair_message_likelihoods[true_pair].append(uniform_p)
+                rng_syb = np.random.RandomState((p_idx * 7919 + true_pair) % 2**31)
+                is_correct = (int(rng_syb.randint(0, self.num_pairs)) == true_pair)
+                msg_evaluations.append({
+                    "is_correct": is_correct,
+                    "entropy_ratio": 1.0,
+                    "candidate_count": self.num_pairs,
+                    "target_co_observed": False
+                })
+                continue
 
             target_gets = gets_by_target.get(target, [])
 
@@ -165,6 +192,19 @@ class AttackEvaluator:
                         weights[cand_pair] += w
                         observed_candidates.add(cand_pair)
                         delta_t_pairs.append((dt, cand_pair == true_pair))
+
+            if sybil_only and not observed_candidates:
+                uniform_p = np.full(self.num_pairs, 1.0 / self.num_pairs)
+                pair_message_likelihoods[true_pair].append(uniform_p)
+                rng_syb = np.random.RandomState((p_idx * 7919 + true_pair) % 2**31)
+                is_correct = (int(rng_syb.randint(0, self.num_pairs)) == true_pair)
+                msg_evaluations.append({
+                    "is_correct": is_correct,
+                    "entropy_ratio": 1.0,
+                    "candidate_count": self.num_pairs,
+                    "target_co_observed": (target in co_observed_targets)
+                })
+                continue
 
             # Normalize weights to probability distribution
             total_w = np.sum(weights)

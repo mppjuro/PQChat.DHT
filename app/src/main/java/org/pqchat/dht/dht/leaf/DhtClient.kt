@@ -170,6 +170,36 @@ interface DhtClient {
     fun preWarmTargetAsync(target: ByteArray): Job
 
     /**
+     * Removes any cached route or previously-stored-peer shortcuts for [target] so the next
+     * lookup performs an independent Kademlia traversal across public DHT peers.
+     */
+    fun clearTargetShortcuts(target: ByteArray) {}
+
+    /**
+     * Independently verifies from the DHT (bypassing local stored-peer shortcuts on live networks)
+     * that a mutable record at [target] with `seq >= minSeq` (and optional [expectedValue]) is
+     * retrievable from the network.
+     */
+    suspend fun verifyMutableStored(
+        target: ByteArray,
+        expectedValue: ByteArray? = null,
+        minSeq: Long = DEFAULT_MUTABLE_SEQ,
+        salt: ByteArray? = null,
+        timeoutMs: Long = DhtLeafNode.LIVE_GET_TIMEOUT_MS
+    ): Boolean {
+        clearTargetShortcuts(target)
+        val item = getMutable(
+            target = target,
+            salt = salt,
+            skipLocalStore = true,
+            timeoutMs = timeoutMs,
+            probeAllReplicas = false,
+            minSeq = minSeq - 1L
+        )
+        return item != null && item.seq >= minSeq && (expectedValue == null || item.v.contentEquals(expectedValue))
+    }
+
+    /**
      * BEP 44 get query to retrieve mutable item for target.
      * Returns null if not found, timeout or verification failure.
      * When [probeAllReplicas] is true, queries all closest swarm nodes without early cancellation

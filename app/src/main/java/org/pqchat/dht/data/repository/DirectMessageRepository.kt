@@ -570,11 +570,20 @@ internal class DirectMessageRepository(
                     slot.nextChainKey.fill(0)
                 }
                 if (!ctx.isStrictPoissonShaping()) {
+                    // Dispatch randomized decoy PUTs concurrently in the background so they do not
+                    // serialize behind contactMutex or stall the real message's DHT PUT.
+                    if (ctx.decoyPutSlotsCount > 0) {
+                        val decoyCount = ctx.decoyPutSlotsCount
+                        val maxDelay = ctx.delayedPutMaxMs
+                        ctx.repositoryScope.launch {
+                            if (maxDelay > 0) {
+                                delay((CryptoUtils.secureRandom.nextDouble() * maxDelay).toLong())
+                            }
+                            ctx.pollingCoordinator.publishDecoyPutSlots(decoyCount)
+                        }
+                    }
                     if (ctx.delayedPutMaxMs > 0) {
                         delay((CryptoUtils.secureRandom.nextDouble() * ctx.delayedPutMaxMs).toLong())
-                    }
-                    if (ctx.decoyPutSlotsCount > 0) {
-                        ctx.pollingCoordinator.publishDecoyPutSlots(ctx.decoyPutSlotsCount)
                     }
                 }
                 ctx.outboxPublisher.pushDue()

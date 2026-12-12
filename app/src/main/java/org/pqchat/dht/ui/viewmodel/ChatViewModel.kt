@@ -1732,6 +1732,9 @@ class ChatViewModel @JvmOverloads constructor(
         _isHandshaking.value = true
         transportClient.preWarmTargetAsync(aliceInit.target0)
         val target0Seed = HandshakeManager.computeTarget0Seed(aliceInit.seedInit)
+        val fallbackSlots = (1..org.pqchat.dht.protocol.FallbackSlotDerivation.MAX_FALLBACK_SLOTS).map { attempt ->
+            HandshakeManager.computeFallbackSlot(aliceInit.seedInit, attempt)
+        }
         val initialCoding = settingsManager.attachmentCoding.value
         if (initialCoding != AttachmentCoding.OFF) {
             for (index in 1 until initialCoding.totalShards) {
@@ -1757,14 +1760,44 @@ class ChatViewModel @JvmOverloads constructor(
                         transportClient.rebootstrap(force = true)
                     }
                     val coding = settingsManager.attachmentCoding.value
-                    val record = WholeRecordCoding.get(
+                    val getTimeout = if (isLive) 3500L else 2500L
+                    var matchedTarget = aliceInit.target0
+                    var record = WholeRecordCoding.get(
                         dht = transportClient,
                         baseTarget = aliceInit.target0,
                         baseSeed = target0Seed,
                         discoveryEnabled = coding != AttachmentCoding.OFF,
-                        timeoutMs = if (isLive) 3500L else 2500L,
+                        timeoutMs = getTimeout,
                         packetType = org.pqchat.dht.network.transport.TransportPacketType.HANDSHAKE
                     )
+                    if (record == null && attempts >= 2) {
+                        val fb1 = fallbackSlots.getOrNull(0)
+                        if (fb1 != null && attempts % 2 == 0) {
+                            record = WholeRecordCoding.get(
+                                dht = transportClient,
+                                baseTarget = fb1.target,
+                                baseSeed = fb1.edPrivateKeySeed,
+                                discoveryEnabled = coding != AttachmentCoding.OFF,
+                                timeoutMs = getTimeout,
+                                packetType = org.pqchat.dht.network.transport.TransportPacketType.HANDSHAKE
+                            )
+                            if (record != null) matchedTarget = fb1.target
+                        }
+                    }
+                    if (record == null && attempts >= 3) {
+                        val fb2 = fallbackSlots.getOrNull(1)
+                        if (fb2 != null && attempts % 3 == 0) {
+                            record = WholeRecordCoding.get(
+                                dht = transportClient,
+                                baseTarget = fb2.target,
+                                baseSeed = fb2.edPrivateKeySeed,
+                                discoveryEnabled = coding != AttachmentCoding.OFF,
+                                timeoutMs = getTimeout,
+                                packetType = org.pqchat.dht.network.transport.TransportPacketType.HANDSHAKE
+                            )
+                            if (record != null) matchedTarget = fb2.target
+                        }
+                    }
                     if (record != null) {
                         try {
                             if (record.originalItem == null) {
@@ -1779,7 +1812,8 @@ class ChatViewModel @JvmOverloads constructor(
                                 skA = aliceInit.skA,
                                 pkA = aliceInit.pkA,
                                 seedInit = aliceInit.seedInit,
-                                frame = record.v
+                                frame = record.v,
+                                expectedTarget = matchedTarget
                             )
 
                             org.pqchat.dht.debug.MessageDebugLogger.logIncomingAliceHandshakeFinalize(
@@ -1843,6 +1877,7 @@ class ChatViewModel @JvmOverloads constructor(
                 }
             } finally {
                 target0Seed.fill(0)
+                fallbackSlots.forEach { it.zeroSensitiveMemory() }
             }
         }
     }
@@ -1885,7 +1920,13 @@ class ChatViewModel @JvmOverloads constructor(
 
             val completed = kotlinx.coroutines.withTimeoutOrNull(10 * 60_000L) {
                 var bobResult: HandshakeManager.BobHandshakeResult? = null
+                var seedInitCopy: ByteArray? = null
+                var transferSeedInitToRetry = false
                 try {
+                    seedInitCopy = qrBytes.copyOfRange(
+                        org.pqchat.dht.crypto.HybridKemEngine.HYBRID_PUBLIC_KEY_SIZE,
+                        HandshakeManager.QR_DATA_SIZE
+                    )
                     setBobHandshakeStatus(BobHandshakeStatus.ENCAPSULATING)
                     bobResult = HandshakeManager.bobProcessQr(qrBytes)
 
@@ -1905,114 +1946,76 @@ class ChatViewModel @JvmOverloads constructor(
 
                     setBobHandshakeStatus(BobHandshakeStatus.SENDING_DHT)
                     val coding = settingsManager.attachmentCoding.value
-                    val tStart = System.currentTimeMillis()
-                    val publication = WholeRecordCoding.publish(
-                        dht = transportClient,
-                        frame = bobResult.frame,
-                        baseTarget = bobResult.target0,
-                        baseSeed = bobResult.edPrivateKeySeed,
-                        seq = DhtClient.DEFAULT_MUTABLE_SEQ,
-                        dataShards = coding.dataShards,
-                        totalShards = coding.totalShards,
-                        packetType = org.pqchat.dht.network.transport.TransportPacketType.HANDSHAKE
-                    )
-                    val success = publication.success
-                    val rttMs = System.currentTimeMillis() - tStart
-                    org.pqchat.dht.debug.SecureLog.i("BobHandshake", "PUT success=$success rtt=${rttMs}ms")
-                    researchTelemetry?.recordPacketEvent(
-                        role = org.pqchat.dht.research.PacketRole.FIRST_SEND,
+                    val primaryOutcome = publishAndVerifyHandshakeSlot(
                         target = bobResult.target0,
-                        seqNum = 0L,
-                        payloadBytes = bobResult.frame.size,
-                        rttMs = rttMs,
-                        nodesQueried = transportClient.lastNodesQueried,
-                        nodesResponded = transportClient.lastNodesResponded,
-                        lookupHops = transportClient.lastLookupHops,
-                        success = success,
-                        republishAttempt = 0
+                        seed = bobResult.edPrivateKeySeed,
+                        frame = bobResult.frame,
+                        seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                        coding = coding,
+                        verifyTimeoutMs = 8_000L,
+                        retryDelayMs = minOf(1000L, intervalMs),
+                        recordTelemetry = true
                     )
-
-                    val isLive = transportClient.isLastOperationOnLiveNetwork
-                    val putAck = transportClient.lastPutNodesSucceeded
-                    val nodesResponded = transportClient.lastNodesResponded
-                    val lookupHops = transportClient.lastLookupHops
-                    val isWeakPut = !publication.directDeliveryConfirmed && isLive &&
-                        (putAck <= 1 || nodesResponded <= 2 || lookupHops <= 1)
-                    if (isWeakPut) {
-                        org.pqchat.dht.debug.SecureLog.w("BobHandshake", "Initial PUT weakly replicated: putAck=$putAck, responded=$nodesResponded, hops=$lookupHops. Refreshing routing table...")
+                    if (primaryOutcome.isWeakOrShallow) {
+                        org.pqchat.dht.debug.SecureLog.w(
+                            "BobHandshake",
+                            "Primary slot weak/shallow (putAck=${primaryOutcome.putAck}, responded=${primaryOutcome.nodesResponded}, hops=${primaryOutcome.lookupHops}). Refreshing routing table..."
+                        )
                         transportClient.rebootstrap(force = true)
                     }
 
-                    if (!success) {
-                        val q = transportClient.lastNodesQueried
-                        val r = transportClient.lastNodesResponded
-                        val h = transportClient.lastLookupHops
-                        val tokens = transportClient.lastTokensReceived
-                        val putSent = transportClient.lastPutNodesAttempted
-                        val lastErr = transportClient.lastDhtError
-                        val tor = settingsManager.isTorEnabled.value
-                        _bobHandshakeDetail.value = "Put failed - retrying (attempt 1) [Q:$q R:$r H:$h T:$tokens P:$putSent A:$putAck Err:${lastErr ?: "none"} Tor:$tor]"
-                        setBobHandshakeStatus(BobHandshakeStatus.PUT_FAILED_RETRYING)
-                        _statusNotification.value = "Initial DHT publish failed, retrying in background..."
-                        _isHandshaking.value = false
-                        startBobRepublishLoop(bobResult, contactName, intervalMs, coding)
-                        return@withTimeoutOrNull true
-                    }
+                    var verifiedSlotTarget = if (primaryOutcome.verifiedOk) bobResult.target0 else null
+                    var verifiedSlotSeed: ByteArray? = null
+                    var verifiedSlotFrame: ByteArray? = null
 
-                    setBobHandshakeStatus(BobHandshakeStatus.DHT_SENT_UNVERIFIED)
-                    setBobHandshakeStatus(BobHandshakeStatus.VERIFYING_DHT)
-
-                    var verified = WholeRecordCoding.get(
-                        dht = transportClient,
-                        baseTarget = bobResult.target0,
-                        baseSeed = bobResult.edPrivateKeySeed,
-                        discoveryEnabled = coding != AttachmentCoding.OFF,
-                        timeoutMs = 8_000L,
-                        packetType = org.pqchat.dht.network.transport.TransportPacketType.HANDSHAKE
-                    )
-                    if (verified == null) {
-                        // Retry verification once after transient reply loss before entering full republish backoff.
-                        delay(minOf(1000L, intervalMs))
-                        verified = WholeRecordCoding.get(
-                            dht = transportClient,
-                            baseTarget = bobResult.target0,
-                            baseSeed = bobResult.edPrivateKeySeed,
-                            discoveryEnabled = coding != AttachmentCoding.OFF,
-                            timeoutMs = 8_000L,
-                            packetType = org.pqchat.dht.network.transport.TransportPacketType.HANDSHAKE
+                    if (verifiedSlotTarget == null) {
+                        setBobHandshakeStatus(BobHandshakeStatus.DHT_SENT_UNVERIFIED)
+                        val (fb1Slot, fb1Frame) = HandshakeManager.bobBuildFallbackFrame(seedInitCopy, bobResult, 1)
+                        val fb1Outcome = publishAndVerifyHandshakeSlot(
+                            target = fb1Slot.target,
+                            seed = fb1Slot.edPrivateKeySeed,
+                            frame = fb1Frame,
+                            seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                            coding = coding,
+                            verifyTimeoutMs = 6_000L,
+                            retryDelayMs = 0L,
+                            recordTelemetry = false
                         )
+                        if (fb1Outcome.verifiedOk) {
+                            verifiedSlotTarget = fb1Slot.target
+                            verifiedSlotSeed = fb1Slot.edPrivateKeySeed
+                            verifiedSlotFrame = fb1Frame
+                            org.pqchat.dht.debug.SecureLog.i("BobHandshake", "Fallback slot #1 verified independently in DHT")
+                        } else {
+                            fb1Slot.zeroSensitiveMemory()
+                        }
                     }
 
-                    val isGetLive = transportClient.isLastOperationOnLiveNetwork
-                    val isShallowFalsePositive = !publication.directDeliveryConfirmed && isGetLive &&
-                        verified != null &&
-                        (verified.lookupHops <= 1 || transportClient.lastLookupHops <= 1) &&
-                        (verified.nodesResponded <= 1 || transportClient.lastNodesResponded <= 1) &&
-                        putAck <= 1
-
-                    if (verified == null || isShallowFalsePositive) {
-                        if (isShallowFalsePositive) {
-                            org.pqchat.dht.debug.SecureLog.w("BobHandshake", "GET verified only on 1 shallow hop (hops=${transportClient.lastLookupHops}, responded=${transportClient.lastNodesResponded}, putAck=$putAck) - treating as unpropagated and continuing republish loop")
-                            transportClient.rebootstrap(force = true)
-                        }
+                    if (verifiedSlotTarget == null) {
                         val q = transportClient.lastNodesQueried
                         val r = transportClient.lastNodesResponded
                         val h = transportClient.lastLookupHops
                         val tokens = transportClient.lastTokensReceived
                         val putSent = transportClient.lastPutNodesAttempted
+                        val putAck = transportClient.lastPutNodesSucceeded
                         val lastErr = transportClient.lastDhtError
                         val tor = settingsManager.isTorEnabled.value
-                        _bobHandshakeDetail.value = "Put weakly replicated - retrying (attempt 1) [Q:$q R:$r H:$h T:$tokens P:$putSent A:$putAck Err:${lastErr ?: "none"} Tor:$tor]"
+                        _bobHandshakeDetail.value = if (!primaryOutcome.putSuccess) {
+                            "Put failed - retrying (attempt 1) [Q:$q R:$r H:$h T:$tokens P:$putSent A:$putAck Err:${lastErr ?: "none"} Tor:$tor]"
+                        } else {
+                            "Put weakly replicated - retrying (attempt 1) [Q:$q R:$r H:$h T:$tokens P:$putSent A:$putAck Err:${lastErr ?: "none"} Tor:$tor]"
+                        }
                         setBobHandshakeStatus(BobHandshakeStatus.PUT_FAILED_RETRYING)
                         _statusNotification.value = "Record not yet well-replicated in DHT, retrying in background..."
                         _isHandshaking.value = false
-                        startBobRepublishLoop(bobResult, contactName, intervalMs, coding)
+                        transferSeedInitToRetry = true
+                        startBobRepublishLoop(bobResult, seedInitCopy, contactName, intervalMs, coding)
                         return@withTimeoutOrNull true
                     }
 
                     _bobHandshakeDetail.value = null
                     setBobHandshakeStatus(BobHandshakeStatus.PLACED_IN_DHT)
-                    org.pqchat.dht.debug.SecureLog.i("BobHandshake", "GET verified in DHT size=${verified.v.size}")
+                    org.pqchat.dht.debug.SecureLog.i("BobHandshake", "GET verified independently in DHT")
 
                     val newContactId = UUID.randomUUID().toString()
                     val newContact = ContactEntity(
@@ -2040,40 +2043,14 @@ class ChatViewModel @JvmOverloads constructor(
                     setBobHandshakeStatus(BobHandshakeStatus.AWAITING_ALICE)
                     _statusNotification.value = "Connected! SAS: ${bobResult.sas}. Post-quantum ratcheting active."
 
-                    // Copy sensitive material for 3x 10s background republishes before wiping bobResult
-                    if (!org.pqchat.dht.dht.leaf.DhtLeafNode.isTestLoopbackMode) {
-                        val target0Copy = bobResult.target0.copyOf()
-                        val frameCopy = bobResult.frame.copyOf()
-                        val edPrivateKeySeedCopy = bobResult.edPrivateKeySeed.copyOf()
-                        bobPostSuccessRepublishJob?.cancel()
-                        bobPostSuccessRepublishJob = handshakeRepublishScope.launch {
-                            try {
-                                val delays = if (org.pqchat.dht.dht.leaf.DhtLeafNode.isFastTestMode) {
-                                    listOf(2000L, 5000L, 9000L, 14000L, 20000L, 30000L)
-                                } else {
-                                    listOf(3000L, 8000L, 15000L, 25000L, 40000L, 60000L)
-                                }
-                                for ((idx, delayMs) in delays.withIndex()) {
-                                    delay(delayMs)
-                                    val extraSeq = DhtClient.DEFAULT_MUTABLE_SEQ + (idx + 1).toLong()
-                                    WholeRecordCoding.put(
-                                        dht = transportClient,
-                                        frame = frameCopy,
-                                        baseTarget = target0Copy,
-                                        baseSeed = edPrivateKeySeedCopy,
-                                        seq = extraSeq,
-                                        dataShards = coding.dataShards,
-                                        totalShards = coding.totalShards,
-                                        packetType = org.pqchat.dht.network.transport.TransportPacketType.HANDSHAKE
-                                    )
-                                    org.pqchat.dht.debug.SecureLog.i("BobHandshake", "Background extra republish #${idx + 1} sent")
-                                }
-                            } catch (_: Exception) {
-                            } finally {
-                                java.util.Arrays.fill(edPrivateKeySeedCopy, 0.toByte())
-                            }
-                        }
-                    }
+                    launchBobPostSuccessRepublish(
+                        bobResult = bobResult,
+                        coding = coding,
+                        extraTarget = verifiedSlotTarget.takeIf { !it.contentEquals(bobResult.target0) },
+                        extraSeed = verifiedSlotSeed,
+                        extraFrame = verifiedSlotFrame
+                    )
+                    verifiedSlotSeed?.fill(0)
 
                     bobResult.destroySensitiveKeys()
                     isBobHandshakeProcessing.set(false)
@@ -2089,6 +2066,10 @@ class ChatViewModel @JvmOverloads constructor(
                     isBobHandshakeProcessing.set(false)
                     bobResult?.destroySensitiveKeys()
                     true
+                } finally {
+                    if (!transferSeedInitToRetry) {
+                        seedInitCopy?.fill(0)
+                    }
                 }
             }
 
@@ -2100,8 +2081,181 @@ class ChatViewModel @JvmOverloads constructor(
         }
     }
 
+    private data class HandshakeSlotVerifyOutcome(
+        val putSuccess: Boolean,
+        val verifiedOk: Boolean,
+        val isWeakOrShallow: Boolean,
+        val putAck: Int,
+        val nodesResponded: Int,
+        val lookupHops: Int
+    )
+
+    private suspend fun publishAndVerifyHandshakeSlot(
+        target: ByteArray,
+        seed: ByteArray,
+        frame: ByteArray,
+        seq: Long,
+        coding: AttachmentCoding,
+        verifyTimeoutMs: Long,
+        retryDelayMs: Long,
+        recordTelemetry: Boolean,
+        republishAttempt: Int = 0
+    ): HandshakeSlotVerifyOutcome {
+        val tStart = System.currentTimeMillis()
+        val publication = WholeRecordCoding.publish(
+            dht = transportClient,
+            frame = frame,
+            baseTarget = target,
+            baseSeed = seed,
+            seq = seq,
+            dataShards = coding.dataShards,
+            totalShards = coding.totalShards,
+            packetType = org.pqchat.dht.network.transport.TransportPacketType.HANDSHAKE
+        )
+        val success = publication.success
+        val rttMs = System.currentTimeMillis() - tStart
+        val putAck = transportClient.lastPutNodesSucceeded
+        val putResponded = transportClient.lastNodesResponded
+        val putHops = transportClient.lastLookupHops
+        val isLive = transportClient.isLastOperationOnLiveNetwork
+        org.pqchat.dht.debug.SecureLog.i("BobHandshake", "PUT attempt=$republishAttempt success=$success putAck=$putAck rtt=${rttMs}ms")
+        if (recordTelemetry) {
+            researchTelemetry?.recordPacketEvent(
+                role = if (republishAttempt == 0) org.pqchat.dht.research.PacketRole.FIRST_SEND else org.pqchat.dht.research.PacketRole.OWN_REPUBLISH,
+                target = target,
+                seqNum = 0L,
+                payloadBytes = frame.size,
+                rttMs = rttMs,
+                nodesQueried = transportClient.lastNodesQueried,
+                nodesResponded = putResponded,
+                lookupHops = putHops,
+                success = success,
+                republishAttempt = republishAttempt
+            )
+        }
+        if (!success) {
+            return HandshakeSlotVerifyOutcome(
+                putSuccess = false,
+                verifiedOk = false,
+                isWeakOrShallow = true,
+                putAck = putAck,
+                nodesResponded = putResponded,
+                lookupHops = putHops
+            )
+        }
+
+        if (republishAttempt == 0 && recordTelemetry) {
+            setBobHandshakeStatus(BobHandshakeStatus.DHT_SENT_UNVERIFIED)
+            setBobHandshakeStatus(BobHandshakeStatus.VERIFYING_DHT)
+        }
+
+        // Bypass locally cached PUT-ACK peer shortcuts so verification reflects public DHT reachability.
+        if (!DhtLeafNode.isTestLoopbackMode) {
+            transportClient.clearTargetShortcuts(target)
+        }
+        var verified = WholeRecordCoding.get(
+            dht = transportClient,
+            baseTarget = target,
+            baseSeed = seed,
+            discoveryEnabled = coding != AttachmentCoding.OFF,
+            timeoutMs = verifyTimeoutMs,
+            packetType = org.pqchat.dht.network.transport.TransportPacketType.HANDSHAKE
+        )
+        if (verified == null && retryDelayMs > 0L) {
+            delay(retryDelayMs)
+            if (!DhtLeafNode.isTestLoopbackMode) {
+                transportClient.clearTargetShortcuts(target)
+            }
+            verified = WholeRecordCoding.get(
+                dht = transportClient,
+                baseTarget = target,
+                baseSeed = seed,
+                discoveryEnabled = coding != AttachmentCoding.OFF,
+                timeoutMs = verifyTimeoutMs,
+                packetType = org.pqchat.dht.network.transport.TransportPacketType.HANDSHAKE
+            )
+        }
+
+        val isGetLive = transportClient.isLastOperationOnLiveNetwork
+        val verifiedResponded = verified?.nodesResponded ?: transportClient.lastNodesResponded
+        val verifiedHops = verified?.lookupHops ?: transportClient.lastLookupHops
+        val isShallowFalsePositive = !publication.directDeliveryConfirmed && isGetLive &&
+            verified != null &&
+            verifiedResponded <= 1 &&
+            putAck <= 1
+        val isWeakPut = !publication.directDeliveryConfirmed && isLive &&
+            (putAck <= 1 || putResponded <= 2 || putHops <= 1)
+
+        return HandshakeSlotVerifyOutcome(
+            putSuccess = true,
+            verifiedOk = verified != null && !isShallowFalsePositive,
+            isWeakOrShallow = isShallowFalsePositive || isWeakPut,
+            putAck = putAck,
+            nodesResponded = verifiedResponded,
+            lookupHops = verifiedHops
+        )
+    }
+
+    private fun launchBobPostSuccessRepublish(
+        bobResult: HandshakeManager.BobHandshakeResult,
+        coding: AttachmentCoding,
+        extraTarget: ByteArray? = null,
+        extraSeed: ByteArray? = null,
+        extraFrame: ByteArray? = null
+    ) {
+        if (DhtLeafNode.isTestLoopbackMode) return
+        val target0Copy = bobResult.target0.copyOf()
+        val frameCopy = bobResult.frame.copyOf()
+        val edPrivateKeySeedCopy = bobResult.edPrivateKeySeed.copyOf()
+        val extraTargetCopy = extraTarget?.copyOf()
+        val extraSeedCopy = extraSeed?.copyOf()
+        val extraFrameCopy = extraFrame?.copyOf()
+        bobPostSuccessRepublishJob?.cancel()
+        bobPostSuccessRepublishJob = handshakeRepublishScope.launch {
+            try {
+                val delays = if (DhtLeafNode.isFastTestMode) {
+                    listOf(2000L, 5000L, 9000L, 14000L, 20000L, 30000L)
+                } else {
+                    listOf(3000L, 8000L, 15000L, 25000L, 40000L, 60000L)
+                }
+                for ((idx, delayMs) in delays.withIndex()) {
+                    delay(delayMs)
+                    val extraSeq = DhtClient.DEFAULT_MUTABLE_SEQ + (idx + 1).toLong()
+                    WholeRecordCoding.put(
+                        dht = transportClient,
+                        frame = frameCopy,
+                        baseTarget = target0Copy,
+                        baseSeed = edPrivateKeySeedCopy,
+                        seq = extraSeq,
+                        dataShards = coding.dataShards,
+                        totalShards = coding.totalShards,
+                        packetType = org.pqchat.dht.network.transport.TransportPacketType.HANDSHAKE
+                    )
+                    if (extraTargetCopy != null && extraSeedCopy != null && extraFrameCopy != null) {
+                        WholeRecordCoding.put(
+                            dht = transportClient,
+                            frame = extraFrameCopy,
+                            baseTarget = extraTargetCopy,
+                            baseSeed = extraSeedCopy,
+                            seq = extraSeq,
+                            dataShards = coding.dataShards,
+                            totalShards = coding.totalShards,
+                            packetType = org.pqchat.dht.network.transport.TransportPacketType.HANDSHAKE
+                        )
+                    }
+                    org.pqchat.dht.debug.SecureLog.i("BobHandshake", "Background extra republish #${idx + 1} sent")
+                }
+            } catch (_: Exception) {
+            } finally {
+                java.util.Arrays.fill(edPrivateKeySeedCopy, 0.toByte())
+                extraSeedCopy?.fill(0)
+            }
+        }
+    }
+
     private fun startBobRepublishLoop(
         bobResult: HandshakeManager.BobHandshakeResult,
+        seedInitCopy: ByteArray,
         contactName: String = "Alice",
         intervalMs: Long = 15_000L,
         coding: AttachmentCoding = settingsManager.attachmentCoding.value
@@ -2125,56 +2279,56 @@ class ChatViewModel @JvmOverloads constructor(
                     if (transportClient.getActivePeerCount() < 16) {
                         transportClient.rebootstrap(force = true)
                     }
-                    val tRepubStart = System.currentTimeMillis()
                     val repSeq = DhtClient.DEFAULT_MUTABLE_SEQ + republishCount.toLong()
-                    val publication = WholeRecordCoding.publish(
-                        dht = transportClient,
-                        frame = bobResult.frame,
-                        baseTarget = bobResult.target0,
-                        baseSeed = bobResult.edPrivateKeySeed,
-                        seq = repSeq,
-                        dataShards = coding.dataShards,
-                        totalShards = coding.totalShards,
-                        packetType = org.pqchat.dht.network.transport.TransportPacketType.HANDSHAKE
-                    )
-                    val repOk = publication.success
-                    val repRtt = System.currentTimeMillis() - tRepubStart
-                    researchTelemetry?.recordPacketEvent(
-                        role = org.pqchat.dht.research.PacketRole.OWN_REPUBLISH,
+                    val primaryOutcome = publishAndVerifyHandshakeSlot(
                         target = bobResult.target0,
-                        seqNum = 0L,
-                        payloadBytes = bobResult.frame.size,
-                        rttMs = repRtt,
-                        nodesQueried = transportClient.lastNodesQueried,
-                        nodesResponded = transportClient.lastNodesResponded,
-                        lookupHops = transportClient.lastLookupHops,
-                        success = repOk,
+                        seed = bobResult.edPrivateKeySeed,
+                        frame = bobResult.frame,
+                        seq = repSeq,
+                        coding = coding,
+                        verifyTimeoutMs = 5_000L,
+                        retryDelayMs = 0L,
+                        recordTelemetry = true,
                         republishAttempt = republishCount
                     )
+                    var verifiedTarget = if (primaryOutcome.verifiedOk) bobResult.target0 else null
+                    var verifiedSeed: ByteArray? = null
+                    var verifiedFrame: ByteArray? = null
 
-                    val visible = WholeRecordCoding.get(
-                        dht = transportClient,
-                        baseTarget = bobResult.target0,
-                        baseSeed = bobResult.edPrivateKeySeed,
-                        discoveryEnabled = coding != AttachmentCoding.OFF,
-                        timeoutMs = 5_000L,
-                        packetType = org.pqchat.dht.network.transport.TransportPacketType.HANDSHAKE
-                    )
-                    org.pqchat.dht.debug.SecureLog.i("BobHandshake", "attempt=$republishCount put=$repOk visibleInNetwork=${visible != null}")
-
-                    val isRepubGetLive = transportClient.isLastOperationOnLiveNetwork
-                    val isRepubShallow = !publication.directDeliveryConfirmed && isRepubGetLive &&
-                        visible != null &&
-                        (visible.lookupHops <= 1 || transportClient.lastLookupHops <= 1) &&
-                        (visible.nodesResponded <= 1 || transportClient.lastNodesResponded <= 1) &&
-                        transportClient.lastPutNodesSucceeded <= 1
-
-                    if (isRepubShallow) {
-                        org.pqchat.dht.debug.SecureLog.w("BobHandshake", "Republish attempt=$republishCount visible only on 1 shallow hop, continuing republish")
+                    if (verifiedTarget == null) {
+                        val maxFbAttempt = if (republishCount >= 2) {
+                            org.pqchat.dht.protocol.FallbackSlotDerivation.MAX_FALLBACK_SLOTS
+                        } else {
+                            1
+                        }
+                        for (fbAttempt in 1..maxFbAttempt) {
+                            val (fbSlot, fbFrame) = HandshakeManager.bobBuildFallbackFrame(seedInitCopy, bobResult, fbAttempt)
+                            val fbOutcome = publishAndVerifyHandshakeSlot(
+                                target = fbSlot.target,
+                                seed = fbSlot.edPrivateKeySeed,
+                                frame = fbFrame,
+                                seq = repSeq,
+                                coding = coding,
+                                verifyTimeoutMs = 5_000L,
+                                retryDelayMs = 0L,
+                                recordTelemetry = false,
+                                republishAttempt = republishCount
+                            )
+                            if (fbOutcome.verifiedOk) {
+                                verifiedTarget = fbSlot.target
+                                verifiedSeed = fbSlot.edPrivateKeySeed
+                                verifiedFrame = fbFrame
+                                org.pqchat.dht.debug.SecureLog.i("BobHandshake", "Fallback slot #$fbAttempt verified on republish attempt=$republishCount")
+                                break
+                            } else {
+                                fbSlot.zeroSensitiveMemory()
+                            }
+                        }
+                    } else if (primaryOutcome.isWeakOrShallow) {
                         transportClient.rebootstrap(force = true)
                     }
 
-                    if (visible != null && !isRepubShallow) {
+                    if (verifiedTarget != null) {
                         _bobHandshakeDetail.value = null
                         setBobHandshakeStatus(BobHandshakeStatus.PLACED_IN_DHT)
                         val newContactId = UUID.randomUUID().toString()
@@ -2201,6 +2355,14 @@ class ChatViewModel @JvmOverloads constructor(
                         )
                         setBobHandshakeStatus(BobHandshakeStatus.AWAITING_ALICE)
                         _statusNotification.value = "Connected! SAS: ${bobResult.sas}. Post-quantum ratcheting active."
+                        launchBobPostSuccessRepublish(
+                            bobResult = bobResult,
+                            coding = coding,
+                            extraTarget = verifiedTarget.takeIf { !it.contentEquals(bobResult.target0) },
+                            extraSeed = verifiedSeed,
+                            extraFrame = verifiedFrame
+                        )
+                        verifiedSeed?.fill(0)
                         break
                     } else {
                         val q = transportClient.lastNodesQueried
@@ -2221,6 +2383,7 @@ class ChatViewModel @JvmOverloads constructor(
                     _statusNotification.value = "Handshake timed out (republish limit reached). Try again."
                 }
             } finally {
+                seedInitCopy.fill(0)
                 bobResult.destroySensitiveKeys()
                 if (bobRetryJob === myRetryJob) {
                     bobRetryJob = null

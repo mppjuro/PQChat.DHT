@@ -304,7 +304,7 @@ class HeadlessPqClient:
             payload_900b=dummy_payload,
             pk=dummy_pk,
             sk=dummy_sk,
-            seq=0,
+            seq=1,
             timestamp_ms=timestamp_ms
         )
         self.decoy_pool.register_populated_target(dummy_target)

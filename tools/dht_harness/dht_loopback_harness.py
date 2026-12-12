@@ -564,14 +564,14 @@ def run_full_harness(
     ax_succ.set_xticklabels(labels, fontsize=9.5, fontweight='bold')
     ax_succ.set_ylabel('Delivery Success Rate (%)', fontsize=10, fontweight='bold', color='#2e7d32')
     ax_succ_twin.set_ylabel('Avg Retransmissions per Hop', fontsize=10, fontweight='bold', color='#880e4f')
-    ax_succ.set_ylim(0, 115)
+    ax_succ.set_ylim(0, 132)
     ax_succ_twin.set_ylim(-0.02, 0.45)
     ax_succ.set_title('B. Delivery Success Rate & Retransmissions [MEASURED vs SIMULATED]', fontsize=11, fontweight='bold')
     ax_succ.grid(True, linestyle='--', alpha=0.4)
 
     # Combine legends for Panel B
     labels_b = [h.get_label() for h in handles_b]
-    ax_succ.legend(handles_b, labels_b, loc='upper right', fontsize=8, framealpha=0.95)
+    ax_succ.legend(handles_b, labels_b, loc='upper center', ncol=2, fontsize=8, framealpha=0.95)
 
     # =========================================================================
     # Panel C: Data Retention Curves (MEASURED vs SIMULATED)
@@ -581,12 +581,10 @@ def run_full_harness(
     sim_with_rep = [r["survival_rate"] for r in retention_results if r["republish"]]
 
     meas_retention_points: Dict[Tuple[float, bool], List[float]] = {}
-    if not os.path.isfile(retention_csv_path):
-        fallback_ret_csv = os.path.join(docs_dir, "measurements", "retention_measured.csv")
-        if os.path.isfile(fallback_ret_csv):
-            retention_csv_path = fallback_ret_csv
-    if os.path.isfile(retention_csv_path):
-        with open(retention_csv_path, mode="r", encoding="utf-8") as f:
+    def _load_measured_retention(path: str) -> None:
+        if not os.path.isfile(path):
+            return
+        with open(path, mode="r", encoding="utf-8") as f:
             rdr = csv.DictReader(f)
             for row in rdr:
                 if row.get("data_source", "").strip().upper() == "MEASURED" and row.get("network_environment") != "MOCK_CLUSTER":
@@ -599,6 +597,12 @@ def run_full_harness(
                         h = float(row.get("horizon_hours", 0.0))
                         rate = float(row.get("survival_rate_percent", 0.0)) / 100.0
                         meas_retention_points.setdefault((round(h, 2), repub), []).append(rate)
+
+    _load_measured_retention(retention_csv_path)
+    if not meas_retention_points:
+        fallback_ret_csv = os.path.join(docs_dir, "measurements", "retention_measured.csv")
+        if os.path.abspath(fallback_ret_csv) != os.path.abspath(retention_csv_path):
+            _load_measured_retention(fallback_ret_csv)
 
     # Plot SIMULATED reference curves
     ax_ret.plot(h_vals, sim_with_rep, marker='s', markersize=6, linewidth=2.0, linestyle='--', color='#00acc1', label='With refresh (~1.5h refresh) [SIMULATED]')

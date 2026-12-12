@@ -22,6 +22,7 @@ import java.net.InetSocketAddress
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -577,12 +578,15 @@ class KademliaRoutingTable(
                 currentHopNodes.forEach { queriedAddresses.add(it.address) }
 
                 coroutineScope {
-                    currentHopNodes.map { peer ->
+                    val queryTimeout = if (isLocalMode) 1200L else 2500L
+                    val hopResponses = AtomicInteger(0)
+                    val hopJobs = currentHopNodes.map { peer ->
                         launch {
                             try {
                                 val query = KrpcMessage.createFindNodeQuery(myNodeIdProvider(), target)
-                                val resp = sendQueryProvider(peer.address, query, if (isLocalMode) 1200L else 2500L)
+                                val resp = sendQueryProvider(peer.address, query, queryTimeout)
                                 if (resp != null) {
+                                    hopResponses.incrementAndGet()
                                     val respId = resp.responseData["id"] as? ByteArray
                                     if (respId != null && respId.size == 20 && !isBootstrapRouter(peer.address)) {
                                         val verifiedPeer = DhtLeafNode.DhtPeer(respId, peer.address)
@@ -597,7 +601,26 @@ class KademliaRoutingTable(
                             } catch (_: Exception) {
                             }
                         }
-                    }.joinAll()
+                    }
+                    val minHopResponses = minOf(currentHopNodes.size, maxOf(3, currentHopNodes.size / 2))
+                    val hopMaxWaitMs = if (isLocalMode) 900L else 1000L
+                    val hopStartMs = System.currentTimeMillis()
+                    var quorumReachedAtMs = -1L
+                    while (hopJobs.any { it.isActive }) {
+                        val now = System.currentTimeMillis()
+                        val elapsed = now - hopStartMs
+                        val respCount = hopResponses.get()
+                        if (respCount >= minHopResponses) {
+                            if (quorumReachedAtMs < 0L) quorumReachedAtMs = now
+                            if (now - quorumReachedAtMs >= 250L) break
+                        } else if (respCount > 0 && elapsed >= hopMaxWaitMs) {
+                            break
+                        } else if (elapsed >= queryTimeout + 50L) {
+                            break
+                        }
+                        delay(15L)
+                    }
+                    hopJobs.forEach { it.cancel() }
                 }
 
                 if (verifiedNodes.size >= k) {

@@ -47,6 +47,65 @@ class Bep44MutableStorage(
     /** Map from hex target ID to remote peers that acknowledged storing the item. */
     val remoteStoredPeers = ConcurrentHashMap<String, CopyOnWriteArrayList<InetSocketAddress>>()
 
+    private val penalizedPutPeers = ConcurrentHashMap<InetSocketAddress, Long>()
+
+    internal fun penalizePutPeer(address: InetSocketAddress, nowMs: Long = System.currentTimeMillis()) {
+        if (penalizedPutPeers.size >= MAX_PENALIZED_PUT_PEERS) {
+            val cutoff = nowMs - PUT_PEER_PENALTY_TTL_MS
+            penalizedPutPeers.entries.removeIf { it.value < cutoff }
+            if (penalizedPutPeers.size >= MAX_PENALIZED_PUT_PEERS) {
+                penalizedPutPeers.clear()
+            }
+        }
+        penalizedPutPeers[address] = nowMs
+    }
+
+    internal fun isPutPeerPenalized(address: InetSocketAddress, nowMs: Long = System.currentTimeMillis()): Boolean {
+        val ts = penalizedPutPeers[address] ?: return false
+        if (nowMs - ts >= PUT_PEER_PENALTY_TTL_MS) {
+            penalizedPutPeers.remove(address, ts)
+            return false
+        }
+        return true
+    }
+
+    /**
+     * Clears local route and stored-peer shortcuts for [target] so subsequent lookups perform
+     * an independent Kademlia traversal across remote DHT peers.
+     */
+    fun clearTargetShortcuts(target: ByteArray) {
+        routing.targetRouteCache.remove(target)
+        remoteStoredPeers.remove(CryptoUtils.toHex(target))
+    }
+
+    /**
+     * Independently verifies that a mutable record at [target] with `seq >= minSeq` is stored
+     * and retrievable from the DHT without relying on locally cached PUT-ACK peer shortcuts.
+     */
+    suspend fun verifyMutableStored(
+        target: ByteArray,
+        expectedValue: ByteArray? = null,
+        minSeq: Long = DhtClient.DEFAULT_MUTABLE_SEQ,
+        salt: ByteArray? = null,
+        timeoutMs: Long = DhtLeafNode.LIVE_GET_TIMEOUT_MS
+    ): Boolean {
+        if (DhtLeafNode.isTestLoopbackMode) {
+            val item = localMutableStore[CryptoUtils.toHex(target)] ?: return false
+            return item.seq >= minSeq && (expectedValue == null || item.v.contentEquals(expectedValue))
+        }
+        clearTargetShortcuts(target)
+        val item = getMutable(
+            target = target,
+            salt = salt,
+            skipLocalStore = true,
+            timeoutMs = timeoutMs,
+            probeAllReplicas = false,
+            minSeq = minSeq - 1L,
+            useStoredShortcuts = false
+        )
+        return item != null && item.seq >= minSeq && (expectedValue == null || item.v.contentEquals(expectedValue))
+    }
+
     private val _totalGetCalls = AtomicLong(0L)
 
     /** Cumulative count of BEP-44 `getMutable` invocations. */
@@ -348,7 +407,8 @@ class Bep44MutableStorage(
         skipLocalStore: Boolean = false,
         timeoutMs: Long = DhtLeafNode.FAST_GET_TIMEOUT_MS,
         probeAllReplicas: Boolean = false,
-        minSeq: Long = -1L
+        minSeq: Long = -1L,
+        useStoredShortcuts: Boolean = true
     ): DhtLeafNode.MutableItem? = withContext(Dispatchers.IO) {
         val tStart = System.currentTimeMillis()
         _totalGetCalls.incrementAndGet()
@@ -387,12 +447,20 @@ class Bep44MutableStorage(
             }
         }
 
-        val wasPrewarmed = !routing.targetRouteCache[target].isNullOrEmpty()
-        val prewarmed = routing.targetRouteCache[target] ?: preWarmTargetProvider(target)
-        val storedPeers = remoteStoredPeers[targetHex]?.mapNotNull { addr ->
-            (prewarmed + routing.routingTable).firstOrNull { it.address == addr } ?: DhtLeafNode.DhtPeer(target, addr)
-        } ?: emptyList()
-        val closestCandidates = routing.findClosestNodes(target, count = 24)
+        val wasPrewarmed = useStoredShortcuts && !routing.targetRouteCache[target].isNullOrEmpty()
+        val prewarmed = if (useStoredShortcuts) {
+            routing.targetRouteCache[target] ?: preWarmTargetProvider(target)
+        } else {
+            emptyList()
+        }
+        val storedPeers = if (useStoredShortcuts) {
+            remoteStoredPeers[targetHex]?.mapNotNull { addr ->
+                (prewarmed + routing.routingTable).firstOrNull { it.address == addr } ?: DhtLeafNode.DhtPeer(target, addr)
+            } ?: emptyList()
+        } else {
+            emptyList()
+        }
+        val closestCandidates = routing.findClosestNodes(target, count = if (useStoredShortcuts) 24 else 32)
         val localPeers = routing.getLocalPeers()
         val cachedFastest = routing.getCachedFastestNodes()
 
@@ -492,6 +560,8 @@ class Bep44MutableStorage(
             hopsExecuted = hop
 
             coroutineScope {
+                val hopResponses = AtomicInteger(0)
+                val firstFreshHitAtMs = AtomicLong(-1L)
                 var queryJobs: List<Job> = emptyList()
                 queryJobs = currentHopNodes.map { peer ->
                     launch {
@@ -499,6 +569,7 @@ class Bep44MutableStorage(
                             val query = KrpcMessage.createBep44GetQuery(myNodeIdProvider(), target)
                             val resp = sendQueryProvider(peer.address, query, effectiveQueryTimeoutMs) ?: return@launch
                             totalResponses.incrementAndGet()
+                            hopResponses.incrementAndGet()
 
                             val respId = resp.responseData["id"] as? ByteArray
                             if (respId != null && respId.size == 20 && !routing.isBootstrapRouter(peer.address)) {
@@ -533,6 +604,9 @@ class Bep44MutableStorage(
                                 }
 
                                 val isFresh = minSeq < 0L || verified.seq > minSeq
+                                if (isFresh) {
+                                    firstFreshHitAtMs.compareAndSet(-1L, System.currentTimeMillis())
+                                }
                                 if (!probeAllReplicas && isFresh) {
                                     val currBest = foundItem.get()
                                     val currSeq = currBest?.seq ?: 0L
@@ -576,7 +650,41 @@ class Bep44MutableStorage(
                         }
                     }
                 }
-                queryJobs.joinAll()
+                if (probeAllReplicas) {
+                    queryJobs.joinAll()
+                } else {
+                    val minHopResponses = minOf(currentHopNodes.size, maxOf(4, currentHopNodes.size / 2))
+                    val hopMaxWaitMs = if (isLocalMode) {
+                        effectiveQueryTimeoutMs
+                    } else {
+                        minOf(effectiveQueryTimeoutMs, 1150L)
+                    }
+                    val hopStartMs = System.currentTimeMillis()
+                    var quorumReachedAtMs = -1L
+                    while (queryJobs.any { it.isActive }) {
+                        val now = System.currentTimeMillis()
+                        val elapsed = now - hopStartMs
+                        val respCount = hopResponses.get()
+                        val hitAt = firstFreshHitAtMs.get()
+                        val bestSeq = foundItem.get()?.seq ?: 0L
+                        val waitingForPossibleTombstone = !isLiveNetwork && bestSeq == DhtClient.DEFAULT_MUTABLE_SEQ
+                        if (hitAt > 0L && !waitingForPossibleTombstone && now - hitAt >= 450L) {
+                            break
+                        }
+                        if (respCount >= minHopResponses && !waitingForPossibleTombstone) {
+                            if (quorumReachedAtMs < 0L) quorumReachedAtMs = now
+                            if (now - quorumReachedAtMs >= (if (isLocalMode) 150L else 300L)) {
+                                break
+                            }
+                        } else if (isLiveNetwork && respCount > 0 && elapsed >= hopMaxWaitMs) {
+                            break
+                        } else if (elapsed >= effectiveQueryTimeoutMs + 50L) {
+                            break
+                        }
+                        delay(15L)
+                    }
+                    queryJobs.forEach { it.cancel() }
+                }
             }
 
             val currFound = foundItem.get()
@@ -677,7 +785,20 @@ class Bep44MutableStorage(
                 val existing = routing.targetRouteCache[target] ?: emptyList()
                 routing.targetRouteCache.put(target, (listOf(respPeer) + existing).distinctBy { it.address }.take(8))
             }
-        } else {
+        } else if (totalResponded >= 3) {
+            val warmEmpty = emptyResponses.mapNotNull { candidatePool[it] }
+                .filter { !routing.isBootstrapRouter(it.address) && it.nodeId.any { b -> b != 0.toByte() } }
+                .sortedWith { a, b ->
+                    DhtLeafNode.compareBytes(
+                        DhtLeafNode.xorDistance(a.nodeId, target),
+                        DhtLeafNode.xorDistance(b.nodeId, target)
+                    )
+                }
+                .take(8)
+            if (warmEmpty.isNotEmpty()) {
+                routing.targetRouteCache.put(target, warmEmpty)
+            }
+        } else if (useStoredShortcuts) {
             routing.targetRouteCache.remove(target)
         }
 
@@ -921,10 +1042,9 @@ class Bep44MutableStorage(
                     count = desiredTokenCount,
                     maxPerSubnet = 2
                 ).size
-                if (hop >= 3 && diversifiedTokenCount >= desiredTokenCount) {
-                    break
-                }
-                if (closestTokenPeers.size >= targetTopCount) {
+                if (closestTokenPeers.size >= targetTopCount &&
+                    diversifiedTokenCount >= minOf(desiredTokenCount, targetTopCount)
+                ) {
                     val kthBestDist = DhtLeafNode.xorDistance(closestTokenPeers[targetTopCount - 1].nodeId, target)
                     val closestUnqueried = unqueried.firstOrNull()
                     if (closestUnqueried == null || DhtLeafNode.compareBytes(DhtLeafNode.xorDistance(closestUnqueried.nodeId, target), kthBestDist) >= 0) {
@@ -1098,10 +1218,17 @@ class Bep44MutableStorage(
             return@withContext allowLocalStore
         }
 
-        val peersWithToken = tokenMap.keys.map { addr ->
+        val allPeersWithToken = tokenMap.keys.map { addr ->
             candidatePool[addr] ?: DhtLeafNode.DhtPeer(ByteArray(20), addr)
         }.sortedWith { a, b ->
             DhtLeafNode.compareBytes(DhtLeafNode.xorDistance(a.nodeId, target), DhtLeafNode.xorDistance(b.nodeId, target))
+        }
+        val nowPutMs = System.currentTimeMillis()
+        val peersWithToken = if (isLiveNetwork) {
+            val nonPenalized = allPeersWithToken.filter { !isPutPeerPenalized(it.address, nowPutMs) }
+            if (nonPenalized.isNotEmpty()) nonPenalized else allPeersWithToken
+        } else {
+            allPeersWithToken
         }
 
         val targetPutNodes = if (isLiveNetwork) {
@@ -1109,9 +1236,11 @@ class Bep44MutableStorage(
         } else {
             peersWithToken.take(maxOf(12, minOf(16, repK)))
         }
-        val putNodesAttemptedCount = targetPutNodes.size
+        val putNodesAttemptedCount = AtomicInteger(targetPutNodes.size)
         val putAcks = AtomicInteger(0)
         val putCompleted = AtomicInteger(0)
+        val attemptedAddresses = ConcurrentHashMap.newKeySet<InetSocketAddress>()
+        targetPutNodes.forEach { attemptedAddresses.add(it.address) }
         val ackedAddresses = ConcurrentHashMap.newKeySet<InetSocketAddress>()
         val top3LocalAddrs = if (isLocalMode) {
             targetPutNodes.take(minOf(3, targetPutNodes.size)).map { it.address }.toSet()
@@ -1119,70 +1248,122 @@ class Bep44MutableStorage(
             emptySet()
         }
 
-        coroutineScope {
-            var putJobs: List<Job> = emptyList()
-            putJobs = targetPutNodes.map { peer ->
-                launch {
-                    try {
-                        val token = tokenMap[peer.address] ?: return@launch
-                        val putQuery = KrpcMessage.createBep44PutQuery(
-                            myNodeId = myNodeIdProvider(),
-                            token = token,
-                            v = v,
-                            k = pk,
-                            sig = sigToPut,
-                            seq = seqToPut,
-                            salt = salt,
-                            readOnly = false
-                        )
-                        when (val res = sendQueryWithResultProvider(peer.address, putQuery, if (isLocalMode) 2000L else 3000L)) {
-                            is DhtLeafNode.QueryResult.Success -> {
-                                ackedAddresses.add(peer.address)
-                                putAcks.incrementAndGet()
-                                remoteStoredPeers.computeIfAbsent(targetHex) { CopyOnWriteArrayList() }.add(peer.address)
-                                val successfulPeer = DhtLeafNode.DhtPeer(
-                                    if (peer.nodeId.any { it != 0.toByte() }) peer.nodeId else target,
-                                    peer.address
-                                )
-                                val currentCached = routing.targetRouteCache[target] ?: emptyList()
-                                routing.targetRouteCache.put(
-                                    target,
-                                    (listOf(successfulPeer) + currentCached).distinctBy { it.address }.take(8)
-                                )
+        suspend fun runPutWave(peersToPut: List<DhtLeafNode.DhtPeer>, waitLimitMs: Long, targetAcks: Int) {
+            if (peersToPut.isEmpty()) return
+            val waveCompleted = AtomicInteger(0)
+            coroutineScope {
+                var putJobs: List<Job> = emptyList()
+                putJobs = peersToPut.map { peer ->
+                    launch {
+                        try {
+                            val token = tokenMap[peer.address] ?: return@launch
+                            val putQuery = KrpcMessage.createBep44PutQuery(
+                                myNodeId = myNodeIdProvider(),
+                                token = token,
+                                v = v,
+                                k = pk,
+                                sig = sigToPut,
+                                seq = seqToPut,
+                                salt = salt,
+                                readOnly = false
+                            )
+                            when (val res = sendQueryWithResultProvider(peer.address, putQuery, if (isLocalMode) 2000L else 3000L)) {
+                                is DhtLeafNode.QueryResult.Success -> {
+                                    ackedAddresses.add(peer.address)
+                                    putAcks.incrementAndGet()
+                                    remoteStoredPeers.computeIfAbsent(targetHex) { CopyOnWriteArrayList() }.add(peer.address)
+                                    val successfulPeer = DhtLeafNode.DhtPeer(
+                                        if (peer.nodeId.any { it != 0.toByte() }) peer.nodeId else target,
+                                        peer.address
+                                    )
+                                    val currentCached = routing.targetRouteCache[target] ?: emptyList()
+                                    routing.targetRouteCache.put(
+                                        target,
+                                        (listOf(successfulPeer) + currentCached).distinctBy { it.address }.take(8)
+                                    )
+                                }
+                                is DhtLeafNode.QueryResult.Error -> {
+                                    lastOpError = "[${res.code}] ${res.message}"
+                                    if (isLiveNetwork) {
+                                        penalizePutPeer(peer.address)
+                                    }
+                                }
+                                is DhtLeafNode.QueryResult.Failure -> {
+                                    if (lastOpError == null) lastOpError = res.reason
+                                }
                             }
-                            is DhtLeafNode.QueryResult.Error -> {
-                                lastOpError = "[${res.code}] ${res.message}"
-                            }
-                            is DhtLeafNode.QueryResult.Failure -> {
-                                if (lastOpError == null) lastOpError = res.reason
-                            }
+                        } catch (e: Exception) {
+                            if (lastOpError == null) lastOpError = e.message ?: e.javaClass.simpleName
+                        } finally {
+                            putCompleted.incrementAndGet()
+                            waveCompleted.incrementAndGet()
                         }
-                    } catch (e: Exception) {
-                        if (lastOpError == null) lastOpError = e.message ?: e.javaClass.simpleName
-                    } finally {
-                        putCompleted.incrementAndGet()
                     }
                 }
-            }
 
-            val startPut = System.currentTimeMillis()
-            val maxPutWait = if (isLocalMode) 3000L else 4500L
-            val requiredAcks = when {
-                isLocalMode -> minOf(8, targetPutNodes.size)
-                isLiveNetwork -> minOf(12, targetPutNodes.size)
-                else -> minOf(8, targetPutNodes.size)
+                val startPut = System.currentTimeMillis()
+                while ((putAcks.get() < targetAcks ||
+                        (isLocalMode && !top3LocalAddrs.all { it in ackedAddresses })) &&
+                    waveCompleted.get() < peersToPut.size &&
+                    (System.currentTimeMillis() - startPut) < waitLimitMs
+                ) {
+                    delay(10)
+                }
+                putJobs.forEach { it.cancel() }
             }
-            while ((putAcks.get() < requiredAcks ||
-                    (isLocalMode && !top3LocalAddrs.all { it in ackedAddresses })) &&
-                putCompleted.get() < putNodesAttemptedCount &&
-                (System.currentTimeMillis() - startPut) < maxPutWait
-            ) {
-                delay(10)
-            }
-            putJobs.forEach { it.cancel() }
         }
 
-        val putOkCount = putAcks.get()
+        val initialRequiredAcks = when {
+            isLocalMode -> minOf(8, targetPutNodes.size)
+            isLiveNetwork -> minOf(12, targetPutNodes.size)
+            else -> minOf(8, targetPutNodes.size)
+        }
+        runPutWave(targetPutNodes, if (isLocalMode) 3000L else 4500L, initialRequiredAcks)
+
+        // Audit a sample of ACKing peers on live networks to detect silent-dropping / non-BEP-44 nodes.
+        if (isLiveNetwork && !DhtLeafNode.isTestLoopbackMode && ackedAddresses.isNotEmpty()) {
+            val auditPeers = ackedAddresses.take(minOf(3, ackedAddresses.size))
+            coroutineScope {
+                auditPeers.map { addr ->
+                    launch {
+                        try {
+                            val checkQuery = KrpcMessage.createBep44GetQuery(myNodeIdProvider(), target)
+                            val res = sendQueryWithResultProvider(addr, checkQuery, 1500L)
+                            if (res is DhtLeafNode.QueryResult.Success) {
+                                val verified = parseAndVerifyGetResult(res.response, target, salt, addr)
+                                if (verified == null || verified.seq < seqToPut) {
+                                    penalizePutPeer(addr)
+                                    if (ackedAddresses.remove(addr)) {
+                                        putAcks.decrementAndGet()
+                                    }
+                                    remoteStoredPeers[targetHex]?.remove(addr)
+                                    val cached = routing.targetRouteCache[target]
+                                    if (cached != null) {
+                                        val filtered = cached.filterNot { it.address == addr }
+                                        if (filtered.isEmpty()) routing.targetRouteCache.remove(target) else routing.targetRouteCache.put(target, filtered)
+                                    }
+                                }
+                            }
+                        } catch (_: Exception) {
+                        }
+                    }
+                }.joinAll()
+            }
+
+            if (putAcks.get() < 2) {
+                val nowRetryMs = System.currentTimeMillis()
+                val supplementalPeers = peersWithToken
+                    .filter { it.address !in attemptedAddresses && !isPutPeerPenalized(it.address, nowRetryMs) }
+                    .take(8)
+                if (supplementalPeers.isNotEmpty()) {
+                    supplementalPeers.forEach { attemptedAddresses.add(it.address) }
+                    putNodesAttemptedCount.addAndGet(supplementalPeers.size)
+                    runPutWave(supplementalPeers, 2500L, 2)
+                }
+            }
+        }
+
+        val putOkCount = putAcks.get().coerceAtLeast(0)
         val hasTop3LocalAck = !isLocalMode || top3LocalAddrs.isEmpty() || top3LocalAddrs.any { it in ackedAddresses }
         val putSuccess = if (!allowLocalStore || isLiveNetwork) {
             putOkCount >= 1 && hasTop3LocalAck
@@ -1195,7 +1376,7 @@ class Bep44MutableStorage(
             nodesResponded = responsesReceived.get(),
             lookupHops = hopsExecuted,
             tokensReceived = tokenMap.size,
-            putNodesAttempted = putNodesAttemptedCount,
+            putNodesAttempted = putNodesAttemptedCount.get(),
             putNodesSucceeded = putOkCount,
             dhtError = if (putSuccess) null else (lastOpError ?: if (putOkCount > 0) "Local testbed PUT missed top-3 closest nodes" else lastDhtError.get()),
             isLiveNetwork = isLiveNetwork
@@ -1218,9 +1399,15 @@ class Bep44MutableStorage(
 
         val rttMs = System.currentTimeMillis() - tStart
         emitStorageTelemetry(if (sk == null) "PUT_PRESIGNED" else "PUT", targetHex, v.size, tStart, finalMetrics, putSuccess)
-        logInfo(DhtLeafNode.TAG, "[PQChat] PUT success=$putSuccess rtt=${rttMs}ms queried=${queriesSent.get()} responded=${responsesReceived.get()} tokens=${tokenMap.size} putSent=$putNodesAttemptedCount putAck=$putOkCount err=${finalMetrics.dhtError}")
+        logInfo(DhtLeafNode.TAG, "[PQChat] PUT success=$putSuccess rtt=${rttMs}ms queried=${queriesSent.get()} responded=${responsesReceived.get()} tokens=${tokenMap.size} putSent=${putNodesAttemptedCount.get()} putAck=$putOkCount err=${finalMetrics.dhtError}")
 
         putSuccess
+    }
+
+    /** Internal constants for silent-drop peer cooldown tracking. */
+    companion object {
+        internal const val PUT_PEER_PENALTY_TTL_MS = 5 * 60_000L
+        private const val MAX_PENALIZED_PUT_PEERS = 512
     }
 
     /**

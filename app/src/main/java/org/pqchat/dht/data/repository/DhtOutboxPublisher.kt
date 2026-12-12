@@ -84,6 +84,12 @@ internal class DhtOutboxPublisher(private val ctx: ChatRepositoryContext) {
                                     // Spend the reserved second attempt soon after an initial failure.
                                     dao.defer(record.id.removeSuffix("/0") + "/1",
                                         System.currentTimeMillis() + retryGapMs)
+                                } else if (record.id.startsWith("direct-message/") &&
+                                    !record.id.contains("/fallback-") &&
+                                    !record.id.contains("/s")
+                                ) {
+                                    // Activate dormant disjoint-bucket fallback slot immediately on primary PUT failure.
+                                    dao.defer("${record.id}/fallback-1", System.currentTimeMillis())
                                 }
                                 return
                             }

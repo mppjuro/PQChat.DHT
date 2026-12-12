@@ -3539,6 +3539,31 @@ object BinaryFrameCodec {
     }
 
     /**
+     * Decrypts a 900-byte [frame] authenticated with [originalTarget] and re-encrypts the exact
+     * 872-byte plaintext with a fresh IV under [newTarget] and [direction].
+     */
+    fun repackAeadFrameForTarget(
+        key: ByteArray,
+        frame: ByteArray,
+        originalTarget: ByteArray,
+        newTarget: ByteArray,
+        direction: String
+    ): ByteArray {
+        require(frame.size == MAX_FRAME_PAYLOAD_BYTES) {
+            "Invalid frame size: ${frame.size}, expected $MAX_FRAME_PAYLOAD_BYTES"
+        }
+        val iv = frame.copyOfRange(0, IV_SIZE)
+        val tag = frame.copyOfRange(IV_SIZE, IV_SIZE + TAG_SIZE)
+        val ciphertext = frame.copyOfRange(IV_SIZE + TAG_SIZE, MAX_FRAME_PAYLOAD_BYTES)
+        val plaintext = AesGcmEngine.decrypt(key, iv, tag, ciphertext, buildAad(originalTarget, direction))
+        return try {
+            packAeadFrame(key = key, plaintext = plaintext, target = newTarget, direction = direction)
+        } finally {
+            plaintext.fill(0)
+        }
+    }
+
+    /**
      * Builds group AEAD Additional Authenticated Data (AAD) by concatenating `target || groupId || senderMemberId`.
      */
     fun buildGroupAad(target: ByteArray, groupId: ByteArray, senderMemberId: ByteArray): ByteArray {

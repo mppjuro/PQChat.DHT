@@ -12,7 +12,9 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.pqchat.dht.crypto.BinaryFrameCodec
@@ -48,6 +50,7 @@ internal class RepublishAndPollingCoordinator(
     private val ctx: ChatRepositoryContext
 ) {
     private val poissonFlushMutex = Mutex()
+    private val consecutiveEmptyPollsByContact = ConcurrentHashMap<String, Int>()
 
     /** Marks `messageId` as `EXPIRED_OFFLINE` and unregisters any active republish task for it. */
     suspend fun markMessageExpiredOffline(messageId: Long) = withContext(Dispatchers.IO) {
@@ -759,6 +762,7 @@ internal class RepublishAndPollingCoordinator(
                     harvestUndecryptableItem(slot.target, item)
                     false
                 } else {
+                    consecutiveEmptyPollsByContact.remove(contactId)
                     ctx.directMessageRepo.drainOutboxInternal(contactId, force = true)
                     ctx.groupChatRepo.drainDeferredGroupControlsInternal(contactId)
                     ctx.directMessageRepo.triggerLookaheadWindowAsync(contactId)
@@ -767,6 +771,52 @@ internal class RepublishAndPollingCoordinator(
             }
             ctx.groupChatRepo.drainPostUnlockGroupActions(contactId)
             return result
+        }
+    }
+
+    private inner class DirectFallbackPollTask(
+        override val target: ByteArray,
+        val contactId: String,
+        val primarySlot: RatchetChain.SlotParameters,
+        val fallbackSeed: ByteArray,
+        override val isSelf: Boolean,
+        override val seqNum: Long,
+        override val isFocused: Boolean = false,
+        val expectedRekeyEpoch: Long = 0L
+    ) : PollTask {
+        override val entityId: String get() = contactId
+        override val priorityWeight: Double = 1.5
+        override val signingSeed: ByteArray get() = fallbackSeed
+
+        override suspend fun execute(item: DhtLeafNode.MutableItem?): Boolean {
+            try {
+                if (item == null) return false
+                val result = ctx.getContactMutex(contactId).withLock {
+                    val contact = ctx.contactDao.getContactById(contactId) ?: return@withLock false
+                    if (contact.rekeyEpoch != expectedRekeyEpoch || primarySlot.counter != contact.counterIn) {
+                        return@withLock false
+                    }
+                    val effectiveSlot = primarySlot.copy(
+                        target = target,
+                        edPrivateKeySeed = fallbackSeed
+                    )
+                    val processed = ctx.directMessageRepo.processIncomingItem(contactId, effectiveSlot, item, isSelf)
+                    if (!processed) {
+                        harvestUndecryptableItem(target, item)
+                        false
+                    } else {
+                        consecutiveEmptyPollsByContact.remove(contactId)
+                        ctx.directMessageRepo.drainOutboxInternal(contactId, force = true)
+                        ctx.groupChatRepo.drainDeferredGroupControlsInternal(contactId)
+                        ctx.directMessageRepo.triggerLookaheadWindowAsync(contactId)
+                        true
+                    }
+                }
+                ctx.groupChatRepo.drainPostUnlockGroupActions(contactId)
+                return result
+            } finally {
+                fallbackSeed.fill(0)
+            }
         }
     }
 
@@ -1644,6 +1694,29 @@ internal class RepublishAndPollingCoordinator(
                     )
                 )
 
+                if (!isSelf &&
+                    (consecutiveEmptyPollsByContact[contact.id] ?: 0) >= 1 &&
+                    ctx.currentRecordCoding() == org.pqchat.dht.data.settings.AttachmentCoding.OFF
+                ) {
+                    val fb1 = org.pqchat.dht.protocol.FallbackSlotDerivation.deriveFallbackSlot(
+                        baseTarget = currentSlot.target,
+                        baseEdSeed = currentSlot.edPrivateKeySeed,
+                        attempt = 1
+                    )
+                    tasks.add(
+                        DirectFallbackPollTask(
+                            target = fb1.target,
+                            contactId = contact.id,
+                            primarySlot = currentSlot,
+                            fallbackSeed = fb1.edPrivateKeySeed,
+                            isSelf = false,
+                            seqNum = contact.counterIn.toLong(),
+                            isFocused = isFocusedContact,
+                            expectedRekeyEpoch = contact.rekeyEpoch
+                        )
+                    )
+                }
+
                 if (ctx.pollLookaheadWindowSize > 0) {
                     val laSlots = RatchetChain.computeLookaheadSlots(
                         startChainKey = contact.chainKeyIn,
@@ -1819,45 +1892,91 @@ internal class RepublishAndPollingCoordinator(
             } else {
                 sampledTasks.take(batchSize).shuffled(ctx.pollBatchRandom)
             }
+            for (t in tasks) {
+                if (t is DirectFallbackPollTask && t !in finalTasks) {
+                    t.fallbackSeed.fill(0)
+                }
+            }
 
             var anyReceived = false
             val taskTimeout = if (ctx.isFastLocalTestbedMode) 6_000L else 20_000L
-            for (i in finalTasks.indices) {
-                val task = finalTasks[i]
-                try {
-                    val tStart = System.currentTimeMillis()
-                    val taskTargetHex = CryptoUtils.toHex(task.target)
-                    val minExpectedSeq = ctx.targetLastSeenSeq[taskTargetHex] ?: -1L
-                    val seed = task.deriveSigningSeed()
-                    val dht = ctx.dhtLeafNode
-                    val item = try {
-                        withTimeoutOrNull(taskTimeout) {
-                            if (seed != null && seed.size == 32) {
-                                ctx.getCodedRecord(task.target, seed, skipLocalStore = task.isSelf, minSeq = minExpectedSeq)
-                            } else if (dht is DualStackDhtClient) {
-                                dht.getMutableForPacketType(task.target, skipLocalStore = task.isSelf,
-                                    minSeq = minExpectedSeq, packetType = task.packetType)
-                            } else {
-                                dht.getMutable(task.target, skipLocalStore = task.isSelf, minSeq = minExpectedSeq)
-                            }
+            val staggerOffsetsMs = LongArray(finalTasks.size)
+            if (!ctx.isFastTestMode && finalTasks.size > 1 && intraBatchJitterMaxMs > 0L) {
+                val span = (intraBatchJitterMaxMs - intraBatchJitterMinMs).coerceAtLeast(1L)
+                var cumulative = 0L
+                for (i in 1 until finalTasks.size) {
+                    val jitter = intraBatchJitterMinMs + (ctx.pollBatchRandom.nextDouble() * span).toLong()
+                    if (jitter > 0L) cumulative += jitter
+                    staggerOffsetsMs[i] = cumulative
+                }
+            }
+
+            val pollConcurrency = if (ctx.isFastLocalTestbedMode) 8 else 4
+            val semaphore = Semaphore(pollConcurrency)
+            val fetchedResults = coroutineScope {
+                finalTasks.indices.map { i ->
+                    async {
+                        val task = finalTasks[i]
+                        val staggerMs = staggerOffsetsMs[i]
+                        if (staggerMs > 0L) {
+                            delay(staggerMs)
                         }
-                    } finally {
-                        seed?.fill(0)
+                        semaphore.withPermit {
+                            val tStart = System.currentTimeMillis()
+                            val taskTargetHex = CryptoUtils.toHex(task.target)
+                            val minExpectedSeq = ctx.targetLastSeenSeq[taskTargetHex] ?: -1L
+                            val seed = task.deriveSigningSeed()
+                            val dht = ctx.dhtLeafNode
+                            val item = try {
+                                withTimeoutOrNull(taskTimeout) {
+                                    if (seed != null && seed.size == 32) {
+                                        ctx.getCodedRecord(task.target, seed, skipLocalStore = task.isSelf, minSeq = minExpectedSeq)
+                                    } else if (dht is DualStackDhtClient) {
+                                        dht.getMutableForPacketType(task.target, skipLocalStore = task.isSelf,
+                                            minSeq = minExpectedSeq, packetType = task.packetType)
+                                    } else {
+                                        dht.getMutable(task.target, skipLocalStore = task.isSelf, minSeq = minExpectedSeq)
+                                    }
+                                }
+                            } catch (_: Exception) {
+                                null
+                            } finally {
+                                seed?.fill(0)
+                            }
+                            val rttMs = System.currentTimeMillis() - tStart
+                            if (item != null) {
+                                ctx.researchTelemetry?.recordPacketEvent(
+                                    role = PacketRole.PACKET_RECEIVED,
+                                    target = task.target,
+                                    seqNum = task.seqNum,
+                                    payloadBytes = item.v.size,
+                                    rttMs = rttMs,
+                                    nodesQueried = item.nodesQueried.takeIf { it > 0 } ?: ctx.dhtLeafNode.lastNodesQueried,
+                                    nodesResponded = item.nodesResponded.takeIf { it > 0 } ?: ctx.dhtLeafNode.lastNodesResponded,
+                                    lookupHops = item.lookupHops.takeIf { it > 0 } ?: ctx.dhtLeafNode.lastLookupHops,
+                                    success = true
+                                )
+                            }
+                            Triple(i, task, item)
+                        }
                     }
-                    val rttMs = System.currentTimeMillis() - tStart
-                    if (item != null) {
-                        ctx.researchTelemetry?.recordPacketEvent(
-                            role = PacketRole.PACKET_RECEIVED,
-                            target = task.target,
-                            seqNum = task.seqNum,
-                            payloadBytes = item.v.size,
-                            rttMs = rttMs,
-                            nodesQueried = item.nodesQueried.takeIf { it > 0 } ?: ctx.dhtLeafNode.lastNodesQueried,
-                            nodesResponded = item.nodesResponded.takeIf { it > 0 } ?: ctx.dhtLeafNode.lastNodesResponded,
-                            lookupHops = item.lookupHops.takeIf { it > 0 } ?: ctx.dhtLeafNode.lastLookupHops,
-                            success = true
-                        )
+                }.awaitAll()
+            }
+
+            // Execute fetched results in deterministic ratchet sequence order per entity.
+            val orderedResults = fetchedResults.sortedWith(
+                compareBy<Triple<Int, PollTask, DhtLeafNode.MutableItem?>>(
+                    { it.third == null },
+                    { it.second.seqNum },
+                    { it.first }
+                )
+            )
+            for ((_, task, item) in orderedResults) {
+                try {
+                    if (task is ContactSlotPollTask && task.lookaheadDistance == 0 && item == null) {
+                        consecutiveEmptyPollsByContact.merge(task.contactId, 1, Int::plus)
                     }
+                    val taskTargetHex = CryptoUtils.toHex(task.target)
                     if (task.execute(item)) {
                         if (item != null) {
                             ctx.targetLastSeenSeq[taskTargetHex] = maxOf(ctx.targetLastSeenSeq[taskTargetHex] ?: 0L, item.seq)
@@ -1865,14 +1984,6 @@ internal class RepublishAndPollingCoordinator(
                         anyReceived = true
                     }
                 } catch (_: Exception) {}
-
-                if (!ctx.isFastTestMode && i < finalTasks.size - 1 && intraBatchJitterMaxMs > 0L) {
-                    val span = (intraBatchJitterMaxMs - intraBatchJitterMinMs).coerceAtLeast(1L)
-                    val jitter = intraBatchJitterMinMs + (ctx.pollBatchRandom.nextDouble() * span).toLong()
-                    if (jitter > 0L) {
-                        delay(jitter)
-                    }
-                }
             }
 
             for (group in groups) {
