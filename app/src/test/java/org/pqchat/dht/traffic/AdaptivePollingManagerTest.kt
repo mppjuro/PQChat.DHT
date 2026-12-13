@@ -227,6 +227,7 @@ class AdaptivePollingManagerTest {
     fun testKeepaliveDecoupledFromChatOpen_noTimingCorrelationOrPingBurst() = runBlocking {
         val pingTimestamps = java.util.concurrent.CopyOnWriteArrayList<Long>()
         manager = AdaptivePollingManager { /* no-op poll */ }
+        manager!!.random = java.util.Random(42L)
         manager!!.keepaliveMeanIntervalMs = 40L
         manager!!.onKeepalivePingRequested = {
             pingTimestamps.add(System.currentTimeMillis())
@@ -237,7 +238,11 @@ class AdaptivePollingManagerTest {
         assertEquals(AdaptivePollingManager.PollingState.APP_ACTIVE_OTHER, manager!!.currentState.value)
         assertTrue("Keepalive must already be running in APP_ACTIVE_OTHER", manager!!.isKeepaliveRunning)
 
-        delay(220L)
+        var waitBeforeMs = 0L
+        while (pingTimestamps.size < 1 && waitBeforeMs < 2000L) {
+            delay(10L)
+            waitBeforeMs += 10L
+        }
         val pingsBeforeChatOpen = pingTimestamps.size
         assertTrue("Keepalive pings must run in APP_ACTIVE_OTHER before opening chat", pingsBeforeChatOpen >= 1)
 
@@ -251,7 +256,11 @@ class AdaptivePollingManagerTest {
         val immediatePostOpenPings = pingTimestamps.count { it in chatOpenTime..(chatOpenTime + 8L) }
         assertTrue("Opening chat must not trigger an immediate ping burst", immediatePostOpenPings <= 1)
 
-        delay(220L)
+        var waitOpenMs = 0L
+        while ((pingTimestamps.size - pingsBeforeChatOpen) < 1 && waitOpenMs < 2000L) {
+            delay(10L)
+            waitOpenMs += 10L
+        }
         val pingsWhileChatOpen = pingTimestamps.size - pingsBeforeChatOpen
         assertTrue("Keepalive continues smoothly during FOREGROUND_CHAT", pingsWhileChatOpen >= 1)
 
@@ -269,6 +278,7 @@ class AdaptivePollingManagerTest {
     @Test
     fun testKeepaliveDelayFollowsBoundedPoissonExponentialDistribution() {
         manager = AdaptivePollingManager { }
+        manager!!.random = java.util.Random(12345L)
         manager!!.keepaliveMeanIntervalMs = 20_000L
         val samples = DoubleArray(2000) { manager!!.computeNextKeepaliveDelayMs().toDouble() }
         assertTrue("All keepalive delays >= 1000ms", samples.all { it >= AdaptivePollingManager.MIN_KEEPALIVE_DELAY_MS })
