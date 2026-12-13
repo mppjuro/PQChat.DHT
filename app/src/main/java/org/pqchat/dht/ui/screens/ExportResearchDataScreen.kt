@@ -55,6 +55,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -109,7 +110,7 @@ fun ExportResearchDataScreen(
     val researchLibp2pOpsCount by viewModel.researchLibp2pOpsCount.collectAsState()
     val researchTransportFailoverCount by viewModel.researchTransportFailoverCount.collectAsState()
 
-    var summaryRefreshTick by remember { mutableStateOf(0) }
+    var summaryRefreshTick by remember { mutableIntStateOf(0) }
     val exportSummary = remember(
         researchEventsCount,
         researchTtlSamplesCount,

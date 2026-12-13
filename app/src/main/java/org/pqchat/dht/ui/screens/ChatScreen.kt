@@ -1813,7 +1813,7 @@ fun MessageBubble(
     val locationPin: LocationPinData? = remember(message.rawTextContent) {
         LocationPinData.parse(message.rawTextContent)
     }
-    var swipeOffsetX by remember(message.id) { mutableStateOf(0f) }
+    var swipeOffsetX by remember(message.id) { mutableFloatStateOf(0f) }
 
     Column(
         modifier = Modifier

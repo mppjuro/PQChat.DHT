@@ -188,7 +188,8 @@ class PoissonTrafficGenerator(
                             nodesResponded = dhtLeafNode.lastNodesResponded,
                             lookupHops = dhtLeafNode.lastLookupHops,
                             success = ok,
-                            republishAttempt = 0
+                            republishAttempt = 0,
+                            poissonLambda = lambda
                         )
                     } catch (_: Throwable) {}
                     if (ok) decoyTargetPool.registerPopulatedTarget(ackTarget)
@@ -365,7 +366,8 @@ class PoissonTrafficGenerator(
                     nodesResponded = dhtLeafNode.lastNodesResponded,
                     lookupHops = dhtLeafNode.lastLookupHops,
                     success = ok,
-                    republishAttempt = 0
+                    republishAttempt = 0,
+                    poissonLambda = lambda
                 )
             } catch (_: Throwable) {}
             decoyTargetPool.registerPopulatedTarget(outboundFrame.target)
@@ -439,7 +441,8 @@ class PoissonTrafficGenerator(
                     nodesResponded = dhtLeafNode.lastNodesResponded,
                     lookupHops = dhtLeafNode.lastLookupHops,
                     success = ok,
-                    republishAttempt = 0
+                    republishAttempt = 0,
+                    poissonLambda = lambda
                 )
             } catch (_: Throwable) {}
             decoyTargetPool.registerPopulatedTarget(canaryFrame.target)
@@ -472,7 +475,8 @@ class PoissonTrafficGenerator(
                 nodesQueried = dhtLeafNode.lastNodesQueried,
                 nodesResponded = dhtLeafNode.lastNodesResponded,
                 lookupHops = dhtLeafNode.lastLookupHops,
-                success = publishedTarget != null
+                success = publishedTarget != null,
+                poissonLambda = lambda
             )
         } catch (_: Throwable) {}
         decoyTargetPool.registerPopulatedTarget(actualTarget)

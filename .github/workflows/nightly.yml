@@ -1369,6 +1369,7 @@ jobs:
           find build/ci_telemetry -type f -name '*.png' -exec cp {} build/thesis_bundle/charts/ \;
           find build/ci_telemetry -type f -name '*.pdf' -exec cp {} build/thesis_bundle/charts/ \;
           find build/ci_telemetry -type f -name '*.csv' -exec cp {} build/thesis_bundle/raw_csv/ \;
+          cp -f build/ci_telemetry_clean/*.csv build/thesis_bundle/raw_csv/ 2>/dev/null || true
 
           cp build/thesis_bundle/analysis/markdown_summary.md build/thesis_bundle/summaries/markdown_summary.md
           cp build/thesis_bundle/analysis/research_summary.json build/thesis_bundle/summaries/research_summary.json

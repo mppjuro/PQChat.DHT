@@ -642,7 +642,7 @@ def run_full_harness(
     ax_ret.set_ylabel('Record Retention Survival Rate (%)', fontsize=10, fontweight='bold')
     ax_ret.set_title('C. DHT Data Retention Decay (BEP 44 Store-and-Forward) [MEASURED vs SIMULATED]', fontsize=11, fontweight='bold')
     ax_ret.set_ylim(-5, 108)
-    ax_ret.legend(loc='lower left', fontsize=8.5, framealpha=0.95)
+    ax_ret.legend(loc='center right', fontsize=8.5, framealpha=0.95)
     ax_ret.grid(True, linestyle='--', alpha=0.5)
 
     # =========================================================================

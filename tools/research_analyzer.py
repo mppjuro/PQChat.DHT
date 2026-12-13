@@ -48,7 +48,7 @@ import urllib.parse
 import urllib.request
 import zipfile
 from collections import defaultdict
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 #: Whether matplotlib is available for generating PDF and PNG plots.
 HAS_MATPLOTLIB: bool
@@ -2023,6 +2023,10 @@ class ResearchAnalyzer:
         timestamps_by_stratum: Dict[Tuple[str, str, str, str], List[int]] = defaultdict(list)
         # Map (session_id, device_id, lambda_epoch, observation_type) -> list of direct interval durations (sec)
         direct_intervals_by_stratum: Dict[Tuple[str, str, str, str], List[float]] = defaultdict(list)
+        # Map (session_id, device_id, lambda_epoch, observation_type) -> set of traffic_interval timestamps (ms)
+        direct_timestamps_by_stratum: Dict[Tuple[str, str, str, str], Set[int]] = defaultdict(set)
+        # Map (session_id, device_id) -> set of all traffic_interval timestamps (ms) to deduplicate fallback lambda epochs
+        direct_timestamps_by_session_dev: Dict[Tuple[str, str], Set[int]] = defaultdict(set)
 
         def _extract_stratum(row: Dict[str, Any], obs_type: str) -> Tuple[str, str, str, str]:
             sid = str(
@@ -2085,13 +2089,31 @@ class ResearchAnalyzer:
                 direct_intervals_by_stratum[_extract_stratum(ti, "SCHEDULED_TICK")].append(s / 1000.0)
             if a >= 0.0:
                 act_intervals.append(a)
-                direct_intervals_by_stratum[_extract_stratum(ti, "PUT_EMISSION")].append(a / 1000.0)
+                ti_key = _extract_stratum(ti, "PUT_EMISSION")
+                direct_intervals_by_stratum[ti_key].append(a / 1000.0)
+                ti_ts = _safe_int(ti.get("timestampEpochMs") or ti.get("timestamp_epoch_ms"), -1)
+                if ti_ts >= 0:
+                    direct_timestamps_by_stratum[ti_key].add(ti_ts)
+                    direct_timestamps_by_session_dev[(ti_key[0], ti_key[1])].add(ti_ts)
 
         # Compute within-stratum intervals ONLY (never crossing session, device, lambda epoch, or layer)
         intervals_by_stratum: Dict[Tuple[str, str, str, str], List[float]] = {}
         all_strata_keys = sorted(set(timestamps_by_stratum.keys()) | set(direct_intervals_by_stratum.keys()))
         for key in all_strata_keys:
+            sid, did, _, obs_type = key
             ts_list = sorted(timestamps_by_stratum.get(key, []))
+            # If traffic_intervals already recorded direct actual_delay_ms for the exact same
+            # (session, device) emission timestamps under a different/default lambda_epoch,
+            # avoid double-counting those identical emissions across two PUT_EMISSION strata.
+            if (
+                obs_type == "PUT_EMISSION"
+                and ts_list
+                and key not in direct_intervals_by_stratum
+                and (sid, did) in direct_timestamps_by_session_dev
+            ):
+                ti_ts_set = direct_timestamps_by_session_dev[(sid, did)]
+                if ti_ts_set and set(ts_list).issubset(ti_ts_set):
+                    continue
             if len(ts_list) >= 2:
                 stratum_dts = [
                     float(ts_list[i] - ts_list[i - 1]) / 1000.0
@@ -3376,7 +3398,7 @@ class ResearchAnalyzer:
             skew = _safe_float(g.get("fanOutSkewMs") or g.get("fan_out_skew_ms"), 0.0)
             rekey = _safe_float(g.get("keyRotationConvergenceMs") or g.get("key_rotation_convergence_ms"), 0.0)
 
-            if size > 0 and lat > 0:
+            if ev_type != "KEY_ROTATION" and size > 0 and lat > 0:
                 latencies_by_size[size].append(lat)
             if skew > 0:
                 skews.append(skew)
@@ -4019,6 +4041,10 @@ class ResearchAnalyzer:
             fig, (ax_km, ax_rep) = plt.subplots(1, 2, figsize=(12.5, 4.8))
 
             # Panel A: Kaplan-Meier S(t) with Greenwood 95% CI bands
+            max_km_h = max(
+                (p["time_hours"] for m in REPUBLISH_MODES for p in km_data.get(m, [])),
+                default=24.0,
+            )
             for mode in REPUBLISH_MODES:
                 pts = km_data.get(mode, [])
                 if not pts:
@@ -4035,44 +4061,77 @@ class ResearchAnalyzer:
             ax_km.set_ylabel("Kaplan-Meier Survival S(t) [%]", fontsize=10, fontweight="bold")
             ax_km.set_title("A. Kaplan-Meier BEP 44 Survival (95% CI)", fontsize=11, fontweight="bold")
             ax_km.set_ylim(-5, 105)
-            ax_km.set_xlim(0, 74)
+            ax_km.set_xlim(0, max(25.0, max_km_h * 1.06))
             ax_km.grid(True, linestyle=":", alpha=0.6)
             ax_km.legend(loc="lower left", fontsize=8.5, frameon=True)
 
-            # Panel B: Replica survival k_alive / K across 15m..72h with 95% CI
+            # Panel B: Replica survival k_alive / K across measured horizons with 95% CI
             by_label: Dict[str, Dict[str, Dict[str, Any]]] = defaultdict(dict)
             for r in retention:
                 by_label[r["horizon_label"]][r["republish_mode"]] = r
 
-            horizon_pairs = sorted(
+            measured_horizon_pairs = sorted(
+                {
+                    (r["horizon_label"], r["horizon_hours"])
+                    for r in retention
+                    if r.get("total_samples", 0) > 0
+                },
+                key=lambda item: item[1],
+            )
+            all_horizon_pairs = sorted(
                 {(r["horizon_label"], r["horizon_hours"]) for r in retention},
                 key=lambda item: item[1],
             )
+            horizon_pairs = measured_horizon_pairs or all_horizon_pairs
             horizons_labels = [hl for hl, _ in horizon_pairs] if horizon_pairs else [h[0] for h in CANONICAL_HORIZONS]
-            x_idx = list(range(len(horizons_labels)))
-            width = 0.25
-            offsets = {"NO_REPUBLISH": -width, "OWN_REPUBLISH": 0.0, "CROWD_REPUBLISH": width}
+            active_modes = [
+                m for m in REPUBLISH_MODES
+                if any(by_label.get(hl, {}).get(m, {}).get("total_samples", 0) > 0 for hl in horizons_labels)
+            ] or list(REPUBLISH_MODES)
 
-            for mode in REPUBLISH_MODES:
+            x_idx = list(range(len(horizons_labels)))
+            n_modes = len(active_modes)
+            width = 0.25 if n_modes >= 3 else (0.34 if n_modes == 2 else 0.5)
+            offsets = {
+                mode: (idx - (n_modes - 1) / 2.0) * width
+                for idx, mode in enumerate(active_modes)
+            }
+
+            for mode in active_modes:
                 label, color, _ = mode_styles[mode]
                 means = []
-                errs = []
+                low_errs = []
+                high_errs = []
                 for hl in horizons_labels:
                     rec = by_label.get(hl, {}).get(mode, {})
                     if rec.get("total_samples", 0) > 0:
-                        means.append(rec["mean_replica_survival_ratio"] * 100.0)
-                        errs.append(rec["replica_ci95_half"] * 100.0)
+                        mean_pct = rec["mean_replica_survival_ratio"] * 100.0
+                        half_pct = rec["replica_ci95_half"] * 100.0
+                        means.append(mean_pct)
+                        low_errs.append(min(mean_pct, half_pct))
+                        high_errs.append(min(max(0.0, 100.0 - mean_pct), half_pct))
                     else:
                         means.append(0.0)
-                        errs.append(0.0)
+                        low_errs.append(0.0)
+                        high_errs.append(0.0)
                 xs = [xi + offsets[mode] for xi in x_idx]
-                ax_rep.bar(xs, means, width=width, yerr=errs, capsize=3, color=color, alpha=0.85, label=label)
+                ax_rep.bar(
+                    xs,
+                    means,
+                    width=width,
+                    yerr=[low_errs, high_errs],
+                    capsize=3,
+                    color=color,
+                    alpha=0.85,
+                    label=label,
+                )
 
             ax_rep.set_xticks(x_idx)
             ax_rep.set_xticklabels(horizons_labels, fontsize=9)
             ax_rep.set_xlabel("Time Horizon Since Initial PUT", fontsize=10, fontweight="bold")
             ax_rep.set_ylabel("Replica Survival Ratio k_alive / K [%]", fontsize=10, fontweight="bold")
-            ax_rep.set_title("B. Replica Survival Distribution (15m - 72h)", fontsize=11, fontweight="bold")
+            span_label = f"{horizons_labels[0]} - {horizons_labels[-1]}" if len(horizons_labels) >= 2 else horizons_labels[0]
+            ax_rep.set_title(f"B. Replica Survival Distribution ({span_label})", fontsize=11, fontweight="bold")
             ax_rep.set_ylim(0, 110)
             ax_rep.grid(True, axis="y", linestyle=":", alpha=0.6)
             ax_rep.legend(loc="upper right", fontsize=8.5, frameon=True)
@@ -4192,7 +4251,10 @@ class ResearchAnalyzer:
                 ax_left.scatter(meas_x, meas_y, color="#D84315", s=70, zorder=5, label="Measured Profile Drain [uA]")
 
         for x, y, lam in zip(mean_delays_s, model_drain_uah, lambdas):
-            ax_left.annotate(f"1/{int(round(1.0/lam))}s", (x, y), textcoords="offset points", xytext=(0, 8), ha="center", fontsize=8)
+            if x <= 80.0:
+                ax_left.annotate(f"1/{int(round(1.0/lam))}s", (x, y), textcoords="offset points", xytext=(16, -12), ha="left", fontsize=8)
+            else:
+                ax_left.annotate(f"1/{int(round(1.0/lam))}s", (x, y), textcoords="offset points", xytext=(0, 8), ha="center", fontsize=8)
 
         oh_msg = hardware.get("energy_overhead_uah_per_delivered_msg", 0.0)
         deliv_msgs = hardware.get("delivered_real_messages", 0)
@@ -4302,7 +4364,7 @@ class ResearchAnalyzer:
             ax_cdf_c.set_title("A. Latency Convergence CDF (libp2p OOB vs BEP-44)", fontsize=10.5, fontweight="bold")
             ax_cdf_c.set_ylim(-5, 105)
             ax_cdf_c.grid(True, linestyle=":", alpha=0.6)
-            ax_cdf_c.legend(loc="upper left", fontsize=8.5, frameon=True)
+            ax_cdf_c.legend(loc="lower right", fontsize=8.5, frameon=True)
 
             oob_pts = [r for r in recs if r["layer"] in ("LIBP2P_OOB", "LIBP2P_KADEMLIA")]
             dht_pts = [r for r in recs if r["layer"] == "BEP44_DHT_FRAGMENTATION"]

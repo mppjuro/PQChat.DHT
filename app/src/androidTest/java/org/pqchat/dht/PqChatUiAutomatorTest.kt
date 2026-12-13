@@ -139,6 +139,12 @@ class PqChatUiAutomatorTest {
      * launcher Intent (`ACTION_MAIN` + `CATEGORY_LAUNCHER`), preventing `onNewIntent`/`setIntent`
      * from causing `ActivityScenario.activityMatchesIntent()` to drop lifecycle events.
      */
+    private inline fun runQuietly(block: () -> Unit) {
+        try {
+            block()
+        } catch (_: Throwable) {}
+    }
+
     private fun createMatchingMainIntent(context: android.content.Context): android.content.Intent {
         return android.content.Intent.makeMainActivity(
             android.content.ComponentName(context, MainActivity::class.java)
@@ -150,19 +156,19 @@ class PqChatUiAutomatorTest {
     }
 
     private fun dismissSystemOverlaysIfNeeded() {
-        runCatching {
+        runQuietly {
             uiDevice.findObject(By.res("android", "aerr_wait"))?.click()
         }
-        runCatching {
+        runQuietly {
             uiDevice.findObject(By.res("android", "aerr_close"))?.click()
         }
-        runCatching {
+        runQuietly {
             uiDevice.executeShellCommand("am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS")
         }
-        runCatching {
+        runQuietly {
             uiDevice.executeShellCommand("cmd statusbar collapse")
         }
-        runCatching {
+        runQuietly {
             uiDevice.executeShellCommand("wm dismiss-keyguard")
         }
     }
@@ -173,12 +179,12 @@ class PqChatUiAutomatorTest {
             val context = instrumentation.targetContext
             val km = context.getSystemService(android.content.Context.KEYGUARD_SERVICE) as? android.app.KeyguardManager
             if (!uiDevice.isScreenOn || km?.isKeyguardLocked == true) {
-                runCatching { uiDevice.wakeUp() }
-                runCatching { uiDevice.executeShellCommand("wm dismiss-keyguard") }
+                runQuietly { uiDevice.wakeUp() }
+                runQuietly { uiDevice.executeShellCommand("wm dismiss-keyguard") }
                 if (km?.isKeyguardLocked == true) {
-                    runCatching { uiDevice.executeShellCommand("input keyevent 82") }
+                    runQuietly { uiDevice.executeShellCommand("input keyevent 82") }
                     Thread.sleep(150)
-                    runCatching { uiDevice.executeShellCommand("wm dismiss-keyguard") }
+                    runQuietly { uiDevice.executeShellCommand("wm dismiss-keyguard") }
                 }
             }
             var activity = getCurrentResumedActivity() as? MainActivity
@@ -202,7 +208,7 @@ class PqChatUiAutomatorTest {
             }
             val intent = createMatchingMainIntent(context)
             context.startActivity(intent)
-            runCatching { uiDevice.waitForIdle(500L) }
+            runQuietly { uiDevice.waitForIdle(500L) }
             var attempts = 0
             while (attempts < 50) {
                 activity = getCurrentResumedActivity() as? MainActivity
@@ -213,10 +219,10 @@ class PqChatUiAutomatorTest {
                 }
                 if (activity != null && hasFocus && km?.isKeyguardLocked != true) break
                 if (attempts == 10 || attempts == 25) {
-                    runCatching { uiDevice.wakeUp() }
+                    runQuietly { uiDevice.wakeUp() }
                     dismissSystemOverlaysIfNeeded()
                     if (km?.isKeyguardLocked == true) {
-                        runCatching { uiDevice.executeShellCommand("input keyevent 82") }
+                        runQuietly { uiDevice.executeShellCommand("input keyevent 82") }
                     }
                     if (activity == null) {
                         context.startActivity(intent)
@@ -244,10 +250,10 @@ class PqChatUiAutomatorTest {
             var lastOverlayDismissMs = 0L
             while (System.currentTimeMillis() < deadline) {
                 if (!uiDevice.isScreenOn || km?.isKeyguardLocked == true) {
-                    runCatching { uiDevice.wakeUp() }
-                    runCatching { uiDevice.executeShellCommand("wm dismiss-keyguard") }
+                    runQuietly { uiDevice.wakeUp() }
+                    runQuietly { uiDevice.executeShellCommand("wm dismiss-keyguard") }
                     if (km?.isKeyguardLocked == true) {
-                        runCatching { uiDevice.executeShellCommand("input keyevent 82") }
+                        runQuietly { uiDevice.executeShellCommand("input keyevent 82") }
                     }
                 }
                 var hasResumedMain = false
@@ -280,7 +286,7 @@ class PqChatUiAutomatorTest {
                     lastRelaunchMs = now
                     dismissSystemOverlaysIfNeeded()
                     val intent = createMatchingMainIntent(context)
-                    runCatching { context.startActivity(intent) }
+                    runQuietly { context.startActivity(intent) }
                 }
                 Thread.sleep(100)
             }
@@ -339,17 +345,17 @@ class PqChatUiAutomatorTest {
         uiDevice = UiDevice.getInstance(InstrumentationRegistry.getInstrumentation())
         if (!deviceSettingsConfigured) {
             deviceSettingsConfigured = true
-            runCatching { uiDevice.executeShellCommand("settings put global hide_error_dialogs 1") }
-            runCatching { uiDevice.executeShellCommand("settings put global heads_up_notifications_enabled 0") }
-            runCatching { uiDevice.executeShellCommand("settings put secure immersive_mode_confirmations confirmed") }
-            runCatching { uiDevice.executeShellCommand("settings put system screen_off_timeout 2147483647") }
-            runCatching { uiDevice.executeShellCommand("svc power stayon true") }
+            runQuietly { uiDevice.executeShellCommand("settings put global hide_error_dialogs 1") }
+            runQuietly { uiDevice.executeShellCommand("settings put global heads_up_notifications_enabled 0") }
+            runQuietly { uiDevice.executeShellCommand("settings put secure immersive_mode_confirmations confirmed") }
+            runQuietly { uiDevice.executeShellCommand("settings put system screen_off_timeout 2147483647") }
+            runQuietly { uiDevice.executeShellCommand("svc power stayon true") }
         }
-        runCatching { uiDevice.wakeUp() }
+        runQuietly { uiDevice.wakeUp() }
         if (uiDevice.displayRotation != android.view.Surface.ROTATION_0) {
-            runCatching { uiDevice.setOrientationNatural() }
+            runQuietly { uiDevice.setOrientationNatural() }
         }
-        runCatching { uiDevice.unfreezeRotation() }
+        runQuietly { uiDevice.unfreezeRotation() }
         org.pqchat.dht.crypto.KeystoreCrypto.setTestSecretKey(TEST_MASTER_KEY)
         org.pqchat.dht.dht.leaf.DhtLeafNode.isTestLoopbackMode = true
 
@@ -390,11 +396,11 @@ class PqChatUiAutomatorTest {
         SecureScreenConfig.isEnabled = false
         VoiceRecorder.isSyntheticAudioTestMode = false
         VoicePlayer.isSyntheticAudioTestMode = false
-        runCatching { uiDevice.wakeUp() }
+        runQuietly { uiDevice.wakeUp() }
         if (uiDevice.displayRotation != android.view.Surface.ROTATION_0) {
-            runCatching { uiDevice.setOrientationNatural() }
+            runQuietly { uiDevice.setOrientationNatural() }
         }
-        runCatching { uiDevice.unfreezeRotation() }
+        runQuietly { uiDevice.unfreezeRotation() }
         org.pqchat.dht.crypto.KeystoreCrypto.setTestSecretKey(TEST_MASTER_KEY)
         org.pqchat.dht.dht.leaf.DhtLeafNode.isTestLoopbackMode = true
         try {
@@ -449,7 +455,7 @@ class PqChatUiAutomatorTest {
             androidx.test.espresso.Espresso.closeSoftKeyboard()
         } catch (_: Throwable) {}
         // Bounded idle wait avoids 10s stalls on live 20ms waveform or 1s countdown AccessibilityEvents
-        runCatching { uiDevice.waitForIdle(300L) }
+        runQuietly { uiDevice.waitForIdle(300L) }
         Thread.sleep(if (hadKeyboard) 180L else 60L)
         composeTestRule.waitForIdle()
     }
@@ -499,7 +505,7 @@ class PqChatUiAutomatorTest {
         val startY = (height * 0.75f).toInt()
         val endY = (height * 0.25f).toInt()
         uiDevice.swipe(startX, startY, startX, endY, steps)
-        runCatching { uiDevice.waitForIdle(300L) }
+        runQuietly { uiDevice.waitForIdle(300L) }
         composeTestRule.waitForIdle()
     }
 
@@ -514,7 +520,7 @@ class PqChatUiAutomatorTest {
         val startY = (height * 0.25f).toInt()
         val endY = (height * 0.75f).toInt()
         uiDevice.swipe(startX, startY, startX, endY, steps)
-        runCatching { uiDevice.waitForIdle(300L) }
+        runQuietly { uiDevice.waitForIdle(300L) }
         composeTestRule.waitForIdle()
     }
 
@@ -529,7 +535,7 @@ class PqChatUiAutomatorTest {
         val startY = (height * 0.35f).toInt()
         val endY = (height * 0.85f).toInt()
         uiDevice.swipe(startX, startY, startX, endY, steps)
-        runCatching { uiDevice.waitForIdle(300L) }
+        runQuietly { uiDevice.waitForIdle(300L) }
         composeTestRule.waitForIdle()
     }
 
@@ -575,7 +581,7 @@ class PqChatUiAutomatorTest {
             try {
                 uiDevice.click(clampedX, clampedY)
             } catch (_: Throwable) {}
-            runCatching { uiDevice.waitForIdle(300L) }
+            runQuietly { uiDevice.waitForIdle(300L) }
         }
 
         composeTestRule.waitForIdle()
@@ -619,7 +625,7 @@ class PqChatUiAutomatorTest {
         }
         val nodeInteraction = composeTestRule.onAllNodes(matcher, useUnmergedTree = true).onFirst()
         if (scrollIntoView) {
-            runCatching {
+            runQuietly {
                 nodeInteraction.performScrollTo()
                 dismissKeyboardAndWait()
             }
@@ -654,7 +660,7 @@ class PqChatUiAutomatorTest {
             .coerceIn(1, uiDevice.displayHeight - 2)
         val tapped = uiDevice.click(centerX, centerY)
         assertTrue("Physical UiDevice.click failed at ($centerX, $centerY) bounds=$bounds", tapped)
-        runCatching { uiDevice.waitForIdle(300L) }
+        runQuietly { uiDevice.waitForIdle(300L) }
         Thread.sleep(60)
         composeTestRule.waitForIdle()
         return bounds
@@ -686,7 +692,7 @@ class PqChatUiAutomatorTest {
             }
             swipeUpPhysical(steps = 18)
         }
-        runCatching {
+        runQuietly {
             composeTestRule.onAllNodes(matcher, useUnmergedTree = true).onFirst().performScrollTo()
         }
         composeTestRule.waitUntil(timeoutMillis = 10_000) {
@@ -772,7 +778,7 @@ class PqChatUiAutomatorTest {
         val (x1, y1) = computeDisplayCoordinate(startRx, startRy)
         val (x2, y2) = computeDisplayCoordinate(endRx, endRy)
         uiDevice.swipe(x1, y1, x2, y2, steps)
-        runCatching { uiDevice.waitForIdle(300L) }
+        runQuietly { uiDevice.waitForIdle(300L) }
         composeTestRule.waitForIdle()
     }
 
@@ -792,7 +798,7 @@ class PqChatUiAutomatorTest {
         }
         val nodeInteraction = composeTestRule.onAllNodes(matcher, useUnmergedTree = true).onFirst()
         if (scrollIntoView) {
-            runCatching {
+            runQuietly {
                 nodeInteraction.performScrollTo()
                 dismissKeyboardAndWait()
             }
@@ -804,7 +810,7 @@ class PqChatUiAutomatorTest {
         val centerY = (bounds.top + bounds.height / 2f).toInt().coerceIn(1, uiDevice.displayHeight - 2)
         val pressed = uiDevice.swipe(centerX, centerY, centerX, centerY, holdSteps.coerceAtLeast(10))
         assertTrue("Physical long-press failed at ($centerX, $centerY)", pressed)
-        runCatching { uiDevice.waitForIdle(300L) }
+        runQuietly { uiDevice.waitForIdle(300L) }
         Thread.sleep(80)
         composeTestRule.waitForIdle()
         return bounds
@@ -991,11 +997,11 @@ class PqChatUiAutomatorTest {
             composeTestRule.onAllNodesWithTag("handshake_bob_name_input").fetchSemanticsNodes().isNotEmpty()
         }
         dismissKeyboardAndWait()
-        runCatching {
+        runQuietly {
             composeTestRule.onNodeWithTag("handshake_bob_name_input").performScrollTo()
         }
         composeTestRule.onNodeWithTag("handshake_bob_name_input").assertIsDisplayed()
-        runCatching {
+        runQuietly {
             composeTestRule.onNodeWithTag("handshake_gallery_button").performScrollTo()
         }
         composeTestRule.onNodeWithTag("handshake_gallery_button").assertIsDisplayed()
@@ -1005,7 +1011,7 @@ class PqChatUiAutomatorTest {
         composeTestRule.waitUntil(timeoutMillis = 15_000) {
             composeTestRule.onAllNodesWithTag("handshake_alice_name_input").fetchSemanticsNodes().isNotEmpty()
         }
-        runCatching {
+        runQuietly {
             composeTestRule.onNodeWithTag("handshake_alice_name_input").performScrollTo()
         }
         composeTestRule.onNodeWithTag("handshake_alice_name_input").assertIsDisplayed()
@@ -1015,7 +1021,7 @@ class PqChatUiAutomatorTest {
         composeTestRule.waitUntil(timeoutMillis = 15_000) {
             composeTestRule.onAllNodesWithTag("handshake_bob_name_input").fetchSemanticsNodes().isNotEmpty()
         }
-        runCatching {
+        runQuietly {
             composeTestRule.onNodeWithTag("handshake_bob_name_input").performScrollTo()
         }
         composeTestRule.onNodeWithTag("handshake_bob_name_input").assertIsDisplayed()
@@ -1523,7 +1529,7 @@ class PqChatUiAutomatorTest {
             composeTestRule.onAllNodesWithText(noteMsg, substring = true, useUnmergedTree = true)
                 .fetchSemanticsNodes().isNotEmpty()
         }
-        runCatching {
+        runQuietly {
             composeTestRule.onNodeWithText(noteMsg, substring = true, useUnmergedTree = true).performScrollTo()
         }
         composeTestRule.onAllNodesWithText(noteMsg, substring = true, useUnmergedTree = true)
@@ -1653,7 +1659,7 @@ class PqChatUiAutomatorTest {
         composeTestRule.waitUntil(timeoutMillis = 10_000) {
             composeTestRule.onAllNodesWithTag("handshake_share_stego_button").fetchSemanticsNodes().isNotEmpty()
         }
-        runCatching {
+        runQuietly {
             composeTestRule.onNodeWithTag("handshake_share_stego_button").performScrollTo()
         }
         composeTestRule.onNodeWithTag("handshake_share_stego_button").assertIsDisplayed()
@@ -1663,7 +1669,7 @@ class PqChatUiAutomatorTest {
         composeTestRule.waitUntil(timeoutMillis = 15_000) {
             composeTestRule.onAllNodesWithTag("handshake_gallery_button").fetchSemanticsNodes().isNotEmpty()
         }
-        runCatching {
+        runQuietly {
             composeTestRule.onNodeWithTag("handshake_gallery_button").performScrollTo()
         }
         composeTestRule.onNodeWithTag("handshake_gallery_button").assertIsDisplayed()
@@ -1810,7 +1816,7 @@ class PqChatUiAutomatorTest {
             composeTestRule.onAllNodesWithText("Settings").fetchSemanticsNodes().isNotEmpty()
         }
 
-        runCatching {
+        runQuietly {
             composeTestRule.onNodeWithTag("settings_research_telemetry_switch").performScrollTo()
         }
         clickTagByPixelCoordinates("settings_research_telemetry_switch")
@@ -1829,18 +1835,18 @@ class PqChatUiAutomatorTest {
         // -----------------------------------------------------------------
         // C. Safety Canary (0x0B) Physical Clicks
         // -----------------------------------------------------------------
-        runCatching {
+        runQuietly {
             composeTestRule.onNodeWithTag("settings_dead_man_switch_toggle").performScrollTo()
         }
         clickTagByPixelCoordinates("settings_dead_man_switch_toggle")
         assertTrue(composeTestRule.activity.viewModel.isDeadManSwitchEnabled.value)
 
-        runCatching {
+        runQuietly {
             composeTestRule.onNodeWithTag("settings_dead_man_checkin_button").performScrollTo()
         }
         clickTagByPixelCoordinates("settings_dead_man_checkin_button")
 
-        runCatching {
+        runQuietly {
             composeTestRule.onNodeWithTag("settings_emergency_sos_button").performScrollTo()
         }
         clickTagByPixelCoordinates("settings_emergency_sos_button")
@@ -2212,7 +2218,7 @@ class PqChatUiAutomatorTest {
         assertTrue("Exported ZIP must include CSV telemetry", entries.any { it.endsWith(".csv") })
 
         // Dismiss system share chooser overlay and restore activity focus
-        runCatching { uiDevice.pressBack() }
+        runQuietly { uiDevice.pressBack() }
         ensureActivityInForeground()
 
         // 5. Disable telemetry switch cleanly
@@ -2269,7 +2275,7 @@ class PqChatUiAutomatorTest {
 
             // 4. Physical screen rotation (Landscape -> Natural Portrait) preserves ChatScreen & FLAG_SECURE
             uiDevice.setOrientationLeft()
-            runCatching { uiDevice.waitForIdle(1_000L) }
+            runQuietly { uiDevice.waitForIdle(1_000L) }
             composeTestRule.waitForIdle()
             composeTestRule.waitUntil(timeoutMillis = 15_000) {
                 getCurrentResumedActivity() != null &&
@@ -2280,7 +2286,7 @@ class PqChatUiAutomatorTest {
 
             uiDevice.setOrientationNatural()
             uiDevice.unfreezeRotation()
-            runCatching { uiDevice.waitForIdle(1_000L) }
+            runQuietly { uiDevice.waitForIdle(1_000L) }
             composeTestRule.waitForIdle()
             composeTestRule.waitUntil(timeoutMillis = 15_000) {
                 getCurrentResumedActivity() != null &&
@@ -2297,7 +2303,7 @@ class PqChatUiAutomatorTest {
 
             // 5. Lifecycle transitions: ON_STOP -> BACKGROUND_IDLE -> DOZE_SLEEP -> FOREGROUND
             uiDevice.pressHome()
-            runCatching { uiDevice.waitForIdle(1_000L) }
+            runQuietly { uiDevice.waitForIdle(1_000L) }
             composeTestRule.waitUntil(timeoutMillis = 15_000) {
                 app.lifecycleCoordinator.currentState == AdaptivePollingManager.PollingState.BACKGROUND_IDLE
             }
@@ -2326,7 +2332,7 @@ class PqChatUiAutomatorTest {
             while (System.currentTimeMillis() < wakeDeadline && !ScreenStateReceiver.isScreenInteractive(context)) {
                 Thread.sleep(50)
             }
-            runCatching { uiDevice.executeShellCommand("wm dismiss-keyguard") }
+            runQuietly { uiDevice.executeShellCommand("wm dismiss-keyguard") }
             ensureActivityInForeground()
             awaitSteadyResumedMainActivity()
             composeTestRule.waitUntil(timeoutMillis = 15_000) {
@@ -2336,12 +2342,12 @@ class PqChatUiAutomatorTest {
             }
         } finally {
             SecureScreenConfig.isEnabled = false
-            runCatching { uiDevice.wakeUp() }
-            runCatching { uiDevice.executeShellCommand("wm dismiss-keyguard") }
+            runQuietly { uiDevice.wakeUp() }
+            runQuietly { uiDevice.executeShellCommand("wm dismiss-keyguard") }
             if (uiDevice.displayRotation != android.view.Surface.ROTATION_0) {
-                runCatching { uiDevice.setOrientationNatural() }
+                runQuietly { uiDevice.setOrientationNatural() }
             }
-            runCatching { uiDevice.unfreezeRotation() }
+            runQuietly { uiDevice.unfreezeRotation() }
             ensureActivityInForeground()
             awaitSteadyResumedMainActivity()
         }
@@ -2377,7 +2383,7 @@ class PqChatUiAutomatorTest {
 
             // Rotate to landscape (left) -> verify QR card, FLAG_SECURE, and ViewModel key state survive
             uiDevice.setOrientationLeft()
-            runCatching { uiDevice.waitForIdle(1_000L) }
+            runQuietly { uiDevice.waitForIdle(1_000L) }
             composeTestRule.waitForIdle()
             composeTestRule.waitUntil(timeoutMillis = 15_000) {
                 getCurrentResumedActivity() != null &&
@@ -2393,7 +2399,7 @@ class PqChatUiAutomatorTest {
             // Rotate back to natural portrait -> verify QR card and state still intact
             uiDevice.setOrientationNatural()
             uiDevice.unfreezeRotation()
-            runCatching { uiDevice.waitForIdle(1_000L) }
+            runQuietly { uiDevice.waitForIdle(1_000L) }
             composeTestRule.waitForIdle()
             composeTestRule.waitUntil(timeoutMillis = 15_000) {
                 getCurrentResumedActivity() != null &&
@@ -2428,7 +2434,7 @@ class PqChatUiAutomatorTest {
             assertNotNull("selectedContactId must be active in ChatScreen", expectedContactId)
 
             uiDevice.setOrientationLeft()
-            runCatching { uiDevice.waitForIdle(1_000L) }
+            runQuietly { uiDevice.waitForIdle(1_000L) }
             composeTestRule.waitForIdle()
             composeTestRule.waitUntil(timeoutMillis = 15_000) {
                 getCurrentResumedActivity() != null &&
@@ -2441,7 +2447,7 @@ class PqChatUiAutomatorTest {
 
             uiDevice.setOrientationNatural()
             uiDevice.unfreezeRotation()
-            runCatching { uiDevice.waitForIdle(1_000L) }
+            runQuietly { uiDevice.waitForIdle(1_000L) }
             composeTestRule.waitForIdle()
             composeTestRule.waitUntil(timeoutMillis = 15_000) {
                 getCurrentResumedActivity() != null &&
@@ -2456,9 +2462,9 @@ class PqChatUiAutomatorTest {
         } finally {
             SecureScreenConfig.isEnabled = false
             if (uiDevice.displayRotation != android.view.Surface.ROTATION_0) {
-                runCatching { uiDevice.setOrientationNatural() }
+                runQuietly { uiDevice.setOrientationNatural() }
             }
-            runCatching { uiDevice.unfreezeRotation() }
+            runQuietly { uiDevice.unfreezeRotation() }
             ensureActivityInForeground()
             awaitSteadyResumedMainActivity()
         }
@@ -2486,18 +2492,18 @@ class PqChatUiAutomatorTest {
 
             // 2. Background app -> BACKGROUND_IDLE
             uiDevice.pressHome()
-            runCatching { uiDevice.waitForIdle(1_000L) }
+            runQuietly { uiDevice.waitForIdle(1_000L) }
             composeTestRule.waitUntil(timeoutMillis = 15_000) {
                 app.lifecycleCoordinator.currentState == AdaptivePollingManager.PollingState.BACKGROUND_IDLE
             }
             assertEquals(AdaptivePollingManager.PollingState.BACKGROUND_IDLE, app.lifecycleCoordinator.currentState)
 
             // 3. Enter screen-off + Android deep Doze (dumpsys deviceidle force-idle) -> DOZE_SLEEP
-            runCatching { uiDevice.executeShellCommand("dumpsys battery unplug") }
+            runQuietly { uiDevice.executeShellCommand("dumpsys battery unplug") }
             if (ScreenStateReceiver.isScreenInteractive(context)) {
                 uiDevice.sleep()
             }
-            runCatching { uiDevice.executeShellCommand("dumpsys deviceidle force-idle") }
+            runQuietly { uiDevice.executeShellCommand("dumpsys deviceidle force-idle") }
             val sleepDeadline = System.currentTimeMillis() + 5_000L
             while (System.currentTimeMillis() < sleepDeadline &&
                 app.lifecycleCoordinator.currentState != AdaptivePollingManager.PollingState.DOZE_SLEEP
@@ -2512,14 +2518,14 @@ class PqChatUiAutomatorTest {
             assertEquals(AdaptivePollingManager.PollingState.DOZE_SLEEP, app.lifecycleCoordinator.currentState)
 
             // 4. Exit Doze, wake screen, and verify polling coordinator restores foreground state
-            runCatching { uiDevice.executeShellCommand("dumpsys deviceidle unforce") }
-            runCatching { uiDevice.executeShellCommand("dumpsys battery reset") }
+            runQuietly { uiDevice.executeShellCommand("dumpsys deviceidle unforce") }
+            runQuietly { uiDevice.executeShellCommand("dumpsys battery reset") }
             uiDevice.wakeUp()
             val wakeDeadline = System.currentTimeMillis() + 3_000L
             while (System.currentTimeMillis() < wakeDeadline && !ScreenStateReceiver.isScreenInteractive(context)) {
                 Thread.sleep(50)
             }
-            runCatching { uiDevice.executeShellCommand("wm dismiss-keyguard") }
+            runQuietly { uiDevice.executeShellCommand("wm dismiss-keyguard") }
             if (app.lifecycleCoordinator.currentState == AdaptivePollingManager.PollingState.DOZE_SLEEP) {
                 InstrumentationRegistry.getInstrumentation().runOnMainSync {
                     app.lifecycleCoordinator.notifyScreenOn()
@@ -2558,10 +2564,10 @@ class PqChatUiAutomatorTest {
                 composeTestRule.onAllNodesWithText("PQChat.DHT").fetchSemanticsNodes().isNotEmpty()
             }
         } finally {
-            runCatching { uiDevice.executeShellCommand("dumpsys deviceidle unforce") }
-            runCatching { uiDevice.executeShellCommand("dumpsys battery reset") }
-            runCatching { uiDevice.wakeUp() }
-            runCatching { uiDevice.executeShellCommand("wm dismiss-keyguard") }
+            runQuietly { uiDevice.executeShellCommand("dumpsys deviceidle unforce") }
+            runQuietly { uiDevice.executeShellCommand("dumpsys battery reset") }
+            runQuietly { uiDevice.wakeUp() }
+            runQuietly { uiDevice.executeShellCommand("wm dismiss-keyguard") }
             ensureActivityInForeground()
             awaitSteadyResumedMainActivity()
         }
