@@ -319,6 +319,60 @@ class TestE2eOrchestratorAndWorkflows(unittest.TestCase):
                 self.assertIsNotNone(adj_bounds)
                 self.assertLess((adj_bounds[0] + adj_bounds[2]) // 2, 890)
 
+            # API 29 DocumentsUI empty-state view inside dir_list must be rejected (never tap center 540,1505)
+            api29_empty_state_xml = ET.fromstring(
+                '<hierarchy>'
+                '<node package="com.android.documentsui" resource-id="com.android.documentsui:id/dir_list" '
+                'bounds="[0,736][1080,2274]">'
+                '<node package="com.android.documentsui" class="android.widget.LinearLayout" '
+                'bounds="[0,736][1080,2274]" clickable="false">'
+                '<node package="com.android.documentsui" resource-id="com.android.documentsui:id/message" '
+                'text="No items" bounds="[200,1450][880,1560]" />'
+                '</node>'
+                '</node>'
+                '</hierarchy>'
+            )
+            with patch.object(dev, "dump_ui", return_value=api29_empty_state_xml):
+                self.assertIsNone(dev._find_gallery_image_node("pqchat-e2e-081db38860db4978a6fb81703787b458.png"))
+
+            # Oversized container inside dir_list without empty-state text must also be rejected
+            api29_oversized_container_xml = ET.fromstring(
+                '<hierarchy>'
+                '<node package="com.android.documentsui" resource-id="com.android.documentsui:id/dir_list" '
+                'bounds="[0,736][1080,2274]">'
+                '<node package="com.android.documentsui" class="android.widget.FrameLayout" '
+                'bounds="[0,736][1080,2274]" clickable="true" />'
+                '</node>'
+                '</hierarchy>'
+            )
+            with patch.object(dev, "dump_ui", return_value=api29_oversized_container_xml):
+                self.assertIsNone(dev._find_gallery_image_node("pqchat-e2e-081db38860db4978a6fb81703787b458.png"))
+
+            # Pass 2b: preview_icon naming the staged file takes priority over generic dir_list children
+            api29_named_preview_xml = ET.fromstring(
+                '<hierarchy>'
+                '<node package="com.android.documentsui" resource-id="com.android.documentsui:id/dir_list" '
+                'bounds="[0,231][1080,2274]">'
+                '<node package="com.android.documentsui" class="android.widget.LinearLayout" '
+                'bounds="[0,300][1080,460]" clickable="true">'
+                '<node package="com.android.documentsui" resource-id="android:id/title" '
+                'text="other_photo.png" bounds="[180,330][860,390]" />'
+                '</node>'
+                '<node package="com.android.documentsui" class="android.widget.LinearLayout" '
+                'bounds="[0,580][1080,740]" clickable="true">'
+                '<node package="com.android.documentsui" resource-id="com.android.documentsui:id/preview_icon" '
+                'content-desc="Preview the file pqchat-e2e-4211dff9d3fd4b508f457d6223db6124.png" '
+                'bounds="[890,595][1016,721]" clickable="true" />'
+                '</node>'
+                '</node>'
+                '</hierarchy>'
+            )
+            with patch.object(dev, "dump_ui", return_value=api29_named_preview_xml):
+                named_bounds = dev._find_gallery_image_node("pqchat-e2e-4211dff9d3fd4b508f457d6223db6124.png")
+                self.assertIsNotNone(named_bounds)
+                self.assertEqual((named_bounds[1], named_bounds[3]), (595, 721))
+                self.assertLess((named_bounds[0] + named_bounds[2]) // 2, 890)
+
     def test_scan_pairing_image_uses_mediastore_call_and_dismisses_picker_on_failure(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             img = Path(tmpdir) / "pairing.png"
@@ -347,7 +401,10 @@ class TestE2eOrchestratorAndWorkflows(unittest.TestCase):
             self.assertFalse(ok)
             self.assertGreaterEqual(dismiss_mock.call_count, 2)
             self.assertTrue(any("content call --uri content://media --method scan_file --arg /sdcard/Pictures/" in c for c in shell_cmds))
+            self.assertTrue(any("content call --uri content://media --method scan_file --arg /sdcard/Download/" in c for c in shell_cmds))
+            self.assertTrue(any("am force-stop com.android.documentsui" in c for c in shell_cmds))
             self.assertTrue(any(c.startswith("rm -f /sdcard/Pictures/pqchat-e2e-") for c in shell_cmds))
+            self.assertTrue(any(c.startswith("rm -f /sdcard/Download/pqchat-e2e-") for c in shell_cmds))
 
 
 if __name__ == "__main__":

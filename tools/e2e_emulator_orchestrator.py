@@ -1685,6 +1685,13 @@ logcat -c
         self.shell(f"content call --uri content://media --method scan_file --arg {file_path}")
         self.shell(f"am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d file://{file_path}")
 
+    def refresh_documents_picker_cache(self):
+        """Force-stop DocumentsUI before opening the picker so ProvidersCache reloads fresh roots."""
+        self.shell(
+            "am force-stop com.android.documentsui 2>/dev/null; "
+            "am force-stop com.google.android.documentsui 2>/dev/null || true"
+        )
+
     def _find_gallery_image_node(self, filename: str) -> Optional[Tuple[int, int, int, int]]:
         """Finds the staged pairing image tile across Android DocumentsUI and PhotoPicker."""
         root = self.dump_ui()
@@ -1740,6 +1747,36 @@ logcat -c
                 return bounds
             return None
 
+        empty_state_phrases = (
+            "no items",
+            "nothing here",
+            "no files",
+            "no photos",
+            "no images",
+            "no recent",
+        )
+
+        def _has_empty_state_text(node: ET.Element) -> bool:
+            for desc in node.iter("node"):
+                t = (desc.attrib.get("text") or "").strip().lower()
+                d = (desc.attrib.get("content-desc") or "").strip().lower()
+                if any(phrase in t or phrase in d for phrase in empty_state_phrases):
+                    return True
+            return False
+
+        item_meta_ids = (
+            "title",
+            "icon_thumb",
+            "icon_thumbnail",
+            "thumbnail",
+            "preview_icon",
+            "date",
+            "size",
+            "summary",
+            "mime_type",
+        )
+        max_item_height = int(self.screen_height * 0.55)
+
         # Pass 1: exact thumbnail resource IDs across DocumentsUI (API 29-35) and PhotoPicker.
         thumb_ids = ("icon_thumb", "icon_thumbnail", "thumbnail", "icon_mime_lg", "icon_mime_sm")
         for wanted_id in thumb_ids:
@@ -1783,24 +1820,43 @@ logcat -c
 
         # Pass 4: DocumentsUI item_root or large grid tile fallback.
         for node in root.iter("node"):
-            if _is_excluded_picker_chrome(node):
+            if _is_excluded_picker_chrome(node) or _has_empty_state_text(node):
                 continue
             if node.attrib.get("package", "") not in picker_pkgs:
                 continue
             if _short_id(node) == "item_root":
                 bounds = _valid_bounds(node)
-                if bounds and (bounds[2] - bounds[0]) >= 80 and (bounds[3] - bounds[1]) >= 80:
+                if (
+                    bounds
+                    and (bounds[2] - bounds[0]) >= 80
+                    and 80 <= (bounds[3] - bounds[1]) < max_item_height
+                ):
                     return bounds
 
+        # Pass 4a: preview_icon whose content-desc names the staged file (API 29 DocumentsUI) — tap to its left.
+        for node in root.iter("node"):
+            if node.attrib.get("package", "") not in picker_pkgs:
+                continue
+            if _short_id(node) != "preview_icon":
+                continue
+            desc_lower = (node.attrib.get("content-desc") or "").strip().lower()
+            if (
+                filename_lower in desc_lower
+                or (len(filename_prefix) >= 10 and filename_prefix in desc_lower)
+            ):
+                pb = _valid_bounds(node)
+                if pb and pb[0] >= 200 and pb[1] >= 150 and pb[3] <= self.screen_height - 80:
+                    return (max(40, pb[0] - 360), pb[1], max(120, pb[0] - 24), pb[3])
+
         # Pass 4b: DocumentsUI dir_list direct children (grid cards or full-width list rows),
-        # trimming the right edge if a corner/row preview_icon is present.
+        # rejecting oversized/empty-state containers and trimming the right edge if a preview_icon is present.
         for node in root.iter("node"):
             if node.attrib.get("package", "") not in picker_pkgs:
                 continue
             if _short_id(node) != "dir_list":
                 continue
             for child in list(node):
-                if child.tag != "node" or _is_excluded_picker_chrome(child):
+                if child.tag != "node" or _is_excluded_picker_chrome(child) or _has_empty_state_text(child):
                     continue
                 bounds = _valid_bounds(child)
                 if not bounds:
@@ -1808,7 +1864,16 @@ logcat -c
                 left, top, right, bottom = bounds
                 w = right - left
                 h = bottom - top
-                if w < 120 or h < 90 or top < 150 or bottom > self.screen_height - 80:
+                if w < 120 or h < 90 or h >= max_item_height or top < 150 or bottom > self.screen_height - 80:
+                    continue
+                has_selectable_or_meta = (
+                    child.attrib.get("clickable") == "true"
+                    or any(
+                        desc_node.attrib.get("clickable") == "true" or _short_id(desc_node) in item_meta_ids
+                        for desc_node in child.iter("node")
+                    )
+                )
+                if not has_selectable_or_meta:
                     continue
                 for desc_node in child.iter("node"):
                     if _short_id(desc_node) == "preview_icon":
@@ -1864,10 +1929,14 @@ logcat -c
         """Pass an image to the app's Android QR gallery decoder and remove the staged image."""
         filename = f"pqchat-e2e-{uuid.uuid4().hex}.png"
         remote_path = f"/sdcard/Pictures/{filename}"
+        download_path = f"/sdcard/Download/{filename}"
         try:
-            self.checked("shell", "mkdir -p /sdcard/Pictures")
+            self.checked("shell", "mkdir -p /sdcard/Pictures /sdcard/Download")
             self.push_file(image_path, remote_path)
+            self.push_file(image_path, download_path)
             self.broadcast_media_scan(remote_path)
+            self.broadcast_media_scan(download_path)
+            self.refresh_documents_picker_cache()
             self.sleep(1.0)
             if not self.click_element(test_tag="handshake_gallery_button", text="Scan QR"):
                 return False
@@ -1900,6 +1969,8 @@ logcat -c
                 print(f"[{self.name}] Gallery thumbnail not yet visible; re-indexing MediaStore and reopening picker...", flush=True)
                 self._dismiss_external_picker()
                 self.broadcast_media_scan(remote_path)
+                self.broadcast_media_scan(download_path)
+                self.refresh_documents_picker_cache()
                 self.sleep(1.0)
                 if not self.click_element(test_tag="handshake_gallery_button", text="Scan QR"):
                     return False
@@ -1935,7 +2006,9 @@ logcat -c
         finally:
             self._dismiss_external_picker()
             self.shell(f"rm -f {remote_path}")
+            self.shell(f"rm -f {download_path}")
             self.broadcast_media_scan(remote_path)
+            self.broadcast_media_scan(download_path)
 
     def clear_data(self, package: str = "org.pqchat.dht"):
         """Clear all application data and preferences for the specified Android package."""
@@ -2659,10 +2732,14 @@ class MultiEmulatorOrchestrator:
             rng = random.Random(seed)
             Image.frombytes("RGB", (56, 56), rng.randbytes(56 * 56 * 3)).save(source)
             remote = f"/sdcard/Pictures/{source.name}"
+            download_remote = f"/sdcard/Download/{source.name}"
             try:
-                alice.checked("shell", "mkdir", "-p", "/sdcard/Pictures")
+                alice.checked("shell", "mkdir", "-p", "/sdcard/Pictures", "/sdcard/Download")
                 alice.push_file(source, remote)
+                alice.push_file(source, download_remote)
                 alice.broadcast_media_scan(remote)
+                alice.broadcast_media_scan(download_remote)
+                alice.refresh_documents_picker_cache()
                 if not alice.click_element(content_desc="Attach Image", auto_scroll=False):
                     raise RuntimeError("Could not open the attachment picker")
                 deadline = time.monotonic() + 25
@@ -2681,8 +2758,9 @@ class MultiEmulatorOrchestrator:
                 if not alice.click_element(text="Send", allow_substring=False, auto_scroll=False):
                     raise RuntimeError("Could not confirm the PNG send")
             finally:
-                alice.checked("shell", "rm", "-f", remote)
+                alice.checked("shell", "rm", "-f", remote, download_remote)
                 alice.broadcast_media_scan(remote)
+                alice.broadcast_media_scan(download_remote)
 
     def run_network_chaos(self) -> bool:
         """Run the two-emulator mobile network chaos probe with emulated packet loss and latency."""
