@@ -264,7 +264,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Verify ProVerif traceability & cross-layer protocol conformance")
     parser.add_argument("--repo-root", default=str(DEFAULT_REPO_ROOT), help="Path to PQChat.DHT repository root")
     parser.add_argument("--summary-md", default=None, help="Optional Markdown summary output path")
-    parser.add_argument("--json", dest="json_out", default=None, help="Optional JSON report output path")
+    parser.add_argument("--json", "--json-out", dest="json_out", default=None, help="Optional JSON report output path")
     parser.add_argument("--append-github-summary", action="store_true", help="Append report to $GITHUB_STEP_SUMMARY")
     args = parser.parse_args(argv)
 

@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -14,6 +16,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from docs.formal.check_conformance import check_formal_conformance
+from docs.formal.check_conformance import main as check_conformance_main
 
 
 class FormalConformanceAndWorkflowTests(unittest.TestCase):
@@ -23,6 +26,15 @@ class FormalConformanceAndWorkflowTests(unittest.TestCase):
         report = check_formal_conformance(REPO_ROOT)
         self.assertEqual(report["overall_status"], "PASS", f"Formal conformance failures: {report['errors']}")
         self.assertEqual(report["models_count"], 10)
+
+    def test_formal_conformance_cli_accepts_json_out(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_json = Path(tmp) / "conformance-report.json"
+            exit_code = check_conformance_main(["--json-out", str(out_json)])
+            self.assertEqual(exit_code, 0)
+            self.assertTrue(out_json.is_file())
+            payload = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertEqual(payload["overall_status"], "PASS")
 
     def test_all_workflows_and_actions_parse_as_valid_yaml(self):
         wf_dir = REPO_ROOT / ".github" / "workflows"
