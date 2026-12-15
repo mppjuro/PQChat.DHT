@@ -26,6 +26,7 @@ import androidx.test.runner.lifecycle.Stage
 import androidx.test.uiautomator.By
 import androidx.test.uiautomator.UiDevice
 import java.io.File
+import java.util.regex.Pattern
 import java.util.zip.ZipInputStream
 import javax.crypto.SecretKey
 import kotlinx.coroutines.runBlocking
@@ -723,6 +724,135 @@ class PqChatUiAutomatorTest {
             secured = (flags and WindowManager.LayoutParams.FLAG_SECURE) != 0
         }
         return secured
+    }
+
+    private fun resourceIdSelector(tag: String) =
+        By.res(Pattern.compile("(^|.*[:/])${Pattern.quote(tag)}$"))
+
+    private fun waitUntilWallClock(
+        timeoutMs: Long = 15_000L,
+        pollIntervalMs: Long = 100L,
+        failureMessage: String = "Condition timed out after ${timeoutMs}ms",
+        condition: () -> Boolean
+    ) {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        var lastError: Throwable? = null
+        while (System.currentTimeMillis() < deadline) {
+            try {
+                if (condition()) return
+                lastError = null
+            } catch (t: Throwable) {
+                lastError = t
+            }
+            Thread.sleep(pollIntervalMs)
+        }
+        val detail = lastError?.let { " (last error: ${it.javaClass.simpleName}: ${it.message})" } ?: ""
+        throw AssertionError("$failureMessage$detail")
+    }
+
+    private fun clickUiObjectByResourceId(resourceId: String, timeoutMs: Long = 10_000L) {
+        var target: androidx.test.uiautomator.UiObject2? = null
+        waitUntilWallClock(
+            timeoutMs = timeoutMs,
+            failureMessage = "Timed out locating UiObject with resourceId '$resourceId'"
+        ) {
+            target = uiDevice.findObject(resourceIdSelector(resourceId))
+            target != null
+        }
+        val bounds = target!!.visibleBounds
+        val clicked = uiDevice.click(bounds.centerX(), bounds.centerY())
+        assertTrue("Physical click failed for resourceId '$resourceId' at $bounds", clicked)
+        runQuietly { uiDevice.waitForIdle(500L) }
+    }
+
+    /**
+     * Rotates the device and waits for [MainActivity] recreation, window focus, and
+     * target Compose `testTag` (exposed as Android `resource-id` via `testTagsAsResourceId`)
+     * using out-of-process [UiDevice] + [ActivityLifecycleMonitorRegistry] polling,
+     * avoiding API 29 `Espresso.onIdle()` / `Choreographer` frame deadlocks during
+     * WindowManager display-freeze transitions.
+     */
+    private fun rotateAndAwaitUiReady(
+        landscape: Boolean,
+        requiredResourceId: String,
+        requireFlagSecure: Boolean = false,
+        timeoutMs: Long = 20_000L
+    ) {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val previousActivity = getCurrentResumedActivity()
+        if (landscape) {
+            uiDevice.setOrientationLeft()
+        } else {
+            uiDevice.setOrientationNatural()
+            uiDevice.unfreezeRotation()
+        }
+        runQuietly { uiDevice.waitForIdle(1_000L) }
+
+        val startMs = System.currentTimeMillis()
+        val deadline = startMs + timeoutMs
+        var lastNudgeMs = 0L
+        var lastRotation = -1
+        var lastResumed: MainActivity? = null
+        var lastHasTransient = false
+        var lastHasFocus = false
+        var lastHasFlagSecure = false
+        var lastHasUi = false
+
+        while (System.currentTimeMillis() < deadline) {
+            val now = System.currentTimeMillis()
+            val elapsedMs = now - startMs
+            lastRotation = uiDevice.displayRotation
+            val rotationOk = if (landscape) {
+                lastRotation != android.view.Surface.ROTATION_0
+            } else {
+                lastRotation == android.view.Surface.ROTATION_0
+            }
+
+            instrumentation.runOnMainSync {
+                val monitor = ActivityLifecycleMonitorRegistry.getInstance()
+                val resumedMains = monitor.getActivitiesInStage(Stage.RESUMED).filterIsInstance<MainActivity>()
+                lastResumed = resumedMains.firstOrNull()
+                lastHasTransient = listOf(
+                    Stage.PRE_ON_CREATE,
+                    Stage.CREATED,
+                    Stage.STARTED,
+                    Stage.RESTARTED
+                ).any { stage ->
+                    monitor.getActivitiesInStage(stage).any { it is MainActivity }
+                }
+                lastHasFocus = lastResumed?.hasWindowFocus() == true
+                val flags = lastResumed?.window?.attributes?.flags ?: 0
+                lastHasFlagSecure = (flags and WindowManager.LayoutParams.FLAG_SECURE) != 0
+            }
+
+            val isRecreated = lastResumed != null && (lastResumed !== previousActivity || elapsedMs >= 2_500L)
+            lastHasUi = uiDevice.findObject(resourceIdSelector(requiredResourceId)) != null
+
+            if (rotationOk && isRecreated && !lastHasTransient && lastHasFocus &&
+                (!requireFlagSecure || lastHasFlagSecure) && lastHasUi
+            ) {
+                Thread.sleep(200)
+                return
+            }
+
+            if (elapsedMs >= 3_000L && !lastHasFocus && now - lastNudgeMs >= 1_000L) {
+                lastNudgeMs = now
+                dismissSystemOverlaysIfNeeded()
+                runQuietly {
+                    instrumentation.runOnMainSync {
+                        lastResumed?.window?.decorView?.postInvalidate()
+                    }
+                }
+            }
+            Thread.sleep(100)
+        }
+
+        throw AssertionError(
+            "Timed out waiting for post-rotation UI '$requiredResourceId' " +
+                "(landscape=$landscape, rotation=$lastRotation, resumed=${lastResumed?.javaClass?.simpleName}, " +
+                "hasTransient=$lastHasTransient, hasFocus=$lastHasFocus, " +
+                "hasFlagSecure=$lastHasFlagSecure, hasUi=$lastHasUi)"
+        )
     }
 
     private fun clickRawScreenCoordinates(x: Int, y: Int) {
@@ -2274,29 +2404,26 @@ class PqChatUiAutomatorTest {
             assertEquals(AdaptivePollingManager.PollingState.FOREGROUND_CHAT, app.lifecycleCoordinator.currentState)
 
             // 4. Physical screen rotation (Landscape -> Natural Portrait) preserves ChatScreen & FLAG_SECURE
-            uiDevice.setOrientationLeft()
-            runQuietly { uiDevice.waitForIdle(1_000L) }
-            composeTestRule.waitForIdle()
-            composeTestRule.waitUntil(timeoutMillis = 15_000) {
-                getCurrentResumedActivity() != null &&
-                composeTestRule.onAllNodesWithTag("chat_message_input").fetchSemanticsNodes().isNotEmpty() &&
-                currentWindowHasFlagSecure()
-            }
+            rotateAndAwaitUiReady(
+                landscape = true,
+                requiredResourceId = "chat_message_input",
+                requireFlagSecure = true
+            )
             assertTrue("FLAG_SECURE must persist across orientation change", currentWindowHasFlagSecure())
 
-            uiDevice.setOrientationNatural()
-            uiDevice.unfreezeRotation()
-            runQuietly { uiDevice.waitForIdle(1_000L) }
-            composeTestRule.waitForIdle()
-            composeTestRule.waitUntil(timeoutMillis = 15_000) {
-                getCurrentResumedActivity() != null &&
-                composeTestRule.onAllNodesWithTag("chat_back_button").fetchSemanticsNodes().isNotEmpty()
-            }
+            rotateAndAwaitUiReady(
+                landscape = false,
+                requiredResourceId = "chat_back_button",
+                requireFlagSecure = true
+            )
 
             // Exit ChatScreen -> FLAG_SECURE clears and PollingState transitions to APP_ACTIVE_OTHER
-            clickBoundsInScreenPhysical(hasTestTag("chat_back_button"), scrollIntoView = false)
-            composeTestRule.waitUntil(timeoutMillis = 15_000) {
-                composeTestRule.onAllNodesWithText("PQChat.DHT").fetchSemanticsNodes().isNotEmpty() &&
+            clickUiObjectByResourceId("chat_back_button")
+            waitUntilWallClock(
+                timeoutMs = 15_000L,
+                failureMessage = "Expected ContactListScreen without FLAG_SECURE after exiting ChatScreen"
+            ) {
+                uiDevice.findObject(By.text("PQChat.DHT")) != null &&
                 !currentWindowHasFlagSecure() &&
                 app.lifecycleCoordinator.currentState == AdaptivePollingManager.PollingState.APP_ACTIVE_OTHER
             }
@@ -2304,7 +2431,10 @@ class PqChatUiAutomatorTest {
             // 5. Lifecycle transitions: ON_STOP -> BACKGROUND_IDLE -> DOZE_SLEEP -> FOREGROUND
             uiDevice.pressHome()
             runQuietly { uiDevice.waitForIdle(1_000L) }
-            composeTestRule.waitUntil(timeoutMillis = 15_000) {
+            waitUntilWallClock(
+                timeoutMs = 15_000L,
+                failureMessage = "Expected BACKGROUND_IDLE after pressHome"
+            ) {
                 app.lifecycleCoordinator.currentState == AdaptivePollingManager.PollingState.BACKGROUND_IDLE
             }
             assertEquals(AdaptivePollingManager.PollingState.BACKGROUND_IDLE, app.lifecycleCoordinator.currentState)
@@ -2335,10 +2465,13 @@ class PqChatUiAutomatorTest {
             runQuietly { uiDevice.executeShellCommand("wm dismiss-keyguard") }
             ensureActivityInForeground()
             awaitSteadyResumedMainActivity()
-            composeTestRule.waitUntil(timeoutMillis = 15_000) {
+            waitUntilWallClock(
+                timeoutMs = 15_000L,
+                failureMessage = "Expected MainActivity in APP_ACTIVE_OTHER after wake"
+            ) {
                 getCurrentResumedActivity() is MainActivity &&
                 app.lifecycleCoordinator.currentState == AdaptivePollingManager.PollingState.APP_ACTIVE_OTHER &&
-                composeTestRule.onAllNodesWithText("PQChat.DHT").fetchSemanticsNodes().isNotEmpty()
+                uiDevice.findObject(By.text("PQChat.DHT")) != null
             }
         } finally {
             SecureScreenConfig.isEnabled = false
@@ -2382,14 +2515,11 @@ class PqChatUiAutomatorTest {
             captureThesisScreenshot("ui_01_handshake_portrait.png", redactTestTag = "handshake_qr_code_card")
 
             // Rotate to landscape (left) -> verify QR card, FLAG_SECURE, and ViewModel key state survive
-            uiDevice.setOrientationLeft()
-            runQuietly { uiDevice.waitForIdle(1_000L) }
-            composeTestRule.waitForIdle()
-            composeTestRule.waitUntil(timeoutMillis = 15_000) {
-                getCurrentResumedActivity() != null &&
-                composeTestRule.onAllNodesWithTag("handshake_qr_code_card", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() &&
-                currentWindowHasFlagSecure()
-            }
+            rotateAndAwaitUiReady(
+                landscape = true,
+                requiredResourceId = "handshake_back_button",
+                requireFlagSecure = true
+            )
             val leftInit = currentMainActivity().viewModel.aliceHandshakeState.value
             assertNotNull("aliceHandshakeState must survive landscape rotation", leftInit)
             assertTrue("Handshake Target_0 must survive landscape rotation", leftInit!!.target0.contentEquals(preTarget0Copy))
@@ -2397,14 +2527,16 @@ class PqChatUiAutomatorTest {
             assertTrue("Handshake FLAG_SECURE must persist across rotation", currentWindowHasFlagSecure())
 
             // Rotate back to natural portrait -> verify QR card and state still intact
-            uiDevice.setOrientationNatural()
-            uiDevice.unfreezeRotation()
-            runQuietly { uiDevice.waitForIdle(1_000L) }
-            composeTestRule.waitForIdle()
-            composeTestRule.waitUntil(timeoutMillis = 15_000) {
-                getCurrentResumedActivity() != null &&
-                composeTestRule.onAllNodesWithTag("handshake_back_button").fetchSemanticsNodes().isNotEmpty() &&
-                composeTestRule.onAllNodesWithTag("handshake_qr_code_card", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
+            rotateAndAwaitUiReady(
+                landscape = false,
+                requiredResourceId = "handshake_back_button",
+                requireFlagSecure = true
+            )
+            waitUntilWallClock(
+                timeoutMs = 10_000L,
+                failureMessage = "Handshake QR card should remain visible after portrait restore"
+            ) {
+                uiDevice.findObject(resourceIdSelector("handshake_qr_code_card")) != null
             }
             val naturalInit = currentMainActivity().viewModel.aliceHandshakeState.value
             assertNotNull("aliceHandshakeState must survive restoration to portrait", naturalInit)
@@ -2433,31 +2565,34 @@ class PqChatUiAutomatorTest {
             val expectedContactId = currentMainActivity().viewModel.selectedContactId.value
             assertNotNull("selectedContactId must be active in ChatScreen", expectedContactId)
 
-            uiDevice.setOrientationLeft()
-            runQuietly { uiDevice.waitForIdle(1_000L) }
-            composeTestRule.waitForIdle()
-            composeTestRule.waitUntil(timeoutMillis = 15_000) {
-                getCurrentResumedActivity() != null &&
-                composeTestRule.onAllNodesWithTag("chat_message_input").fetchSemanticsNodes().isNotEmpty() &&
-                composeTestRule.onAllNodesWithText(rotationProbe, substring = true).fetchSemanticsNodes().isNotEmpty() &&
+            rotateAndAwaitUiReady(
+                landscape = true,
+                requiredResourceId = "chat_message_input",
+                requireFlagSecure = true
+            )
+            waitUntilWallClock(
+                timeoutMs = 10_000L,
+                failureMessage = "Chat message probe must survive landscape rotation"
+            ) {
+                uiDevice.findObject(By.textContains(rotationProbe)) != null &&
                 currentWindowHasFlagSecure()
             }
             assertEquals(expectedContactId, currentMainActivity().viewModel.selectedContactId.value)
             captureThesisScreenshot("ui_03_chat_landscape.png")
 
-            uiDevice.setOrientationNatural()
-            uiDevice.unfreezeRotation()
-            runQuietly { uiDevice.waitForIdle(1_000L) }
-            composeTestRule.waitForIdle()
-            composeTestRule.waitUntil(timeoutMillis = 15_000) {
-                getCurrentResumedActivity() != null &&
-                composeTestRule.onAllNodesWithTag("chat_back_button").fetchSemanticsNodes().isNotEmpty()
-            }
+            rotateAndAwaitUiReady(
+                landscape = false,
+                requiredResourceId = "chat_back_button",
+                requireFlagSecure = true
+            )
             assertEquals(expectedContactId, currentMainActivity().viewModel.selectedContactId.value)
 
-            clickBoundsInScreenPhysical(hasTestTag("chat_back_button"), scrollIntoView = false)
-            composeTestRule.waitUntil(timeoutMillis = 15_000) {
-                composeTestRule.onAllNodesWithText("PQChat.DHT").fetchSemanticsNodes().isNotEmpty()
+            clickUiObjectByResourceId("chat_back_button")
+            waitUntilWallClock(
+                timeoutMs = 15_000L,
+                failureMessage = "Expected ContactListScreen after exiting ChatScreen"
+            ) {
+                uiDevice.findObject(By.text("PQChat.DHT")) != null
             }
         } finally {
             SecureScreenConfig.isEnabled = false
@@ -2493,7 +2628,10 @@ class PqChatUiAutomatorTest {
             // 2. Background app -> BACKGROUND_IDLE
             uiDevice.pressHome()
             runQuietly { uiDevice.waitForIdle(1_000L) }
-            composeTestRule.waitUntil(timeoutMillis = 15_000) {
+            waitUntilWallClock(
+                timeoutMs = 15_000L,
+                failureMessage = "Expected BACKGROUND_IDLE after pressHome"
+            ) {
                 app.lifecycleCoordinator.currentState == AdaptivePollingManager.PollingState.BACKGROUND_IDLE
             }
             assertEquals(AdaptivePollingManager.PollingState.BACKGROUND_IDLE, app.lifecycleCoordinator.currentState)

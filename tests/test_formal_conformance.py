@@ -182,6 +182,16 @@ class FormalConformanceAndWorkflowTests(unittest.TestCase):
         self.assertLess(single_idx, stack_idx)
         self.assertIn("timeout-minutes", api_steps[single_idx])
 
+        # Guard against API 29 Espresso.onIdle() deadlock after setOrientationLeft()
+        ui_test_kt = (
+            REPO_ROOT / "app" / "src" / "androidTest" / "java" / "org" / "pqchat" / "dht" / "PqChatUiAutomatorTest.kt"
+        ).read_text(encoding="utf-8")
+        self.assertIn("rotateAndAwaitUiReady(", ui_test_kt)
+        self.assertNotIn(
+            "uiDevice.setOrientationLeft()\n            runQuietly { uiDevice.waitForIdle(1_000L) }\n            composeTestRule.waitForIdle()",
+            ui_test_kt,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
