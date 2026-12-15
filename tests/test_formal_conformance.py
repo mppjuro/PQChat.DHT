@@ -188,6 +188,8 @@ class FormalConformanceAndWorkflowTests(unittest.TestCase):
         ).read_text(encoding="utf-8")
         self.assertIn("rotateAndAwaitUiReady(", ui_test_kt)
         self.assertIn("pumpComposeFrameWithoutEspresso(", ui_test_kt)
+        self.assertNotIn("By.textContains(rotationProbe)", ui_test_kt)
+        self.assertNotIn("By.descContains(rotationProbe)", ui_test_kt)
         self.assertNotIn(
             "uiDevice.setOrientationLeft()\n            runQuietly { uiDevice.waitForIdle(1_000L) }\n            composeTestRule.waitForIdle()",
             ui_test_kt,

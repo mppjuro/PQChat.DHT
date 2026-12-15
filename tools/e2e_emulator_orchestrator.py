@@ -1752,14 +1752,19 @@ logcat -c
                         return bounds
 
         filename_lower = filename.lower()
+        filename_prefix = filename_lower.rsplit(".", 1)[0][:16]
 
-        # Pass 2: filename match on non-chrome title/item nodes.
+        # Pass 2: filename match (including ellipsized prefix) on non-chrome title/item nodes.
         for node in root.iter("node"):
             if _is_excluded_picker_chrome(node):
                 continue
             desc_lower = (node.attrib.get("content-desc") or "").strip().lower()
             text_lower = (node.attrib.get("text") or "").strip().lower()
-            if filename_lower in text_lower or filename_lower in desc_lower:
+            if (
+                filename_lower in text_lower
+                or filename_lower in desc_lower
+                or (len(filename_prefix) >= 10 and (filename_prefix in text_lower or filename_prefix in desc_lower))
+            ):
                 bounds = _valid_bounds(node)
                 if bounds:
                     return bounds
@@ -1786,6 +1791,40 @@ logcat -c
                 bounds = _valid_bounds(node)
                 if bounds and (bounds[2] - bounds[0]) >= 80 and (bounds[3] - bounds[1]) >= 80:
                     return bounds
+
+        # Pass 4b: DocumentsUI dir_list direct children (grid cards or full-width list rows),
+        # trimming the right edge if a corner/row preview_icon is present.
+        for node in root.iter("node"):
+            if node.attrib.get("package", "") not in picker_pkgs:
+                continue
+            if _short_id(node) != "dir_list":
+                continue
+            for child in list(node):
+                if child.tag != "node" or _is_excluded_picker_chrome(child):
+                    continue
+                bounds = _valid_bounds(child)
+                if not bounds:
+                    continue
+                left, top, right, bottom = bounds
+                w = right - left
+                h = bottom - top
+                if w < 120 or h < 90 or top < 150 or bottom > self.screen_height - 80:
+                    continue
+                for desc_node in child.iter("node"):
+                    if _short_id(desc_node) == "preview_icon":
+                        pb = _valid_bounds(desc_node)
+                        if pb and pb[0] > left + (w // 2):
+                            return (left, top, max(left + 40, pb[0] - 8), bottom)
+                return bounds
+
+        # Pass 4c: Standalone preview_icon anchor (API 29 DocumentsUI) — tap to its left on the same row.
+        for node in root.iter("node"):
+            if node.attrib.get("package", "") not in picker_pkgs:
+                continue
+            if _short_id(node) == "preview_icon":
+                pb = _valid_bounds(node)
+                if pb and pb[0] >= 200 and pb[1] >= 150 and pb[3] <= self.screen_height - 80:
+                    return (max(40, pb[0] - 360), pb[1], max(120, pb[0] - 24), pb[3])
 
         for node in root.iter("node"):
             if _is_excluded_picker_chrome(node):
@@ -1843,6 +1882,21 @@ logcat -c
                 self.sleep(1.0)
 
             if not thumbnail:
+                diag_root = self.dump_ui()
+                if diag_root is not None:
+                    picker_nodes = []
+                    for n in diag_root.iter("node"):
+                        pkg = n.attrib.get("package", "")
+                        if "documentsui" in pkg or "providers.media" in pkg:
+                            rid = (n.attrib.get("resource-id") or "").split("/")[-1].split(":id/")[-1]
+                            cls = (n.attrib.get("class") or "").split(".")[-1]
+                            b = n.attrib.get("bounds", "")
+                            clk = n.attrib.get("clickable", "")
+                            picker_nodes.append(f"{rid or cls}[{b},clk={clk}]")
+                            if len(picker_nodes) >= 8:
+                                break
+                    if picker_nodes:
+                        print(f"[{self.name}] Picker visible nodes: {', '.join(picker_nodes)}", flush=True)
                 print(f"[{self.name}] Gallery thumbnail not yet visible; re-indexing MediaStore and reopening picker...", flush=True)
                 self._dismiss_external_picker()
                 self.broadcast_media_scan(remote_path)

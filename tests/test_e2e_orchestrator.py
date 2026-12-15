@@ -267,6 +267,58 @@ class TestE2eOrchestratorAndWorkflows(unittest.TestCase):
             with patch.object(dev, "dump_ui", return_value=api29_item_root_xml):
                 self.assertEqual(dev._find_gallery_image_node("pqchat-e2e-abc.png"), (42, 460, 520, 940))
 
+            # API 29 DocumentsUI full-width list row with ellipsized filename and right-edge preview_icon
+            api29_ellipsized_xml = ET.fromstring(
+                '<hierarchy>'
+                '<node package="com.android.documentsui" resource-id="com.android.documentsui:id/dir_list" '
+                'bounds="[0,231][1080,2274]">'
+                '<node package="com.android.documentsui" class="android.widget.LinearLayout" '
+                'bounds="[0,580][1080,740]" clickable="true">'
+                '<node package="com.android.documentsui" resource-id="android:id/title" '
+                'text="pqchat-e2e-4211dff9\u2026" bounds="[180,610][860,670]" />'
+                '<node package="com.android.documentsui" resource-id="com.android.documentsui:id/preview_icon" '
+                'content-desc="Preview the file pqchat-e2e-4211dff9d3fd4b508f457d6223db6124.png" '
+                'bounds="[890,595][1016,721]" clickable="true" />'
+                '</node>'
+                '</node>'
+                '</hierarchy>'
+            )
+            with patch.object(dev, "dump_ui", return_value=api29_ellipsized_xml):
+                self.assertEqual(
+                    dev._find_gallery_image_node("pqchat-e2e-4211dff9d3fd4b508f457d6223db6124.png"),
+                    (180, 610, 860, 670),
+                )
+
+            # API 29 DocumentsUI dir_list child without icon_thumb or filename match trims away preview_icon
+            api29_dir_list_xml = ET.fromstring(
+                '<hierarchy>'
+                '<node package="com.android.documentsui" resource-id="com.android.documentsui:id/dir_list" '
+                'bounds="[0,231][1080,2274]">'
+                '<node package="com.android.documentsui" class="android.widget.LinearLayout" '
+                'bounds="[0,580][1080,740]" clickable="true">'
+                '<node package="com.android.documentsui" resource-id="com.android.documentsui:id/preview_icon" '
+                'content-desc="Preview" bounds="[890,595][1016,721]" clickable="true" />'
+                '</node>'
+                '</node>'
+                '</hierarchy>'
+            )
+            with patch.object(dev, "dump_ui", return_value=api29_dir_list_xml):
+                row_bounds = dev._find_gallery_image_node("pqchat-e2e-9999aaaa.png")
+                self.assertIsNotNone(row_bounds)
+                self.assertLess((row_bounds[0] + row_bounds[2]) // 2, 890)
+
+            # API 29 DocumentsUI standalone preview_icon fallback taps to the left of preview_icon
+            api29_preview_only_xml = ET.fromstring(
+                '<hierarchy>'
+                '<node package="com.android.documentsui" resource-id="com.android.documentsui:id/preview_icon" '
+                'content-desc="Preview" bounds="[890,595][1016,721]" clickable="true" />'
+                '</hierarchy>'
+            )
+            with patch.object(dev, "dump_ui", return_value=api29_preview_only_xml):
+                adj_bounds = dev._find_gallery_image_node("pqchat-e2e-9999aaaa.png")
+                self.assertIsNotNone(adj_bounds)
+                self.assertLess((adj_bounds[0] + adj_bounds[2]) // 2, 890)
+
     def test_scan_pairing_image_uses_mediastore_call_and_dismisses_picker_on_failure(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             img = Path(tmpdir) / "pairing.png"

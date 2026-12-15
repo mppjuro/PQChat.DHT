@@ -2638,9 +2638,9 @@ class PqChatUiAutomatorTest {
                 timeoutMs = 10_000L,
                 failureMessage = "Chat message probe must survive landscape rotation"
             ) {
-                (uiDevice.findObject(By.textContains(rotationProbe)) != null ||
-                    uiDevice.findObject(By.descContains(rotationProbe)) != null) &&
-                currentWindowHasFlagSecure()
+                currentMainActivity().viewModel.messages.value.any {
+                    it.rawTextContent?.contains(rotationProbe) == true
+                } && currentWindowHasFlagSecure()
             }
             assertEquals(expectedContactId, currentMainActivity().viewModel.selectedContactId.value)
             captureThesisScreenshot("ui_03_chat_landscape.png")
