@@ -104,6 +104,45 @@ class FormalConformanceAndWorkflowTests(unittest.TestCase):
         self.assertEqual(on_study["workflow_dispatch"]["inputs"]["sample_interval_minutes"]["default"], "30")
         self.assertEqual(ticker_wf["jobs"]["execute-tick"]["if"], "needs.preflight.outputs.run_tick == 'true'")
 
+    def test_ci_regression_go_sdk_pipefail_and_zip_guards(self):
+        """Ensure Go toolchain, libp2p flags, sdkmanager pipefail guards, and artifact dirs are valid."""
+        wf_files = list((REPO_ROOT / ".github" / "workflows").glob("*.yml"))
+        action_files = list((REPO_ROOT / ".github" / "actions").glob("*/action.yml"))
+
+        for path in wf_files + action_files:
+            content = path.read_text(encoding="utf-8")
+            self.assertNotIn('go-version: "1.24"', content, f"Stale Go 1.24 version found in {path.name}")
+            self.assertNotIn("--port 19101", content, f"Invalid --port flag found in {path.name}")
+            if "libp2p-interop-bin" in content and "--bridge-port" in content:
+                self.assertIn("--libp2p-port 19101", content, f"Missing --libp2p-port 19101 in {path.name}")
+
+        for rel in (
+            ".github/actions/setup-local-dht-stack/action.yml",
+            ".github/workflows/research_dht_study.yml",
+            ".github/workflows/research_dht_ticker.yml",
+        ):
+            content = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            self.assertIn("go-version-file: tools/libp2p_interop/go.mod", content, f"Expected go.mod version in {rel}")
+
+        sdk_action = (REPO_ROOT / ".github" / "actions" / "setup-android-sdk" / "action.yml").read_text(encoding="utf-8")
+        self.assertNotIn("\n        yes 2>/dev/null | sdkmanager", sdk_action)
+        self.assertNotIn('echo "no" | avdmanager', sdk_action)
+        self.assertIn("(yes 2>/dev/null || true) | sdkmanager", sdk_action)
+        self.assertIn('(echo "no" || true) | avdmanager', sdk_action)
+        self.assertIn("hw.ramSize", sdk_action)
+
+        nightly_text = (REPO_ROOT / ".github" / "workflows" / "nightly.yml").read_text(encoding="utf-8")
+        nightly_data = yaml.safe_load(nightly_text)
+        self.assertIn("zip_path.parent.mkdir(parents=True, exist_ok=True)", nightly_text)
+
+        testbed_steps = nightly_data["jobs"]["emulated-byzantine-dht-testbed"]["steps"]
+        testbed_env_step = next(s for s in testbed_steps if s.get("uses") == "./.github/actions/setup-build-env")
+        self.assertIn("tools/threat_sim/requirements.txt", testbed_env_step["with"]["pip-requirements"])
+
+        summary_steps = nightly_data["jobs"]["generate-thesis-artifacts"]["steps"]
+        summary_env_step = next(s for s in summary_steps if s.get("uses") == "./.github/actions/setup-build-env")
+        self.assertIn("tools/threat_sim/requirements.txt", summary_env_step["with"]["pip-requirements"])
+
 
 if __name__ == "__main__":
     unittest.main()

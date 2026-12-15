@@ -2299,6 +2299,7 @@ class MultiEmulatorOrchestrator:
             return
         crash_hits: List[str] = []
         for dev in self.active_devices[:2]:
+            dev.dump_logcat(f"{dev.name.lower()}_pre_monkey_logcat")
             dev.shell("logcat -c")
             rc, out, err = dev.shell(
                 f"monkey -p org.pqchat.dht --pct-syskeys 0 --pct-appswitch 0 --throttle 40 -s 2026 {event_count}",

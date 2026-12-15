@@ -8,7 +8,7 @@ runs:
       shell: bash
       run: |
         if command -v adb >/dev/null 2>&1; then
-          for dev in $(adb devices | awk 'NR>1 && $1 ~ /^emulator-/ {print $1}'); do
+          for dev in $(adb devices 2>/dev/null | awk 'NR>1 && $1 ~ /^emulator-/ {print $1}' || true); do
             adb -s "$dev" emu kill >/dev/null 2>&1 || true
           done
           adb kill-server >/dev/null 2>&1 || true

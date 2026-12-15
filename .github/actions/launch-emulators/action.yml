@@ -83,8 +83,21 @@ runs:
             svc power stayon true
             settings put system screen_off_timeout 2147483647
             settings put global hide_error_dialogs 1
+            settings put secure immersive_mode_confirmations confirmed
+            settings put secure show_ime_with_hard_keyboard 0
+            settings put global heads_up_notifications_enabled 0
+            cmd notification set_dnd on
+            cmd media_session volume --stream 5 --set 0
+            cmd media_session volume --stream 2 --set 0
+            input keyevent 224
+            wm dismiss-keyguard
+            input keyevent 82
+            am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS
+            for pkg in $DEBLOAT_PKGS; do
+              pm disable-user --user 0 \$pkg >/dev/null 2>&1 || true
+              am force-stop \$pkg >/dev/null 2>&1 || true
+            done
+            logcat -G 16M
+            logcat -c
           " || true
-          for pkg in $DEBLOAT_PKGS; do
-            adb -s "$dev" shell "pm disable-user --user 0 $pkg" >/dev/null 2>&1 || true
-          done
         done

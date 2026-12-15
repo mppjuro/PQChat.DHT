@@ -66,13 +66,13 @@ jobs:
         uses: ./.github/actions/setup-build-env
         with:
           cache-gradle: "false"
-          pip-requirements: "scripts/requirements-research.txt tools/requirements-e2e.txt"
+          pip-requirements: "scripts/requirements-research.txt tools/requirements-e2e.txt tools/threat_sim/requirements.txt"
 
       - name: Set up Go for Live libp2p Bridge (When Needed)
         if: inputs.action == 'start' && (inputs.transports == 'both' || inputs.transports == 'libp2p')
         uses: actions/setup-go@v7
         with:
-          go-version: "1.24"
+          go-version-file: tools/libp2p_interop/go.mod
           cache-dependency-path: tools/libp2p_interop/go.sum
 
       - name: Prepare Dedicated Research State Branch Worktree
@@ -117,7 +117,7 @@ jobs:
               cd tools/libp2p_interop
               go build -o ../../build/libp2p_live/libp2p-interop-bin .
             )
-            build/libp2p_live/libp2p-interop-bin --bridge-port 19100 --port 19101 > build/libp2p_live/bridge.log 2>&1 &
+            build/libp2p_live/libp2p-interop-bin --bridge-port 19100 --libp2p-port 19101 > build/libp2p_live/bridge.log 2>&1 &
             BRIDGE_PID=$!
             for _ in $(seq 1 40); do
               if grep -q "READY " build/libp2p_live/bridge.log 2>/dev/null; then
@@ -125,6 +125,11 @@ jobs:
               fi
               sleep 0.5
             done
+            if ! grep -q "READY " build/libp2p_live/bridge.log 2>/dev/null; then
+              echo "::error::libp2p interop bridge failed to become ready"
+              cat build/libp2p_live/bridge.log || true
+              exit 1
+            fi
             LIBP2P_ARGS="--libp2p-peers 127.0.0.1:19100"
           fi
 

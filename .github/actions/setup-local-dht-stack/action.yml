@@ -56,7 +56,7 @@ runs:
       if: inputs.action == 'start' && inputs.with-libp2p == 'true'
       uses: actions/setup-go@v7
       with:
-        go-version: "1.24"
+        go-version-file: tools/libp2p_interop/go.mod
         cache-dependency-path: tools/libp2p_interop/go.sum
 
     - name: Start Local DHT / libp2p / Tor Stack
@@ -74,6 +74,7 @@ runs:
         STACK_DIR: ${{ inputs.output-dir }}
       run: |
         mkdir -p "$STACK_DIR"
+        STACK_ABS="$(cd "$STACK_DIR" && pwd)"
 
         python3 -m tools.testbed.dht_cluster \
           --nodes "$BEP44_NODES" \
@@ -83,8 +84,8 @@ runs:
           --byzantine-fraction "$BYZ_FRAC" \
           --packet-loss "$LOSS_RATE" \
           --restrictive-nat-ttl-seconds "$NAT_TTL_SEC" \
-          > "$STACK_DIR/bep44_cluster.log" 2>&1 &
-        echo $! > "$STACK_DIR/bep44_cluster.pid"
+          > "$STACK_ABS/bep44_cluster.log" 2>&1 &
+        echo $! > "$STACK_ABS/bep44_cluster.pid"
 
         for _ in $(seq 1 40); do
           if curl -sf http://127.0.0.1:8881/status >/dev/null 2>&1; then
@@ -92,31 +93,40 @@ runs:
           fi
           sleep 0.5
         done
-        curl -sf http://127.0.0.1:8881/status >/dev/null
+        if ! curl -sf http://127.0.0.1:8881/status >/dev/null 2>&1; then
+          echo "::error::Local BEP-44 cluster failed to answer on 127.0.0.1:8881"
+          cat "$STACK_ABS/bep44_cluster.log" || true
+          exit 1
+        fi
         echo "bep44-bootstrap=127.0.0.1:6881" >> "$GITHUB_OUTPUT"
 
         if [ "$WITH_LIBP2P" = "true" ]; then
           (
             cd tools/libp2p_interop
-            go build -o "../../$STACK_DIR/libp2p-interop-bin" .
+            go build -o "$STACK_ABS/libp2p-interop-bin" .
           )
-          "$STACK_DIR/libp2p-interop-bin" --bridge-port 19100 --port 19101 > "$STACK_DIR/libp2p_bridge.log" 2>&1 &
-          echo $! > "$STACK_DIR/libp2p_bridge.pid"
+          "$STACK_ABS/libp2p-interop-bin" --bridge-port 19100 --libp2p-port 19101 > "$STACK_ABS/libp2p_bridge.log" 2>&1 &
+          echo $! > "$STACK_ABS/libp2p_bridge.pid"
           for _ in $(seq 1 40); do
-            if grep -q "READY " "$STACK_DIR/libp2p_bridge.log" 2>/dev/null; then
+            if grep -q "READY " "$STACK_ABS/libp2p_bridge.log" 2>/dev/null; then
               break
             fi
             sleep 0.5
           done
+          if ! grep -q "READY " "$STACK_ABS/libp2p_bridge.log" 2>/dev/null; then
+            echo "::error::libp2p interop bridge failed to become ready"
+            cat "$STACK_ABS/libp2p_bridge.log" || true
+            exit 1
+          fi
           echo "libp2p-bridge=127.0.0.1:19100" >> "$GITHUB_OUTPUT"
         else
           echo "libp2p-bridge=" >> "$GITHUB_OUTPUT"
         fi
 
         if [ "$WITH_TOR" = "true" ] && command -v tor >/dev/null 2>&1; then
-          mkdir -p "$STACK_DIR/tor_data"
-          tor --RunAsDaemon 0 --SocksPort 19050 --DataDirectory "$STACK_DIR/tor_data" --ControlPort 0 > "$STACK_DIR/tor.log" 2>&1 &
-          echo $! > "$STACK_DIR/tor.pid"
+          mkdir -p "$STACK_ABS/tor_data"
+          tor --RunAsDaemon 0 --SocksPort 19050 --DataDirectory "$STACK_ABS/tor_data" --ControlPort 0 > "$STACK_ABS/tor.log" 2>&1 &
+          echo $! > "$STACK_ABS/tor.pid"
           echo "tor-socks-port=19050" >> "$GITHUB_OUTPUT"
         else
           echo "tor-socks-port=" >> "$GITHUB_OUTPUT"

@@ -153,6 +153,7 @@ jobs:
           ./gradlew --no-daemon --no-configuration-cache :app:assembleRelease \
             -PreleaseVersionCode="$VERSION_CODE" -PreleaseVersionName="$VERSION"
           cp app/build/outputs/apk/release/app-release.apk "$APK_NAME"
+          ./gradlew --stop
 
       - name: Verify Signed Release APK Statically
         env:
@@ -162,7 +163,7 @@ jobs:
         run: |
           BIN="$ANDROID_HOME/build-tools/$RELEASE_BUILD_TOOLS"
           if [ ! -x "$BIN/apksigner" ]; then
-            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;$RELEASE_BUILD_TOOLS"
+            (yes 2>/dev/null || true) | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;$RELEASE_BUILD_TOOLS"
           fi
           EXTRA=""
           if [ "${{ steps.prev_apk.outputs.has_prev }}" = "true" ]; then
@@ -264,6 +265,8 @@ jobs:
             --no-fast-mode \
             --no-manual-sync \
             --verify-cover-ack \
+            --skip-debloat \
+            --emulator-logs-dir /tmp \
             --output-dir build/live-phase-2
 
       - name: Audit Phase 2 Logcats
@@ -318,6 +321,7 @@ jobs:
             --tests "org.pqchat.dht.network.tor.TorFailClosedTest" \
             --tests "org.pqchat.dht.network.tor.DhtClientTorIntegrationTest" \
             --tests "org.pqchat.dht.dht.ReedSolomonDeliveryLatencyTest" --console=plain
+          ./gradlew --stop
 
       - name: Set up 3 AVDs for Live Groups, Media & Privacy Verification
         uses: ./.github/actions/setup-android-sdk
@@ -339,6 +343,8 @@ jobs:
             --nodes 3 \
             --no-fast-mode \
             --no-manual-sync \
+            --skip-debloat \
+            --emulator-logs-dir /tmp \
             --output-dir build/live-phase-3
 
       - name: Audit Phase 3 Logcats
@@ -413,6 +419,8 @@ jobs:
             --no-manual-sync \
             --verify-cover-ack \
             --verify-doze-delivery \
+            --skip-debloat \
+            --emulator-logs-dir /tmp \
             --output-dir build/live-phase-4
 
       - name: Audit Phase 4 Logcats
