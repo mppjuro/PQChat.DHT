@@ -187,10 +187,15 @@ class FormalConformanceAndWorkflowTests(unittest.TestCase):
             REPO_ROOT / "app" / "src" / "androidTest" / "java" / "org" / "pqchat" / "dht" / "PqChatUiAutomatorTest.kt"
         ).read_text(encoding="utf-8")
         self.assertIn("rotateAndAwaitUiReady(", ui_test_kt)
+        self.assertIn("pumpComposeFrameWithoutEspresso(", ui_test_kt)
         self.assertNotIn(
             "uiDevice.setOrientationLeft()\n            runQuietly { uiDevice.waitForIdle(1_000L) }\n            composeTestRule.waitForIdle()",
             ui_test_kt,
         )
+        bep44_storage_kt = (
+            REPO_ROOT / "app" / "src" / "main" / "java" / "org" / "pqchat" / "dht" / "dht" / "leaf" / "Bep44MutableStorage.kt"
+        ).read_text(encoding="utf-8")
+        self.assertIn("!DhtLeafNode.enableLocalPutVerificationAudit", bep44_storage_kt)
 
 
 if __name__ == "__main__":

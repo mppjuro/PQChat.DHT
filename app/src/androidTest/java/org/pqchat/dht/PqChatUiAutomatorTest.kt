@@ -729,6 +729,16 @@ class PqChatUiAutomatorTest {
     private fun resourceIdSelector(tag: String) =
         By.res(Pattern.compile("(^|.*[:/])${Pattern.quote(tag)}$"))
 
+    /**
+     * Pumps Compose's `v2.createAndroidComposeRule` `StandardTestDispatcher` and
+     * `TestMonotonicFrameClock` directly on the UI thread via `mainClock.advanceTimeByFrame()`
+     * without calling `Espresso.onIdle()`, allowing `LaunchedEffect` and recomposition
+     * to complete after orientation changes while avoiding API 29 Choreographer deadlocks.
+     */
+    private fun pumpComposeFrameWithoutEspresso() {
+        runQuietly { composeTestRule.mainClock.advanceTimeByFrame() }
+    }
+
     private fun waitUntilWallClock(
         timeoutMs: Long = 15_000L,
         pollIntervalMs: Long = 100L,
@@ -738,6 +748,7 @@ class PqChatUiAutomatorTest {
         val deadline = System.currentTimeMillis() + timeoutMs
         var lastError: Throwable? = null
         while (System.currentTimeMillis() < deadline) {
+            pumpComposeFrameWithoutEspresso()
             try {
                 if (condition()) return
                 lastError = null
@@ -780,6 +791,7 @@ class PqChatUiAutomatorTest {
         var attempt = 0
         var lastActionMs = 0L
         while (System.currentTimeMillis() < deadline) {
+            pumpComposeFrameWithoutEspresso()
             val onContactList = isContactListVisible()
             val flagOk = !requireFlagSecureCleared || !currentWindowHasFlagSecure()
             if (onContactList && flagOk) return
@@ -802,6 +814,7 @@ class PqChatUiAutomatorTest {
                 }
                 attempt++
                 runQuietly { uiDevice.waitForIdle(500L) }
+                pumpComposeFrameWithoutEspresso()
             }
             Thread.sleep(100)
         }
@@ -875,12 +888,16 @@ class PqChatUiAutomatorTest {
             }
 
             val isRecreated = lastResumed != null && (lastResumed !== previousActivity || elapsedMs >= 2_500L)
+            if (rotationOk && isRecreated && !lastHasTransient) {
+                pumpComposeFrameWithoutEspresso()
+            }
             lastHasUi = uiDevice.findObject(resourceIdSelector(requiredResourceId)) != null
 
             if (rotationOk && isRecreated && !lastHasTransient && lastHasFocus &&
                 (!requireFlagSecure || lastHasFlagSecure) && lastHasUi
             ) {
                 Thread.sleep(200)
+                pumpComposeFrameWithoutEspresso()
                 return
             }
 

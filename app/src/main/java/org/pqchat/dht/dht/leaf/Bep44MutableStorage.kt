@@ -627,7 +627,7 @@ class Bep44MutableStorage(
                                 emptyResponses.add(peer.address)
 
                                 val hasFreshItem = foundItem.get() != null && (minSeq < 0L || foundItem.get()!!.seq > minSeq)
-                                if (!isLiveNetwork && !probeAllReplicas && hop >= minHops && !hasFreshItem && foundItem.get() == null) {
+                                if (!isLiveNetwork && !probeAllReplicas && !DhtLeafNode.enableLocalPutVerificationAudit && hop >= minHops && !hasFreshItem && foundItem.get() == null) {
                                     val eligible = candidatePool.values.filter { !routing.isBootstrapRouter(it.address) }
                                     val top3 = eligible.sortedWith { a, b ->
                                         DhtLeafNode.compareBytes(
@@ -692,7 +692,7 @@ class Bep44MutableStorage(
                 break
             }
 
-            if (!probeAllReplicas && foundItem.get() == null) {
+            if (!probeAllReplicas && !DhtLeafNode.enableLocalPutVerificationAudit && foundItem.get() == null) {
                 val eligiblePeers = candidatePool.values.filter { !routing.isBootstrapRouter(it.address) }
                 val topClosestOverall = eligiblePeers.sortedWith { a, b ->
                     DhtLeafNode.compareBytes(
