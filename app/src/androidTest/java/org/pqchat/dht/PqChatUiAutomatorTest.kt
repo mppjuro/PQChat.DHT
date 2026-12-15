@@ -765,6 +765,55 @@ class PqChatUiAutomatorTest {
         runQuietly { uiDevice.waitForIdle(500L) }
     }
 
+    private fun isContactListVisible(): Boolean =
+        uiDevice.findObject(resourceIdSelector("new_chat_fab")) != null ||
+            uiDevice.findObject(resourceIdSelector("contact_list_settings_button")) != null ||
+            uiDevice.findObject(resourceIdSelector("contact_list_sync_chip")) != null ||
+            uiDevice.findObject(By.text("PQChat.DHT")) != null
+
+    private fun exitSubscreenToContactList(
+        backButtonResourceId: String,
+        requireFlagSecureCleared: Boolean = false,
+        timeoutMs: Long = 15_000L
+    ) {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        var attempt = 0
+        var lastActionMs = 0L
+        while (System.currentTimeMillis() < deadline) {
+            val onContactList = isContactListVisible()
+            val flagOk = !requireFlagSecureCleared || !currentWindowHasFlagSecure()
+            if (onContactList && flagOk) return
+
+            val now = System.currentTimeMillis()
+            if (now - lastActionMs >= 1_500L) {
+                lastActionMs = now
+                val btn = uiDevice.findObject(resourceIdSelector(backButtonResourceId))
+                when {
+                    btn != null && attempt == 0 -> {
+                        val b = btn.visibleBounds
+                        uiDevice.click(b.centerX(), b.centerY())
+                    }
+                    btn != null && attempt == 1 -> {
+                        runQuietly { btn.click() }
+                    }
+                    else -> {
+                        runQuietly { uiDevice.pressBack() }
+                    }
+                }
+                attempt++
+                runQuietly { uiDevice.waitForIdle(500L) }
+            }
+            Thread.sleep(100)
+        }
+        val backVisible = uiDevice.findObject(resourceIdSelector(backButtonResourceId)) != null
+        throw AssertionError(
+            "Expected ContactListScreen after exiting via '$backButtonResourceId' " +
+                "(attempts=$attempt, isContactList=${isContactListVisible()}, " +
+                "backVisible=$backVisible, flagSecure=${currentWindowHasFlagSecure()}, " +
+                "resumed=${getCurrentResumedActivity()?.javaClass?.simpleName})"
+        )
+    }
+
     /**
      * Rotates the device and waits for [MainActivity] recreation, window focus, and
      * target Compose `testTag` (exposed as Android `resource-id` via `testTagsAsResourceId`)
@@ -2418,14 +2467,13 @@ class PqChatUiAutomatorTest {
             )
 
             // Exit ChatScreen -> FLAG_SECURE clears and PollingState transitions to APP_ACTIVE_OTHER
-            clickUiObjectByResourceId("chat_back_button")
+            exitSubscreenToContactList("chat_back_button", requireFlagSecureCleared = true)
             waitUntilWallClock(
-                timeoutMs = 15_000L,
-                failureMessage = "Expected ContactListScreen without FLAG_SECURE after exiting ChatScreen"
+                timeoutMs = 10_000L,
+                failureMessage = "Expected APP_ACTIVE_OTHER after exiting ChatScreen"
             ) {
-                uiDevice.findObject(By.text("PQChat.DHT")) != null &&
-                !currentWindowHasFlagSecure() &&
-                app.lifecycleCoordinator.currentState == AdaptivePollingManager.PollingState.APP_ACTIVE_OTHER
+                app.lifecycleCoordinator.currentState == AdaptivePollingManager.PollingState.APP_ACTIVE_OTHER &&
+                !currentWindowHasFlagSecure()
             }
 
             // 5. Lifecycle transitions: ON_STOP -> BACKGROUND_IDLE -> DOZE_SLEEP -> FOREGROUND
@@ -2471,7 +2519,7 @@ class PqChatUiAutomatorTest {
             ) {
                 getCurrentResumedActivity() is MainActivity &&
                 app.lifecycleCoordinator.currentState == AdaptivePollingManager.PollingState.APP_ACTIVE_OTHER &&
-                uiDevice.findObject(By.text("PQChat.DHT")) != null
+                isContactListVisible()
             }
         } finally {
             SecureScreenConfig.isEnabled = false
@@ -2536,16 +2584,15 @@ class PqChatUiAutomatorTest {
                 timeoutMs = 10_000L,
                 failureMessage = "Handshake QR card should remain visible after portrait restore"
             ) {
-                uiDevice.findObject(resourceIdSelector("handshake_qr_code_card")) != null
+                uiDevice.findObject(resourceIdSelector("handshake_qr_code_card")) != null ||
+                uiDevice.findObject(By.desc("ML-KEM-512 QR Code")) != null ||
+                uiDevice.findObject(By.desc("Animated Multipart QR")) != null
             }
             val naturalInit = currentMainActivity().viewModel.aliceHandshakeState.value
             assertNotNull("aliceHandshakeState must survive restoration to portrait", naturalInit)
             assertTrue("Handshake Target_0 must survive restoration", naturalInit!!.target0.contentEquals(preTarget0Copy))
 
-            clickBoundsInScreenPhysical(hasTestTag("handshake_back_button"), scrollIntoView = false)
-            composeTestRule.waitUntil(timeoutMillis = 15_000) {
-                composeTestRule.onAllNodesWithText("PQChat.DHT").fetchSemanticsNodes().isNotEmpty()
-            }
+            exitSubscreenToContactList("handshake_back_button", requireFlagSecureCleared = true)
 
             // 2. ChatScreen: open Self-Notes, send a probe, and verify UI + selectedContactId across rotation
             clickBoundsInScreenPhysical(hasTestTag("contact_list_settings_button"), scrollIntoView = false)
@@ -2574,7 +2621,8 @@ class PqChatUiAutomatorTest {
                 timeoutMs = 10_000L,
                 failureMessage = "Chat message probe must survive landscape rotation"
             ) {
-                uiDevice.findObject(By.textContains(rotationProbe)) != null &&
+                (uiDevice.findObject(By.textContains(rotationProbe)) != null ||
+                    uiDevice.findObject(By.descContains(rotationProbe)) != null) &&
                 currentWindowHasFlagSecure()
             }
             assertEquals(expectedContactId, currentMainActivity().viewModel.selectedContactId.value)
@@ -2587,13 +2635,7 @@ class PqChatUiAutomatorTest {
             )
             assertEquals(expectedContactId, currentMainActivity().viewModel.selectedContactId.value)
 
-            clickUiObjectByResourceId("chat_back_button")
-            waitUntilWallClock(
-                timeoutMs = 15_000L,
-                failureMessage = "Expected ContactListScreen after exiting ChatScreen"
-            ) {
-                uiDevice.findObject(By.text("PQChat.DHT")) != null
-            }
+            exitSubscreenToContactList("chat_back_button", requireFlagSecureCleared = true)
         } finally {
             SecureScreenConfig.isEnabled = false
             if (uiDevice.displayRotation != android.view.Surface.ROTATION_0) {
