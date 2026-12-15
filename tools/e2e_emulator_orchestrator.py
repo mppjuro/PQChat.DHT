@@ -121,10 +121,12 @@ def find_alice_stored_records(
     status: Dict[str, object],
     alice_node_ids: Set[str],
     since_ms: int,
+    excluded_targets: Optional[Set[str]] = None,
 ) -> Dict[str, Dict[str, object]]:
     """Collect 900-byte BEP-44 records stored on the cluster by Alice at or after since_ms."""
     stored_targets = status.get("stored_targets") or {}
     put_events = status.get("put_events") or []
+    excluded = excluded_targets or set()
     records: Dict[str, Dict[str, object]] = {}
     for evt in put_events:
         if not isinstance(evt, dict):
@@ -136,10 +138,17 @@ def find_alice_stored_records(
         if int(evt.get("v_size", 0)) != 900:
             continue
         target_hex = str(evt.get("target_hex", ""))
-        if not target_hex or target_hex not in stored_targets:
+        if not target_hex or target_hex in excluded or target_hex not in stored_targets:
+            continue
+        evt_seq = int(evt.get("seq", 0))
+        current = stored_targets.get(target_hex)
+        if isinstance(current, dict) and int(current.get("seq", evt_seq)) != evt_seq:
+            continue
+        prev = records.get(target_hex)
+        if prev is not None and int(prev.get("seq", -1)) > evt_seq:
             continue
         records[target_hex] = {
-            "seq": int(evt.get("seq", 0)),
+            "seq": evt_seq,
             "v_size": int(evt.get("v_size", 0)),
             "v_sha256": str(evt.get("v_sha256", "")),
             "k_sha256": str(evt.get("k_sha256", "")),
@@ -4236,6 +4245,12 @@ class MultiEmulatorOrchestrator:
                     raise RuntimeError(f"{dev.name}: chat input did not appear")
                 dev.close_keyboard()
 
+            pre_send_status = self.dht_cluster.get_control_status()
+            pre_send_targets: Set[str] = set((pre_send_status.get("stored_targets") or {}).keys()) | {
+                str(evt.get("target_hex", ""))
+                for evt in (pre_send_status.get("put_events") or [])
+                if isinstance(evt, dict) and evt.get("target_hex")
+            }
             self.dht_cluster.evict_all()
 
             # Take Bob offline before Alice sends the probe message
@@ -4263,7 +4278,12 @@ class MultiEmulatorOrchestrator:
             while time.monotonic() < store_deadline:
                 alice_ids = read_node_ids(alice)
                 status = self.dht_cluster.get_control_status()
-                candidate_records = find_alice_stored_records(status, alice_ids, send_start_ms)
+                candidate_records = find_alice_stored_records(
+                    status,
+                    alice_ids,
+                    send_start_ms,
+                    excluded_targets=pre_send_targets,
+                )
                 candidate_targets = set(candidate_records.keys())
                 if candidate_targets:
                     if candidate_targets == previous_targets:

@@ -10,6 +10,10 @@ inputs:
     description: "Boot wait timeout per emulator in seconds"
     required: false
     default: "600"
+  disable-ime:
+    description: "Whether to disable soft keyboard packages during initial boot tuning"
+    required: false
+    default: "true"
 
 runs:
   using: "composite"
@@ -42,6 +46,7 @@ runs:
       env:
         NODES: ${{ inputs.nodes }}
         BOOT_TIMEOUT: ${{ inputs.boot-timeout-seconds }}
+        DISABLE_IME: ${{ inputs.disable-ime }}
       run: |
         adb start-server || true
         python3 - << 'EOF'
@@ -72,7 +77,12 @@ runs:
         EOF
 
         PORTS=(5554 5556 5558 5560)
-        DEBLOAT_PKGS="com.google.android.inputmethod.latin com.android.inputmethod.latin com.google.android.settings.intelligence com.android.settings.intelligence com.google.android.dialer com.android.dialer com.google.android.apps.wellbeing com.google.android.googlequicksearchbox com.google.android.as com.google.android.as.oss com.google.android.gms com.google.android.gsf com.google.android.apps.messaging com.google.android.apps.youtube.music com.google.android.youtube com.google.android.gm com.google.android.apps.maps com.google.android.apps.photos com.android.vending com.android.chrome com.google.android.configupdater com.google.android.tts com.google.android.contacts"
+        DEBLOAT_PKGS="com.google.android.settings.intelligence com.android.settings.intelligence com.google.android.dialer com.android.dialer com.google.android.apps.wellbeing com.google.android.googlequicksearchbox com.google.android.as com.google.android.as.oss com.google.android.gms com.google.android.gsf com.google.android.apps.messaging com.google.android.apps.youtube.music com.google.android.youtube com.google.android.gm com.google.android.apps.maps com.google.android.apps.photos com.android.vending com.android.chrome com.google.android.configupdater com.google.android.tts com.google.android.contacts"
+        SHOW_IME=1
+        if [ "$DISABLE_IME" = "true" ]; then
+          DEBLOAT_PKGS="com.google.android.inputmethod.latin com.android.inputmethod.latin $DEBLOAT_PKGS"
+          SHOW_IME=0
+        fi
         for i in $(seq 0 $((NODES - 1))); do
           dev="emulator-${PORTS[$i]}"
           adb -s "$dev" wait-for-device
@@ -84,7 +94,7 @@ runs:
             settings put system screen_off_timeout 2147483647
             settings put global hide_error_dialogs 1
             settings put secure immersive_mode_confirmations confirmed
-            settings put secure show_ime_with_hard_keyboard 0
+            settings put secure show_ime_with_hard_keyboard $SHOW_IME
             settings put global heads_up_notifications_enabled 0
             cmd notification set_dnd on
             cmd media_session volume --stream 5 --set 0

@@ -9,7 +9,9 @@ adb shell svc power stayon true || true
 adb shell settings put system screen_off_timeout 2147483647 || true
 adb shell settings put global hide_error_dialogs 1 || true
 adb shell settings put secure immersive_mode_confirmations confirmed || true
-adb shell settings put secure show_ime_with_hard_keyboard 0 || true
+adb shell settings put secure show_ime_with_hard_keyboard 1 || true
+adb shell pm enable com.google.android.inputmethod.latin >/dev/null 2>&1 || true
+adb shell pm enable com.android.inputmethod.latin >/dev/null 2>&1 || true
 adb shell settings put global heads_up_notifications_enabled 0 || true
 adb shell cmd notification set_dnd on || true
 adb shell input keyevent 224 || true

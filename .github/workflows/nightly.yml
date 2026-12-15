@@ -170,11 +170,13 @@ jobs:
           api-level: ${{ matrix.api_level }}
           target: "google_apis"
           nodes: "2"
+          hw-keyboard: "no"
 
       - name: Launch Headless Emulators
         uses: ./.github/actions/launch-emulators
         with:
           nodes: "2"
+          disable-ime: "false"
 
       - name: Start Local Emulated Byzantine DHT + libp2p + Tor Stack
         id: dht_stack
@@ -192,8 +194,16 @@ jobs:
 
       - name: Run Single-AVD Instrumentation Suite (API ${{ matrix.api_level }})
         run: |
+          mkdir -p "build/e2e-api-${{ matrix.api_level }}"
+          set +e
           ANDROID_SERIAL=emulator-5554 bash scripts/run_single_avd_tests.sh
+          SINGLE_RC=$?
+          set -e
+          if [ -f build/single-avd-logcat.txt ]; then
+            cp build/single-avd-logcat.txt "build/e2e-api-${{ matrix.api_level }}/single_avd_logcat.txt"
+          fi
           ./gradlew --stop
+          exit "$SINGLE_RC"
 
       - name: Run Emulated-DHT Physical UI E2E + Monkey Fuzzing + Doze (API ${{ matrix.api_level }})
         run: |
@@ -211,7 +221,6 @@ jobs:
             --churn-interval-seconds 45 \
             --churn-fraction 0.15 \
             --run-monkey-fuzz \
-            --skip-debloat \
             --emulator-logs-dir /tmp \
             --output-dir "build/e2e-api-${{ matrix.api_level }}"
 
@@ -241,6 +250,7 @@ jobs:
           path: |
             build/e2e-api-${{ matrix.api_level }}/
             build/local-dht-stack/*.log
+            app/build/reports/androidTests/connected/debug/
           if-no-files-found: ignore
 
   multi-emulator-byzantine-scenarios:

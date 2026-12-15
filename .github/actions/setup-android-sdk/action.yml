@@ -30,6 +30,10 @@ inputs:
     description: "Cache the Android system image and emulator binaries"
     required: false
     default: "true"
+  hw-keyboard:
+    description: "Configure hw.keyboard in AVD config.ini ('yes' or 'no')"
+    required: false
+    default: "yes"
 
 runs:
   using: "composite"
@@ -100,6 +104,7 @@ runs:
         IMG_TARGET: ${{ inputs.target }}
         IMG_ARCH: ${{ inputs.arch }}
         NODES: ${{ inputs.nodes }}
+        HW_KEYBOARD: ${{ inputs.hw-keyboard }}
       run: |
         ANDROID_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
         AVD_ROOT="${ANDROID_AVD_HOME:-$HOME/.android/avd}"
@@ -151,7 +156,7 @@ runs:
             sed -i '/hw.audioOutput/d' "$avd_dir/config.ini" || true
             sed -i '/hw.gps/d' "$avd_dir/config.ini" || true
             {
-              echo "hw.keyboard = yes"
+              echo "hw.keyboard = $HW_KEYBOARD"
               echo "hw.ramSize = $RAM_MB"
               echo "vm.heapSize = 384"
               echo "hw.audioInput = no"

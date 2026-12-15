@@ -36,7 +36,7 @@ runs:
           done
         fi
 
-        mapfile -t LOG_FILES < <(find "$LOGCAT_DIR" -type f -name "*logcat*.txt" | sort)
+        mapfile -t LOG_FILES < <(find "$LOGCAT_DIR" -type f \( -name "*logcat*.txt" -o -name "*_emulator.log" \) | sort)
         if [ "${#LOG_FILES[@]}" -eq 0 ]; then
           if [ "$FAIL_MISSING" = "true" ]; then
             echo "::error::No logcat files found under $LOGCAT_DIR"
@@ -46,7 +46,9 @@ runs:
           exit 0
         fi
 
+        INPUT_ARGS=()
         for f in "${LOG_FILES[@]}"; do
           echo "Auditing logcat file: $f"
-          python3 scripts/audit_logcat_security.py "$f"
+          INPUT_ARGS+=(--input "$f")
         done
+        python3 scripts/audit_logcat_security.py "${INPUT_ARGS[@]}" --append-github-summary

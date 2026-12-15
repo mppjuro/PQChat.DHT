@@ -143,6 +143,23 @@ class FormalConformanceAndWorkflowTests(unittest.TestCase):
         summary_env_step = next(s for s in summary_steps if s.get("uses") == "./.github/actions/setup-build-env")
         self.assertIn("tools/threat_sim/requirements.txt", summary_env_step["with"]["pip-requirements"])
 
+        audit_action = (REPO_ROOT / ".github" / "actions" / "audit-logcat" / "action.yml").read_text(encoding="utf-8")
+        self.assertIn('--input "$f"', audit_action)
+        self.assertNotIn('audit_logcat_security.py "$f"', audit_action)
+
+        self.assertIn("hw-keyboard:", sdk_action)
+        launch_action = (REPO_ROOT / ".github" / "actions" / "launch-emulators" / "action.yml").read_text(encoding="utf-8")
+        self.assertIn("disable-ime:", launch_action)
+
+        api_steps = nightly_data["jobs"]["android-api-matrix-e2e"]["steps"]
+        api_sdk_step = next(s for s in api_steps if s.get("uses") == "./.github/actions/setup-android-sdk")
+        api_launch_step = next(s for s in api_steps if s.get("uses") == "./.github/actions/launch-emulators")
+        self.assertEqual(api_sdk_step["with"]["hw-keyboard"], "no")
+        self.assertEqual(api_launch_step["with"]["disable-ime"], "false")
+
+        single_avd_sh = (REPO_ROOT / "scripts" / "run_single_avd_tests.sh").read_text(encoding="utf-8")
+        self.assertIn("show_ime_with_hard_keyboard 1", single_avd_sh)
+
 
 if __name__ == "__main__":
     unittest.main()

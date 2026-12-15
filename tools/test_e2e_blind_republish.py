@@ -185,6 +185,94 @@ class BlindRepublishVerificationTest(unittest.TestCase):
             missing_stored, alice_records, {charlie_id}, {alice_id, bob_id}, evicted_at_ms=2000
         )[0])
 
+    def test_find_alice_stored_records_excludes_preexisting_handshake_slot(self):
+        """Ensure pre-existing handshake slots blindly republished at stale seq are excluded."""
+        alice_id = "aa" * 20
+        charlie_id = "cc" * 20
+        handshake_target = "b4" * 20
+        probe_target = "1b" * 20
+        v_hash = "01" * 32
+        k_hash = "02" * 32
+        sig_hash = "03" * 32
+
+        status_after_send = {
+            "stored_targets": {
+                handshake_target: {
+                    "replicas": 4,
+                    "seq": 5,
+                    "v_size": 900,
+                    "v_sha256": v_hash,
+                    "k_sha256": k_hash,
+                    "sig_sha256": sig_hash,
+                },
+                probe_target: {
+                    "replicas": 4,
+                    "seq": 1,
+                    "v_size": 900,
+                    "v_sha256": v_hash,
+                    "k_sha256": k_hash,
+                    "sig_sha256": sig_hash,
+                },
+            },
+            "put_events": [
+                {
+                    "event": "put",
+                    "timestamp_ms": 1100,
+                    "sender_node_id": alice_id,
+                    "target_hex": handshake_target,
+                    "seq": 1,
+                    "v_size": 900,
+                    "v_sha256": v_hash,
+                    "k_sha256": k_hash,
+                    "sig_sha256": sig_hash,
+                },
+                {
+                    "event": "put",
+                    "timestamp_ms": 1200,
+                    "sender_node_id": alice_id,
+                    "target_hex": probe_target,
+                    "seq": 1,
+                    "v_size": 900,
+                    "v_sha256": v_hash,
+                    "k_sha256": k_hash,
+                    "sig_sha256": sig_hash,
+                },
+            ],
+        }
+        selected = e2e.find_alice_stored_records(
+            status_after_send,
+            {alice_id},
+            since_ms=1000,
+            excluded_targets={handshake_target},
+        )
+        self.assertEqual(set(selected.keys()), {probe_target})
+
+        after_charlie = {
+            "stored_targets": {probe_target: status_after_send["stored_targets"][probe_target]},
+            "put_events": [
+                {
+                    "event": "put",
+                    "timestamp_ms": 2500,
+                    "sender_node_id": charlie_id,
+                    "target_hex": probe_target,
+                    "seq": 1,
+                    "v_size": 900,
+                    "v_sha256": v_hash,
+                    "k_sha256": k_hash,
+                    "sig_sha256": sig_hash,
+                }
+            ],
+        }
+        ok, targets = e2e.verify_charlie_republish(
+            after_charlie,
+            selected,
+            charlie_node_ids={charlie_id},
+            forbidden_node_ids={alice_id},
+            evicted_at_ms=2000,
+        )
+        self.assertTrue(ok)
+        self.assertEqual(targets, [probe_target])
+
     def test_loopback_cluster_bep51_evict_and_charlie_republish(self):
         """Exercise real UDP BEP-44/BEP-51 + HTTP control eviction and blind republish verification."""
         base_port = _reserve_udp_block(10)
