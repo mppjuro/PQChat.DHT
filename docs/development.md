@@ -38,15 +38,16 @@ Add KDoc or docstrings alongside API changes. The [documentation workflow](../.g
 | [Formal models](formal/) | ProVerif models, the result checker and the generated proof summary. |
 | [Agent and subsystem index](../AGENTS.md) | Source entry points and targeted tests. |
 
-## GitHub Actions
+## GitHub Actions (4-Tier Verification & Shared Composite Actions)
 
-| Workflow | Scope |
-| --- | --- |
-| [Commit Tests](../.github/workflows/commit_tests.yml) | Lint, fast unit tests, Room schema consistency and emulator checks. |
-| [Nightly Tests & Release](../.github/workflows/nightly.yml) | Slow tests, Jazzer fuzzing, transport faults, emulator suites and nightly APK. Scheduled at 22:00 UTC. |
-| [libp2p Interop](../.github/workflows/libp2p_interop.yml) | Transport checks against Go peers and fail-closed Tor tests. |
-| [Formal Verification](../.github/workflows/formal_verification.yml) | ProVerif checks against all models. |
-| [DHT Retention](../.github/workflows/dht_retention_24h.yml) | Hourly scheduled live Mainline DHT retention probe. |
-| [Manual Release](../.github/workflows/release.yml) | Signed APK build and release verification. |
+All CI/CD workflows reuse shared composite actions under [`.github/actions/`](../.github/actions/) (`setup-build-env`, `setup-android-sdk`, `launch-emulators`, `stop-emulators`, `audit-logcat`, and `setup-local-dht-stack`) to avoid SDK, emulator, Java, Python, and Go duplication.
 
-See the [changelog](../CHANGELOG.md) for user-facing changes and [verification](verification.md) for individual test commands.
+| Tier / Workflow | Trigger | Network Mode & Scope |
+| :--- | :--- | :--- |
+| **Tier 1:** [Commit Tests](../.github/workflows/commit_tests.yml) | `push`, `pull_request` | **Simulated DHT only (`FakeDht`):** Kotlin/JVM unit tests + JaCoCo Step Summary, Android Lint + Detekt + ktlint, Room schema check, `pytest`, formal conformance (`docs/formal/check_conformance.py`), language/changelog hygiene, fast debug APK build. Zero emulators and zero live DHT calls. |
+| **Tier 2:** [Nightly Emulated DHT](../.github/workflows/nightly.yml) | Nightly (`22:00 UTC`), manual | **Local emulated DHT + Byzantine nodes:** Multi-node BEP-44 + local Go libp2p + Tor stack with lying storage (`ack_and_drop`), data tampering, stale replay, Sybil/eclipse/blackhole, packet loss, and NAT churn; slow/Jazzer suites; API `29`/`33`/`35` emulator matrix + Monkey fuzzing + Logcat audit; Doze & blind cooperative republish E2E. Zero live DHT calls and no release publishing. |
+| **Tier 3:** [Live DHT Test & Release](../.github/workflows/live_dht_release.yml) | Manual (`workflow_dispatch`) only | **Serialized live DHT (`max-parallel: 1`):** 4 sequential multi-hour emulator phases against Mainline DHT / libp2p / Tor (signed upgrade check, Live Core, Groups/Media/RS/Privacy/Duress, Doze/Republish + Logcat audit) gated before Phase 5 signed GitHub Release + SHA-256 checksums + consolidated report. |
+| **Tier 4:** [Research DHT Campaign](../.github/workflows/research_dht_study.yml) & [Ticker](../.github/workflows/research_dht_ticker.yml) | Manual start + `*/15 * * * *` cron ticker | **Multi-day live measurement campaign:** Default 7 days / 30 min sampling persisted on orphan branch `research-campaign-state` (`campaign_state.json` without private seeds), computing Turnbull interval-censored survival, minimum republish intervals, LaTeX tables, and 300 DPI thesis plots. |
+| **Standing Checks:** [Formal Verification](../.github/workflows/formal_verification.yml), [libp2p Interop](../.github/workflows/libp2p_interop.yml), [Docs](../.github/workflows/docs.yml) | Path-filtered / PR / push | ProVerif symbolic proofs, Go libp2p transport interop, and Dokka + `pydoctor` API documentation builds. |
+
+See the [changelog](../CHANGELOG.md) for user-facing changes and [verification](verification.md) for local verification commands.

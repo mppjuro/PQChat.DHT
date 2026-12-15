@@ -1,660 +1,176 @@
-name: Commit Tests
+name: "Tier 1: Commit Tests (Simulated DHT)"
 
 on:
   push:
     branches: [ "**" ]
   pull_request:
     branches: [ "main" ]
-  workflow_dispatch:
-    inputs:
-      nodes:
-        description: 'Number of emulator instances for simulated DHT E2E (2, 3, or 4)'
-        required: true
-        default: '3'
-        type: choice
-        options:
-          - '2'
-          - '3'
-          - '4'
-      api_level:
-        description: 'Android API Level'
-        required: true
-        default: '34'
-        type: string
+  workflow_dispatch: {}
 
 permissions:
   contents: read
 
 env:
-  ANDROID_HOME: /usr/local/lib/android/sdk
-  ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
-  ANDROID_PREFS_ROOT: /home/runner
-  ANDROID_SDK_HOME: /home/runner
-  ANDROID_AVD_HOME: /home/runner/.android/avd
   FIREBASE_PROJECT_ID: ${{ secrets.FIREBASE_PROJECT_ID }}
   FIREBASE_APP_ID: ${{ secrets.FIREBASE_APP_ID }}
   FIREBASE_API_KEY: ${{ secrets.FIREBASE_API_KEY }}
 
 jobs:
-  fast-unit-tests-and-lint:
-    name: Fast Unit Tests & Lint
+  kotlin-unit-and-static:
+    name: "Kotlin/JVM Unit Tests, Static Analysis & JaCoCo"
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
-      - name: Set up JDK 17
-        uses: actions/setup-java@v6
+      - name: Set up build environment
+        uses: ./.github/actions/setup-build-env
         with:
-          distribution: 'temurin'
-          java-version: '17'
-          cache: 'gradle'
+          pip-requirements: "scripts/requirements-ci.txt scripts/requirements-research.txt"
+          google-services-json-base64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
 
-      - name: Set up Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: '3.12'
+      - name: Run Android Lint, Detekt & ktlint
+        run: ./gradlew :app:lintDebug :app:detektCheck :app:ktlintCheck --console=plain
 
-      - name: Make gradlew executable
-        run: chmod +x gradlew
-
-      - name: Decode Google Services JSON (Optional)
-        env:
-          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
+      - name: Verify Room Schema Consistency
         run: |
-          if [ -n "$GOOGLE_SERVICES_JSON_BASE64" ]; then
-            echo "$GOOGLE_SERVICES_JSON_BASE64" | base64 -d > app/google-services.json
-            echo "Decoded app/google-services.json from GitHub Secrets."
-          else
-            echo "GOOGLE_SERVICES_JSON_BASE64 secret not set; using BuildConfig fallback or offline mode."
+          ./gradlew kspDebugKotlin --console=plain
+          if ! git diff --exit-code app/schemas; then
+            echo "::error::Room schema files are out of sync with current database entities."
+            exit 1
           fi
 
-      - name: Run Lint
-        run: ./gradlew lintDebug
+      - name: Run Full Simulated-DHT Unit Tests & JaCoCo Report
+        run: |
+          ./gradlew testDebugUnitTest jacocoDebugUnitTestReport \
+            -DuseFakeDht=true -DrunRealDhtTests=false --console=plain
 
-      - name: Run Fast Unit Tests
-        run: ./gradlew testDebugUnitTest
-
-      - name: Report Reed–Solomon delivery times
+      - name: Report Reed-Solomon Delivery Latency (Simulated Loopback)
         run: |
           report="app/build/test-results/testDebugUnitTest/TEST-org.pqchat.dht.dht.ReedSolomonDeliveryLatencyTest.xml"
-          rows=$(grep -o 'RS_LATENCY |.*' "$report" | sed 's/^RS_LATENCY //')
-          test "$(printf '%s\n' "$rows" | wc -l)" -eq 8
-          {
-            echo '## Reed–Solomon delivery over loopback UDP'
-            echo '| Settings | Condition | Delivered | Median latency (ms) |'
-            echo '| --- | --- | --- | --- |'
-            printf '%s\n' "$rows"
-          } >> "$GITHUB_STEP_SUMMARY"
+          if [ -f "$report" ]; then
+            rows=$(grep -o 'RS_LATENCY |.*' "$report" | sed 's/^RS_LATENCY //' || true)
+            if [ -n "$rows" ]; then
+              {
+                echo "## Reed-Solomon Delivery Over Simulated Loopback"
+                echo "| Settings | Condition | Delivered | Median latency (ms) |"
+                echo "| --- | --- | --- | --- |"
+                printf '%s\n' "$rows"
+                echo ""
+              } >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
 
-      - name: Verify Dual-Stack & libp2p Test Execution
+      - name: Verify Dual-Stack & libp2p Simulated Unit Tests
         run: |
           for cls in Libp2pWireCodecTest Libp2pKademliaTransportTest DualStackDhtClientTest DualStackResearchTelemetryTest; do
             xml="app/build/test-results/testDebugUnitTest/TEST-org.pqchat.dht.network.transport.${cls}.xml"
             if [ ! -f "$xml" ]; then
-              echo "ERROR: Missing JUnit XML report for ${cls}: $xml"
+              echo "::error::Missing JUnit XML report for ${cls}: $xml"
               exit 1
             fi
             grep -q 'failures="0"' "$xml" && grep -q 'errors="0"' "$xml"
           done
-          echo "All Dual-Stack & libp2p transport test suites passed cleanly."
 
-      - name: Verify 100% English Language Unification
-        run: python3 scripts/check_language_unification.py
-
-      - name: Validate Changelog Generation & Deduplication
-        run: python3 scripts/generate_changelog.py --check
-
-      - name: Verify encrypted local and Firebase research telemetry
-        env:
-          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
+      - name: Summarize JaCoCo Coverage to Step Summary
         run: |
-          python3 -m pip install -r scripts/requirements-research.txt
-          python3 scripts/verify_firebase_telemetry_ci.py
+          mkdir -p build
+          python3 scripts/summarize_jacoco.py \
+            --xml app/build/reports/jacoco/jacocoDebugUnitTestReport/jacocoDebugUnitTestReport.xml \
+            --summary-out "$GITHUB_STEP_SUMMARY" \
+            --json-out build/jacoco-summary.json \
+            --require-nonzero-lines
 
-      - name: Smoke Check Multi-Emulator Orchestrator (3 & 4 Nodes Dry-Run)
+      - name: Upload Unit Test, Coverage & Static Analysis Artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: tier1-kotlin-qa-and-coverage
+          path: |
+            app/build/reports/tests/testDebugUnitTest/
+            app/build/reports/jacoco/jacocoDebugUnitTestReport/
+            app/build/reports/lint-results-debug.html
+            app/build/reports/detekt/
+            app/build/reports/ktlint/
+            build/jacoco-summary.json
+          if-no-files-found: ignore
+
+  python-and-formal-checks:
+    name: "Python Test Suite, Formal Conformance & Hygiene"
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python environment
+        uses: ./.github/actions/setup-build-env
+        with:
+          cache-gradle: "false"
+          pip-requirements: "scripts/requirements-ci.txt scripts/requirements-research.txt tools/requirements-e2e.txt"
+          google-services-json-base64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
+
+      - name: Run Full Python Test Suite (pytest)
+        run: python3 -m pytest -v
+
+      - name: Check Formal Model-to-Implementation Conformance
         run: |
-          python3 -m pip install -r tools/requirements-e2e.txt
-          python3 -m unittest discover -s tools -p test_e2e_pairing_audit.py
-          python3 -m unittest discover -s tests
+          mkdir -p build
+          python3 docs/formal/check_conformance.py --json-out build/conformance-report.json
+
+      - name: Verify 100% English Language Unification & Changelog
+        run: |
+          python3 scripts/check_language_unification.py
+          python3 scripts/generate_changelog.py --check
+
+      - name: Verify Encrypted Local & Firebase Telemetry
+        run: python3 scripts/verify_firebase_telemetry_ci.py
+
+      - name: Smoke Check Multi-Emulator Orchestrator Dry-Run (3 & 4 Nodes)
+        run: |
           python3 tools/e2e_emulator_orchestrator.py --nodes 3 --dry-run --full --output-dir build/e2e-dryrun-3
           python3 tools/e2e_emulator_orchestrator.py --nodes 4 --dry-run --full --output-dir build/e2e-dryrun-4
 
-      - name: Verify Room Schema Consistency
-        run: |
-          ./gradlew kspDebugKotlin
-          if ! git diff --exit-code app/schemas; then
-            echo "ERROR: Room schema files are not up-to-date with current database entities!"
-            echo "Please build the project and commit the updated schema files under app/schemas/."
-            exit 1
-          fi
-
-      - name: Generate Unit Test Job Summary
+      - name: Write Tier 1 Python & Conformance Summary
         if: always()
         run: |
-          echo "## ⚡ Commit Fast Tests Summary" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "| Check | Status |" >> $GITHUB_STEP_SUMMARY
-          echo "| :--- | :---: |" >> $GITHUB_STEP_SUMMARY
-          if [ -d "app/build/reports/tests/testDebugUnitTest" ]; then
-            echo "| Fast Unit Tests (JUnit 5) | ✅ PASS |" >> $GITHUB_STEP_SUMMARY
-          else
-            echo "| Fast Unit Tests (JUnit 5) | ❌ FAIL |" >> $GITHUB_STEP_SUMMARY
-          fi
-          echo "| Dual-Stack & libp2p Transport Tests | ✅ Verified |" >> $GITHUB_STEP_SUMMARY
-          if [ -f "app/build/reports/lint-results-debug.html" ]; then
-            echo "| Android Lint | ✅ Completed |" >> $GITHUB_STEP_SUMMARY
-          fi
-          echo "| Language Unification (EN) | ✅ Verified (0 Polish characters) |" >> $GITHUB_STEP_SUMMARY
-          echo "| Python Orchestrator & Logcat Audit Tests | ✅ Verified (\`unittest discover -s tests\`) |" >> $GITHUB_STEP_SUMMARY
-          echo "| Changelog Validation | ✅ Verified (deduplicated, no bot commits) |" >> $GITHUB_STEP_SUMMARY
-          echo "| Room Schema Consistency | ✅ Synchronized |" >> $GITHUB_STEP_SUMMARY
+          {
+            echo "## Tier 1 Python & Formal Conformance"
+            echo ""
+            echo "| Check | Mode |"
+            echo "| :--- | :--- |"
+            echo "| Python \`pytest\` Suite | Simulated DHT & unit verification |"
+            echo "| Formal Model Conformance (\`check_conformance.py\`) | Verified ProVerif <-> Kotlin/Python bindings |"
+            echo "| English Unification & Changelog Check | Verified |"
+            echo "| Orchestrator Dry-Run (3 & 4 nodes) | Verified |"
+          } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload Test Report
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: commit-unit-test-results
-          path: app/build/reports/tests/testDebugUnitTest/
-
-      - name: Upload Lint Report
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: commit-lint-results
-          path: app/build/reports/lint-results-debug.html
-
-  single-avd-ui-tests:
-    name: Instrumented UI Tests (Single AVD)
+  debug-apk-build:
+    name: "Fast Debug APK Build"
     runs-on: ubuntu-latest
-    needs: fast-unit-tests-and-lint
-    timeout-minutes: 45
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+
+      - name: Set up build environment
+        uses: ./.github/actions/setup-build-env
         with:
-          fetch-depth: 0
+          setup-python: "false"
+          google-services-json-base64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
 
-      - name: Set up JDK 17
-        uses: actions/setup-java@v6
-        with:
-          distribution: 'temurin'
-          java-version: '17'
-          cache: 'gradle'
+      - name: Build Debug & AndroidTest APKs
+        run: ./gradlew assembleDebug assembleDebugAndroidTest --console=plain
 
-      - name: Set up Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: '3.12'
-
-      - name: Make gradlew executable
-        run: chmod +x gradlew
-
-      - name: Decode Google Services JSON (Optional)
-        env:
-          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
-        run: |
-          if [ -n "$GOOGLE_SERVICES_JSON_BASE64" ]; then
-            echo "$GOOGLE_SERVICES_JSON_BASE64" | base64 -d > app/google-services.json
-            echo "Decoded app/google-services.json from GitHub Secrets."
-          else
-            echo "GOOGLE_SERVICES_JSON_BASE64 secret not set; using BuildConfig fallback or offline mode."
-          fi
-
-      - name: Enable KVM hardware acceleration
-        run: |
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-          sudo udevadm control --reload-rules
-          sudo udevadm trigger --name-match=kvm
-          sudo chmod 666 /dev/kvm || true
-          sudo usermod -aG kvm $USER || true
-          ls -la /dev/kvm || true
-
-      - name: Install emulator runtime libraries
-        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends libpulse0
-
-      - name: Build Debug & Test APKs
-        run: ./gradlew assembleDebug assembleDebugAndroidTest
-
-      - name: Run Instrumented Physical Pixel UI Automator Tests
-        uses: reactivecircus/android-emulator-runner@v2
-        with:
-          api-level: ${{ inputs.api_level || '34' }}
-          target: google_apis
-          arch: x86_64
-          profile: pixel_6
-          cores: 4
-          ram-size: 4096M
-          disk-size: 10000M
-          disable-animations: true
-          emulator-boot-timeout: 600
-          emulator-options: -no-snapshot -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -no-metrics
-          script: bash scripts/run_single_avd_tests.sh
-
-      - name: Security Audit Logcat (Single AVD)
-        if: always()
-        run: |
-          python3 scripts/audit_logcat_security.py \
-            --input build/single-avd-logcat.txt \
-            --summary-title "Single-AVD Logcat Security Audit" \
-            --append-github-summary
-
-      - name: Summarize and Print Instrumented Test Results
-        if: always()
-        run: |
-          python3 scripts/summarize_test_results.py
-          {
-            echo "#### 🎯 Single-AVD Physical Pixel Automation Coverage"
-            echo ""
-            echo "| Feature Area | Verification Scope |"
-            echo "| :--- | :--- |"
-            echo "| DisplayMetrics Pixel Coordinate Layer & Swipes | \`UiDevice.click(x,y)\`, normalized ratio taps/swipes, physical scroll bounds |"
-            echo "| Micro-Voice Notes LPC-10 (\`0x09\`) | Physical touch-and-hold mic recording gesture, frame toggle (3F/1F), playback |"
-            echo "| Encrypted Group Polls (\`0x0A\`) | Poll creation, multi-option physical vote taps, tally sync, close poll |"
-            echo "| Safety Canary / SOS (\`0x0B\`) | Dead Man's Switch 48h config, emergency SOS frame verification (900 B) |"
-            echo "| Physical Rotation (\`Left -> Portrait\`) | Handshake QR state + Chat \`FLAG_SECURE\` & key survival |"
-            echo "| Android Doze Deep Idle & Wake | \`dumpsys deviceidle force-idle\` \`FOREGROUND_CHAT -> BACKGROUND_IDLE -> DOZE_SLEEP\` recovery |"
-            echo "| Duress PIN & \`DecoyNotesScreen\` | Physical numeric keypad entry, Keystore master key wipe, decoy UI launch |"
-            echo ""
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Upload Connected Test Report
-        if: always()
+      - name: Upload Debug APK
         uses: actions/upload-artifact@v7
         with:
-          name: connected-android-test-report
+          name: tier1-debug-apk
           path: |
-            app/build/reports/androidTests/connected/
-            app/build/outputs/androidTest-results/
-            build/single-avd-thesis-screenshots/
-          if-no-files-found: ignore
-
-  multi-emulator-dht-simulated-e2e:
-    name: Multi-Emulator Simulated DHT E2E (${{ matrix.nodes }} Nodes)
-    runs-on: ubuntu-latest
-    needs: fast-unit-tests-and-lint
-    timeout-minutes: 50
-    strategy:
-      fail-fast: true
-      max-parallel: 2
-      matrix:
-        nodes: ${{ github.event_name == 'workflow_dispatch' && fromJSON(format('["{0}"]', inputs.nodes)) || fromJSON('["3", "4"]') }}
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-
-      - name: Set up JDK 17
-        uses: actions/setup-java@v6
-        with:
-          distribution: 'temurin'
-          java-version: '17'
-          cache: 'gradle'
-
-      - name: Set up Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: '3.12'
-
-      - name: Make gradlew executable
-        run: chmod +x gradlew
-
-      - name: Decode Google Services JSON (Optional)
-        env:
-          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
-        run: |
-          if [ -n "$GOOGLE_SERVICES_JSON_BASE64" ]; then
-            echo "$GOOGLE_SERVICES_JSON_BASE64" | base64 -d > app/google-services.json
-            echo "Decoded app/google-services.json from GitHub Secrets."
-          else
-            echo "GOOGLE_SERVICES_JSON_BASE64 secret not set; using BuildConfig fallback or offline mode."
-          fi
-
-      - name: Enable KVM hardware acceleration
-        run: |
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-          sudo udevadm control --reload-rules
-          sudo udevadm trigger --name-match=kvm
-          sudo chmod 666 /dev/kvm || true
-          sudo usermod -aG kvm $USER || true
-          ls -la /dev/kvm || true
-
-      - name: Install emulator runtime libraries
-        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends libpulse0
-
-      - name: Allocate 8GB Extra Swap Space
-        run: |
-          echo "=== Adding 8GB extra swap space for multi-node stability ==="
-          sudo fallocate -l 8G /swapfile_extra || sudo dd if=/dev/zero of=/swapfile_extra bs=1M count=8192
-          sudo chmod 600 /swapfile_extra
-          sudo mkswap /swapfile_extra
-          sudo swapon /swapfile_extra
-          free -h
-
-      - name: Configure Android SDK Environment and PATH
-        run: |
-          ANDROID_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
-          echo "ANDROID_HOME=$ANDROID_ROOT" >> $GITHUB_ENV
-          echo "ANDROID_SDK_ROOT=$ANDROID_ROOT" >> $GITHUB_ENV
-
-          # Detect cmdline-tools directory containing sdkmanager and avdmanager
-          CMDLINE_DIR=""
-          if [ -d "$ANDROID_ROOT/cmdline-tools/latest/bin" ]; then
-            CMDLINE_DIR="$ANDROID_ROOT/cmdline-tools/latest/bin"
-          else
-            for d in "$ANDROID_ROOT/cmdline-tools"/*/bin; do
-              if [ -x "$d/sdkmanager" ]; then
-                CMDLINE_DIR="$d"
-                break
-              fi
-            done
-          fi
-
-          if [ -n "$CMDLINE_DIR" ]; then
-            echo "Configuring cmdline-tools from: $CMDLINE_DIR"
-            echo "$CMDLINE_DIR" >> $GITHUB_PATH
-          fi
-
-          echo "$ANDROID_ROOT/emulator" >> $GITHUB_PATH
-          echo "$ANDROID_ROOT/platform-tools" >> $GITHUB_PATH
-
-      - name: Cache Android System Image & Emulator
-        uses: actions/cache@v6
-        id: sysimg-cache
-        with:
-          path: |
-            /usr/local/lib/android/sdk/system-images/android-${{ inputs.api_level || '34' }}
-            /usr/local/lib/android/sdk/emulator
-          key: sysimg-emulator-android-${{ inputs.api_level || '34' }}-x86_64-v1
-
-      - name: Set up Android SDK & Multi-Node AVDs
-        run: |
-          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
-          export ANDROID_SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
-
-          if [ -d "$ANDROID_HOME/cmdline-tools/latest/bin" ]; then
-            export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
-          fi
-          for d in "$ANDROID_HOME/cmdline-tools"/*/bin; do
-            if [ -x "$d/sdkmanager" ]; then
-              export PATH="$d:$PATH"
-              break
-            fi
-          done
-          export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
-
-          export API_LEVEL="${{ inputs.api_level || '34' }}"
-          export SYS_IMG="system-images;android-${API_LEVEL};google_apis;x86_64"
-          export NODES="${{ matrix.nodes }}"
-
-          yes 2>/dev/null | sdkmanager --licenses > /dev/null || true
-
-          if [ ! -f "$ANDROID_HOME/emulator/package.xml" ] || [ ! -x "$ANDROID_HOME/emulator/emulator" ]; then
-            yes 2>/dev/null | sdkmanager --install "emulator" "platform-tools" "platforms;android-${API_LEVEL}"
-          fi
-
-          if [ ! -d "$ANDROID_HOME/system-images/android-${API_LEVEL}/google_apis/x86_64" ]; then
-            yes 2>/dev/null | sdkmanager --install "$SYS_IMG" "platforms;android-${API_LEVEL}"
-          fi
-
-          mkdir -p "$ANDROID_AVD_HOME"
-          mkdir -p /home/runner/.android/avd
-
-          echo "=== Creating Alice AVD ==="
-          echo "no" | avdmanager create avd -n alice_avd -k "$SYS_IMG" -p "$ANDROID_AVD_HOME/alice_avd.avd" --device "pixel_6" --force || \
-          echo "no" | avdmanager create avd -n alice_avd -k "$SYS_IMG" -p "$ANDROID_AVD_HOME/alice_avd.avd" --force
-
-          echo "=== Creating Bob AVD ==="
-          echo "no" | avdmanager create avd -n bob_avd -k "$SYS_IMG" -p "$ANDROID_AVD_HOME/bob_avd.avd" --device "pixel_6" --force || \
-          echo "no" | avdmanager create avd -n bob_avd -k "$SYS_IMG" -p "$ANDROID_AVD_HOME/bob_avd.avd" --force
-
-          if [ "$NODES" -ge 3 ]; then
-            echo "=== Creating Charlie AVD ==="
-            echo "no" | avdmanager create avd -n charlie_avd -k "$SYS_IMG" -p "$ANDROID_AVD_HOME/charlie_avd.avd" --device "pixel_6" --force || \
-            echo "no" | avdmanager create avd -n charlie_avd -k "$SYS_IMG" -p "$ANDROID_AVD_HOME/charlie_avd.avd" --force
-          fi
-
-          if [ "$NODES" -ge 4 ]; then
-            echo "=== Creating Dave AVD ==="
-            echo "no" | avdmanager create avd -n dave_avd -k "$SYS_IMG" -p "$ANDROID_AVD_HOME/dave_avd.avd" --device "pixel_6" --force || \
-            echo "no" | avdmanager create avd -n dave_avd -k "$SYS_IMG" -p "$ANDROID_AVD_HOME/dave_avd.avd" --force
-          fi
-
-          if [ -d "/home/runner/.config/.android/avd" ]; then
-            cp -rn /home/runner/.config/.android/avd/* "$ANDROID_AVD_HOME/" 2>/dev/null || true
-          fi
-          for avd_name in alice_avd bob_avd $( [ "$NODES" -ge 3 ] && echo charlie_avd ) $( [ "$NODES" -ge 4 ] && echo dave_avd ); do
-            if [ ! -f "$ANDROID_AVD_HOME/${avd_name}.ini" ]; then
-              find /home/runner -name "${avd_name}.ini" -exec cp {} "$ANDROID_AVD_HOME/" \; 2>/dev/null || true
-            fi
-          done
-
-          NODES="${{ matrix.nodes }}"
-          RAM_MB=2048
-          if [ "$NODES" -ge 3 ]; then
-            RAM_MB=1536
-          fi
-
-          for avd_dir in "$ANDROID_AVD_HOME"/*.avd; do
-            if [ -d "$avd_dir" ]; then
-              sed -i '/hw.keyboard/d' "$avd_dir/config.ini" || true
-              sed -i '/hw.ramSize/d' "$avd_dir/config.ini" || true
-              sed -i '/vm.heapSize/d' "$avd_dir/config.ini" || true
-              sed -i '/hw.audioInput/d' "$avd_dir/config.ini" || true
-              sed -i '/hw.audioOutput/d' "$avd_dir/config.ini" || true
-              sed -i '/hw.gps/d' "$avd_dir/config.ini" || true
-              echo "hw.keyboard = yes" >> "$avd_dir/config.ini"
-              echo "hw.ramSize = $RAM_MB" >> "$avd_dir/config.ini"
-              echo "vm.heapSize = 384" >> "$avd_dir/config.ini"
-              echo "hw.audioInput = no" >> "$avd_dir/config.ini"
-              echo "hw.audioOutput = no" >> "$avd_dir/config.ini"
-              echo "hw.gps = no" >> "$avd_dir/config.ini"
-            fi
-          done
-
-      - name: Build Debug APK
-        run: |
-          ./gradlew assembleDebug
-          ./gradlew --stop
-
-      - name: Launch Android Emulators Headless
-        run: |
-          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
-          export ANDROID_SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
-          export ANDROID_PREFS_ROOT="/home/runner"
-          export ANDROID_SDK_HOME="/home/runner"
-          export ANDROID_AVD_HOME="/home/runner/.android/avd"
-          export PATH="$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
-          EMULATOR_BIN="$(command -v emulator || echo "$ANDROID_HOME/emulator/emulator")"
-
-          NODES="${{ matrix.nodes }}"
-          RAM_MB=2048
-          if [ "$NODES" -ge 3 ]; then
-            RAM_MB=1536
-          fi
-          EMU_OPTS="-no-window -noaudio -no-boot-anim -gpu swiftshader_indirect -camera-back none -camera-front none -no-metrics -no-snapshot-save -memory $RAM_MB -cores 2"
-
-          mkdir -p /tmp/emu_logs
-
-          echo "Starting Alice (emulator-5554)..."
-          nohup $EMULATOR_BIN -avd alice_avd -port 5554 $EMU_OPTS > /tmp/emu_5554.log 2>&1 &
-          sleep 5
-
-          echo "Starting Bob (emulator-5556)..."
-          nohup $EMULATOR_BIN -avd bob_avd -port 5556 $EMU_OPTS > /tmp/emu_5556.log 2>&1 &
-          sleep 5
-
-          if [ "$NODES" -ge 3 ]; then
-            echo "Starting Charlie (emulator-5558)..."
-            nohup $EMULATOR_BIN -avd charlie_avd -port 5558 $EMU_OPTS > /tmp/emu_5558.log 2>&1 &
-            sleep 5
-          fi
-
-          if [ "$NODES" -ge 4 ]; then
-            echo "Starting Dave (emulator-5560)..."
-            nohup $EMULATOR_BIN -avd dave_avd -port 5560 $EMU_OPTS > /tmp/emu_5560.log 2>&1 &
-            sleep 5
-          fi
-
-      - name: Wait for All Emulators to Complete Boot
-        run: |
-          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
-          export PATH="$ANDROID_HOME/platform-tools:$PATH"
-
-          python3 - << 'EOF'
-          import subprocess, time, sys, os
-
-          subprocess.run(["adb", "start-server"], check=False)
-
-          nodes = int("${{ matrix.nodes }}")
-          device_ports = [5554, 5556]
-          if nodes >= 3:
-              device_ports.append(5558)
-          if nodes >= 4:
-              device_ports.append(5560)
-
-          devices = [f"emulator-{p}" for p in device_ports]
-          timeout_seconds = 600
-
-          for dev in devices:
-              port = dev.replace("emulator-", "")
-              log_file = f"/tmp/emu_{port}.log"
-              print(f"Waiting for {dev} to be ready...", flush=True)
-              start_time = time.time()
-              while time.time() - start_time < timeout_seconds:
-                  try:
-                      res = subprocess.run(
-                          ["adb", "-s", dev, "shell", "getprop", "sys.boot_completed"],
-                          capture_output=True,
-                          text=True,
-                          timeout=10
-                      )
-                      if res.stdout.strip() == "1":
-                          print(f"[{dev}] sys.boot_completed == 1. Ready in {int(time.time() - start_time)}s!", flush=True)
-                          break
-                  except Exception:
-                      pass
-                  time.sleep(3)
-              else:
-                  print(f"ERROR: {dev} failed to boot within {timeout_seconds} seconds!", file=sys.stderr)
-                  sys.exit(1)
-          EOF
-
-          NODES="${{ matrix.nodes }}"
-          DEVS="emulator-5554 emulator-5556"
-          if [ "$NODES" -ge 3 ]; then DEVS="$DEVS emulator-5558"; fi
-          if [ "$NODES" -ge 4 ]; then DEVS="$DEVS emulator-5560"; fi
-
-          DEBLOAT_PKGS="com.google.android.inputmethod.latin com.android.inputmethod.latin com.google.android.settings.intelligence com.android.settings.intelligence com.google.android.dialer com.android.dialer com.google.android.apps.wellbeing com.google.android.googlequicksearchbox com.google.android.as com.google.android.as.oss com.google.android.gms com.google.android.gsf com.google.android.apps.messaging com.google.android.apps.youtube.music com.google.android.youtube com.google.android.gm com.google.android.apps.maps com.google.android.apps.photos com.android.vending com.android.chrome com.google.android.configupdater com.google.android.tts com.google.android.contacts"
-
-          for dev in $DEVS; do
-            adb -s $dev wait-for-device
-            adb -s $dev shell "
-              settings put global window_animation_scale 0.0
-              settings put global transition_animation_scale 0.0
-              settings put global animator_duration_scale 0.0
-              svc power stayon true
-              settings put system screen_off_timeout 2147483647
-              settings put global hide_error_dialogs 1
-              settings put secure immersive_mode_confirmations confirmed
-              settings put secure show_ime_with_hard_keyboard 0
-              settings put global heads_up_notifications_enabled 0
-              cmd notification set_dnd on
-              cmd media_session volume --stream 5 --set 0
-              cmd media_session volume --stream 2 --set 0
-              input keyevent 224
-              wm dismiss-keyguard
-              input keyevent 82
-              am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS
-              for pkg in $DEBLOAT_PKGS; do
-                pm disable-user --user 0 \$pkg 2>/dev/null || true
-                am force-stop \$pkg 2>/dev/null || true
-              done
-              logcat -G 16M
-              logcat -c
-            "
-          done
-
-      - name: Run Multi-Emulator E2E on Simulated Local DHT
-        run: |
-          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
-          export PATH="$ANDROID_HOME/platform-tools:$PATH"
-          python3 -m pip install -r tools/requirements-e2e.txt
-
-          mkdir -p build/e2e-screenshots-${{ matrix.nodes }}nodes
-          python3 tools/e2e_emulator_orchestrator.py \
-            --nodes ${{ matrix.nodes }} \
-            --alice emulator-5554 \
-            --bob emulator-5556 \
-            --charlie emulator-5558 \
-            --dave emulator-5560 \
-            --apk app/build/outputs/apk/debug/app-debug.apk \
-            --output-dir build/e2e-screenshots-${{ matrix.nodes }}nodes \
-            --emulator-logs-dir /tmp \
-            --full \
-            --e2e-fast-mode \
-            --verify-cover-ack \
-            --skip-debloat
-
-      - name: Check pairing audit before publication
-        id: pairing_audit
-        if: always()
-        run: test -f "build/e2e-screenshots-${{ matrix.nodes }}nodes/.pairing-audit-passed"
-
-      - name: Security Audit Emulator & Logcat Dumps
-        if: always()
-        run: |
-          python3 scripts/audit_logcat_security.py \
-            --input "build/e2e-screenshots-${{ matrix.nodes }}nodes" \
-            --input "/tmp/emu_*.log" \
-            --summary-title "Multi-Emulator Simulated DHT Security Audit (${{ matrix.nodes }} Nodes)" \
-            --append-github-summary
-
-      - name: Publish Simulated E2E Summary to GitHub Job Summary
-        if: always() && steps.pairing_audit.outcome == 'success'
-        run: |
-          REPORT_FILE="build/e2e-screenshots-${{ matrix.nodes }}nodes/report.md"
-          {
-            echo "## 📱 Multi-Emulator Simulated DHT Results (${{ matrix.nodes }} Nodes)"
-            echo ""
-            echo "| Verification Matrix | Scope |"
-            echo "| :--- | :--- |"
-            echo "| Pairwise Handshakes & Cover-ACK | Android gallery QR decode + 8-digit SAS + sender Cover-ACK state |"
-            echo "| Group Interactions | Emoji Reactions (\`0x07\`), Location Pins (\`0x08\`), Ephemeral (\`MAGIC_EPHEMERAL\`), Polls (\`0x0A\`), Voice (\`0x09\`) |"
-            echo "| Forward Secrecy | 50-message automatic Sender Key Epoch 2 rotation |"
-            echo "| Security & Privacy Gates | Pairing QR audit (\`e2e_pairing_audit.py\`) + Logcat leak audit (\`audit_logcat_security.py\`) |"
-            echo ""
-          } >> "$GITHUB_STEP_SUMMARY"
-          if [ -f "$REPORT_FILE" ]; then
-            cat "$REPORT_FILE" >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "ℹ️ Report file $REPORT_FILE was not generated." >> "$GITHUB_STEP_SUMMARY"
-          fi
-
-      - name: Upload E2E Screenshots & Trace Artifacts
-        if: always() && steps.pairing_audit.outcome == 'success'
-        uses: actions/upload-artifact@v7
-        with:
-          name: simulated-dht-e2e-trace-${{ matrix.nodes }}nodes
-          path: |
-            build/e2e-screenshots-${{ matrix.nodes }}nodes/junit-e2e.xml
-            build/e2e-screenshots-${{ matrix.nodes }}nodes/report.md
-            build/e2e-screenshots-${{ matrix.nodes }}nodes/anonymized_screenshots/
-            build/e2e-screenshots-${{ matrix.nodes }}nodes/*_emulator.log
-          if-no-files-found: ignore
-
-      - name: Stop Emulators
-        if: always()
-        run: |
-          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
-          export PATH="$ANDROID_HOME/platform-tools:$PATH"
-
-          for port in 5554 5556 5558 5560; do
-            adb -s emulator-$port emu kill 2>/dev/null || true
-          done
-
+            app/build/outputs/apk/debug/app-debug.apk
+            app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk

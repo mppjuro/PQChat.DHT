@@ -1,0 +1,90 @@
+name: "Launch Android Emulators"
+description: "Boot 1..4 headless Android emulators, wait for boot_completed, disable animations, and debloat background apps."
+
+inputs:
+  nodes:
+    description: "Number of emulators to launch (1..4)"
+    required: false
+    default: "2"
+  boot-timeout-seconds:
+    description: "Boot wait timeout per emulator in seconds"
+    required: false
+    default: "600"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Start Headless Emulators
+      shell: bash
+      env:
+        NODES: ${{ inputs.nodes }}
+      run: |
+        EMULATOR_BIN="$(command -v emulator || echo "${ANDROID_HOME:-/usr/local/lib/android/sdk}/emulator/emulator")"
+        RAM_MB=2048
+        if [ "$NODES" -ge 3 ]; then
+          RAM_MB=1536
+        fi
+        EMU_OPTS="-no-window -noaudio -no-boot-anim -gpu swiftshader_indirect -camera-back none -camera-front none -no-metrics -no-snapshot-save -memory $RAM_MB -cores 2"
+        mkdir -p /tmp/emu_logs
+
+        AVD_NAMES=("alice_avd" "bob_avd" "charlie_avd" "dave_avd")
+        PORTS=(5554 5556 5558 5560)
+        for i in $(seq 0 $((NODES - 1))); do
+          avd="${AVD_NAMES[$i]}"
+          port="${PORTS[$i]}"
+          echo "Starting $avd on emulator-$port..."
+          nohup "$EMULATOR_BIN" -avd "$avd" -port "$port" $EMU_OPTS > "/tmp/emu_${port}.log" 2>&1 &
+          sleep 4
+        done
+
+    - name: Wait for Emulators & Tune Runtime Settings
+      shell: bash
+      env:
+        NODES: ${{ inputs.nodes }}
+        BOOT_TIMEOUT: ${{ inputs.boot-timeout-seconds }}
+      run: |
+        adb start-server || true
+        python3 - << 'EOF'
+        import os, subprocess, sys, time
+
+        nodes = int(os.environ.get("NODES", "2"))
+        timeout_s = int(os.environ.get("BOOT_TIMEOUT", "600"))
+        ports = [5554, 5556, 5558, 5560][:nodes]
+        for p in ports:
+            dev = f"emulator-{p}"
+            t0 = time.time()
+            print(f"Waiting for {dev} boot...", flush=True)
+            while time.time() - t0 < timeout_s:
+                try:
+                    res = subprocess.run(
+                        ["adb", "-s", dev, "shell", "getprop", "sys.boot_completed"],
+                        capture_output=True, text=True, timeout=10,
+                    )
+                    if res.stdout.strip() == "1":
+                        print(f"[{dev}] ready in {int(time.time() - t0)}s", flush=True)
+                        break
+                except Exception:
+                    pass
+                time.sleep(3)
+            else:
+                print(f"ERROR: {dev} did not finish booting within {timeout_s}s", file=sys.stderr)
+                sys.exit(1)
+        EOF
+
+        PORTS=(5554 5556 5558 5560)
+        DEBLOAT_PKGS="com.google.android.inputmethod.latin com.android.inputmethod.latin com.google.android.settings.intelligence com.android.settings.intelligence com.google.android.dialer com.android.dialer com.google.android.apps.wellbeing com.google.android.googlequicksearchbox com.google.android.as com.google.android.as.oss com.google.android.gms com.google.android.gsf com.google.android.apps.messaging com.google.android.apps.youtube.music com.google.android.youtube com.google.android.gm com.google.android.apps.maps com.google.android.apps.photos com.android.vending com.android.chrome com.google.android.configupdater com.google.android.tts com.google.android.contacts"
+        for i in $(seq 0 $((NODES - 1))); do
+          dev="emulator-${PORTS[$i]}"
+          adb -s "$dev" wait-for-device
+          adb -s "$dev" shell "
+            settings put global window_animation_scale 0.0
+            settings put global transition_animation_scale 0.0
+            settings put global animator_duration_scale 0.0
+            svc power stayon true
+            settings put system screen_off_timeout 2147483647
+            settings put global hide_error_dialogs 1
+          " || true
+          for pkg in $DEBLOAT_PKGS; do
+            adb -s "$dev" shell "pm disable-user --user 0 $pkg" >/dev/null 2>&1 || true
+          done
+        done

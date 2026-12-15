@@ -1,0 +1,75 @@
+name: "Set up PQChat.DHT Build Environment"
+description: "Configure JDK, optional Python + pip requirements, executable gradlew, and optional Firebase google-services.json."
+
+inputs:
+  java-version:
+    description: "Java toolchain version"
+    required: false
+    default: "17"
+  python-version:
+    description: "Python version to install when setup-python is true"
+    required: false
+    default: "3.12"
+  setup-python:
+    description: "Whether to configure Python"
+    required: false
+    default: "true"
+  pip-requirements:
+    description: "Space-separated list of pip requirement files to install"
+    required: false
+    default: ""
+  cache-gradle:
+    description: "Whether to enable setup-java Gradle caching"
+    required: false
+    default: "true"
+  google-services-json-base64:
+    description: "Optional Base64-encoded app/google-services.json secret"
+    required: false
+    default: ""
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up JDK
+      uses: actions/setup-java@v6
+      with:
+        distribution: "temurin"
+        java-version: ${{ inputs.java-version }}
+        cache: ${{ inputs.cache-gradle == 'true' && 'gradle' || '' }}
+
+    - name: Set up Python
+      if: inputs.setup-python == 'true'
+      uses: actions/setup-python@v7
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Install Python dependencies
+      if: inputs.setup-python == 'true' && inputs.pip-requirements != ''
+      shell: bash
+      env:
+        REQ_FILES: ${{ inputs.pip-requirements }}
+      run: |
+        python3 -m pip install --upgrade pip
+        for req in $REQ_FILES; do
+          if [ -f "$req" ]; then
+            python3 -m pip install -r "$req"
+          else
+            echo "::warning::Requirements file not found: $req"
+          fi
+        done
+
+    - name: Make gradlew executable
+      shell: bash
+      run: chmod +x gradlew
+
+    - name: Decode Google Services JSON (Optional)
+      shell: bash
+      env:
+        GOOGLE_SERVICES_JSON_BASE64: ${{ inputs.google-services-json-base64 }}
+      run: |
+        if [ -n "$GOOGLE_SERVICES_JSON_BASE64" ]; then
+          printf '%s' "$GOOGLE_SERVICES_JSON_BASE64" | base64 -d > app/google-services.json
+          echo "Decoded app/google-services.json from secret input."
+        else
+          echo "No google-services.json secret provided; using BuildConfig fallback or offline mode."
+        fi

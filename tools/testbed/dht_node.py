@@ -5,6 +5,7 @@ Kademlia XOR routing, and malicious observer telemetry logging.
 """
 
 import os
+import random
 import time
 import socket
 import hashlib
@@ -145,7 +146,10 @@ class DhtNode:
         byzantine_behavior: Optional[str] = None,
         allow_dynamic_peers: bool = True,
         record_ttl_ms: Optional[int] = None,
-        on_bep44_event: Optional[Callable[[Dict[str, Any]], None]] = None
+        on_bep44_event: Optional[Callable[[Dict[str, Any]], None]] = None,
+        packet_loss_rate: float = 0.0,
+        restrictive_nat_ttl_ms: Optional[int] = None,
+        seed: int = 0
     ):
         """Initializes a virtual BEP 5/BEP 44 DHT node with routing table and mutable storage."""
         #: 20-byte Kademlia identifier of this node.
@@ -158,7 +162,7 @@ class DhtNode:
         self.is_malicious = is_malicious
         #: Optional shared TelemetryLogger receiving KRPC query records.
         self.logger = logger
-        #: Optional Byzantine attack mode identifier (e.g., mitm_flip_v, drop_put).
+        #: Optional Byzantine attack mode identifier (e.g., ack_and_drop, mitm_flip_v, drop_put).
         self.byzantine_behavior = byzantine_behavior
         #: Whether non-read-only senders are automatically added to the routing table.
         self.allow_dynamic_peers = allow_dynamic_peers
@@ -166,6 +170,12 @@ class DhtNode:
         self.record_ttl_ms = record_ttl_ms
         #: Optional callback invoked with redacted event dicts for verified BEP-44 get hits and puts.
         self.on_bep44_event = on_bep44_event
+        #: Probability [0.0, 1.0] of dropping an incoming KRPC packet to simulate network loss.
+        self.packet_loss_rate = max(0.0, min(1.0, float(packet_loss_rate)))
+        #: Optional restrictive NAT binding TTL in milliseconds before sender pinholes expire.
+        self.restrictive_nat_ttl_ms = restrictive_nat_ttl_ms
+        #: Deterministic PRNG used for simulated packet loss decisions.
+        self._fault_rng = random.Random(seed or port)
 
         # Routing table: list of known DhtPeers
         #: Routing table mapping 20-byte peer IDs to DhtPeer records.
@@ -182,6 +192,50 @@ class DhtNode:
         self.suppressed_tombstone_count: int = 0
         #: Count of incoming PUT requests dropped by this node.
         self.dropped_put_count: int = 0
+        #: Count of lying-storage ACKs or immediate post-PUT evictions performed by this node.
+        self.lying_storage_ack_count: int = 0
+        #: Count of stale-sequence records served on GET by this node.
+        self.stale_replay_served_count: int = 0
+        #: Count of tampered payloads served on GET by this node.
+        self.tampered_get_served_count: int = 0
+        #: Count of blackhole compact node responses returned by this node.
+        self.blackhole_routing_responses: int = 0
+        #: Count of Sybil/eclipse poisoned routing responses returned by this node.
+        self.sybil_eclipse_responses: int = 0
+        #: Count of incoming KRPC packets dropped due to simulated packet loss.
+        self.packet_loss_drops: int = 0
+        #: Count of incoming KRPC packets dropped due to expired restrictive NAT pinhole bindings.
+        self.nat_expired_drops: int = 0
+        #: Number of simulated node restarts executed on this node.
+        self.restart_count: int = 0
+        #: When True, this node drops all incoming KRPC packets as temporarily offline.
+        self.is_offline: bool = False
+        #: Per-sender NAT pinhole last-seen timestamps in milliseconds.
+        self.nat_bindings: Dict[Tuple[str, int], int] = {}
+
+    def restart(self, clear_storage: bool = True) -> int:
+        """Simulates a node restart/churn event, optionally wiping volatile storage."""
+        evicted = len(self.storage) if clear_storage else 0
+        if clear_storage:
+            self.storage.clear()
+        self.nat_bindings.clear()
+        self.restart_count += 1
+        return evicted
+
+    def get_fault_stats(self) -> Dict[str, int]:
+        """Returns accumulated Byzantine and fault-simulation counters for this node."""
+        return {
+            "dropped_puts": self.dropped_put_count,
+            "lying_storage_acks": self.lying_storage_ack_count,
+            "suppressed_tombstones": self.suppressed_tombstone_count,
+            "stale_replays": self.stale_replay_served_count,
+            "tampered_gets": self.tampered_get_served_count,
+            "blackhole_responses": self.blackhole_routing_responses,
+            "sybil_eclipse_responses": self.sybil_eclipse_responses,
+            "packet_loss_drops": self.packet_loss_drops,
+            "nat_expired_drops": self.nat_expired_drops,
+            "restarts": self.restart_count,
+        }
 
     @staticmethod
     def is_valid_peer_endpoint(
@@ -248,6 +302,15 @@ class DhtNode:
             entries.append(DhtPeer(bytes(poison_id), f"185.220.101.{10 + idx}", 7000 + idx).to_compact())
         return b"".join(entries)
 
+    def _build_blackhole_compact_nodes(self, target: bytes) -> bytes:
+        """Builds unreachable RFC 5737 blackhole endpoints with XOR-close node IDs."""
+        entries: List[bytes] = []
+        for idx in range(1, 9):
+            bh_id = bytearray(target)
+            bh_id[19] ^= (idx + 32)
+            entries.append(DhtPeer(bytes(bh_id), f"203.0.113.{10 + idx}", 59100 + idx).to_compact())
+        return b"".join(entries)
+
     def add_peer(self, peer_id: bytes, ip: str, port: int):
         """Inserts or refreshes a peer in the node's routing table."""
         if peer_id == self.node_id:
@@ -296,6 +359,12 @@ class DhtNode:
         Parses incoming KRPC UDP packet, updates routing table, processes query,
         logs event if malicious observer, and returns response bencoded bytes.
         """
+        if self.is_offline:
+            return None
+        if self.packet_loss_rate > 0.0 and self._fault_rng.random() < self.packet_loss_rate:
+            self.packet_loss_drops += 1
+            return None
+
         try:
             msg = bencode.bdecode(raw_bytes)
         except Exception:
@@ -311,6 +380,19 @@ class DhtNode:
             q_method = msg.get("q")
             if isinstance(q_method, bytes):
                 q_method = q_method.decode("utf-8", "ignore")
+
+            if self.restrictive_nat_ttl_ms is not None:
+                binding_key = (sender_ip, sender_port)
+                last_bound = self.nat_bindings.get(binding_key)
+                if q_method == "ping" or last_bound is None:
+                    self.nat_bindings[binding_key] = current_time_ms
+                elif (current_time_ms - last_bound) > self.restrictive_nat_ttl_ms:
+                    del self.nat_bindings[binding_key]
+                    self.nat_expired_drops += 1
+                    return None
+                else:
+                    self.nat_bindings[binding_key] = current_time_ms
+
             args = msg.get("a", {})
             if not isinstance(args, dict):
                 args = {}
@@ -341,8 +423,12 @@ class DhtNode:
                 target = args.get("target")
                 if isinstance(target, bytes) and len(target) == 20:
                     target_hex = target.hex()
-                    if self.byzantine_behavior == "poison_routing_table":
+                    if self.byzantine_behavior in ("poison_routing_table", "sybil_eclipse"):
+                        self.sybil_eclipse_responses += 1
                         resp_data["nodes"] = self._build_poisoned_compact_nodes(target)
+                    elif self.byzantine_behavior == "blackhole_routing":
+                        self.blackhole_routing_responses += 1
+                        resp_data["nodes"] = self._build_blackhole_compact_nodes(target)
                     else:
                         closest = self.find_closest_nodes(target, count=self.K)
                         compact_nodes = b"".join(p.to_compact() for p in closest)
@@ -360,8 +446,12 @@ class DhtNode:
                     else:
                         token = self._generate_token(sender_ip)
                     resp_data["token"] = token
-                    if self.byzantine_behavior == "poison_routing_table":
+                    if self.byzantine_behavior in ("poison_routing_table", "sybil_eclipse"):
+                        self.sybil_eclipse_responses += 1
                         resp_data["nodes"] = self._build_poisoned_compact_nodes(info_hash)
+                    elif self.byzantine_behavior == "blackhole_routing":
+                        self.blackhole_routing_responses += 1
+                        resp_data["nodes"] = self._build_blackhole_compact_nodes(info_hash)
                     else:
                         closest = self.find_closest_nodes(info_hash, count=self.K)
                         resp_data["nodes"] = b"".join(p.to_compact() for p in closest)
@@ -402,8 +492,18 @@ class DhtNode:
                     if self.byzantine_behavior == "withhold_get":
                         # Byzantine Withholding Attack: do not return record
                         resp_data["nodes"] = b""
-                    elif self.byzantine_behavior == "poison_routing_table":
+                    elif self.byzantine_behavior in ("poison_routing_table", "sybil_eclipse"):
+                        self.sybil_eclipse_responses += 1
                         resp_data["nodes"] = self._build_poisoned_compact_nodes(target)
+                    elif self.byzantine_behavior == "blackhole_routing":
+                        self.blackhole_routing_responses += 1
+                        resp_data["nodes"] = self._build_blackhole_compact_nodes(target)
+                    elif self.byzantine_behavior == "ack_and_evict_on_get" and target_hex in self.storage:
+                        # Lying Storage: accepted PUT earlier, now evicts on GET and reports missing
+                        del self.storage[target_hex]
+                        self.lying_storage_ack_count += 1
+                        closest = self.find_closest_nodes(target, count=self.K)
+                        resp_data["nodes"] = b"".join(p.to_compact() for p in closest)
                     elif target_hex in self.storage:
                         rec = self.storage[target_hex]
                         v_out = rec.v
@@ -412,10 +512,13 @@ class DhtNode:
                         seq_out = rec.seq
                         salt_out = rec.salt
 
-                        if self.byzantine_behavior in ("mutate_bit_flip", "mitm_flip_v", "poison_token_and_mitm") and len(v_out) > 0:
+                        if self.byzantine_behavior in ("mutate_bit_flip", "mitm_flip_v", "poison_token_and_mitm", "data_tampering") and len(v_out) > 0:
                             v_arr = bytearray(v_out)
                             v_arr[0] ^= 0x01
                             v_out = bytes(v_arr)
+                            self.tampered_get_served_count += 1
+                        elif self.byzantine_behavior == "stale_replay":
+                            self.stale_replay_served_count += 1
                         elif self.byzantine_behavior in ("mutate_bad_signature", "mitm_flip_sig") and sig_out and len(sig_out) > 0:
                             sig_arr = bytearray(sig_out)
                             sig_arr[0] ^= 0xFF
@@ -497,9 +600,11 @@ class DhtNode:
                         self.byzantine_behavior == "selective_drop_put"
                         and (not self.selective_drop_targets or target_hex in self.selective_drop_targets)
                     )
-                    # Byzantine Drop / Rekey Blocking Attack: acknowledge RPC without storing
-                    if self.byzantine_behavior in ("drop_put", "rekey_blocking") or is_selective_drop:
+                    # Byzantine Silent Drop / Lying Storage / Rekey Blocking Attack: ACK RPC without storing
+                    if self.byzantine_behavior in ("drop_put", "rekey_blocking", "ack_and_drop") or is_selective_drop:
                         self.dropped_put_count += 1
+                        if self.byzantine_behavior == "ack_and_drop":
+                            self.lying_storage_ack_count += 1
                     # Verify write token (must also be bounded 1..64 bytes)
                     elif 1 <= len(token) <= 64 and self._validate_token(token, sender_ip):
                         # Verify Ed25519 signature
@@ -507,8 +612,8 @@ class DhtNode:
                         if ed25519.verify(k, sign_data, sig):
                             # Check seq freshness
                             existing = self.storage.get(target_hex)
-                            # Byzantine Tombstone Suppression / Sequence Rollback: ignore seq + 1 tombstone updates
-                            if self.byzantine_behavior == "suppress_tombstone" and existing is not None and seq_val > existing.seq:
+                            # Byzantine Tombstone Suppression / Stale Sequence Replay: ignore seq + 1 updates
+                            if self.byzantine_behavior in ("suppress_tombstone", "stale_replay") and existing is not None and seq_val > existing.seq:
                                 self.suppressed_tombstone_count += 1
                             elif existing is None or seq_val >= existing.seq:
                                 self.storage[target_hex] = MutableRecord(

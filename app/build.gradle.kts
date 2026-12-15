@@ -9,6 +9,7 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
     id("com.google.devtools.ksp")
     id("org.jetbrains.dokka")
+    id("jacoco")
 }
 
 if (file("google-services.json").exists()) {
@@ -19,6 +20,18 @@ val releaseKeystore = providers.environmentVariable("PQCHAT_RELEASE_KEYSTORE").o
 val torExecutables = configurations.create("torExecutables") {
     isCanBeConsumed = false
     isTransitive = false
+}
+val detektCli = configurations.create("detektCli") {
+    isCanBeConsumed = false
+    isTransitive = true
+}
+val ktlintCli = configurations.create("ktlintCli") {
+    isCanBeConsumed = false
+    isTransitive = true
+}
+
+jacoco {
+    toolVersion = "0.8.14"
 }
 
 abstract class UnpackTorExecutables : DefaultTask() {
@@ -106,6 +119,9 @@ android {
     }
 
     buildTypes {
+        debug {
+            enableUnitTestCoverage = true
+        }
         release {
             signingConfig = signingConfigs.findByName("officialRelease")
             isMinifyEnabled = true
@@ -204,6 +220,10 @@ android {
                         excludeTags("real-dht")
                     }
                 }
+                it.extensions.findByType(org.gradle.testing.jacoco.plugins.JacocoTaskExtension::class.java)?.apply {
+                    isIncludeNoLocationClasses = true
+                    excludes = listOf("jdk.internal.*")
+                }
                 if (System.getenv("RUN_REAL_DHT_TESTS") != "true" && System.getProperty("runRealDhtTests") != "true") {
                     it.exclude("**/integration/**")
                 }
@@ -213,6 +233,10 @@ android {
 }
 
 tasks.withType<Test>().configureEach {
+    extensions.findByType(org.gradle.testing.jacoco.plugins.JacocoTaskExtension::class.java)?.apply {
+        isIncludeNoLocationClasses = true
+        excludes = listOf("jdk.internal.*")
+    }
     maxHeapSize = "2048m"
     listOf("runSlowTests", "runNightlyTests", "runRealDhtTests", "useFakeDht", "measuredIterations", "jazzer.max_duration", "jazzer.corpus", "jazzer.keep_going").forEach { prop ->
         System.getProperty(prop)?.let { systemProperty(prop, it) }
@@ -277,6 +301,103 @@ afterEvaluate {
         doLast {
             val resolved = testDebugTask.get().classpath.files
             logger.lifecycle("Pre-resolved ${resolved.size} unit-test runtime classpath entries.")
+        }
+    }
+
+    val jacocoExcludes = listOf(
+        "**/R.class",
+        "**/R$*.class",
+        "**/BuildConfig.*",
+        "**/Manifest*.*",
+        "**/*_Impl*.*",
+        "**/*Test*.*",
+        "**/*Preview*.*",
+        "**/ComposableSingletons*.*",
+        "android/**/*.*"
+    )
+
+    tasks.register<JacocoReport>("jacocoDebugUnitTestReport") {
+        description = "Generates JaCoCo XML and HTML unit-test coverage reports for debug."
+        group = "verification"
+        dependsOn(testDebugTask)
+
+        reports {
+            xml.required.set(true)
+            xml.outputLocation.set(layout.buildDirectory.file("reports/jacoco/jacocoDebugUnitTestReport/jacocoDebugUnitTestReport.xml"))
+            html.required.set(true)
+            html.outputLocation.set(layout.buildDirectory.dir("reports/jacoco/jacocoDebugUnitTestReport/html"))
+            csv.required.set(false)
+        }
+
+        val builtInKotlinDir = layout.buildDirectory.dir("intermediates/built_in_kotlinc/debug/compileDebugKotlin/classes").get().asFile
+        val kotlinClasses = if (builtInKotlinDir.exists()) {
+            fileTree(builtInKotlinDir) { exclude(jacocoExcludes) }
+        } else {
+            fileTree(layout.buildDirectory.dir("tmp/kotlin-classes/debug")) { exclude(jacocoExcludes) }
+        }
+        val javaClasses = fileTree(layout.buildDirectory.dir("intermediates/javac/debug/compileDebugJavaWithJavac/classes")) {
+            exclude(jacocoExcludes)
+        }
+
+        sourceDirectories.setFrom(files("src/main/java"))
+        classDirectories.setFrom(files(kotlinClasses, javaClasses))
+        executionData.setFrom(
+            fileTree(layout.buildDirectory) {
+                include(
+                    "outputs/unit_test_code_coverage/debugUnitTest/testDebugUnitTest.exec",
+                    "jacoco/testDebugUnitTest.exec"
+                )
+            }
+        )
+    }
+
+    tasks.register<JavaExec>("detektCheck") {
+        description = "Runs Detekt static analysis on Kotlin main sources."
+        group = "verification"
+        classpath = detektCli
+        mainClass.set("io.gitlab.arturbosch.detekt.cli.Main")
+        val reportDir = layout.buildDirectory.dir("reports/detekt").get().asFile
+        val baselineFile = rootProject.file("config/detekt/baseline.xml")
+        doFirst {
+            reportDir.mkdirs()
+        }
+        args = buildList {
+            add("--input")
+            add(file("src/main/java").absolutePath)
+            add("--config")
+            add(rootProject.file("config/detekt/detekt.yml").absolutePath)
+            if (baselineFile.exists()) {
+                add("--baseline")
+                add(baselineFile.absolutePath)
+            }
+            add("--report")
+            add("xml:${File(reportDir, "detekt.xml").absolutePath}")
+            add("--report")
+            add("sarif:${File(reportDir, "detekt.sarif").absolutePath}")
+            add("--report")
+            add("md:${File(reportDir, "detekt.md").absolutePath}")
+        }
+    }
+
+    tasks.register<JavaExec>("ktlintCheck") {
+        description = "Runs ktlint formatting checks on Kotlin main sources."
+        group = "verification"
+        classpath = ktlintCli
+        mainClass.set("com.pinterest.ktlint.Main")
+        val reportDir = layout.buildDirectory.dir("reports/ktlint").get().asFile
+        val baselineFile = rootProject.file("config/ktlint/baseline.xml")
+        doFirst {
+            reportDir.mkdirs()
+        }
+        args = buildList {
+            add("--relative")
+            add("--editorconfig=${rootProject.file(".editorconfig").absolutePath}")
+            if (baselineFile.exists()) {
+                add("--baseline=${baselineFile.absolutePath}")
+            }
+            add("--reporter=plain")
+            add("--reporter=checkstyle,output=${File(reportDir, "ktlint.xml").absolutePath}")
+            add("src/main/java/**/*.kt")
         }
     }
 }
@@ -358,6 +479,10 @@ dependencies {
 
     // Documentation (Dokka Android rendering)
     dokkaPlugin("org.jetbrains.dokka:android-documentation-plugin:2.3.1")
+
+    // Static Analysis CLI tools (AGP 9.x built-in Kotlin safe)
+    add(detektCli.name, "io.gitlab.arturbosch.detekt:detekt-cli:1.23.8")
+    add(ktlintCli.name, "com.pinterest.ktlint:ktlint-cli:1.5.0")
 }
 
 dokka {

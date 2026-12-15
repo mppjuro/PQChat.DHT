@@ -17,5 +17,12 @@ add-package = [
     "tools",
 ]
 add-module = [
+    "docs/formal/check_conformance.py",
     "docs/formal/verify_lemmas.py",
 ]
+
+[tool.pytest.ini_options]
+testpaths = ["tests", "tools", "scripts"]
+python_files = ["test_*.py"]
+pythonpath = ["."]
+addopts = "--import-mode=importlib"

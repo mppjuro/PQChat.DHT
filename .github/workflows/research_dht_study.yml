@@ -1,0 +1,221 @@
+name: "Tier 4: Research DHT Campaign Control"
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "Campaign lifecycle action"
+        required: true
+        default: "status"
+        type: choice
+        options:
+          - "start"
+          - "status"
+          - "finalize_now"
+          - "abort"
+      duration_days:
+        description: "Campaign duration in days (0.5 - 30, default: 7)"
+        required: false
+        default: "7"
+        type: string
+      sample_interval_minutes:
+        description: "Sampling interval in minutes (15, 30, 60, 120; default: 30)"
+        required: false
+        default: "30"
+        type: string
+      cohort_size:
+        description: "Records per cohort & transport (default: 25)"
+        required: false
+        default: "25"
+        type: string
+      transports:
+        description: "Transports included in the campaign"
+        required: false
+        default: "both"
+        type: choice
+        options:
+          - "both"
+          - "bep44"
+          - "libp2p"
+      open_pr_to_main:
+        description: "Open PR archiving finalized results into docs/measurements/"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: research-dht-campaign-state
+  cancel-in-progress: false
+
+jobs:
+  manage-campaign:
+    name: "Research DHT Campaign (${{ inputs.action }})"
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout main repository tools
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - name: Set up Python Environment
+        uses: ./.github/actions/setup-build-env
+        with:
+          cache-gradle: "false"
+          pip-requirements: "scripts/requirements-research.txt tools/requirements-e2e.txt"
+
+      - name: Set up Go for Live libp2p Bridge (When Needed)
+        if: inputs.action == 'start' && (inputs.transports == 'both' || inputs.transports == 'libp2p')
+        uses: actions/setup-go@v7
+        with:
+          go-version: "1.24"
+          cache-dependency-path: tools/libp2p_interop/go.sum
+
+      - name: Prepare Dedicated Research State Branch Worktree
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git ls-remote --exit-code --heads origin research-campaign-state >/dev/null 2>&1; then
+            git fetch origin research-campaign-state:refs/remotes/origin/research-campaign-state --depth=1
+            git worktree add .state_worktree -b research-campaign-state origin/research-campaign-state
+          else
+            git worktree add --orphan -b research-campaign-state .state_worktree
+            (
+              cd .state_worktree
+              echo "# PQChat.DHT Tier-4 Longitudinal Research Campaign State" > README.md
+              git add README.md
+              git commit -m "chore: initialize orphan research-campaign-state branch"
+            )
+          fi
+
+      - name: Execute Campaign Action (${{ inputs.action }})
+        id: campaign_exec
+        env:
+          ACTION: ${{ inputs.action }}
+          DURATION_DAYS: ${{ inputs.duration_days }}
+          SAMPLE_MINUTES: ${{ inputs.sample_interval_minutes }}
+          COHORT_SIZE: ${{ inputs.cohort_size }}
+          TRANSPORTS: ${{ inputs.transports }}
+          DHT_PROBE_MASTER_SEED: ${{ secrets.DHT_PROBE_MASTER_SEED }}
+        run: |
+          if [ -z "$DHT_PROBE_MASTER_SEED" ]; then
+            if [ "$ACTION" = "start" ]; then
+              echo "::warning::DHT_PROBE_MASTER_SEED secret unset; owner cohorts require matching seed across ticks!"
+            fi
+          fi
+
+          BRIDGE_PID=""
+          LIBP2P_ARGS=""
+          if [ "$ACTION" = "start" ] && { [ "$TRANSPORTS" = "both" ] || [ "$TRANSPORTS" = "libp2p" ]; }; then
+            mkdir -p build/libp2p_live
+            (
+              cd tools/libp2p_interop
+              go build -o ../../build/libp2p_live/libp2p-interop-bin .
+            )
+            build/libp2p_live/libp2p-interop-bin --bridge-port 19100 --port 19101 > build/libp2p_live/bridge.log 2>&1 &
+            BRIDGE_PID=$!
+            for _ in $(seq 1 40); do
+              if grep -q "READY " build/libp2p_live/bridge.log 2>/dev/null; then
+                break
+              fi
+              sleep 0.5
+            done
+            LIBP2P_ARGS="--libp2p-peers 127.0.0.1:19100"
+          fi
+
+          cleanup() {
+            if [ -n "$BRIDGE_PID" ]; then
+              kill "$BRIDGE_PID" >/dev/null 2>&1 || true
+            fi
+          }
+          trap cleanup EXIT
+
+          case "$ACTION" in
+            start)
+              if [ -f .state_worktree/campaign_state.json ]; then
+                ACTIVE=$(python3 -c "import json; print(str(json.load(open('.state_worktree/campaign_state.json')).get('active', False)).lower())")
+                if [ "$ACTIVE" = "true" ]; then
+                  echo "::error::An active campaign already exists in research-campaign-state. Run finalize_now or abort first."
+                  exit 1
+                fi
+              fi
+              python3 tools/dht_harness/research_campaign.py start \
+                --state-dir .state_worktree \
+                --duration-days "$DURATION_DAYS" \
+                --sample-interval-minutes "$SAMPLE_MINUTES" \
+                --cohort-size "$COHORT_SIZE" \
+                --transports "$TRANSPORTS" \
+                --environment live \
+                $LIBP2P_ARGS \
+                --github-output "$GITHUB_OUTPUT"
+              ;;
+            status)
+              python3 tools/dht_harness/research_campaign.py status \
+                --state-dir .state_worktree \
+                --github-output "$GITHUB_OUTPUT" | tee -a "$GITHUB_STEP_SUMMARY"
+              ;;
+            finalize_now)
+              python3 tools/dht_harness/research_campaign.py finalize \
+                --state-dir .state_worktree \
+                --github-output "$GITHUB_OUTPUT"
+              ;;
+            abort)
+              python3 tools/dht_harness/research_campaign.py abort \
+                --state-dir .state_worktree \
+                --reason "workflow_dispatch_abort" \
+                --github-output "$GITHUB_OUTPUT"
+              ;;
+          esac
+
+      - name: Commit & Push Updated State Branch
+        if: inputs.action != 'status'
+        run: |
+          (
+            cd .state_worktree
+            git add -A
+            if ! git diff --cached --quiet; then
+              git commit -m "chore(research): campaign ${{ inputs.action }} (${{ steps.campaign_exec.outputs.campaign_id }})"
+              git push origin HEAD:research-campaign-state
+            fi
+          )
+
+      - name: Upload Finalized Thesis Campaign Bundle
+        if: inputs.action == 'finalize_now'
+        uses: actions/upload-artifact@v7
+        with:
+          name: research-campaign-${{ steps.campaign_exec.outputs.campaign_id }}
+          retention-days: 90
+          path: |
+            .state_worktree/campaign_state.json
+            .state_worktree/observations.csv
+            .state_worktree/republish_events.csv
+            .state_worktree/results/${{ steps.campaign_exec.outputs.campaign_id }}/
+
+      - name: Optionally Open PR Archive into docs/measurements/
+        if: inputs.action == 'finalize_now' && inputs.open_pr_to_main == true && steps.campaign_exec.outputs.campaign_id != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CID: ${{ steps.campaign_exec.outputs.campaign_id }}
+        run: |
+          PR_BRANCH="research/results-${CID}"
+          git checkout -b "$PR_BRANCH"
+          TARGET_DIR="docs/measurements/${CID}"
+          mkdir -p "$TARGET_DIR"
+          cp .state_worktree/observations.csv "$TARGET_DIR/"
+          cp .state_worktree/republish_events.csv "$TARGET_DIR/"
+          cp -r ".state_worktree/results/${CID}/." "$TARGET_DIR/"
+          git add "$TARGET_DIR"
+          if ! git diff --cached --quiet; then
+            git commit -m "docs(research): archive longitudinal DHT study ${CID}"
+            git push origin "$PR_BRANCH"
+            gh pr create \
+              --base main \
+              --head "$PR_BRANCH" \
+              --title "docs(research): archive DHT campaign results ${CID}" \
+              --body "Automated archival of Tier-4 longitudinal DHT survival campaign \`${CID}\` (Kaplan-Meier/Turnbull estimator, minimum republish intervals, LaTeX tables, and 300 DPI thesis figures)."
+          fi

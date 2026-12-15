@@ -1210,8 +1210,9 @@ class Bep44MutableStorage(
         }.sortedWith { a, b ->
             DhtLeafNode.compareBytes(DhtLeafNode.xorDistance(a.nodeId, target), DhtLeafNode.xorDistance(b.nodeId, target))
         }
+        val auditEnabled = isLiveNetwork || (isLocalMode && DhtLeafNode.enableLocalPutVerificationAudit)
         val nowPutMs = System.currentTimeMillis()
-        val peersWithToken = if (isLiveNetwork) {
+        val peersWithToken = if (auditEnabled) {
             val nonPenalized = allPeersWithToken.filter { !isPutPeerPenalized(it.address, nowPutMs) }
             if (nonPenalized.isNotEmpty()) nonPenalized else allPeersWithToken
         } else {
@@ -1237,6 +1238,7 @@ class Bep44MutableStorage(
 
         suspend fun runPutWave(peersToPut: List<DhtLeafNode.DhtPeer>, waitLimitMs: Long, targetAcks: Int) {
             if (peersToPut.isEmpty()) return
+            val wavePeerAddrs = peersToPut.map { it.address }.toSet()
             val waveCompleted = AtomicInteger(0)
             coroutineScope {
                 var putJobs: List<Job> = emptyList()
@@ -1290,7 +1292,7 @@ class Bep44MutableStorage(
 
                 val startPut = System.currentTimeMillis()
                 while ((putAcks.get() < targetAcks ||
-                        (isLocalMode && !top3LocalAddrs.all { it in ackedAddresses })) &&
+                        (isLocalMode && top3LocalAddrs.any { it in wavePeerAddrs && it !in ackedAddresses && !isPutPeerPenalized(it) })) &&
                     waveCompleted.get() < peersToPut.size &&
                     (System.currentTimeMillis() - startPut) < waitLimitMs
                 ) {
@@ -1307,9 +1309,19 @@ class Bep44MutableStorage(
         }
         runPutWave(targetPutNodes, if (isLocalMode) 3000L else 4500L, initialRequiredAcks)
 
-        // Audit a sample of ACKing peers on live networks to detect silent-dropping / non-BEP-44 nodes.
-        if (isLiveNetwork && !DhtLeafNode.isTestLoopbackMode && ackedAddresses.isNotEmpty()) {
-            val auditPeers = ackedAddresses.take(minOf(3, ackedAddresses.size))
+        // Audit a sample of ACKing peers to detect silent-dropping / lying-storage nodes.
+        if (auditEnabled && !DhtLeafNode.isTestLoopbackMode && ackedAddresses.isNotEmpty()) {
+            val auditLimit = minOf(if (isLocalMode) 8 else 3, ackedAddresses.size)
+            val auditPeers = ackedAddresses
+                .sortedWith { addrA, addrB ->
+                    val peerIdA = candidatePool[addrA]?.nodeId ?: ByteArray(20)
+                    val peerIdB = candidatePool[addrB]?.nodeId ?: ByteArray(20)
+                    DhtLeafNode.compareBytes(
+                        DhtLeafNode.xorDistance(peerIdA, target),
+                        DhtLeafNode.xorDistance(peerIdB, target)
+                    )
+                }
+                .take(auditLimit)
             coroutineScope {
                 auditPeers.map { addr ->
                     launch {
@@ -1351,7 +1363,9 @@ class Bep44MutableStorage(
         }
 
         val putOkCount = putAcks.get().coerceAtLeast(0)
-        val hasTop3LocalAck = !isLocalMode || top3LocalAddrs.isEmpty() || top3LocalAddrs.any { it in ackedAddresses }
+        val nowCheckMs = System.currentTimeMillis()
+        val unpenalizedTop3LocalAddrs = top3LocalAddrs.filter { !isPutPeerPenalized(it, nowCheckMs) }
+        val hasTop3LocalAck = !isLocalMode || unpenalizedTop3LocalAddrs.isEmpty() || unpenalizedTop3LocalAddrs.any { it in ackedAddresses }
         val putSuccess = if (!allowLocalStore || isLiveNetwork) {
             putOkCount >= 1 && hasTop3LocalAck
         } else {

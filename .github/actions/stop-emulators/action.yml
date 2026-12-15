@@ -1,0 +1,16 @@
+name: "Stop Android Emulators"
+description: "Gracefully shut down running Android emulator instances and adb server."
+
+runs:
+  using: "composite"
+  steps:
+    - name: Kill Running Emulators
+      shell: bash
+      run: |
+        if command -v adb >/dev/null 2>&1; then
+          for dev in $(adb devices | awk 'NR>1 && $1 ~ /^emulator-/ {print $1}'); do
+            adb -s "$dev" emu kill >/dev/null 2>&1 || true
+          done
+          adb kill-server >/dev/null 2>&1 || true
+        fi
+        pkill -f "qemu-system" >/dev/null 2>&1 || true

@@ -105,6 +105,10 @@ open class DhtLeafNode(
         @Volatile
         var isLocalTestbedMode: Boolean = false
 
+        /** Enables post-PUT GET verification auditing and peer penalization in local testbed mode. */
+        @Volatile
+        var enableLocalPutVerificationAudit: Boolean = false
+
         /** Optional list of `(host, port)` bootstrap endpoints overriding [BOOTSTRAP_HOSTS]. */
         @Volatile
         var customBootstrapEndpoints: List<Pair<String, Int>> = emptyList()

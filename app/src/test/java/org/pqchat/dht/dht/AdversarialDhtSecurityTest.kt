@@ -20,9 +20,14 @@ import org.pqchat.dht.dht.krpc.KrpcMessage
 import org.pqchat.dht.dht.leaf.DhtClient
 import org.pqchat.dht.dht.leaf.DhtLeafNode
 import org.pqchat.dht.dht.leaf.DhtOpMetrics
+import org.pqchat.dht.network.transport.DualStackDhtClient
+import org.pqchat.dht.network.transport.Libp2pKademliaTransport
+import org.pqchat.dht.network.transport.TransportMode
+import org.pqchat.dht.network.transport.TransportPacketType
 import org.pqchat.dht.protocol.RatchetChain
 import org.pqchat.dht.protocol.RekeyCoordinator
 import org.pqchat.dht.protocol.SlidingWindowBitmap
+import org.pqchat.dht.protocol.WholeRecordCoding
 import org.pqchat.dht.research.ResearchTelemetryManager
 import java.io.File
 import java.net.DatagramPacket
@@ -1394,6 +1399,274 @@ class AdversarialDhtSecurityTest {
             udpClient.close()
             node.stop()
             DhtLeafNode.isLocalTestbedMode = prevLocalTestbed
+        }
+    }
+
+    /**
+     * Test 13: Silent Drop / Lying Storage (ACK-and-drop) Detection, Penalization & Bypass.
+     *
+     * Models 3 XOR-closest Byzantine replicas that accept tokens and return valid KRPC PUT ACKs
+     * without storing records, alongside 4 honest replicas. Verifies that enabling
+     * [DhtLeafNode.enableLocalPutVerificationAudit] detects the lying peers via post-PUT GET audit,
+     * penalizes them, triggers supplemental PUTs to honest replicas, recovers the 900B payload,
+     * and bypasses penalized liars on subsequent publications.
+     */
+    @Test
+    fun testLyingStorageAckAndDropDetectedPenalizedAndBypassed() = runBlocking {
+        val prevLocal = DhtLeafNode.isLocalTestbedMode
+        val prevFast = DhtLeafNode.isFastTestMode
+        val prevLoopback = DhtLeafNode.isTestLoopbackMode
+        val prevAudit = DhtLeafNode.enableLocalPutVerificationAudit
+        val prevCustom = DhtLeafNode.customBootstrapEndpoints
+
+        DhtLeafNode.isLocalTestbedMode = true
+        DhtLeafNode.isFastTestMode = true
+        DhtLeafNode.isTestLoopbackMode = false
+        DhtLeafNode.enableLocalPutVerificationAudit = true
+
+        val seed1 = CryptoUtils.secureRandomBytes(32)
+        val kp1 = Ed25519Engine.generateKeyPairFromSeed(seed1)
+        val target1 = Ed25519Engine.computeTarget(kp1.publicKey)
+        val payload1 = CryptoUtils.secureRandomBytes(BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES)
+
+        val seed2 = CryptoUtils.secureRandomBytes(32)
+        val kp2 = Ed25519Engine.generateKeyPairFromSeed(seed2)
+        val target2 = Ed25519Engine.computeTarget(kp2.publicKey)
+        val payload2 = CryptoUtils.secureRandomBytes(BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES)
+
+        val lyingSockets = List(3) { DatagramSocket(0, InetAddress.getByName("127.0.0.1")) }
+        val honestSockets = List(4) { DatagramSocket(0, InetAddress.getByName("127.0.0.1")) }
+
+        // Give lying replicas XOR distance 0..2 from target1 so they dominate initial wave
+        val lyingIds = List(3) { idx ->
+            target1.copyOf().apply { this[19] = (this[19].toInt() xor (idx + 1)).toByte() }
+        }
+        val honestIds = List(4) { idx ->
+            target1.copyOf().apply { this[0] = (this[0].toInt() xor (0x80 + idx)).toByte() }
+        }
+
+        val honestStores = List(4) { java.util.concurrent.ConcurrentHashMap<String, DhtLeafNode.MutableItem>() }
+        val lyingAckCounts = AtomicInteger(0)
+        val lyingPutCountsForSecondMsg = AtomicInteger(0)
+
+        fun startReplica(
+            sock: DatagramSocket,
+            id: ByteArray,
+            store: java.util.concurrent.ConcurrentHashMap<String, DhtLeafNode.MutableItem>?,
+            isLying: Boolean
+        ): kotlinx.coroutines.Job = CoroutineScope(Dispatchers.IO).launch {
+            val buf = ByteArray(4096)
+            while (isActive) {
+                try {
+                    val pkt = DatagramPacket(buf, buf.size)
+                    sock.receive(pkt)
+                    val msg = KrpcMessage.parse(pkt.data.copyOf(pkt.length))
+                    if (msg is KrpcMessage.Query) {
+                        when (msg.method) {
+                            "get" -> {
+                                val tgt = msg.arguments["target"] as? ByteArray
+                                val hex = if (tgt != null) CryptoUtils.toHex(tgt) else ""
+                                val item = store?.get(hex)
+                                val map = LinkedHashMap<String, Any>()
+                                map["id"] = id
+                                map["token"] = "tok_lie1".toByteArray()
+                                if (item != null) {
+                                    map["v"] = item.v
+                                    map["k"] = item.k
+                                    map["sig"] = item.sig
+                                    map["seq"] = item.seq
+                                }
+                                val resp = KrpcMessage.Response(msg.transactionId, map).toBencoded()
+                                sock.send(DatagramPacket(resp, resp.size, pkt.socketAddress))
+                            }
+                            "put" -> {
+                                val k = msg.arguments["k"] as? ByteArray
+                                val v = msg.arguments["v"] as? ByteArray
+                                val sig = msg.arguments["sig"] as? ByteArray
+                                val seq = msg.arguments["seq"] as? Long ?: 0L
+                                if (isLying) {
+                                    // Silent Drop / Lying Storage: return valid ACK without storing
+                                    lyingAckCounts.incrementAndGet()
+                                    if (k != null && k.contentEquals(kp2.publicKey)) {
+                                        lyingPutCountsForSecondMsg.incrementAndGet()
+                                    }
+                                } else if (k != null && v != null && sig != null && store != null) {
+                                    val tgtHex = CryptoUtils.toHex(Ed25519Engine.computeTarget(k))
+                                    store[tgtHex] = DhtLeafNode.MutableItem(v, seq, k, sig, null, null, null)
+                                }
+                                val resp = KrpcMessage.Response(msg.transactionId, mapOf("id" to id)).toBencoded()
+                                sock.send(DatagramPacket(resp, resp.size, pkt.socketAddress))
+                            }
+                            else -> {
+                                val resp = KrpcMessage.Response(msg.transactionId, mapOf("id" to id, "token" to "tok_lie1".toByteArray())).toBencoded()
+                                sock.send(DatagramPacket(resp, resp.size, pkt.socketAddress))
+                            }
+                        }
+                    }
+                } catch (_: Exception) {
+                    break
+                }
+            }
+        }
+
+        val endpoints = lyingSockets.map { "127.0.0.1" to it.localPort } +
+            honestSockets.map { "127.0.0.1" to it.localPort }
+        DhtLeafNode.customBootstrapEndpoints = endpoints
+
+        val jobs = lyingSockets.mapIndexed { idx, s -> startReplica(s, lyingIds[idx], null, isLying = true) } +
+            honestSockets.mapIndexed { idx, s -> startReplica(s, honestIds[idx], honestStores[idx], isLying = false) }
+
+        val alice = DhtLeafNode(port = 0, autoBootstrap = false, nodeIdRotationIntervalMs = 0L)
+        val bob = DhtLeafNode(port = 0, autoBootstrap = false, nodeIdRotationIntervalMs = 0L)
+        alice.replicationK = 2 // Forces initial wave of 3 to overlap lying peers so audit triggers supplemental wave
+
+        try {
+            alice.start()
+            bob.start()
+            lyingSockets.forEachIndexed { idx, s ->
+                val ep = InetSocketAddress("127.0.0.1", s.localPort)
+                alice.addPeer(lyingIds[idx], ep)
+                bob.addPeer(lyingIds[idx], ep)
+            }
+            honestSockets.forEachIndexed { idx, s ->
+                val ep = InetSocketAddress("127.0.0.1", s.localPort)
+                alice.addPeer(honestIds[idx], ep)
+                bob.addPeer(honestIds[idx], ep)
+            }
+
+            // 1. Publish first record: lying peers ACK-and-drop; post-PUT audit detects and supplemental wave hits honest nodes
+            assertTrue(alice.putMutable(target1, payload1, DhtClient.DEFAULT_MUTABLE_SEQ, null, seed1, skipLocalStore = true))
+            assertTrue("Lying replicas must have emitted lying ACKs", lyingAckCounts.get() >= 1)
+
+            val fetched1 = bob.getMutable(target1, skipLocalStore = true, timeoutMs = 1500L)
+            assertNotNull("Bob must recover payload from honest replicas despite lying-storage peers", fetched1)
+            assertArrayEquals(payload1, fetched1!!.v)
+
+            // 2. Verify lying peers were penalized on Alice
+            lyingSockets.forEach { s ->
+                val addr = InetSocketAddress("127.0.0.1", s.localPort)
+                assertTrue("Lying peer ${s.localPort} should be penalized after audit", alice.bep44Storage.isPutPeerPenalized(addr))
+            }
+
+            // 3. Second publication skips penalized lying peers whenever non-penalized honest peers exist
+            assertTrue(alice.putMutable(target2, payload2, DhtClient.DEFAULT_MUTABLE_SEQ, null, seed2, skipLocalStore = true))
+            assertEquals("Penalized lying peers must be skipped on subsequent PUTs", 0, lyingPutCountsForSecondMsg.get())
+            val fetched2 = bob.getMutable(target2, skipLocalStore = true, timeoutMs = 1500L)
+            assertNotNull("Bob must retrieve second record from honest replicas", fetched2)
+            assertArrayEquals(payload2, fetched2!!.v)
+        } finally {
+            alice.stop()
+            bob.stop()
+            jobs.forEach { it.cancel() }
+            lyingSockets.forEach { it.close() }
+            honestSockets.forEach { it.close() }
+            DhtLeafNode.isLocalTestbedMode = prevLocal
+            DhtLeafNode.isFastTestMode = prevFast
+            DhtLeafNode.isTestLoopbackMode = prevLoopback
+            DhtLeafNode.enableLocalPutVerificationAudit = prevAudit
+            DhtLeafNode.customBootstrapEndpoints = prevCustom
+        }
+    }
+
+    /**
+     * Test 14: Combined Reed-Solomon (2-of-3) + Dual-Stack (BEP-44 + libp2p) Recovery
+     * Under Lying Storage, Data Tampering, Stale Replay, and Shard Loss.
+     */
+    @Test
+    fun testReedSolomonAndDualStackRecoverUnderByzantineLyingStorageAndChurn() = runBlocking {
+        val baseSeed = CryptoUtils.secureRandomBytes(32)
+        val baseKp = Ed25519Engine.generateKeyPairFromSeed(baseSeed)
+        val baseTarget = Ed25519Engine.computeTarget(baseKp.publicKey)
+        val logicalFrame = CryptoUtils.secureRandomBytes(BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES)
+
+        val fakePrimary = FakeDht()
+        val fakeLibp2p = FakeDht()
+        fakePrimary.start()
+        fakeLibp2p.start()
+        val dualStack = DualStackDhtClient(
+            primaryDht = fakePrimary,
+            secondaryLibp2p = fakeLibp2p,
+            initialMode = TransportMode.AUTO_FALLBACK,
+            failoverThreshold = 2
+        )
+
+        try {
+            // Publish Reed-Solomon 2-of-3 coded shards via DualStack
+            val pub = WholeRecordCoding.publish(
+                dht = dualStack,
+                frame = logicalFrame,
+                baseTarget = baseTarget,
+                baseSeed = baseSeed,
+                seq = 1L,
+                dataShards = 2,
+                totalShards = 3,
+                skipLocalStore = false,
+                packetType = TransportPacketType.SMALL_TEXT
+            )
+            assertTrue("WholeRecordCoding publish must succeed", pub.success)
+
+            // Simulate Byzantine shard-0 lying-storage loss + tampering on primary DHT while shards 1 & 2 survive
+            fakePrimary.storage.remove(CryptoUtils.toHex(baseTarget))
+            val shard1Target = WholeRecordCoding.target(baseTarget, baseSeed, 1)
+            val shard1Hex = CryptoUtils.toHex(shard1Target)
+            val existing1 = fakePrimary.storage[shard1Hex]
+            assertNotNull(existing1)
+            val tamperedBytes = existing1!!.item.v.copyOf()
+            tamperedBytes[0] = (tamperedBytes[0].toInt() xor 0xFF).toByte()
+            // Tampered item on shard 1 with higher seq=99 must be rejected by WholeRecordCoding authentication
+            assertNull(
+                WholeRecordCoding.decode(
+                    baseTarget,
+                    baseSeed,
+                    1,
+                    existing1.item.copy(v = tamperedBytes, seq = 99L)
+                )
+            )
+
+            // Recovery via remaining shards (1 and 2) on primary DHT succeeds cleanly
+            val recovered = WholeRecordCoding.get(
+                dht = dualStack,
+                baseTarget = baseTarget,
+                baseSeed = baseSeed,
+                discoveryEnabled = true,
+                timeoutMs = 1000L,
+                skipLocalStore = false,
+                packetType = TransportPacketType.SMALL_TEXT
+            )
+            assertNotNull("RS 2-of-3 must recover logical frame when base shard 0 is missing", recovered)
+            assertTrue("Recovery must report parity usage", recovered!!.usedParity)
+            assertArrayEquals("Recovered 900B logical payload must match byte-for-byte", logicalFrame, recovered.v)
+
+            // Simulate total primary outage (all shards dropped on BEP-44) -> DualStack falls back to secondary libp2p
+            fakePrimary.storage.clear()
+            fakePrimary.packetLossRate = 1.0
+            assertTrue(
+                WholeRecordCoding.put(
+                    dht = dualStack,
+                    frame = logicalFrame,
+                    baseTarget = baseTarget,
+                    baseSeed = baseSeed,
+                    seq = 2L,
+                    dataShards = 2,
+                    totalShards = 3,
+                    skipLocalStore = false,
+                    packetType = TransportPacketType.SMALL_TEXT
+                )
+            )
+            val fallbackRecovered = WholeRecordCoding.get(
+                dht = dualStack,
+                baseTarget = baseTarget,
+                baseSeed = baseSeed,
+                discoveryEnabled = true,
+                timeoutMs = 1000L,
+                skipLocalStore = false,
+                packetType = TransportPacketType.SMALL_TEXT
+            )
+            assertNotNull("Dual-Stack libp2p fallback must recover RS message when primary BEP-44 is blackholed", fallbackRecovered)
+            assertArrayEquals(logicalFrame, fallbackRecovered!!.v)
+        } finally {
+            dualStack.stop()
+            baseSeed.fill(0)
         }
     }
 }

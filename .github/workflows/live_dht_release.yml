@@ -1,0 +1,545 @@
+name: "Tier 3: Live DHT Test & Release"
+
+on:
+  workflow_dispatch:
+    inputs:
+      version_tag:
+        description: "Release tag (e.g. v1.2.0 or 'auto-bump' to increment patch)"
+        required: true
+        default: "auto-bump"
+        type: string
+      version_code:
+        description: "Android integer versionCode (or 'auto' to increment latest)"
+        required: false
+        default: "auto"
+        type: string
+      prerelease:
+        description: "Mark GitHub Release as prerelease?"
+        required: false
+        default: false
+        type: boolean
+      release_notes:
+        description: "Optional custom notes prepended to the GitHub Release body"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: live-dht-single-execution
+  cancel-in-progress: false
+
+env:
+  FIREBASE_PROJECT_ID: ${{ secrets.FIREBASE_PROJECT_ID }}
+  FIREBASE_APP_ID: ${{ secrets.FIREBASE_APP_ID }}
+  FIREBASE_API_KEY: ${{ secrets.FIREBASE_API_KEY }}
+  RELEASE_CERT_SHA256: ${{ vars.PQCHAT_RELEASE_CERT_SHA256 }}
+  RELEASE_BUILD_TOOLS: "36.0.0"
+
+jobs:
+  phase-1-build-and-verify:
+    name: "Phase 1: Build Signed Release APK & Upgrade Verification"
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      max-parallel: 1
+    outputs:
+      version: ${{ steps.resolve_version.outputs.version }}
+      tag_name: ${{ steps.resolve_version.outputs.tag_name }}
+      version_code: ${{ steps.resolve_version.outputs.version_code }}
+      apk_name: ${{ steps.resolve_version.outputs.apk_name }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Set up Build Environment
+        uses: ./.github/actions/setup-build-env
+        with:
+          pip-requirements: "scripts/requirements-ci.txt"
+          google-services-json-base64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
+
+      - name: Resolve Version Tag & versionCode
+        id: resolve_version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RAW_TAG: ${{ inputs.version_tag }}
+          RAW_CODE: ${{ inputs.version_code }}
+        run: |
+          python3 - << 'EOF'
+          import os, re, subprocess, sys
+
+          raw_tag = os.environ["RAW_TAG"].strip()
+          raw_code = os.environ["RAW_CODE"].strip()
+
+          tags = subprocess.check_output(["git", "tag", "--list", "v*", "--sort=-creatordate"], text=True).splitlines()
+          latest_ver = (0, 0, 0)
+          for t in tags:
+              m = re.match(r"^v(\d+)\.(\d+)\.(\d+)$", t.strip())
+              if m:
+                  latest_ver = tuple(int(g) for g in m.groups())
+                  break
+
+          if raw_tag.lower() in ("auto", "auto-bump", ""):
+              ver = f"{latest_ver[0]}.{latest_ver[1]}.{latest_ver[2] + 1}"
+          else:
+              ver = raw_tag.lstrip("v")
+              if not re.match(r"^\d+\.\d+\.\d+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$", ver):
+                  print(f"::error::Invalid semantic version tag: {raw_tag}", file=sys.stderr)
+                  sys.exit(1)
+
+          if raw_code.lower() in ("auto", ""):
+              major, minor, patch = (int(x) for x in ver.split("-")[0].split("."))
+              vcode = str(major * 10000 + minor * 100 + patch + 1)
+          else:
+              if not re.match(r"^[1-9][0-9]{0,9}$", raw_code):
+                  print(f"::error::Invalid versionCode: {raw_code}", file=sys.stderr)
+                  sys.exit(1)
+              vcode = raw_code
+
+          tag_name = f"v{ver}"
+          apk_name = f"PQChat.DHT-{ver}.apk"
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"version={ver}\n")
+              fh.write(f"tag_name={tag_name}\n")
+              fh.write(f"version_code={vcode}\n")
+              fh.write(f"apk_name={apk_name}\n")
+          print(f"Resolved release: {tag_name} (versionCode={vcode}, apk={apk_name})")
+          EOF
+
+      - name: Download Previous Published APK for Upgrade Check (Optional)
+        id: prev_apk
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          PREV_TAG=$(git tag --list 'v*' --sort=-creatordate | head -n 1 || true)
+          if [ -n "$PREV_TAG" ] && gh release view "$PREV_TAG" >/dev/null 2>&1; then
+            gh release download "$PREV_TAG" --pattern "*.apk" --output "$RUNNER_TEMP/previous.apk" || true
+          fi
+          if [ -s "$RUNNER_TEMP/previous.apk" ]; then
+            echo "has_prev=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_prev=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run Lint Release & Debug Unit Tests
+        run: ./gradlew lintRelease testDebugUnitTest -DuseFakeDht=true -DrunRealDhtTests=false --console=plain
+
+      - name: Build Debug, AndroidTest & Signed Release APKs
+        env:
+          VERSION: ${{ steps.resolve_version.outputs.version }}
+          VERSION_CODE: ${{ steps.resolve_version.outputs.version_code }}
+          APK_NAME: ${{ steps.resolve_version.outputs.apk_name }}
+          PQCHAT_RELEASE_KEYSTORE_BASE64: ${{ secrets.PQCHAT_RELEASE_KEYSTORE_BASE64 }}
+          PQCHAT_RELEASE_STORE_PASSWORD: ${{ secrets.PQCHAT_RELEASE_STORE_PASSWORD }}
+          PQCHAT_RELEASE_KEY_ALIAS: ${{ secrets.PQCHAT_RELEASE_KEY_ALIAS }}
+          PQCHAT_RELEASE_KEY_PASSWORD: ${{ secrets.PQCHAT_RELEASE_KEY_PASSWORD }}
+        run: |
+          ./gradlew assembleDebug assembleDebugAndroidTest --console=plain
+          : "${PQCHAT_RELEASE_KEYSTORE_BASE64:?Set PQCHAT_RELEASE_KEYSTORE_BASE64}"
+          : "${PQCHAT_RELEASE_STORE_PASSWORD:?Set PQCHAT_RELEASE_STORE_PASSWORD}"
+          : "${PQCHAT_RELEASE_KEY_ALIAS:?Set PQCHAT_RELEASE_KEY_ALIAS}"
+          : "${PQCHAT_RELEASE_KEY_PASSWORD:?Set PQCHAT_RELEASE_KEY_PASSWORD}"
+          : "${RELEASE_CERT_SHA256:?Set PQCHAT_RELEASE_CERT_SHA256 variable}"
+          umask 077
+          export PQCHAT_RELEASE_KEYSTORE
+          PQCHAT_RELEASE_KEYSTORE=$(mktemp "$RUNNER_TEMP/pqchat-release-keystore.XXXXXX")
+          trap 'rm -f -- "$PQCHAT_RELEASE_KEYSTORE"' EXIT
+          printf '%s' "$PQCHAT_RELEASE_KEYSTORE_BASE64" | base64 --decode > "$PQCHAT_RELEASE_KEYSTORE"
+          unset PQCHAT_RELEASE_KEYSTORE_BASE64
+          ./gradlew --no-daemon --no-configuration-cache :app:assembleRelease \
+            -PreleaseVersionCode="$VERSION_CODE" -PreleaseVersionName="$VERSION"
+          cp app/build/outputs/apk/release/app-release.apk "$APK_NAME"
+
+      - name: Verify Signed Release APK Statically
+        env:
+          VERSION: ${{ steps.resolve_version.outputs.version }}
+          VERSION_CODE: ${{ steps.resolve_version.outputs.version_code }}
+          APK_NAME: ${{ steps.resolve_version.outputs.apk_name }}
+        run: |
+          BIN="$ANDROID_HOME/build-tools/$RELEASE_BUILD_TOOLS"
+          if [ ! -x "$BIN/apksigner" ]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;$RELEASE_BUILD_TOOLS"
+          fi
+          EXTRA=""
+          if [ "${{ steps.prev_apk.outputs.has_prev }}" = "true" ]; then
+            EXTRA="--previous $RUNNER_TEMP/previous.apk"
+          fi
+          python3 scripts/verify_release_apk.py \
+            --apk "$APK_NAME" $EXTRA \
+            --aapt2 "$BIN/aapt2" --apksigner "$BIN/apksigner" \
+            --version-code "$VERSION_CODE" --version-name "$VERSION" --cert-sha256 "$RELEASE_CERT_SHA256"
+
+      - name: Set up Single AVD for Signed APK Upgrade Check
+        uses: ./.github/actions/setup-android-sdk
+        with:
+          api-level: "34"
+          nodes: "1"
+          add-swap: "false"
+
+      - name: Launch Emulator for Upgrade Check
+        uses: ./.github/actions/launch-emulators
+        with:
+          nodes: "1"
+
+      - name: Verify Release APK Install / Upgrade on Emulator
+        env:
+          VERSION: ${{ steps.resolve_version.outputs.version }}
+          VERSION_CODE: ${{ steps.resolve_version.outputs.version_code }}
+          APK_NAME: ${{ steps.resolve_version.outputs.apk_name }}
+        run: |
+          BIN="$ANDROID_HOME/build-tools/$RELEASE_BUILD_TOOLS"
+          EXTRA=""
+          if [ "${{ steps.prev_apk.outputs.has_prev }}" = "true" ]; then
+            EXTRA="--previous $RUNNER_TEMP/previous.apk"
+          fi
+          python3 scripts/verify_release_apk.py --exercise-upgrade \
+            --apk "$APK_NAME" $EXTRA \
+            --aapt2 "$BIN/aapt2" --apksigner "$BIN/apksigner" \
+            --version-code "$VERSION_CODE" --version-name "$VERSION" --cert-sha256 "$RELEASE_CERT_SHA256"
+
+      - name: Stop Upgrade Emulator
+        if: always()
+        uses: ./.github/actions/stop-emulators
+
+      - name: Upload Phase 1 Signed & Debug APKs
+        uses: actions/upload-artifact@v7
+        with:
+          name: phase-1-apks
+          path: |
+            ${{ steps.resolve_version.outputs.apk_name }}
+            app/build/outputs/apk/debug/app-debug.apk
+            app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+
+  phase-2-live-dht-core:
+    name: "Phase 2: Live DHT Core (Handshake, 1:1, Ratchet, Ephemeral, Reactions, Cover-ACK)"
+    runs-on: ubuntu-latest
+    needs: [phase-1-build-and-verify]
+    timeout-minutes: 240
+    strategy:
+      max-parallel: 1
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Build Environment
+        uses: ./.github/actions/setup-build-env
+        with:
+          pip-requirements: "scripts/requirements-ci.txt tools/requirements-e2e.txt"
+          cache-gradle: "false"
+
+      - name: Download Phase 1 APKs
+        uses: actions/download-artifact@v8
+        with:
+          name: phase-1-apks
+          path: build/downloaded_apks
+
+      - name: Install Built Debug APKs into Expected Gradle Paths
+        run: |
+          mkdir -p app/build/outputs/apk/debug app/build/outputs/apk/androidTest/debug
+          cp build/downloaded_apks/app-debug.apk app/build/outputs/apk/debug/app-debug.apk
+          cp build/downloaded_apks/app-debug-androidTest.apk app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+
+      - name: Set up 2 AVDs for Live Core Verification
+        uses: ./.github/actions/setup-android-sdk
+        with:
+          api-level: "34"
+          nodes: "2"
+
+      - name: Launch 2 Headless Emulators
+        uses: ./.github/actions/launch-emulators
+        with:
+          nodes: "2"
+
+      - name: Run Live DHT Core Phase (No Mock Fallback)
+        run: |
+          mkdir -p build/live-phase-2
+          python3 tools/e2e_emulator_orchestrator.py \
+            --real-dht \
+            --live-phase core \
+            --nodes 2 \
+            --no-fast-mode \
+            --no-manual-sync \
+            --verify-cover-ack \
+            --output-dir build/live-phase-2
+
+      - name: Audit Phase 2 Logcats
+        if: always()
+        uses: ./.github/actions/audit-logcat
+        with:
+          logcat-dir: "build/live-phase-2"
+          nodes: "2"
+
+      - name: Stop Emulators
+        if: always()
+        uses: ./.github/actions/stop-emulators
+
+      - name: Upload Phase 2 Live DHT Artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: phase-2-live-artifacts
+          path: build/live-phase-2/
+
+  phase-3-live-groups-media-privacy:
+    name: "Phase 3: Live DHT Groups, Media (RS), Strict Poisson, Tor Fail-Closed & Duress PIN"
+    runs-on: ubuntu-latest
+    needs: [phase-1-build-and-verify, phase-2-live-dht-core]
+    timeout-minutes: 240
+    strategy:
+      max-parallel: 1
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Build Environment
+        uses: ./.github/actions/setup-build-env
+        with:
+          pip-requirements: "scripts/requirements-ci.txt tools/requirements-e2e.txt"
+          google-services-json-base64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
+
+      - name: Download Phase 1 APKs
+        uses: actions/download-artifact@v8
+        with:
+          name: phase-1-apks
+          path: build/downloaded_apks
+
+      - name: Install Built Debug APK
+        run: |
+          mkdir -p app/build/outputs/apk/debug
+          cp build/downloaded_apks/app-debug.apk app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Run Live BEP-44 Remote Integration & Tor Fail-Closed JVM Checks
+        run: |
+          ./gradlew testDebugUnitTest -DrunRealDhtTests=true -DrunSlowTests=true \
+            --tests "org.pqchat.dht.network.tor.TorFailClosedTest" \
+            --tests "org.pqchat.dht.network.tor.DhtClientTorIntegrationTest" \
+            --tests "org.pqchat.dht.dht.ReedSolomonDeliveryLatencyTest" --console=plain
+
+      - name: Set up 3 AVDs for Live Groups, Media & Privacy Verification
+        uses: ./.github/actions/setup-android-sdk
+        with:
+          api-level: "34"
+          nodes: "3"
+
+      - name: Launch 3 Headless Emulators
+        uses: ./.github/actions/launch-emulators
+        with:
+          nodes: "3"
+
+      - name: Run Live DHT Groups, Media & Privacy Phase
+        run: |
+          mkdir -p build/live-phase-3
+          python3 tools/e2e_emulator_orchestrator.py \
+            --real-dht \
+            --live-phase groups_media_privacy \
+            --nodes 3 \
+            --no-fast-mode \
+            --no-manual-sync \
+            --output-dir build/live-phase-3
+
+      - name: Audit Phase 3 Logcats
+        if: always()
+        uses: ./.github/actions/audit-logcat
+        with:
+          logcat-dir: "build/live-phase-3"
+          nodes: "3"
+
+      - name: Stop Emulators
+        if: always()
+        uses: ./.github/actions/stop-emulators
+
+      - name: Upload Phase 3 Live DHT Artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: phase-3-live-artifacts
+          path: |
+            build/live-phase-3/
+            app/build/test-results/testDebugUnitTest/*.xml
+          if-no-files-found: ignore
+
+  phase-4-live-background-audit:
+    name: "Phase 4: Live DHT Doze Mode, Republishing, Security Audit & Report"
+    runs-on: ubuntu-latest
+    needs: [phase-1-build-and-verify, phase-3-live-groups-media-privacy]
+    timeout-minutes: 240
+    strategy:
+      max-parallel: 1
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Set up Build Environment
+        uses: ./.github/actions/setup-build-env
+        with:
+          pip-requirements: "scripts/requirements-ci.txt tools/requirements-e2e.txt"
+          cache-gradle: "false"
+
+      - name: Download Phase 1-3 Artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: build/all_phases
+
+      - name: Install Built Debug APK
+        run: |
+          mkdir -p app/build/outputs/apk/debug
+          cp build/all_phases/phase-1-apks/app-debug.apk app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Set up 2 AVDs for Background Doze & Republish Verification
+        uses: ./.github/actions/setup-android-sdk
+        with:
+          api-level: "34"
+          nodes: "2"
+
+      - name: Launch 2 Headless Emulators
+        uses: ./.github/actions/launch-emulators
+        with:
+          nodes: "2"
+
+      - name: Run Live DHT Background, Doze & Republishing Phase
+        run: |
+          mkdir -p build/live-phase-4
+          python3 tools/e2e_emulator_orchestrator.py \
+            --real-dht \
+            --live-phase background_audit \
+            --nodes 2 \
+            --no-fast-mode \
+            --no-manual-sync \
+            --verify-cover-ack \
+            --verify-doze-delivery \
+            --output-dir build/live-phase-4
+
+      - name: Audit Phase 4 Logcats
+        if: always()
+        uses: ./.github/actions/audit-logcat
+        with:
+          logcat-dir: "build/live-phase-4"
+          nodes: "2"
+
+      - name: Stop Emulators
+        if: always()
+        uses: ./.github/actions/stop-emulators
+
+      - name: Copy Phase 4 Outputs & Generate Consolidated Live DHT Release Report
+        run: |
+          cp -r build/live-phase-4 build/all_phases/phase-4-live-artifacts
+          python3 scripts/generate_live_release_report.py \
+            --artifacts-dir build/all_phases \
+            --version "${{ needs.phase-1-build-and-verify.outputs.version }}" \
+            --version-code "${{ needs.phase-1-build-and-verify.outputs.version_code }}" \
+            --apk "build/all_phases/phase-1-apks/${{ needs.phase-1-build-and-verify.outputs.apk_name }}" \
+            --commit-sha "${GITHUB_SHA}" \
+            --output build/live-dht-release-report.md \
+            --sha256-output build/SHA256SUMS.txt
+          cat build/live-dht-release-report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Phase 4 Report & Checksums
+        uses: actions/upload-artifact@v7
+        with:
+          name: phase-4-release-bundle
+          path: |
+            build/live-phase-4/
+            build/live-dht-release-report.md
+            build/SHA256SUMS.txt
+
+  publish-release:
+    name: "Phase 5: Publish Tag & Signed GitHub Release"
+    runs-on: ubuntu-latest
+    needs: [phase-1-build-and-verify, phase-2-live-dht-core, phase-3-live-groups-media-privacy, phase-4-live-background-audit]
+    if: success()
+    timeout-minutes: 20
+    strategy:
+      max-parallel: 1
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python Environment
+        uses: ./.github/actions/setup-build-env
+        with:
+          cache-gradle: "false"
+
+      - name: Download Signed APK & Consolidated Live DHT Report
+        uses: actions/download-artifact@v8
+        with:
+          path: build/release_assets
+
+      - name: Build Updated Changelog & Release Body
+        env:
+          VERSION: ${{ needs.phase-1-build-and-verify.outputs.version }}
+          TAG_NAME: ${{ needs.phase-1-build-and-verify.outputs.tag_name }}
+          APK_NAME: ${{ needs.phase-1-build-and-verify.outputs.apk_name }}
+          CUSTOM_NOTES: ${{ inputs.release_notes }}
+        run: |
+          mkdir -p build/release_files
+          cp "build/release_assets/phase-1-apks/${APK_NAME}" "build/release_files/${APK_NAME}"
+          cp build/release_assets/phase-4-release-bundle/SHA256SUMS.txt build/release_files/SHA256SUMS.txt
+          cp build/release_assets/phase-4-release-bundle/live-dht-release-report.md build/release_files/live-dht-release-report.md
+          (
+            cd build/release_files
+            sha256sum -c SHA256SUMS.txt
+          )
+
+          python3 scripts/generate_changelog.py --output build/release_files/CHANGELOG.md
+          PREV_TAG=$(git tag --list 'v*' --sort=-creatordate | grep -vx "${TAG_NAME}" | head -n 1 || true)
+          if [ -n "$PREV_TAG" ]; then
+            python3 scripts/generate_changelog.py --since "$PREV_TAG" --no-header --output build/release_delta.md
+            DELTA_HEADING="### Changes Since ${PREV_TAG}"
+          else
+            python3 scripts/generate_changelog.py --no-header --output build/release_delta.md
+            DELTA_HEADING="### Changelog"
+          fi
+
+          cat << EOF > build/release_body.md
+          ## PQChat.DHT v${VERSION}
+
+          Official **Live DHT Verified** release of **PQChat.DHT** (ML-KEM-512 + X25519 hybrid PQC, BitTorrent Mainline BEP-44 + libp2p dual-stack, Poisson traffic shaping).
+
+          - **Version:** \`v${VERSION}\` (\`versionCode=${{ needs.phase-1-build-and-verify.outputs.version_code }}\`)
+          - **Commit:** \`${GITHUB_SHA}\`
+          - **Signed APK:** \`${APK_NAME}\` (see attached \`SHA256SUMS.txt\`)
+          - **Live Verification Report:** Attached as \`live-dht-release-report.md\`
+
+          EOF
+          if [ -n "$CUSTOM_NOTES" ]; then
+            {
+              echo "### Release Notes"
+              echo ""
+              printf '%s\n\n' "$CUSTOM_NOTES"
+            } >> build/release_body.md
+          fi
+          {
+            echo "${DELTA_HEADING}"
+            echo ""
+            if [ -s build/release_delta.md ]; then
+              cat build/release_delta.md
+            else
+              echo "_No new commits since previous release._"
+            fi
+          } >> build/release_body.md
+
+      - name: Create Git Tag & Publish GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ needs.phase-1-build-and-verify.outputs.tag_name }}
+          target_commitish: ${{ github.sha }}
+          name: "PQChat.DHT ${{ needs.phase-1-build-and-verify.outputs.tag_name }}"
+          body_path: build/release_body.md
+          prerelease: ${{ inputs.prerelease }}
+          generate_release_notes: false
+          fail_on_unmatched_files: true
+          files: |
+            build/release_files/${{ needs.phase-1-build-and-verify.outputs.apk_name }}
+            build/release_files/SHA256SUMS.txt
+            build/release_files/live-dht-release-report.md
+            build/release_files/CHANGELOG.md
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

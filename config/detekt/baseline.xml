@@ -1,0 +1,7 @@
+<?xml version="1.0" ?>
+<SmellBaseline>
+  <ManuallySuppressedIssues/>
+  <CurrentIssues>
+    <ID>UnconditionalJumpStatementInLoop:DhtOutboxPublisher.kt$DhtOutboxPublisher$for (record in due) { if (record.id in queuedIds) continue val isAttachment = record.packetClass == PacketClass.IMAGE_CHUNK.name if (isAttachment &amp;&amp; activeAttachmentSends.get() &gt;= DIRECT_SEND_CONCURRENCY - 1) { // Higher-priority classes precede IMAGE_CHUNK in getDue; keep 1 permit free for chat. break } if (dao.claim(record.id, now, now + retryGapMs) != 1) continue queuedIds.add(record.id) if (isAttachment) activeAttachmentSends.incrementAndGet() selected = record break }</ID>
+  </CurrentIssues>
+</SmellBaseline>

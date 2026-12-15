@@ -83,23 +83,27 @@ class TestE2eOrchestratorAndWorkflows(unittest.TestCase):
         repo_root = Path(__file__).resolve().parents[1]
         nightly = (repo_root / ".github" / "workflows" / "nightly.yml").read_text(encoding="utf-8")
         commit_wf = (repo_root / ".github" / "workflows" / "commit_tests.yml").read_text(encoding="utf-8")
+        live_wf = (repo_root / ".github" / "workflows" / "live_dht_release.yml").read_text(encoding="utf-8")
 
         self.assertNotIn("Multi-Emulator ${{ matrix.mode }}", nightly)
         self.assertIn("Multi-Emulator E2E — ${{ matrix.label }}", nightly)
         self.assertIn("mode: blind_republish", nightly)
         self.assertIn("--blind-republish", nightly)
         self.assertIn("--no-fast-mode --no-manual-sync", nightly)
-        self.assertIn("junit-e2e.xml", nightly)
-        self.assertIn("anonymized_screenshots/", nightly)
+        self.assertIn("anonymized_screenshots", nightly)
         self.assertIn("thesis-ui-screenshots.zip", nightly)
-        self.assertIn("scripts/audit_logcat_security.py", nightly)
+        self.assertIn("./.github/actions/audit-logcat", nightly)
+        self.assertIn("byzantine_dht_harness.py", nightly)
+        self.assertNotIn("--real-dht", nightly)
 
         self.assertIn('branches: [ "**" ]', commit_wf)
         self.assertIn("pull_request:", commit_wf)
-        self.assertIn("junit-e2e.xml", commit_wf)
-        self.assertIn("scripts/audit_logcat_security.py", commit_wf)
-        self.assertIn("./gradlew --stop", commit_wf)
-        self.assertIn("--skip-debloat", commit_wf)
+        self.assertIn("-DuseFakeDht=true -DrunRealDhtTests=false", commit_wf)
+        self.assertIn("jacocoDebugUnitTestReport", commit_wf)
+        self.assertIn("check_conformance.py", commit_wf)
+
+        self.assertIn("--real-dht", live_wf)
+        self.assertIn("publish-release", live_wf)
 
     def test_handshake_diag_redaction_and_node_state_helpers(self):
         with tempfile.TemporaryDirectory() as tmpdir:

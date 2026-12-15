@@ -43,6 +43,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from pathlib import Path
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -4410,6 +4411,161 @@ class ResearchAnalyzer:
         return generated_files
 
 
+def generate_longitudinal_campaign_plots(
+    observations_csv: Path | str,
+    republish_events_csv: Optional[Path | str],
+    analysis_summary: Dict[str, Any],
+    output_dir: Path | str,
+) -> List[str]:
+    """
+    Generate publication-quality longitudinal DHT campaign figures in PNG (300 DPI), PDF, and SVG.
+
+    Produces four figures when ``matplotlib`` is available:
+      1. ``fig_km_survival_curves``: Control vs. owner/BlindRepublishPool survival curves.
+      2. ``fig_availability_vs_republish_interval``: Availability vs. republish interval with 95%/99%/99.9% SLO thresholds.
+      3. ``fig_latency_vs_packet_age``: Read/write latency percentiles binned by elapsed campaign hours.
+      4. ``fig_diurnal_availability_heatmap``: Diurnal availability by UTC hour vs. transport/strategy.
+    """
+    if not HAS_MATPLOTLIB or plt is None:
+        return []
+
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    obs_path = Path(observations_csv)
+    obs_rows = list(csv.DictReader(obs_path.open("r", encoding="utf-8"))) if obs_path.exists() else []
+    rep_rows: List[Dict[str, Any]] = []
+    if republish_events_csv:
+        rep_path = Path(republish_events_csv)
+        if rep_path.exists():
+            rep_rows = list(csv.DictReader(rep_path.open("r", encoding="utf-8")))
+
+    generated: List[str] = []
+
+    def _save_fig(fig: Any, stem: str) -> None:
+        for ext in ("png", "pdf", "svg"):
+            target = out_dir / f"{stem}.{ext}"
+            kwargs: Dict[str, Any] = {"bbox_inches": "tight"}
+            if ext == "png":
+                kwargs["dpi"] = 300
+            fig.savefig(target, **kwargs)
+            generated.append(str(target))
+        plt.close(fig)
+
+    cohorts = analysis_summary.get("cohorts", [])
+
+    # 1. Kaplan-Meier / Turnbull survival curves (control vs. republishing scenarios).
+    fig, ax = plt.subplots(figsize=(8.0, 5.0))
+    plotted = 0
+    for cohort in cohorts:
+        curve = cohort.get("survival", {}).get("curve", [])
+        if not curve:
+            continue
+        xs = [float(pt["time_hours"]) for pt in curve]
+        ys = [float(pt["survival"]) * 100.0 for pt in curve]
+        label = f"{cohort['cohort_id']} ({cohort['transport']})"
+        style = "--" if cohort.get("strategy") == "none" else "-"
+        ax.step(xs, ys, where="post", linestyle=style, label=label, linewidth=1.6)
+        plotted += 1
+    if plotted == 0:
+        ax.plot([0.0, 1.0], [100.0, 100.0], label="No survival curves")
+    ax.set_xlabel("Elapsed Hours")
+    ax.set_ylabel("Survival Probability (%)")
+    ax.set_title("DHT Record Survival: Control vs. Republishing")
+    ax.set_ylim(-2.0, 104.0)
+    ax.grid(True, alpha=0.3)
+    if plotted <= 12:
+        ax.legend(fontsize=7, loc="lower left")
+    _save_fig(fig, "fig_km_survival_curves")
+
+    # 2. Availability vs. republish interval with 95/99/99.9% SLO horizontal markers.
+    fig, ax = plt.subplots(figsize=(7.5, 4.8))
+    grouped_lines: Dict[str, List[Tuple[float, float]]] = {}
+    for cohort in cohorts:
+        if cohort.get("strategy") == "none":
+            continue
+        key = f"{cohort['transport']} / {cohort['strategy']} (RS {cohort['rs_k']}/{cohort['rs_n']})"
+        grouped_lines.setdefault(key, []).append(
+            (float(cohort["republish_interval_hours"]), float(cohort["availability_rate"]) * 100.0)
+        )
+    for label, pts in sorted(grouped_lines.items()):
+        pts_sorted = sorted(pts, key=lambda p: p[0])
+        ax.plot([p[0] for p in pts_sorted], [p[1] for p in pts_sorted], marker="o", label=label)
+    for slo, color in ((95.0, "#d97706"), (99.0, "#059669"), (99.9, "#2563eb")):
+        ax.axhline(slo, linestyle=":", linewidth=1.2, color=color, label=f"SLO {slo:.1f}%")
+    ax.set_xlabel("Republish Interval (Hours)")
+    ax.set_ylabel("Message Availability (%)")
+    ax.set_title("Availability vs. Republish Interval")
+    ax.grid(True, alpha=0.3)
+    ax.legend(fontsize=7, loc="lower left")
+    _save_fig(fig, "fig_availability_vs_republish_interval")
+
+    # 3. Read/write latency vs. packet age (binned elapsed hours).
+    fig, ax = plt.subplots(figsize=(7.5, 4.6))
+    get_bins: Dict[int, List[float]] = {}
+    for row in obs_rows:
+        lat = float(row.get("latency_ms", 0.0))
+        if lat <= 0.0:
+            continue
+        age_bin = int(float(row.get("elapsed_hours", 0.0)))
+        get_bins.setdefault(age_bin, []).append(lat)
+    if get_bins:
+        ages = sorted(get_bins.keys())
+        p50s = [sorted(get_bins[a])[len(get_bins[a]) // 2] for a in ages]
+        p95s = [sorted(get_bins[a])[min(len(get_bins[a]) - 1, int(0.95 * len(get_bins[a])))] for a in ages]
+        ax.plot(ages, p50s, label="GET Median (ms)", linewidth=1.6)
+        ax.plot(ages, p95s, label="GET p95 (ms)", linestyle="--", linewidth=1.4)
+    put_bins: Dict[int, List[float]] = {}
+    for row in rep_rows:
+        lat = float(row.get("latency_ms", 0.0))
+        if lat <= 0.0:
+            continue
+        age_bin = int(float(row.get("elapsed_hours", 0.0)))
+        put_bins.setdefault(age_bin, []).append(lat)
+    if put_bins:
+        p_ages = sorted(put_bins.keys())
+        p_med = [sorted(put_bins[a])[len(put_bins[a]) // 2] for a in p_ages]
+        ax.plot(p_ages, p_med, label="PUT Median (ms)", linestyle=":", linewidth=1.5)
+    ax.set_xlabel("Packet Age Bucket (Hours)")
+    ax.set_ylabel("Latency (ms)")
+    ax.set_title("DHT Probe & Republish Latency vs. Packet Age")
+    ax.grid(True, alpha=0.3)
+    ax.legend(fontsize=8)
+    _save_fig(fig, "fig_latency_vs_packet_age")
+
+    # 4. Diurnal availability heatmap (UTC hour of day vs. cohort/transport bucket).
+    row_labels = sorted({f"{r['transport']}:{r['strategy']}" for r in obs_rows}) or ["bep44:none"]
+    matrix = [[0.0 for _ in range(24)] for _ in row_labels]
+    counts = [[0 for _ in range(24)] for _ in row_labels]
+    label_idx = {lbl: idx for idx, lbl in enumerate(row_labels)}
+    for r in obs_rows:
+        probe_utc = str(r.get("probe_utc", ""))
+        hour = 0
+        if "T" in probe_utc and len(probe_utc) >= 13:
+            try:
+                hour = max(0, min(23, int(probe_utc.split("T", 1)[1][:2])))
+            except ValueError:
+                hour = 0
+        idx = label_idx.get(f"{r['transport']}:{r['strategy']}", 0)
+        matrix[idx][hour] += float(r.get("msg_recoverable", 0))
+        counts[idx][hour] += 1
+    heat = [
+        [(matrix[i][h] / counts[i][h] * 100.0) if counts[i][h] > 0 else float("nan") for h in range(24)]
+        for i in range(len(row_labels))
+    ]
+    fig, ax = plt.subplots(figsize=(9.0, max(3.2, 0.75 * len(row_labels) + 1.5)))
+    im = ax.imshow(heat, aspect="auto", vmin=0.0, vmax=100.0)
+    ax.set_xticks(list(range(0, 24, 2)))
+    ax.set_xticklabels([f"{h:02d}" for h in range(0, 24, 2)])
+    ax.set_yticks(list(range(len(row_labels))))
+    ax.set_yticklabels(row_labels, fontsize=8)
+    ax.set_xlabel("UTC Hour of Day")
+    ax.set_title("Diurnal DHT Availability (%)")
+    fig.colorbar(im, ax=ax, label="Availability (%)")
+    _save_fig(fig, "fig_diurnal_availability_heatmap")
+
+    return generated
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     """CLI entry point for PQChat DHT academic telemetry analysis and Firebase export fetching."""
     parser = argparse.ArgumentParser(description="PQChat DHT Academic Research Telemetry Analyzer")
@@ -4449,7 +4605,30 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     parser.add_argument("--plots", action="store_true", default=True, help="Generate PDF and PNG publication plots")
     parser.add_argument("--no-plots", action="store_false", dest="plots", help="Skip plot generation")
+    parser.add_argument(
+        "--campaign-dir",
+        type=str,
+        default=None,
+        help="Optional Tier-4 longitudinal campaign directory to analyze & plot instead of device telemetry bundles",
+    )
     args = parser.parse_args(argv)
+
+    if args.campaign_dir:
+        from tools.republish_study import analyze_longitudinal_campaign
+
+        camp_dir = Path(args.campaign_dir)
+        out_dir = Path(args.output_dir)
+        summary = analyze_longitudinal_campaign(state_dir=camp_dir, output_dir=out_dir)
+        if args.plots:
+            plots = generate_longitudinal_campaign_plots(
+                observations_csv=camp_dir / "observations.csv",
+                republish_events_csv=camp_dir / "republish_events.csv",
+                analysis_summary=summary,
+                output_dir=out_dir / "figures",
+            )
+            print(f"[OK] Generated {len(plots)} campaign figure files in {out_dir / 'figures'}")
+        print(f"[OK] Longitudinal campaign analyzed: {summary['campaign_id']}")
+        return 0
 
     dataset = ResearchDataset(password_provider=read_archive_password)
     fetch_summary: Optional[Dict[str, Any]] = None

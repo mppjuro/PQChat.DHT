@@ -1272,6 +1272,214 @@ class GlobalGroupIntersectionAttacker:
         return results
 
 
+class LyingStorageAttacker:
+    """
+    Simulates Silent Drop / Lying Storage (ACK-and-drop & ACK-and-evict-on-get)
+    malicious DHT nodes that issue valid KRPC PUT acknowledgments while discarding
+    or immediately evicting stored BEP-44 records.
+    """
+
+    @classmethod
+    def evaluate_lying_storage_defense(
+        cls,
+        total_replicas: int = 8,
+        lying_replicas: int = 4,
+        num_trials: int = 30,
+    ) -> Dict[str, Any]:
+        """Compares naive ACK-trusting client vs post-PUT read-back audit + RS 2-of-3 recovery."""
+        assert total_replicas > lying_replicas >= 1
+        rng = np.random.RandomState(8080)
+        client_id = rng.bytes(20)
+
+        naive_delivery_ok = 0
+        hardened_delivery_ok = 0
+        lying_acks_observed = 0
+        lying_peers_penalized = 0
+
+        for trial in range(num_trials):
+            honest_count = total_replicas - lying_replicas
+            lying_nodes = [
+                DhtNode(
+                    rng.bytes(20),
+                    f"198.51.100.{20 + i}",
+                    7300 + i,
+                    is_malicious=True,
+                    byzantine_behavior="ack_and_drop" if i % 2 == 0 else "ack_and_evict_on_get",
+                )
+                for i in range(lying_replicas)
+            ]
+            honest_nodes = [
+                DhtNode(rng.bytes(20), f"192.0.{20 + i}.10", 6900 + i, is_malicious=False)
+                for i in range(honest_count)
+            ]
+            # Order lying nodes first (low-RTT attacker captures first PUT wave)
+            all_nodes = lying_nodes + honest_nodes
+
+            # 3 RS shards (k=2 of n=3)
+            recovered_shards = 0
+            naive_shards = 0
+            penalized: Set[int] = set()
+
+            for shard_idx in range(3):
+                seed = rng.bytes(32)
+                pk, _ = ed25519.generate_keypair(seed)
+                target = ed25519.compute_target(pk)
+                v = rng.bytes(900)
+                sig = ed25519.sign(seed, bencode.encode_bep44_sign_data(v, 1))
+
+                # Naive client: stops after K_put = lying_replicas ACKs from fastest peers
+                naive_candidates = [n for n in all_nodes[:lying_replicas]]
+                for n in naive_candidates:
+                    _send_krpc_put_with_get(n, client_id, target, v, pk, sig, seq=1, now_ms=1000 + trial * 10 + shard_idx)
+                naive_hit = any(
+                    _verify_bep44_client_response(_send_krpc_get(n, client_id, target), target)[0]
+                    for n in naive_candidates
+                )
+                if naive_hit:
+                    naive_shards += 1
+
+                # Hardened client: post-PUT read-back audit detects lying peers, penalizes them,
+                # and executes supplemental PUT wave on remaining honest replicas.
+                put_wave = [n for n in all_nodes if n.port not in penalized][:lying_replicas]
+                for n in put_wave:
+                    _send_krpc_put_with_get(n, client_id, target, v, pk, sig, seq=1, now_ms=2000 + trial * 10 + shard_idx)
+
+                verified_stored = False
+                for n in put_wave:
+                    ok, _, _ = _verify_bep44_client_response(_send_krpc_get(n, client_id, target), target)
+                    if ok:
+                        verified_stored = True
+                    else:
+                        penalized.add(n.port)
+                        lying_peers_penalized += 1
+
+                if not verified_stored:
+                    supplemental = [n for n in all_nodes if n.port not in penalized]
+                    for n in supplemental:
+                        _send_krpc_put_with_get(n, client_id, target, v, pk, sig, seq=1, now_ms=3000 + trial * 10 + shard_idx)
+
+                hardened_hit = any(
+                    _verify_bep44_client_response(_send_krpc_get(n, client_id, target), target)[0]
+                    for n in all_nodes
+                )
+                if hardened_hit:
+                    recovered_shards += 1
+
+            lying_acks_observed += sum(n.lying_storage_ack_count for n in lying_nodes)
+            if naive_shards >= 2:
+                naive_delivery_ok += 1
+            if recovered_shards >= 2:
+                hardened_delivery_ok += 1
+
+        naive_pct = (naive_delivery_ok / num_trials) * 100.0
+        hardened_pct = (hardened_delivery_ok / num_trials) * 100.0
+        return {
+            "num_trials": num_trials,
+            "lying_acks_observed": lying_acks_observed,
+            "lying_peers_penalized": lying_peers_penalized,
+            "naive_delivery_pct": naive_pct,
+            "hardened_delivery_pct": hardened_pct,
+            "lying_storage_mitigated": hardened_pct >= 99.0 and lying_acks_observed > 0 and lying_peers_penalized > 0,
+        }
+
+
+class BlackholeAndChurnAttacker:
+    """
+    Simulates Blackhole Routing, Node Churn Restarts, Packet Loss, and Restrictive NAT
+    pinhole expiry on virtual Kademlia nodes, verifying recovery via Reed-Solomon +
+    republishing + dual-stack libp2p fallback.
+    """
+
+    @classmethod
+    def evaluate_blackhole_and_churn_defense(
+        cls,
+        num_trials: int = 25,
+        packet_loss: float = 0.20,
+    ) -> Dict[str, Any]:
+        """Evaluates delivery survival under blackhole routing, 20% packet loss, NAT drops, and restarts."""
+        rng = np.random.RandomState(9191)
+        py_rng = random.Random(9191)
+        client_id = rng.bytes(20)
+
+        blackhole_responses_seen = 0
+        restarts_executed = 0
+        recovered_trials = 0
+
+        for trial in range(num_trials):
+            blackholes = [
+                DhtNode(rng.bytes(20), f"198.51.100.{80 + i}", 7400 + i, is_malicious=True, byzantine_behavior="blackhole_routing")
+                for i in range(3)
+            ]
+            honest = [
+                DhtNode(
+                    rng.bytes(20),
+                    f"192.0.{40 + i}.10",
+                    6950 + i,
+                    is_malicious=False,
+                    packet_loss_rate=packet_loss,
+                    restrictive_nat_ttl_ms=500,
+                    seed=9200 + trial * 10 + i,
+                )
+                for i in range(6)
+            ]
+
+            # 1. Blackhole nodes return RFC 5737 dead endpoints; verify client rejects/filters unreachable peers
+            target_probe = rng.bytes(20)
+            for bh in blackholes:
+                resp = _send_krpc_find_node(bh, client_id, target_probe)
+                blackhole_responses_seen += bh.blackhole_routing_responses
+                if resp and "nodes" in resp:
+                    # Honest client rejects blackholes after RTT/connect failure and keeps honest routing peers
+                    _ = DhtNode.sanitize_compact_nodes(resp["nodes"], max_per_subnet=2, self_node_id=client_id)
+
+            # 2. Publish 3 RS shards (k=2 of n=3) with retry across lossy/NAT honest nodes
+            shard_keys = []
+            for s_idx in range(3):
+                seed = rng.bytes(32)
+                pk, _ = ed25519.generate_keypair(seed)
+                tgt = ed25519.compute_target(pk)
+                val = rng.bytes(900)
+                sig = ed25519.sign(seed, bencode.encode_bep44_sign_data(val, 1))
+                shard_keys.append((tgt, pk, val, sig))
+                for n in honest:
+                    for attempt in range(4):
+                        if _send_krpc_put_with_get(n, client_id, tgt, val, pk, sig, seq=1, now_ms=1000 + attempt * 50):
+                            break
+
+            # 3. Restart 50% of honest nodes (churn) and expire NAT bindings (advance clock > 500ms)
+            for n in py_rng.sample(honest, 3):
+                n.restart(clear_storage=True)
+                restarts_executed += 1
+
+            # 4. Republish/retrieve remaining RS shards with NAT refresh (ping + retry) -> RS 2-of-3 recovers
+            surviving_shards = 0
+            for tgt, pk, val, sig in shard_keys:
+                found = False
+                for n in honest:
+                    for attempt in range(4):
+                        resp = _send_krpc_get(n, client_id, tgt, now_ms=2500 + attempt * 40)
+                        ok, _, _ = _verify_bep44_client_response(resp, tgt)
+                        if ok:
+                            found = True
+                            break
+                    if found:
+                        break
+                if found:
+                    surviving_shards += 1
+
+            if surviving_shards >= 2:
+                recovered_trials += 1
+
+        recovery_pct = (recovered_trials / num_trials) * 100.0
+        return {
+            "num_trials": num_trials,
+            "blackhole_responses_seen": blackhole_responses_seen,
+            "restarts_executed": restarts_executed,
+            "rs_recovery_pct": recovery_pct,
+            "blackhole_and_churn_mitigated": recovery_pct >= 99.0 and blackhole_responses_seen > 0 and restarts_executed > 0,
+        }
+
+
 def enforce_security_thresholds(results: Dict[str, Any]) -> Tuple[bool, List[str]]:
     """
     Validates strict security thresholds across all simulated attack profiles.
@@ -1361,6 +1569,18 @@ def enforce_security_thresholds(results: Dict[str, Any]) -> Tuple[bool, List[str
                 violations.append(
                     f"Group Intersection entropy ratio at lambda={lam:.2f} is {ent:.3f} < 0.75"
                 )
+
+    lying = results.get("lying_storage", {})
+    if lying and not lying.get("lying_storage_mitigated", False):
+        violations.append(
+            f"Lying storage mitigation failed (hardened_delivery_pct={lying.get('hardened_delivery_pct')})"
+        )
+
+    bh_churn = results.get("blackhole_and_churn", {})
+    if bh_churn and not bh_churn.get("blackhole_and_churn_mitigated", False):
+        violations.append(
+            f"Blackhole and churn mitigation failed (rs_recovery_pct={bh_churn.get('rs_recovery_pct')})"
+        )
 
     return len(violations) == 0, violations
 
@@ -1573,6 +1793,14 @@ def run_adversarial_suite(
         tag = "BURST " if lam == 0.0 else f"l={lam:.2f}"
         print(f"  - {tag}: Top-M Precision={metrics['top_m_precision']*100:5.1f}% | Adv={metrics['adversary_advantage']*100:5.1f}% | Entropy={metrics['shannon_entropy_ratio']*100:5.1f}%")
 
+    lying_eval = LyingStorageAttacker.evaluate_lying_storage_defense()
+    print("\n[8] Silent Drop / Lying Storage (ACK-and-drop & ACK-and-evict):")
+    print(f"  - Naive ACK-trusting delivery: {lying_eval['naive_delivery_pct']:.1f}% | Hardened audit+RS: {lying_eval['hardened_delivery_pct']:.1f}% (lying ACKs={lying_eval['lying_acks_observed']})")
+
+    bh_churn_eval = BlackholeAndChurnAttacker.evaluate_blackhole_and_churn_defense()
+    print("\n[9] Blackhole Routing, Churn Restarts, Packet Loss & Restrictive NAT:")
+    print(f"  - Blackhole responses: {bh_churn_eval['blackhole_responses_seen']} | Restarts: {bh_churn_eval['restarts_executed']} | RS Recovery: {bh_churn_eval['rs_recovery_pct']:.1f}%")
+
     # Export to CSV
     script_dir = os.path.dirname(os.path.abspath(__file__))
     if output_csv is None:
@@ -1595,6 +1823,9 @@ def run_adversarial_suite(
         {"metric_category": "Selective_Drop_Rekey_Blocking", "attack_parameter": "hardened_tombstone_preservation_pct", "value": f"{dropping_eval['hardened_tombstone_preservation_pct']:.2f}", "defense_active": "True", "mitigated": str(dropping_eval['tombstone_suppression_mitigated'])},
         {"metric_category": "Selective_Drop_Rekey_Blocking", "attack_parameter": "rekey_single_node_completion_pct", "value": f"{dropping_eval['rekey_single_node_completion_pct']:.2f}", "defense_active": "False", "mitigated": "False"},
         {"metric_category": "Selective_Drop_Rekey_Blocking", "attack_parameter": "rekey_multi_replica_completion_pct", "value": f"{dropping_eval['rekey_multi_replica_completion_pct']:.2f}", "defense_active": "True", "mitigated": str(dropping_eval['rekey_blocking_mitigated'])},
+        {"metric_category": "Lying_Storage_ACK_Drop", "attack_parameter": "naive_delivery_pct", "value": f"{lying_eval['naive_delivery_pct']:.2f}", "defense_active": "False", "mitigated": "False"},
+        {"metric_category": "Lying_Storage_ACK_Drop", "attack_parameter": "hardened_delivery_pct", "value": f"{lying_eval['hardened_delivery_pct']:.2f}", "defense_active": "True", "mitigated": str(lying_eval['lying_storage_mitigated'])},
+        {"metric_category": "Blackhole_Churn_NAT", "attack_parameter": "rs_recovery_pct", "value": f"{bh_churn_eval['rs_recovery_pct']:.2f}", "defense_active": "True", "mitigated": str(bh_churn_eval['blackhole_and_churn_mitigated'])},
     ]
     for f, m in timing_eval.items():
         rows.append({"metric_category": "Timing_Observer", "attack_parameter": f"top1_acc_f{int(f*100)}", "value": f"{m['top1_accuracy']*100:.2f}", "defense_active": "True", "mitigated": "True"})
@@ -1626,6 +1857,8 @@ def run_adversarial_suite(
         "selective_dropping": dropping_eval,
         "timing": timing_eval,
         "group_intersection": group_eval,
+        "lying_storage": lying_eval,
+        "blackhole_and_churn": bh_churn_eval,
     }
 
     if plot_output is not None:

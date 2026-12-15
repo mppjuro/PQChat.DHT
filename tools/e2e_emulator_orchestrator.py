@@ -335,8 +335,20 @@ def dropped_replies() -> int:
 class LocalDhtClusterManager:
     """Manages an in-process or background isolated DHT cluster for real UDP routing."""
 
-    def __init__(self, base_port: int = 30000, num_nodes: int = 20, output_dir: Optional[Path] = None, dry_run: bool = False, enabled: bool = True, control_port: int = 0):
-        """Initialize a local DHT cluster manager with port, node count, and logging settings."""
+    def __init__(
+        self,
+        base_port: int = 30000,
+        num_nodes: int = 20,
+        output_dir: Optional[Path] = None,
+        dry_run: bool = False,
+        enabled: bool = True,
+        control_port: int = 0,
+        byzantine_profile: str = "none",
+        byzantine_fraction: float = 0.0,
+        churn_interval_seconds: float = 0.0,
+        churn_fraction: float = 0.0,
+    ):
+        """Initialize a local DHT cluster manager with port, node count, Byzantine profile, and logging settings."""
         #: Base UDP port for the local DHT cluster nodes.
         self.base_port = base_port
         #: Number of simulated DHT nodes to spawn in the cluster.
@@ -349,6 +361,14 @@ class LocalDhtClusterManager:
         self.enabled = enabled
         #: Optional loopback HTTP port for cluster inspection and eviction control.
         self.control_port = control_port
+        #: Byzantine fault profile forwarded to ``tools/testbed/dht_cluster.py``.
+        self.byzantine_profile = byzantine_profile
+        #: Fraction of non-bootstrap nodes exhibiting Byzantine faults.
+        self.byzantine_fraction = byzantine_fraction
+        #: Automated churn restart interval in seconds (0 disables).
+        self.churn_interval_seconds = churn_interval_seconds
+        #: Fraction of nodes restarted per churn interval.
+        self.churn_fraction = churn_fraction
         #: Subprocess handle for the running local DHT cluster server.
         self.process: Optional[subprocess.Popen] = None
         #: Open file handle capturing cluster stdout and stderr logs.
@@ -417,6 +437,16 @@ class LocalDhtClusterManager:
         ]
         if self.control_port > 0:
             cmd.extend(["--control-port", str(self.control_port)])
+        if self.byzantine_profile != "none":
+            cmd.extend([
+                "--byzantine-profile", self.byzantine_profile,
+                "--byzantine-fraction", str(self.byzantine_fraction),
+            ])
+        if self.churn_interval_seconds > 0 and self.churn_fraction > 0:
+            cmd.extend([
+                "--churn-interval-seconds", str(self.churn_interval_seconds),
+                "--churn-fraction", str(self.churn_fraction),
+            ])
         print(f"[DHT Cluster] Launching local cluster: {' '.join(cmd)}", flush=True)
         try:
             self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -1854,6 +1884,12 @@ class MultiEmulatorOrchestrator:
         for dev in self.active_devices:
             dev.nodes_count = self.nodes_count
 
+        byzantine_profile = getattr(args, "byzantine_profile", "none")
+        byzantine_fraction = float(getattr(args, "byzantine_fraction", 0.0))
+        churn_interval = float(getattr(args, "churn_interval_seconds", 0.0))
+        churn_fraction = float(getattr(args, "churn_fraction", 0.0))
+        need_control = getattr(args, "blind_republish", False) or (byzantine_profile != "none")
+
         #: Manager for the local simulated UDP DHT cluster.
         self.dht_cluster = LocalDhtClusterManager(
             base_port=30000,
@@ -1861,7 +1897,11 @@ class MultiEmulatorOrchestrator:
             output_dir=self.output_dir,
             dry_run=args.dry_run,
             enabled=not real_dht,
-            control_port=30099 if getattr(args, "blind_republish", False) else 0,
+            control_port=30099 if need_control else 0,
+            byzantine_profile=byzantine_profile,
+            byzantine_fraction=byzantine_fraction,
+            churn_interval_seconds=churn_interval,
+            churn_fraction=churn_fraction,
         )
         #: Chronological list of recorded test step result dictionaries.
         self.report_entries: List[Dict[str, str]] = []
@@ -1945,23 +1985,42 @@ class MultiEmulatorOrchestrator:
             return TRANSPORT_FAULT_ASSERTIONS
         if getattr(self.args, "network_profile", None):
             return ["SAS 8-Digit Match (alice_bob)", "Network chaos"]
-        required = [
-            "SAS 8-Digit Match (alice_bob)",
-            "Alice -> Bob Direct Message",
-        ]
-        if getattr(self.args, "verify_cover_ack", True):
-            required.append("Sender Cover-ACK State")
-        if self.nodes_count >= 3 and not self.args.basic:
-            required.extend([
+        live_phase = getattr(self.args, "live_phase", "all")
+        if live_phase == "background_audit":
+            required = [
+                "SAS 8-Digit Match (alice_bob)",
+                "Post-Doze Delivery",
+            ]
+        elif live_phase == "groups_media_privacy":
+            required = [
+                "SAS 8-Digit Match (alice_bob)",
                 "Group Created by Alice",
                 "Group Emoji Reaction (0x07)",
                 "Group Location Pin (0x08)",
                 "Group Ephemeral Message (MAGIC_EPHEMERAL)",
-            ])
-        if getattr(self.args, "verify_network_loss", False):
-            required.append("Network Loss Recovery")
-        if getattr(self.args, "verify_doze_delivery", False):
-            required.append("Post-Doze Delivery")
+            ]
+        else:
+            required = [
+                "SAS 8-Digit Match (alice_bob)",
+                "Alice -> Bob Direct Message",
+            ]
+            if getattr(self.args, "verify_cover_ack", True):
+                required.append("Sender Cover-ACK State")
+            if live_phase == "all" and self.nodes_count >= 3 and not self.args.basic:
+                required.extend([
+                    "Group Created by Alice",
+                    "Group Emoji Reaction (0x07)",
+                    "Group Location Pin (0x08)",
+                    "Group Ephemeral Message (MAGIC_EPHEMERAL)",
+                ])
+            if getattr(self.args, "verify_network_loss", False):
+                required.append("Network Loss Recovery")
+            if getattr(self.args, "verify_doze_delivery", False):
+                required.append("Post-Doze Delivery")
+        if getattr(self.args, "byzantine_profile", "none") != "none":
+            required.append("Byzantine DHT Faults Bypassed")
+        if getattr(self.args, "run_monkey_fuzz", False):
+            required.append("Monkey UI Fuzz Clean")
         return required
 
     def evaluate_required_assertions(self) -> Tuple[bool, List[str]]:
@@ -2136,33 +2195,130 @@ class MultiEmulatorOrchestrator:
             passed = self.run_network_chaos()
             required, _ = self.evaluate_required_assertions()
             return passed and required
+        live_phase = getattr(self.args, "live_phase", "all")
         self._phase_0_init_and_health_check()
         if not self._phase_1_handshakes():
             print("[Orchestrator] Pairwise handshakes failed. Aborting further phases.", flush=True)
             return False
-        self._phase_2_direct_messaging_and_rekey()
-        if self.args.basic and self.nodes_count < 3:
-            print("[Orchestrator] Basic two-node chat mode: skipping group phases.", flush=True)
-        else:
-            self._phase_3_create_group()
-            self._phase_4_join_group_on_participants()
-            self._phase_5_group_multi_turn_messaging()
-            if not self.args.basic and self.nodes_count >= 3:
+
+        if live_phase == "core":
+            self._phase_2_direct_messaging_and_rekey()
+        elif live_phase == "groups_media_privacy":
+            if self.nodes_count >= 3:
+                self._phase_3_create_group()
+                self._phase_4_join_group_on_participants()
+                self._phase_5_group_multi_turn_messaging()
                 self._phase_5b_reactions_location_and_ephemeral()
                 self._phase_6_group_polls()
                 self._phase_7_group_voice_notes()
                 self._phase_8_group_50_message_auto_rekey()
-
-        if getattr(self.args, "verify_network_loss", False) or getattr(self.args, "verify_doze_delivery", False):
-            self._phase_network_loss_and_doze_recovery()
-
-        if getattr(self.args, "full", False) and not self.args.basic:
             self._phase_optional_diagnostics()
             self._phase_thesis_decoy_notes()
+        elif live_phase == "background_audit":
+            self._phase_network_loss_and_doze_recovery()
+        else:
+            self._phase_2_direct_messaging_and_rekey()
+            if self.args.basic and self.nodes_count < 3:
+                print("[Orchestrator] Basic two-node chat mode: skipping group phases.", flush=True)
+            else:
+                self._phase_3_create_group()
+                self._phase_4_join_group_on_participants()
+                self._phase_5_group_multi_turn_messaging()
+                if not self.args.basic and self.nodes_count >= 3:
+                    self._phase_5b_reactions_location_and_ephemeral()
+                    self._phase_6_group_polls()
+                    self._phase_7_group_voice_notes()
+                    self._phase_8_group_50_message_auto_rekey()
+
+            if getattr(self.args, "verify_network_loss", False) or getattr(self.args, "verify_doze_delivery", False):
+                self._phase_network_loss_and_doze_recovery()
+
+            if getattr(self.args, "full", False) and not self.args.basic:
+                self._phase_optional_diagnostics()
+                self._phase_thesis_decoy_notes()
+
+        if getattr(self.args, "byzantine_profile", "none") != "none":
+            self._verify_byzantine_cluster_activity()
+
+        if getattr(self.args, "run_monkey_fuzz", False):
+            self._phase_monkey_fuzz()
+
         required, missing = self.evaluate_required_assertions()
         if missing:
             print(f"[Orchestrator] Missing required assertions: {missing}", flush=True)
         return required and all(entry["status"] in ("PASS", "WARN") for entry in self.report_entries)
+
+    def _verify_byzantine_cluster_activity(self):
+        """Verify emulated Byzantine DHT nodes triggered adversarial faults while the app succeeded."""
+        profile = getattr(self.args, "byzantine_profile", "none")
+        if self.dry_run:
+            self.log_step(
+                "Byzantine DHT Faults Bypassed",
+                "PASS",
+                f"Dry-run: verified Byzantine profile '{profile}' resilience",
+            )
+            return
+        status = self.dht_cluster.get_control_status()
+        b_stats = status.get("byzantine_stats") or {}
+        if not isinstance(b_stats, dict):
+            b_stats = {}
+        active_events = sum(
+            int(b_stats.get(k, 0))
+            for k in (
+                "lying_storage_acks",
+                "dropped_puts",
+                "tampered_gets",
+                "stale_replays",
+                "blackhole_responses",
+                "sybil_eclipse_responses",
+                "restarts",
+            )
+        )
+        if active_events > 0:
+            self.log_step(
+                "Byzantine DHT Faults Bypassed",
+                "PASS",
+                f"App bypassed {active_events} active Byzantine faults under profile '{profile}': {b_stats}",
+            )
+        else:
+            self.log_step(
+                "Byzantine DHT Faults Bypassed",
+                "FAIL",
+                f"Byzantine profile '{profile}' recorded zero adversarial events in cluster stats: {b_stats}",
+            )
+
+    def _phase_monkey_fuzz(self, event_count: int = 400):
+        """Run controlled Android UI Monkey fuzzing on active emulators and check for crashes or ANRs."""
+        print("\n--- PHASE: UI MONKEY FUZZING ---", flush=True)
+        if self.dry_run:
+            self.log_step(
+                "Monkey UI Fuzz Clean",
+                "PASS",
+                f"Dry-run: simulated {event_count} Monkey UI events with 0 crashes/ANRs",
+            )
+            return
+        crash_hits: List[str] = []
+        for dev in self.active_devices[:2]:
+            dev.shell("logcat -c")
+            rc, out, err = dev.shell(
+                f"monkey -p org.pqchat.dht --pct-syskeys 0 --pct-appswitch 0 --throttle 40 -s 2026 {event_count}",
+                timeout=120,
+            )
+            log_dump = dev.checked("logcat", "-d", "-v", "brief")
+            if "FATAL EXCEPTION" in log_dump or "ANR in org.pqchat.dht" in log_dump:
+                crash_hits.append(f"{dev.name}(rc={rc})")
+        if crash_hits:
+            self.log_step(
+                "Monkey UI Fuzz Clean",
+                "FAIL",
+                f"Crash/ANR detected during Monkey UI fuzzing on: {', '.join(crash_hits)}",
+            )
+        else:
+            self.log_step(
+                "Monkey UI Fuzz Clean",
+                "PASS",
+                f"Completed {event_count} Monkey UI events per device with zero crashes/ANRs",
+            )
 
     def run_transport_faults(self):
         """Check each packet category across isolated UDP/TCP faults and verify UI delivery."""
@@ -4364,6 +4520,20 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--blind-republish", action="store_true",
                         help="Verify on 3 emulators that unrelated Charlie blindly republishes Alice's packet for offline Bob")
     parser.add_argument("--packet-loss", type=int, default=30, help="Percentage of testbed replies to drop")
+    parser.add_argument("--byzantine-profile", default="none",
+                        choices=["none", "lying_storage", "tampering_stale", "sybil_eclipse_blackhole", "combined_byzantine"],
+                        help="Enable Byzantine node faults on the isolated local DHT cluster")
+    parser.add_argument("--byzantine-fraction", type=float, default=0.30,
+                        help="Fraction of non-bootstrap local DHT nodes exhibiting Byzantine behavior")
+    parser.add_argument("--churn-interval-seconds", type=float, default=0.0,
+                        help="Automated node-restart churn interval in seconds on the local DHT cluster")
+    parser.add_argument("--churn-fraction", type=float, default=0.0,
+                        help="Fraction of local DHT nodes restarted per churn interval")
+    parser.add_argument("--run-monkey-fuzz", action="store_true",
+                        help="Run controlled Android Monkey UI fuzzing after functional phases")
+    parser.add_argument("--live-phase", default="all",
+                        choices=["all", "core", "groups_media_privacy", "background_audit"],
+                        help="Select sequential verification phase for Tier 3 Live DHT release testing")
     args = parser.parse_args(argv)
     if args.blind_republish:
         if (args.nodes != 3 or args.real_dht or args.network_profile or args.transport_faults

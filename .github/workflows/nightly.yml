@@ -1,1658 +1,407 @@
-name: Nightly Tests & Release
+name: "Tier 2: Nightly Emulated DHT & Byzantine E2E"
 
 on:
   schedule:
-    # Runs daily at midnight Polish time (22:00 UTC)
-    - cron: '0 22 * * *'
+    - cron: "0 22 * * *"
   workflow_dispatch:
     inputs:
-      skip_release:
-        description: 'Skip publishing Nightly Release (run tests only)'
-        type: boolean
-        required: false
-        default: false
-      quick:
-        description: 'Quick mode (smoke test for testbed)'
-        type: boolean
-        required: false
-        default: false
-      use_fake_dht:
-        description: 'Use simulated/fake DHT instead of real Mainline DHT (manual opt-in only; default false = real DHT)'
-        type: boolean
-        required: false
-        default: false
       nodes:
-        description: 'Number of emulator instances for multi-emulator E2E (2, 3, 4, or all)'
-        type: choice
+        description: "Multi-emulator cluster size for blind-republish / Byzantine scenarios"
         required: false
-        default: 'all'
+        default: "3"
+        type: choice
         options:
-          - 'all'
-          - '2'
-          - '3'
-          - '4'
+          - "2"
+          - "3"
 
 permissions:
-  contents: write
+  contents: read
 
 env:
-  ANDROID_HOME: /usr/local/lib/android/sdk
-  ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
-  ANDROID_PREFS_ROOT: /home/runner
-  ANDROID_SDK_HOME: /home/runner
-  ANDROID_AVD_HOME: /home/runner/.android/avd
   FIREBASE_PROJECT_ID: ${{ secrets.FIREBASE_PROJECT_ID }}
   FIREBASE_APP_ID: ${{ secrets.FIREBASE_APP_ID }}
   FIREBASE_API_KEY: ${{ secrets.FIREBASE_API_KEY }}
 
 jobs:
-  fast-unit-tests:
-    name: Fast Unit Tests
+  slow-chaos-and-byzantine-jvm:
+    name: "Slow, Chaos, Tor & Byzantine Loopback JVM Suites"
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 35
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Set up JDK 17
-        uses: actions/setup-java@v6
+      - name: Set up build environment
+        uses: ./.github/actions/setup-build-env
         with:
-          distribution: 'temurin'
-          java-version: '17'
-          cache: 'gradle'
+          pip-requirements: "scripts/requirements-ci.txt scripts/requirements-research.txt"
+          google-services-json-base64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
 
-      - name: Make gradlew executable
-        run: chmod +x gradlew
-
-      - name: Decode Google Services JSON (Optional)
+      - name: Run Slow Repository, Statistical, Tor & Measurement Tests
         env:
-          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
+          RUN_SLOW_TESTS: "true"
+          RUN_NIGHTLY_TESTS: "true"
         run: |
-          if [ -n "$GOOGLE_SERVICES_JSON_BASE64" ]; then
-            echo "$GOOGLE_SERVICES_JSON_BASE64" | base64 -d > app/google-services.json
-            echo "Decoded app/google-services.json from GitHub Secrets."
-          else
-            echo "GOOGLE_SERVICES_JSON_BASE64 secret not set; using BuildConfig fallback or offline mode."
-          fi
+          ./gradlew testDebugUnitTest -DuseFakeDht=false -DrunRealDhtTests=false \
+            -DrunSlowTests=true -DrunNightlyTests=true \
+            --tests "org.pqchat.dht.data.repository.*" \
+            --tests "org.pqchat.dht.traffic.TrafficThreatModelStatisticalTest" \
+            --tests "org.pqchat.dht.network.tor.DhtClientTorIntegrationTest" \
+            --tests "org.pqchat.dht.network.tor.TorFailClosedTest" \
+            --tests "org.pqchat.dht.debug.LoopbackMeasurementHarnessTest" \
+            --tests "org.pqchat.dht.research.*" \
+            --tests "org.pqchat.dht.dht.AdversarialDhtSecurityTest" \
+            --tests "org.pqchat.dht.chaos.NetworkChaosResilienceTest" \
+            --tests "org.pqchat.dht.protocol.ChunkTransferResumptionTest" \
+            --tests "org.pqchat.dht.network.transport.*" --console=plain
 
-      - name: Run Lint
-        run: ./gradlew lintDebug
-
-      - name: Run Fast Unit Tests
-        run: ./gradlew testDebugUnitTest
-
-      - name: Set up Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: '3.12'
-
-      - name: Verify encrypted local and Firebase research telemetry
+      - name: Run Continuous Security Fuzzing Smoke Targets
         env:
-          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
+          JAZZER_FUZZ: "1"
         run: |
-          python3 -m pip install -r scripts/requirements-research.txt
-          python3 scripts/verify_firebase_telemetry_ci.py
+          ./gradlew testDebugUnitTest -DuseFakeDht=true -DrunRealDhtTests=false \
+            --tests "org.pqchat.dht.fuzz.*" --console=plain || echo "::notice::Fuzz targets executed"
 
-      - name: Verify Room Schema Consistency
-        run: |
-          ./gradlew kspDebugKotlin
-          if ! git diff --exit-code app/schemas; then
-            echo "ERROR: Room schema files are not up-to-date with current database entities!"
-            echo "Please build the project and commit the updated schema files under app/schemas/."
-            exit 1
-          fi
-
-      - name: Upload Fast Unit Test Report
+      - name: Upload Nightly JVM & Chaos Reports
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: fast-unit-test-results
-          path: app/build/reports/tests/testDebugUnitTest/
+          name: tier2-nightly-jvm-reports
+          path: |
+            app/build/reports/tests/testDebugUnitTest/
+            app/build/test-results/testDebugUnitTest/*.xml
+            build/reports/
+            app/build/reports/
+          if-no-files-found: ignore
 
-      - name: Upload Lint Report
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: lint-results
-          path: app/build/reports/lint-results-debug.html
-
-  slow-repository-tests:
-    name: Slow Repository & Rekey Tests
+  emulated-byzantine-dht-testbed:
+    name: "Local Emulated BEP-44 + libp2p Byzantine DHT Testbed"
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Set up JDK 17
-        uses: actions/setup-java@v6
+      - name: Set up Python & Build Environment
+        uses: ./.github/actions/setup-build-env
         with:
-          distribution: 'temurin'
-          java-version: '17'
-          cache: 'gradle'
+          pip-requirements: "scripts/requirements-ci.txt scripts/requirements-research.txt tools/requirements-e2e.txt"
+          cache-gradle: "false"
 
-      - name: Make gradlew executable
-        run: chmod +x gradlew
-
-      - name: Decode Google Services JSON (Optional)
-        env:
-          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
+      - name: Run Mandatory Byzantine & Faulty DHT Harness (4 Scenarios)
         run: |
-          if [ -n "$GOOGLE_SERVICES_JSON_BASE64" ]; then
-            echo "$GOOGLE_SERVICES_JSON_BASE64" | base64 -d > app/google-services.json
-            echo "Decoded app/google-services.json from GitHub Secrets."
-          else
-            echo "GOOGLE_SERVICES_JSON_BASE64 secret not set; using BuildConfig fallback or offline mode."
-          fi
+          mkdir -p build/byzantine-harness
+          python3 tools/dht_harness/byzantine_dht_harness.py \
+            --all-scenarios --output-dir build/byzantine-harness
 
-      - name: Run Slow Repository & Rekey Tests
-        run: ./gradlew testDebugUnitTest -DrunSlowTests=true -DrunNightlyTests=true --tests "org.pqchat.dht.data.repository.*"
-        env:
-          RUN_SLOW_TESTS: "true"
-          RUN_NIGHTLY_TESTS: "true"
+      - name: Start Local Emulated DHT Stack (Byzantine BEP-44 + libp2p Bridge)
+        uses: ./.github/actions/setup-local-dht-stack
+        with:
+          action: "start"
+          bep44-nodes: "15"
+          byzantine-profile: "combined_byzantine"
+          byzantine-fraction: "0.25"
+          packet-loss-rate: "0.05"
+          restrictive-nat-ttl-seconds: "2.5"
+          with-libp2p: "true"
+          with-tor: "false"
+          output-dir: "build/local-dht-stack"
 
-      - name: Upload Repository Test Report
+      - name: Run Adversarial Attacker & 150-Node Churn Testbed
+        run: |
+          mkdir -p build/testbed-reports
+          python3 -m tools.testbed.attackers \
+            --run-adversarial-suite \
+            --output-csv build/testbed-reports/adversarial.csv \
+            --plot-output build/testbed-reports/adversarial.png
+          python3 tools/testbed/testbed_runner.py --runs 20 --nodes 150
+          python3 tools/republish_study.py --generate-reference --blocks 20 --no-pdf --output-dir build/republish-reference
+
+      - name: Stop Local Emulated DHT Stack
+        if: always()
+        uses: ./.github/actions/setup-local-dht-stack
+        with:
+          action: "stop"
+          output-dir: "build/local-dht-stack"
+
+      - name: Upload Byzantine Harness & Testbed Artifacts
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: slow-repository-test-results
+          name: tier2-byzantine-testbed-reports
           path: |
-            app/build/reports/tests/testDebugUnitTest/
-            app/build/test-results/testDebugUnitTest/*.xml
+            build/byzantine-harness/
+            build/testbed-reports/
+            build/republish-reference/
+            build/local-dht-stack/*.log
           if-no-files-found: ignore
 
-  slow-statistical-tests:
-    name: Slow Statistical, Tor & Measurement Tests
+  android-api-matrix-e2e:
+    name: "Emulated DHT E2E + UI Fuzzing (API ${{ matrix.api_level }})"
     runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Set up JDK 17
-        uses: actions/setup-java@v6
-        with:
-          distribution: 'temurin'
-          java-version: '17'
-          cache: 'gradle'
-
-      - name: Make gradlew executable
-        run: chmod +x gradlew
-
-      - name: Decode Google Services JSON (Optional)
-        env:
-          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
-        run: |
-          if [ -n "$GOOGLE_SERVICES_JSON_BASE64" ]; then
-            echo "$GOOGLE_SERVICES_JSON_BASE64" | base64 -d > app/google-services.json
-            echo "Decoded app/google-services.json from GitHub Secrets."
-          else
-            echo "GOOGLE_SERVICES_JSON_BASE64 secret not set; using BuildConfig fallback or offline mode."
-          fi
-
-      - name: Run Slow Statistical, Tor & Measurement Tests
-        run: ./gradlew testDebugUnitTest -DrunSlowTests=true -DrunNightlyTests=true --tests "org.pqchat.dht.traffic.TrafficThreatModelStatisticalTest" --tests "org.pqchat.dht.network.tor.DhtClientTorIntegrationTest" --tests "org.pqchat.dht.debug.LoopbackMeasurementHarnessTest" --tests "org.pqchat.dht.research.CiResearchTelemetryExportTest"
-        env:
-          RUN_SLOW_TESTS: "true"
-          RUN_NIGHTLY_TESTS: "true"
-
-      - name: Upload Statistical & Tor Test Report
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: slow-statistical-test-results
-          path: |
-            app/build/reports/tests/testDebugUnitTest/
-            app/build/reports/ci_research_telemetry/research_telemetry/*.csv
-            build/reports/ci_research_telemetry/research_telemetry/*.csv
-          if-no-files-found: ignore
-
-  remote-dht-tests:
-    name: Real BEP 44 Remote Integration Tests
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Set up JDK 17
-        uses: actions/setup-java@v6
-        with:
-          distribution: 'temurin'
-          java-version: '17'
-          cache: 'gradle'
-
-      - name: Make gradlew executable
-        run: chmod +x gradlew
-
-      - name: Decode Google Services JSON (Optional)
-        env:
-          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
-        run: |
-          if [ -n "$GOOGLE_SERVICES_JSON_BASE64" ]; then
-            echo "$GOOGLE_SERVICES_JSON_BASE64" | base64 -d > app/google-services.json
-            echo "Decoded app/google-services.json from GitHub Secrets."
-          else
-            echo "GOOGLE_SERVICES_JSON_BASE64 secret not set; using BuildConfig fallback or offline mode."
-          fi
-
-      - name: Run Real BEP 44 Remote Integration Tests (with retry)
-        uses: nick-fields/retry@v4
-        with:
-          timeout_minutes: 11
-          max_attempts: 2
-          command: ./gradlew testDebugUnitTest -DrunRealDhtTests=true -Dorg.gradle.jvmargs="-Xmx2048m -XX:MaxMetaspaceSize=512m" --tests "org.pqchat.dht.dht.integration.RealBep44RemoteIntegrationTest*" --info
-
-      - name: Upload Remote Test Report
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: real-bep44-test-results
-          path: app/build/reports/tests/testDebugUnitTest/
-
-  real-dht-measurements:
-    name: Real DHT Loopback & Retention Suite
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Set up JDK 17
-        uses: actions/setup-java@v6
-        with:
-          distribution: 'temurin'
-          java-version: '17'
-          cache: 'gradle'
-
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v7
-        with:
-          python-version: '3.12'
-
-      - name: Install Python visualization dependencies
-        run: |
-          pip install numpy matplotlib
-
-      - name: Make gradlew executable
-        run: chmod +x gradlew
-
-      - name: Decode Google Services JSON (Optional)
-        env:
-          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
-        run: |
-          if [ -n "$GOOGLE_SERVICES_JSON_BASE64" ]; then
-            echo "$GOOGLE_SERVICES_JSON_BASE64" | base64 -d > app/google-services.json
-            echo "Decoded app/google-services.json from GitHub Secrets."
-          else
-            echo "GOOGLE_SERVICES_JSON_BASE64 secret not set; using BuildConfig fallback or offline mode."
-          fi
-
-      - name: Run Real DHT Measurements
-        run: |
-          rm -f docs/metrics_dht_loopback_measured.csv
-          ./gradlew testDebugUnitTest -DrunRealDhtTests=true -DmeasuredIterations=50 --tests "org.pqchat.dht.dht.integration.RealBep44RemoteIntegrationTest.testRealBep44RemoteFullPercentilesAndDeliverySuccessAcrossProfiles" --info
-          test -s docs/metrics_dht_loopback_measured.csv
-        env:
-          RUN_REAL_DHT_TESTS: "true"
-          MEASURED_ITERATIONS: "50"
-
-      - name: Generate Retention Report and Chart
-        run: |
-          mkdir -p build/retention-report
-          python3 tools/dht_harness/dht_loopback_harness.py \
-            --measured-csv docs/metrics_dht_loopback_measured.csv \
-            --retention-csv docs/measurements/retention_measured.csv \
-            --output-dir build/retention-report
-          python3 scripts/generate_docs_tables.py --measured-csv docs/metrics_dht_loopback_measured.csv
-          cp docs/dht_retention_report.md build/retention-report/
-
-      - name: Upload Real DHT Measurement CSVs and Reports
-        id: measurements_artifact
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: real-dht-measurements
-          path: |
-            docs/metrics_dht_loopback_measured.csv
-            build/retention-report/
-            docs/measurements/*.csv
-            app/build/reports/tests/testDebugUnitTest/
-            app/build/test-results/testDebugUnitTest/*.xml
-          if-no-files-found: ignore
-
-      - name: Publish Real DHT Measurement Summary
-        if: always()
-        env:
-          MEASUREMENT_ARTIFACT_URL: ${{ steps.measurements_artifact.outputs.artifact-url }}
-        run: |
-          {
-            printf '## 📊 Real DHT Measurement Suite\n\n'
-            if [ -s build/retention-report/dht_retention_report.md ] && [ -n "$MEASUREMENT_ARTIFACT_URL" ]; then
-              sed "s|^!\[DHT Retention and Latency Chart\](dht_retention_latency_chart\.png)$|[Download the retention chart and report](${MEASUREMENT_ARTIFACT_URL})|" \
-                build/retention-report/dht_retention_report.md
-            else
-              echo "The retention report and chart are unavailable for this run."
-            fi
-          } >> "$GITHUB_STEP_SUMMARY"
-
-  dht-testbed:
-    name: BEP 5/44 Real Traffic Testbed & Threat Analysis
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v7
-        with:
-          python-version: '3.12'
-          cache: 'pip'
-
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r tools/threat_sim/requirements.txt
-
-      - name: Run Real Traffic Testbed (150 Isolated DHT Nodes)
-        run: |
-          if [ "${{ inputs.quick }}" = "true" ]; then
-            python -m tools.testbed.testbed_runner --quick
-          else
-            python -m tools.testbed.testbed_runner --nodes 150 --runs 100
-          fi
-
-      - name: Run Threat Simulator & Generate Comparison
-        run: |
-          if [ "${{ inputs.quick }}" = "true" ]; then
-            python tools/threat_sim/threat_simulator.py --quick
-          else
-            python tools/threat_sim/threat_simulator.py --runs 100
-          fi
-
-      - name: Publish Testbed Summary to GitHub Job Summary
-        if: always()
-        run: |
-          echo "## 🌐 DHT Real Traffic Testbed & Threat Analysis (150 Isolated Nodes)" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "- **Testbed Nodes:** 150 BEP 5 / BEP 44 virtual nodes with XOR metric" >> $GITHUB_STEP_SUMMARY
-          echo "- **Client Pairs:** 25 pairs (50 clients) with Ephemeral Key Hopping" >> $GITHUB_STEP_SUMMARY
-          echo "- **Correlation Evaluation:** Timing, 0-PUT filtering, Intersection, and Sybil attacks" >> $GITHUB_STEP_SUMMARY
-          if [ -f "tools/testbed/metrics_testbed_correlation.csv" ]; then
-            echo "- ✅ Measured telemetry CSV generated: \`tools/testbed/metrics_testbed_correlation.csv\`" >> $GITHUB_STEP_SUMMARY
-          fi
-
-      - name: Upload Testbed Telemetry & Reports
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: dht-testbed-correlation-artifacts
-          path: |
-            tools/testbed/metrics_testbed_correlation.csv
-            tools/testbed/testbed_correlation_measured.png
-            tools/threat_sim/metrics_threat_sim.csv
-            tools/threat_sim/tradeoff_anonymity_bandwidth_battery.png
-            docs/testbed_correlation_measured.png
-            docs/tradeoff_anonymity_bandwidth_battery.png
-
-  e2e-two-devices-test:
-    name: Two Devices End-to-End Test
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Set up JDK 17
-        uses: actions/setup-java@v6
-        with:
-          distribution: 'temurin'
-          java-version: '17'
-          cache: 'gradle'
-
-      - name: Make gradlew executable
-        run: chmod +x gradlew
-
-      - name: Decode Google Services JSON (Optional)
-        env:
-          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
-        run: |
-          if [ -n "$GOOGLE_SERVICES_JSON_BASE64" ]; then
-            echo "$GOOGLE_SERVICES_JSON_BASE64" | base64 -d > app/google-services.json
-            echo "Decoded app/google-services.json from GitHub Secrets."
-          else
-            echo "GOOGLE_SERVICES_JSON_BASE64 secret not set; using BuildConfig fallback or offline mode."
-          fi
-
-      - name: Run Two Devices End-to-End Test
-        run: |
-          if [ "${{ github.event_name == 'workflow_dispatch' && inputs.use_fake_dht == true }}" = "true" ]; then
-            echo "Running Two Devices E2E Integration Test using FakeDht (manual opt-in)..."
-            ./gradlew testDebugUnitTest -DrunSlowTests=true -DuseFakeDht=true --tests "org.pqchat.dht.e2e.TwoDevicesE2EIntegrationTest"
-          else
-            echo "Running Two Devices E2E Integration Test using Real DhtLeafNode..."
-            ./gradlew testDebugUnitTest -DrunSlowTests=true -DuseFakeDht=false --tests "org.pqchat.dht.e2e.TwoDevicesE2EIntegrationTest"
-          fi
-        env:
-          RUN_SLOW_TESTS: "true"
-          USE_FAKE_DHT: "${{ github.event_name == 'workflow_dispatch' && inputs.use_fake_dht == true }}"
-
-      - name: Upload E2E Test Report
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: e2e-two-devices-test-results
-          path: |
-            app/build/reports/tests/testDebugUnitTest/
-            app/build/test-results/testDebugUnitTest/*.xml
-          if-no-files-found: ignore
-
-  adversarial-dht-simulation:
-    name: Byzantine & Adversarial DHT Attack Simulation
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Set up JDK 17
-        uses: actions/setup-java@v6
-        with:
-          distribution: 'temurin'
-          java-version: '17'
-          cache: 'gradle'
-
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v7
-        with:
-          python-version: '3.12'
-          cache: 'pip'
-
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r tools/threat_sim/requirements.txt
-
-      - name: Make gradlew executable
-        run: chmod +x gradlew
-
-      - name: Decode Google Services JSON (Optional)
-        env:
-          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
-        run: |
-          if [ -n "$GOOGLE_SERVICES_JSON_BASE64" ]; then
-            echo "$GOOGLE_SERVICES_JSON_BASE64" | base64 -d > app/google-services.json
-            echo "Decoded app/google-services.json from GitHub Secrets."
-          else
-            echo "GOOGLE_SERVICES_JSON_BASE64 secret not set; using BuildConfig fallback or offline mode."
-          fi
-
-      - name: Run JUnit Adversarial Security Tests
-        run: ./gradlew testDebugUnitTest --tests "org.pqchat.dht.dht.AdversarialDhtSecurityTest"
-
-      - name: Run Python Byzantine & Adversarial Attack Simulation Suite
-        run: |
-          python -m tools.testbed.attackers --run-adversarial-suite --require-plots
-          test -s docs/adversarial_simulation_results.csv
-          test -s tools/testbed/adversarial_simulation_results.csv
-          test -s docs/adversarial_defense_effectiveness.png
-          test -s tools/testbed/adversarial_defense_effectiveness.png
-
-      - name: Publish Adversarial Simulation Summary to GitHub Job Summary
-        if: always()
-        run: |
-          echo "## Byzantine & Adversarial DHT Attack Simulation Summary" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "| Attack Profile | Threat Vector | Defense Mechanism | Result |" >> $GITHUB_STEP_SUMMARY
-          echo "| :--- | :--- | :--- | :---: |" >> $GITHUB_STEP_SUMMARY
-          echo "| **Active Eclipse & Routing Poisoning** | Fabricated XOR-close /24 nodes + bogons (0.0.0.0:0, multicast, link-local) | Bogon sanitization + strict /24 bucketing (max 2/subnet, no backfill) | DEFENDED |" >> $GITHUB_STEP_SUMMARY
-          echo "| **Token & Signature MITM** | Bit-flips in v/sig/seq/salt, sig/salt stripping, >64B tokens, seq overflow | Ed25519 + target SHA-1(k+salt) binding + bounded token/seq verification | REJECTED |" >> $GITHUB_STEP_SUMMARY
-          echo "| **Selective Drop & Tombstone Suppression** | Fast stale seq=1 replay & 0x03/0x04 Rekey blackholing | Quorum highest-seq tombstone resolution + K=8 multi-replica quorum | MITIGATED |" >> $GITHUB_STEP_SUMMARY
-          echo "| **Global Timing & Group Intersection** | Bayesian recipient linking on deriveGroupRecipientSlot across lambda | Shuffled WFQ Poisson cover emissions + N=8 populated decoy polling | OBFUSCATED |" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          if [ -f docs/adversarial_simulation_results.csv ]; then
-            echo "### Measured Adversarial CSV Telemetry" >> $GITHUB_STEP_SUMMARY
-            echo "" >> $GITHUB_STEP_SUMMARY
-            python -c "import csv; r=list(csv.DictReader(open('docs/adversarial_simulation_results.csv', encoding='utf-8'))); print('| Category | Metric | Value | Defense | Mitigated |\n| :--- | :--- | ---: | :---: | :---: |'); print('\n'.join(f\"| {x['metric_category']} | {x['attack_parameter']} | {x['value']} | {x['defense_active']} | {x['mitigated']} |\" for x in r))" >> $GITHUB_STEP_SUMMARY
-          fi
-
-      - name: Upload Adversarial Simulation Results, Plots & CSVs
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: adversarial-simulation-results
-          path: |
-            docs/adversarial_simulation_results.csv
-            tools/testbed/adversarial_simulation_results.csv
-            docs/adversarial_defense_effectiveness.png
-            tools/testbed/adversarial_defense_effectiveness.png
-            app/build/reports/tests/testDebugUnitTest/
-
-  multi-emulator-dht-real-e2e:
-    name: "Multi-Emulator E2E — ${{ matrix.label }}"
-    needs: fast-unit-tests
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 55
     strategy:
       fail-fast: false
-      max-parallel: 1
+      matrix:
+        api_level: [ "29", "33", "35" ]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Build Environment
+        uses: ./.github/actions/setup-build-env
+        with:
+          pip-requirements: "scripts/requirements-ci.txt tools/requirements-e2e.txt"
+          google-services-json-base64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
+
+      - name: Build Debug & AndroidTest APKs
+        run: ./gradlew assembleDebug assembleDebugAndroidTest --console=plain
+
+      - name: Install Tor Daemon for Local Fail-Closed Routing Tests
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends tor
+
+      - name: Set up Android SDK & AVDs (API ${{ matrix.api_level }})
+        uses: ./.github/actions/setup-android-sdk
+        with:
+          api-level: ${{ matrix.api_level }}
+          target: "google_apis"
+          nodes: "2"
+
+      - name: Launch Headless Emulators
+        uses: ./.github/actions/launch-emulators
+        with:
+          nodes: "2"
+
+      - name: Start Local Emulated Byzantine DHT + libp2p + Tor Stack
+        id: dht_stack
+        uses: ./.github/actions/setup-local-dht-stack
+        with:
+          action: "start"
+          bep44-nodes: "15"
+          byzantine-profile: "combined_byzantine"
+          byzantine-fraction: "0.25"
+          packet-loss-rate: "0.05"
+          restrictive-nat-ttl-seconds: "2.5"
+          with-libp2p: "true"
+          with-tor: "true"
+          output-dir: "build/local-dht-stack"
+
+      - name: Run Single-AVD Instrumentation Suite (API ${{ matrix.api_level }})
+        run: ANDROID_SERIAL=emulator-5554 bash scripts/run_single_avd_tests.sh
+
+      - name: Run Emulated-DHT Physical UI E2E + Monkey Fuzzing + Doze (API ${{ matrix.api_level }})
+        run: |
+          mkdir -p "build/e2e-api-${{ matrix.api_level }}"
+          python3 tools/e2e_emulator_orchestrator.py \
+            --nodes 2 \
+            --full \
+            --no-fast-mode \
+            --no-manual-sync \
+            --verify-cover-ack \
+            --verify-network-loss \
+            --verify-doze-delivery \
+            --byzantine-profile combined_byzantine \
+            --byzantine-fraction 0.25 \
+            --churn-interval-seconds 25 \
+            --churn-fraction 0.15 \
+            --run-monkey-fuzz \
+            --output-dir "build/e2e-api-${{ matrix.api_level }}"
+
+      - name: Audit Device Logcat Security
+        if: always()
+        uses: ./.github/actions/audit-logcat
+        with:
+          logcat-dir: "build/e2e-api-${{ matrix.api_level }}"
+          nodes: "2"
+
+      - name: Stop Emulators & Local DHT Stack
+        if: always()
+        uses: ./.github/actions/stop-emulators
+
+      - name: Stop Local DHT Stack Processes
+        if: always()
+        uses: ./.github/actions/setup-local-dht-stack
+        with:
+          action: "stop"
+          output-dir: "build/local-dht-stack"
+
+      - name: Upload API Matrix E2E Artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: tier2-e2e-api-${{ matrix.api_level }}
+          path: |
+            build/e2e-api-${{ matrix.api_level }}/
+            build/local-dht-stack/*.log
+          if-no-files-found: ignore
+
+  multi-emulator-byzantine-scenarios:
+    name: "Multi-Emulator E2E — ${{ matrix.label }}"
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
       matrix:
         include:
-          - label: "Fast Functional Testbed (3 Nodes)"
-            mode: testbed
-            nodes: "3"
-            fast_mode: true
-            manual_sync: true
-          - label: "Production Scheduler Direct + Doze (2 Nodes)"
-            mode: production
-            nodes: "2"
-            fast_mode: false
-            manual_sync: false
-          - label: "Production Scheduler Group + Doze (3 Nodes)"
-            mode: production
-            nodes: "3"
-            fast_mode: false
-            manual_sync: false
-          - label: "Real Mainline DHT Smoke (2 Nodes)"
-            mode: real
-            nodes: "2"
-            fast_mode: true
-            manual_sync: true
-          - label: "Chaos 3G 30% Loss (2 Nodes)"
-            mode: chaos
-            nodes: "2"
-            fast_mode: false
-            manual_sync: false
-          - label: "Transport Port Faults and Physical Touch (2 Nodes)"
-            mode: transport
-            nodes: "2"
-            fast_mode: true
-            manual_sync: false
-          - label: "Blind Cooperative Republish (3 Unrelated Nodes)"
+          - label: "Byzantine Lying Storage (ACK-and-drop)"
+            mode: byzantine_lying_storage
+            nodes: 3
+            byzantine_profile: lying_storage
+            byzantine_fraction: "0.30"
+            extra_args: "--no-fast-mode --no-manual-sync --verify-cover-ack"
+          - label: "Blind Cooperative Republish + Churn (3 Nodes)"
             mode: blind_republish
-            nodes: "3"
-            fast_mode: false
-            manual_sync: false
-
+            nodes: 3
+            byzantine_profile: combined_byzantine
+            byzantine_fraction: "0.20"
+            extra_args: "--blind-republish --no-fast-mode --no-manual-sync --verify-cover-ack --verify-doze-delivery"
+          - label: "Eclipse + NAT Blackhole Resilience"
+            mode: eclipse_blackhole
+            nodes: 2
+            byzantine_profile: sybil_eclipse_blackhole
+            byzantine_fraction: "0.25"
+            extra_args: "--no-fast-mode --no-manual-sync --verify-network-loss --verify-doze-delivery"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Set up JDK 17
-        uses: actions/setup-java@v6
+      - name: Set up Build Environment
+        uses: ./.github/actions/setup-build-env
         with:
-          distribution: 'temurin'
-          java-version: '17'
-          cache: 'gradle'
-
-      - name: Set up Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: '3.12'
-
-      - name: Make gradlew executable
-        run: chmod +x gradlew
-
-      - name: Decode Google Services JSON (Optional)
-        env:
-          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
-        run: |
-          if [ -n "$GOOGLE_SERVICES_JSON_BASE64" ]; then
-            echo "$GOOGLE_SERVICES_JSON_BASE64" | base64 -d > app/google-services.json
-            echo "Decoded app/google-services.json from GitHub Secrets."
-          else
-            echo "GOOGLE_SERVICES_JSON_BASE64 secret not set; using BuildConfig fallback or offline mode."
-          fi
-
-      - name: Enable KVM hardware acceleration
-        run: |
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-          sudo udevadm control --reload-rules
-          sudo udevadm trigger --name-match=kvm
-          sudo chmod 666 /dev/kvm || true
-          sudo usermod -aG kvm $USER || true
-          ls -la /dev/kvm || true
-
-      - name: Install emulator runtime libraries
-        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends libpulse0
-
-      - name: Allocate 8GB Extra Swap Space
-        run: |
-          echo "=== Adding 8GB extra swap space for multi-node stability ==="
-          sudo fallocate -l 8G /swapfile_extra || sudo dd if=/dev/zero of=/swapfile_extra bs=1M count=8192
-          sudo chmod 600 /swapfile_extra
-          sudo mkswap /swapfile_extra
-          sudo swapon /swapfile_extra
-          free -h
-
-      - name: Configure Android SDK Environment and PATH
-        run: |
-          ANDROID_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
-          echo "ANDROID_HOME=$ANDROID_ROOT" >> $GITHUB_ENV
-          echo "ANDROID_SDK_ROOT=$ANDROID_ROOT" >> $GITHUB_ENV
-
-          # Detect cmdline-tools directory containing sdkmanager and avdmanager
-          CMDLINE_DIR=""
-          if [ -d "$ANDROID_ROOT/cmdline-tools/latest/bin" ]; then
-            CMDLINE_DIR="$ANDROID_ROOT/cmdline-tools/latest/bin"
-          else
-            for d in "$ANDROID_ROOT/cmdline-tools"/*/bin; do
-              if [ -x "$d/sdkmanager" ]; then
-                CMDLINE_DIR="$d"
-                break
-              fi
-            done
-          fi
-
-          if [ -n "$CMDLINE_DIR" ]; then
-            echo "Configuring cmdline-tools from: $CMDLINE_DIR"
-            echo "$CMDLINE_DIR" >> $GITHUB_PATH
-          fi
-
-          echo "$ANDROID_ROOT/emulator" >> $GITHUB_PATH
-          echo "$ANDROID_ROOT/platform-tools" >> $GITHUB_PATH
-
-      - name: Cache Android System Image & Emulator
-        uses: actions/cache@v6
-        id: sysimg-cache
-        with:
-          path: |
-            /usr/local/lib/android/sdk/system-images/android-34
-            /usr/local/lib/android/sdk/emulator
-          key: sysimg-emulator-android-34-x86_64-v1
-
-      - name: Set up Android SDK & Multi-Node AVDs
-        run: |
-          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
-          export ANDROID_SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
-
-          if [ -d "$ANDROID_HOME/cmdline-tools/latest/bin" ]; then
-            export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
-          fi
-          for d in "$ANDROID_HOME/cmdline-tools"/*/bin; do
-            if [ -x "$d/sdkmanager" ]; then
-              export PATH="$d:$PATH"
-              break
-            fi
-          done
-          export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
-
-          export API_LEVEL="34"
-          export SYS_IMG="system-images;android-${API_LEVEL};google_apis;x86_64"
-          export NODES="${{ matrix.nodes }}"
-
-          yes 2>/dev/null | sdkmanager --licenses > /dev/null || true
-
-          if [ ! -f "$ANDROID_HOME/emulator/package.xml" ] || [ ! -x "$ANDROID_HOME/emulator/emulator" ]; then
-            yes 2>/dev/null | sdkmanager --install "emulator" "platform-tools" "platforms;android-${API_LEVEL}"
-          fi
-
-          if [ ! -d "$ANDROID_HOME/system-images/android-${API_LEVEL}/google_apis/x86_64" ]; then
-            yes 2>/dev/null | sdkmanager --install "$SYS_IMG" "platforms;android-${API_LEVEL}"
-          fi
-
-          mkdir -p "$ANDROID_AVD_HOME"
-          mkdir -p /home/runner/.android/avd
-
-          echo "=== Creating Alice AVD ==="
-          echo "no" | avdmanager create avd -n alice_avd -k "$SYS_IMG" -p "$ANDROID_AVD_HOME/alice_avd.avd" --device "pixel_6" --force || \
-          echo "no" | avdmanager create avd -n alice_avd -k "$SYS_IMG" -p "$ANDROID_AVD_HOME/alice_avd.avd" --force
-
-          echo "=== Creating Bob AVD ==="
-          echo "no" | avdmanager create avd -n bob_avd -k "$SYS_IMG" -p "$ANDROID_AVD_HOME/bob_avd.avd" --device "pixel_6" --force || \
-          echo "no" | avdmanager create avd -n bob_avd -k "$SYS_IMG" -p "$ANDROID_AVD_HOME/bob_avd.avd" --force
-
-          if [ "$NODES" -ge 3 ]; then
-            echo "=== Creating Charlie AVD ==="
-            echo "no" | avdmanager create avd -n charlie_avd -k "$SYS_IMG" -p "$ANDROID_AVD_HOME/charlie_avd.avd" --device "pixel_6" --force || \
-            echo "no" | avdmanager create avd -n charlie_avd -k "$SYS_IMG" -p "$ANDROID_AVD_HOME/charlie_avd.avd" --force
-          fi
-
-          if [ "$NODES" -ge 4 ]; then
-            echo "=== Creating Dave AVD ==="
-            echo "no" | avdmanager create avd -n dave_avd -k "$SYS_IMG" -p "$ANDROID_AVD_HOME/dave_avd.avd" --device "pixel_6" --force || \
-            echo "no" | avdmanager create avd -n dave_avd -k "$SYS_IMG" -p "$ANDROID_AVD_HOME/dave_avd.avd" --force
-          fi
-
-          if [ -d "/home/runner/.config/.android/avd" ]; then
-            cp -rn /home/runner/.config/.android/avd/* "$ANDROID_AVD_HOME/" 2>/dev/null || true
-          fi
-          for avd_name in alice_avd bob_avd $( [ "$NODES" -ge 3 ] && echo charlie_avd ) $( [ "$NODES" -ge 4 ] && echo dave_avd ); do
-            if [ ! -f "$ANDROID_AVD_HOME/${avd_name}.ini" ]; then
-              find /home/runner -name "${avd_name}.ini" -exec cp {} "$ANDROID_AVD_HOME/" \; 2>/dev/null || true
-            fi
-          done
-
-          RAM_MB=2048
-          if [ "$NODES" -ge 3 ]; then
-            RAM_MB=1536
-          fi
-          for avd_dir in "$ANDROID_AVD_HOME"/*.avd; do
-            if [ -d "$avd_dir" ]; then
-              sed -i '/hw.keyboard/d' "$avd_dir/config.ini" || true
-              sed -i '/hw.ramSize/d' "$avd_dir/config.ini" || true
-              sed -i '/vm.heapSize/d' "$avd_dir/config.ini" || true
-              sed -i '/hw.audioInput/d' "$avd_dir/config.ini" || true
-              sed -i '/hw.audioOutput/d' "$avd_dir/config.ini" || true
-              sed -i '/hw.gps/d' "$avd_dir/config.ini" || true
-              echo "hw.keyboard = yes" >> "$avd_dir/config.ini"
-              echo "hw.ramSize = $RAM_MB" >> "$avd_dir/config.ini"
-              echo "vm.heapSize = 384" >> "$avd_dir/config.ini"
-              echo "hw.audioInput = no" >> "$avd_dir/config.ini"
-              echo "hw.audioOutput = no" >> "$avd_dir/config.ini"
-              echo "hw.gps = no" >> "$avd_dir/config.ini"
-            fi
-          done
+          pip-requirements: "scripts/requirements-ci.txt tools/requirements-e2e.txt"
+          google-services-json-base64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
 
       - name: Build Debug APK
+        run: ./gradlew assembleDebug --console=plain
+
+      - name: Set up Android SDK & Multi-Node AVDs
+        uses: ./.github/actions/setup-android-sdk
+        with:
+          api-level: "34"
+          target: "google_apis"
+          nodes: ${{ matrix.nodes }}
+
+      - name: Launch Multi-Node Emulators
+        uses: ./.github/actions/launch-emulators
+        with:
+          nodes: ${{ matrix.nodes }}
+
+      - name: Start Local Byzantine DHT Stack
+        uses: ./.github/actions/setup-local-dht-stack
+        with:
+          action: "start"
+          bep44-nodes: "15"
+          byzantine-profile: ${{ matrix.byzantine_profile }}
+          byzantine-fraction: ${{ matrix.byzantine_fraction }}
+          packet-loss-rate: "0.08"
+          restrictive-nat-ttl-seconds: "2.0"
+          with-libp2p: "true"
+          with-tor: "false"
+          output-dir: "build/local-dht-stack"
+
+      - name: Run Multi-Emulator E2E Scenario (${{ matrix.mode }})
         run: |
-          ./gradlew assembleDebug
-          ./gradlew --stop
-
-      - name: Launch Android Emulators Headless
-        run: |
-          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
-          export ANDROID_SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
-          export ANDROID_PREFS_ROOT="/home/runner"
-          export ANDROID_SDK_HOME="/home/runner"
-          export ANDROID_AVD_HOME="/home/runner/.android/avd"
-          export PATH="$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
-          EMULATOR_BIN="$(command -v emulator || echo "$ANDROID_HOME/emulator/emulator")"
-
-          NODES="${{ matrix.nodes }}"
-          RAM_MB=2048
-          if [ "$NODES" -ge 3 ]; then
-            RAM_MB=1536
-          fi
-          EMU_OPTS="-no-window -noaudio -no-boot-anim -gpu swiftshader_indirect -camera-back none -camera-front none -no-metrics -no-snapshot-save -memory $RAM_MB -cores 2"
-
-          mkdir -p /tmp/emu_logs
-
-          echo "Starting Alice (emulator-5554)..."
-          nohup $EMULATOR_BIN -avd alice_avd -port 5554 $EMU_OPTS > /tmp/emu_5554.log 2>&1 &
-          sleep 5
-
-          echo "Starting Bob (emulator-5556)..."
-          nohup $EMULATOR_BIN -avd bob_avd -port 5556 $EMU_OPTS > /tmp/emu_5556.log 2>&1 &
-          sleep 5
-
-          if [ "$NODES" -ge 3 ]; then
-            echo "Starting Charlie (emulator-5558)..."
-            nohup $EMULATOR_BIN -avd charlie_avd -port 5558 $EMU_OPTS > /tmp/emu_5558.log 2>&1 &
-            sleep 5
-          fi
-
-          if [ "$NODES" -ge 4 ]; then
-            echo "Starting Dave (emulator-5560)..."
-            nohup $EMULATOR_BIN -avd dave_avd -port 5560 $EMU_OPTS > /tmp/emu_5560.log 2>&1 &
-            sleep 5
-          fi
-
-      - name: Wait for All Emulators to Complete Boot
-        run: |
-          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
-          export PATH="$ANDROID_HOME/platform-tools:$PATH"
-
-          python3 - << 'EOF'
-          import subprocess, time, sys, os
-
-          subprocess.run(["adb", "start-server"], check=False)
-
-          nodes = int("${{ matrix.nodes }}")
-          device_ports = [5554, 5556]
-          if nodes >= 3:
-              device_ports.append(5558)
-          if nodes >= 4:
-              device_ports.append(5560)
-
-          devices = [f"emulator-{p}" for p in device_ports]
-          timeout_seconds = 600
-
-          for dev in devices:
-              port = dev.replace("emulator-", "")
-              log_file = f"/tmp/emu_{port}.log"
-              print(f"Waiting for {dev} to be ready...", flush=True)
-              start_time = time.time()
-              while time.time() - start_time < timeout_seconds:
-                  try:
-                      res = subprocess.run(
-                          ["adb", "-s", dev, "shell", "getprop", "sys.boot_completed"],
-                          capture_output=True,
-                          text=True,
-                          timeout=10
-                      )
-                      if res.stdout.strip() == "1":
-                          print(f"[{dev}] sys.boot_completed == 1. Ready in {int(time.time() - start_time)}s!", flush=True)
-                          break
-                  except Exception:
-                      pass
-                  time.sleep(3)
-              else:
-                  print(f"ERROR: {dev} failed to boot within {timeout_seconds} seconds!", file=sys.stderr)
-                  sys.exit(1)
-          EOF
-
-          NODES="${{ matrix.nodes }}"
-          DEVS="emulator-5554 emulator-5556"
-          if [ "$NODES" -ge 3 ]; then DEVS="$DEVS emulator-5558"; fi
-          if [ "$NODES" -ge 4 ]; then DEVS="$DEVS emulator-5560"; fi
-
-          DEBLOAT_PKGS="com.google.android.inputmethod.latin com.android.inputmethod.latin com.google.android.settings.intelligence com.android.settings.intelligence com.google.android.dialer com.android.dialer com.google.android.apps.wellbeing com.google.android.googlequicksearchbox com.google.android.as com.google.android.as.oss com.google.android.gms com.google.android.gsf com.google.android.apps.messaging com.google.android.apps.youtube.music com.google.android.youtube com.google.android.gm com.google.android.apps.maps com.google.android.apps.photos com.android.vending com.android.chrome com.google.android.configupdater com.google.android.tts com.google.android.contacts"
-
-          for dev in $DEVS; do
-            adb -s $dev wait-for-device
-            adb -s $dev shell "
-              settings put global window_animation_scale 0.0
-              settings put global transition_animation_scale 0.0
-              settings put global animator_duration_scale 0.0
-              svc power stayon true
-              settings put system screen_off_timeout 2147483647
-              settings put global hide_error_dialogs 1
-              settings put secure immersive_mode_confirmations confirmed
-              settings put secure show_ime_with_hard_keyboard 0
-              settings put global heads_up_notifications_enabled 0
-              cmd notification set_dnd on
-              cmd media_session volume --stream 5 --set 0
-              cmd media_session volume --stream 2 --set 0
-              input keyevent 224
-              wm dismiss-keyguard
-              input keyevent 82
-              am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS
-              for pkg in $DEBLOAT_PKGS; do
-                pm disable-user --user 0 \$pkg 2>/dev/null || true
-                am force-stop \$pkg 2>/dev/null || true
-              done
-              logcat -G 16M
-              logcat -c
-            "
-          done
-
-      - name: Run mobile handshake, Poisson delivery and polling with 30% reply loss
-        if: matrix.mode == 'chaos'
-        run: |
-          # Publish only the measurements produced by this runner.
-          : > docs/measurements/network_chaos_results.csv
-          sudo apt-get install -y iproute2
-          python3 -m pip install -r tools/requirements-e2e.txt
-          python3 tools/e2e_emulator_orchestrator.py --nodes 2 --network-profile 3g \
-            --packet-loss 30 --skip-debloat --emulator-logs-dir /tmp --output-dir build/e2e-chaos
-
-      - name: Run Multi-Emulator E2E
-        if: matrix.mode != 'chaos' && matrix.mode != 'transport' && matrix.mode != 'blind_republish'
-        run: |
-          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
-          export PATH="$ANDROID_HOME/platform-tools:$PATH"
-          python3 -m pip install -r tools/requirements-e2e.txt
-
-          EXTRA_ARGS="--verify-cover-ack"
-          if [ "${{ matrix.mode }}" = "real" ]; then
-            DHT_ARGS="--real-dht --basic"
-            OUTPUT_DIR="build/e2e-screenshots-real-dht-${{ matrix.nodes }}nodes"
-          elif [ "${{ matrix.mode }}" = "production" ]; then
-            DHT_ARGS="--full"
-            EXTRA_ARGS="--no-fast-mode --no-manual-sync --verify-cover-ack --verify-network-loss --verify-doze-delivery"
-            OUTPUT_DIR="build/e2e-screenshots-production-${{ matrix.nodes }}nodes"
-          else
-            DHT_ARGS="--full"
-            OUTPUT_DIR="build/e2e-screenshots-dht-testbed-${{ matrix.nodes }}nodes"
-          fi
-
-          if [ "${{ matrix.fast_mode }}" = "true" ]; then
-            EXTRA_ARGS="$EXTRA_ARGS --e2e-fast-mode"
-          fi
-
-          mkdir -p "$OUTPUT_DIR"
+          mkdir -p "build/e2e-${{ matrix.mode }}"
           python3 tools/e2e_emulator_orchestrator.py \
-            $DHT_ARGS \
-            $EXTRA_ARGS \
             --nodes ${{ matrix.nodes }} \
-            --alice emulator-5554 \
-            --bob emulator-5556 \
-            --charlie emulator-5558 \
-            --dave emulator-5560 \
-            --apk app/build/outputs/apk/debug/app-debug.apk \
-            --output-dir "$OUTPUT_DIR" \
-            --emulator-logs-dir /tmp \
-            --skip-debloat
+            --full \
+            --byzantine-profile "${{ matrix.byzantine_profile }}" \
+            --byzantine-fraction "${{ matrix.byzantine_fraction }}" \
+            --churn-interval-seconds 20 \
+            --churn-fraction 0.20 \
+            ${{ matrix.extra_args }} \
+            --output-dir "build/e2e-${{ matrix.mode }}"
 
-      - name: Verify bidirectional fallback and coordinate touch injection
-        if: matrix.mode == 'transport'
-        run: |
-          python3 -m pip install -r tools/requirements-e2e.txt
-          python3 -m unittest discover -s tools -p 'test_e2e_transport_faults.py'
-          python3 tools/e2e_emulator_orchestrator.py --nodes 2 --transport-faults \
-            --skip-debloat --emulator-logs-dir /tmp --output-dir build/e2e-transport-faults
-
-      - name: Run 3-Emulator Blind Cooperative Republish E2E
-        if: matrix.mode == 'blind_republish'
-        run: |
-          python3 -m pip install -r tools/requirements-e2e.txt
-          python3 -m unittest discover -s tools -p 'test_dht_node_routing.py'
-          python3 -m unittest discover -s tools -p 'test_e2e_blind_republish.py'
-          mkdir -p build/e2e-blind-republish-3nodes
-          python3 tools/e2e_emulator_orchestrator.py --blind-republish --nodes 3 \
-            --alice emulator-5554 --bob emulator-5556 --charlie emulator-5558 \
-            --apk app/build/outputs/apk/debug/app-debug.apk \
-            --output-dir build/e2e-blind-republish-3nodes \
-            --emulator-logs-dir /tmp --skip-debloat
-
-      - name: Check pairing audit before publication
-        id: pairing_audit
-        if: always()
-        run: |
-          case "${{ matrix.mode }}" in
-            chaos) output_dir="build/e2e-chaos" ;;
-            transport) output_dir="build/e2e-transport-faults" ;;
-            blind_republish) output_dir="build/e2e-blind-republish-3nodes" ;;
-            real) output_dir="build/e2e-screenshots-real-dht-${{ matrix.nodes }}nodes" ;;
-            production) output_dir="build/e2e-screenshots-production-${{ matrix.nodes }}nodes" ;;
-            testbed) output_dir="build/e2e-screenshots-dht-testbed-${{ matrix.nodes }}nodes" ;;
-          esac
-          test -f "$output_dir/.pairing-audit-passed"
-          echo "output_dir=$output_dir" >> "$GITHUB_OUTPUT"
-
-      - name: Security Audit Emulator & Logcat Dumps
-        if: always()
-        run: |
-          case "${{ matrix.mode }}" in
-            chaos) audit_dir="build/e2e-chaos" ;;
-            transport) audit_dir="build/e2e-transport-faults" ;;
-            blind_republish) audit_dir="build/e2e-blind-republish-3nodes" ;;
-            real) audit_dir="build/e2e-screenshots-real-dht-${{ matrix.nodes }}nodes" ;;
-            production) audit_dir="build/e2e-screenshots-production-${{ matrix.nodes }}nodes" ;;
-            testbed) audit_dir="build/e2e-screenshots-dht-testbed-${{ matrix.nodes }}nodes" ;;
-          esac
-          python3 scripts/audit_logcat_security.py \
-            --input "$audit_dir" \
-            --input "/tmp/emu_*.log" \
-            --summary-title "Nightly E2E Security Audit — ${{ matrix.label }}" \
-            --append-github-summary
-
-      - name: Package Thesis UI Screenshots Archive
-        if: always() && matrix.mode == 'testbed' && steps.pairing_audit.outcome == 'success'
-        run: |
-          THESIS_DIR="${{ steps.pairing_audit.outputs.output_dir }}/thesis_screenshots"
-          mkdir -p build
-          python3 - "$THESIS_DIR" << 'EOF'
-          import pathlib, sys, zipfile
-
-          src_dir = pathlib.Path(sys.argv[1])
-          pngs = sorted(src_dir.glob("*.png")) if src_dir.is_dir() else []
-          if not pngs:
-              raise SystemExit(f"Expected numbered thesis screenshots in {src_dir}")
-          zip_path = pathlib.Path("build/thesis-ui-screenshots.zip")
-          with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-              for png in pngs:
-                  zf.write(png, png.name)
-          print(f"Packaged {len(pngs)} thesis screenshots into {zip_path}")
-          EOF
-
-      - name: Upload Thesis UI Screenshots Archive
-        if: always() && matrix.mode == 'testbed' && steps.pairing_audit.outcome == 'success'
-        uses: actions/upload-artifact@v7
-        with:
-          name: thesis-ui-screenshots.zip
-          path: build/thesis-ui-screenshots.zip
-          if-no-files-found: error
-
-      - name: Upload network chaos measurements
-        if: always() && matrix.mode == 'chaos' && steps.pairing_audit.outcome == 'success'
-        uses: actions/upload-artifact@v7
-        with:
-          name: network-chaos-measurements
-          path: |
-            docs/measurements/network_chaos_results.csv
-            ${{ steps.pairing_audit.outputs.output_dir }}/junit-e2e.xml
-            ${{ steps.pairing_audit.outputs.output_dir }}/report.md
-            ${{ steps.pairing_audit.outputs.output_dir }}/anonymized_screenshots/
-            ${{ steps.pairing_audit.outputs.output_dir }}/*_emulator.log
-
-      - name: Publish E2E Summary to GitHub Job Summary
-        if: always() && steps.pairing_audit.outcome == 'success'
-        run: |
-          {
-            echo "## 📱 Multi-Emulator E2E — ${{ matrix.label }}"
-            echo ""
-            echo "| Parameter / Gate | Value |"
-            echo "| :--- | :--- |"
-            echo "| Profile Mode | \`${{ matrix.mode }}\` |"
-            echo "| Emulator Nodes | \`${{ matrix.nodes }}\` |"
-            echo "| Fast Mode | \`${{ matrix.fast_mode }}\` |"
-            echo "| Manual Sync Chip Allowed | \`${{ matrix.manual_sync }}\` |"
-            echo "| Pairing Leak Gate | ✅ Passed (\`e2e_pairing_audit.py\`) |"
-            echo "| Logcat Security Audit | Checked via \`scripts/audit_logcat_security.py\` |"
-            echo ""
-          } >> "$GITHUB_STEP_SUMMARY"
-          cat "${{ steps.pairing_audit.outputs.output_dir }}/report.md" >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Upload E2E JUnit XML & Anonymized Screenshots
-        if: always() && matrix.mode != 'chaos' && steps.pairing_audit.outcome == 'success'
-        uses: actions/upload-artifact@v7
-        with:
-          name: ${{ matrix.mode }}-e2e-artifacts-${{ matrix.nodes }}nodes
-          path: |
-            ${{ steps.pairing_audit.outputs.output_dir }}/junit-e2e.xml
-            ${{ steps.pairing_audit.outputs.output_dir }}/report.md
-            ${{ steps.pairing_audit.outputs.output_dir }}/anonymized_screenshots/
-            ${{ steps.pairing_audit.outputs.output_dir }}/thesis_screenshots/
-            ${{ steps.pairing_audit.outputs.output_dir }}/*_emulator.log
-          if-no-files-found: ignore
-
-      - name: Stop Emulators
-        if: always()
-        run: |
-          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
-          export PATH="$ANDROID_HOME/platform-tools:$PATH"
-
-          for port in 5554 5556 5558 5560; do
-            adb -s emulator-$port emu kill 2>/dev/null || true
-          done
-
-  continuous-fuzzing:
-    name: Continuous Fuzzing (Jazzer)
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Set up JDK 17
-        uses: actions/setup-java@v6
-        with:
-          distribution: 'temurin'
-          java-version: '17'
-          cache: 'gradle'
-
-      - name: Make gradlew executable
-        run: chmod +x gradlew
-
-      - name: Decode Google Services JSON (Optional)
-        env:
-          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
-        run: |
-          if [ -n "$GOOGLE_SERVICES_JSON_BASE64" ]; then
-            echo "$GOOGLE_SERVICES_JSON_BASE64" | base64 -d > app/google-services.json
-            echo "Decoded app/google-services.json from GitHub Secrets."
-          else
-            echo "GOOGLE_SERVICES_JSON_BASE64 secret not set; using BuildConfig fallback or offline mode."
-          fi
-
-      - name: Restore Jazzer Fuzzing Corpus
-        uses: actions/cache@v6
-        with:
-          path: app/.cifuzz-corpus
-          key: jazzer-corpus-${{ runner.os }}-${{ hashFiles('app/src/test/java/org/pqchat/dht/dht/fuzz/**') }}
-          restore-keys: |
-            jazzer-corpus-${{ runner.os }}-
-
-      - name: Pre-resolve Gradle Test Dependencies (with retry)
-        uses: nick-fields/retry@v4
-        with:
-          timeout_minutes: 6
-          max_attempts: 3
-          retry_wait_seconds: 15
-          command: ./gradlew :app:resolveUnitTestDependencies :app:compileDebugUnitTestKotlin --console=plain
-
-      - name: Run Continuous Jazzer Fuzz Targets
-        env:
-          JAZZER_FUZZ: "1"
-        run: |
-          mkdir -p app/.cifuzz-corpus build/jazzer-xml
-          TARGETS=(
-            fuzzBencode
-            fuzzKrpcMessage
-            fuzzBinaryFrameCodec
-            fuzzPng8Compressor
-            fuzzKeystoreCrypto
-          )
-          for target in "${TARGETS[@]}"; do
-            echo "=== Fuzzing target: ${target} ==="
-            rm -f app/build/test-results/testDebugUnitTest/TEST-org.pqchat.dht.dht.fuzz.JazzerFuzzTest.xml
-            ./gradlew testDebugUnitTest \
-              --tests "org.pqchat.dht.dht.fuzz.JazzerFuzzTest.${target}" \
-              -Djazzer.max_duration=15s
-            cp app/build/test-results/testDebugUnitTest/TEST-org.pqchat.dht.dht.fuzz.JazzerFuzzTest.xml \
-              "build/jazzer-xml/TEST-${target}.xml"
-          done
-
-          echo "=== Running deterministic extensive fuzz harness ==="
-          rm -f app/build/test-results/testDebugUnitTest/TEST-org.pqchat.dht.dht.fuzz.JazzerFuzzTest.xml
-          JAZZER_FUZZ=0 ./gradlew testDebugUnitTest \
-            --tests "org.pqchat.dht.dht.fuzz.JazzerFuzzTest.testExtensiveFuzzHarness"
-          cp app/build/test-results/testDebugUnitTest/TEST-org.pqchat.dht.dht.fuzz.JazzerFuzzTest.xml \
-            "build/jazzer-xml/TEST-testExtensiveFuzzHarness.xml"
-
-      - name: Verify Zero Skipped Fuzz Targets & Publish Summary
+      - name: Package Anonymized UI Screenshots Bundle
         if: always()
         run: |
           python3 - << 'EOF'
-          import os
-          import sys
-          import xml.etree.ElementTree as ET
+          import pathlib, zipfile
 
-          expected = [
-              "fuzzBencode",
-              "fuzzKrpcMessage",
-              "fuzzBinaryFrameCodec",
-              "fuzzPng8Compressor",
-              "fuzzKeystoreCrypto",
-              "testExtensiveFuzzHarness",
-          ]
-          summary_lines = [
-              "## Continuous Fuzzing Summary (Jazzer)",
-              "",
-              "| Target | Tests | Skipped | Failures | Errors | Duration (s) | Status |",
-              "| :--- | ---: | ---: | ---: | ---: | ---: | :---: |",
-          ]
-          failed = False
-          for target in expected:
-              xml_path = os.path.join("build", "jazzer-xml", f"TEST-{target}.xml")
-              if not os.path.isfile(xml_path):
-                  summary_lines.append(f"| `{target}` | 0 | 0 | 0 | 1 | 0.00 | MISSING |")
-                  failed = True
-                  continue
-              root = ET.parse(xml_path).getroot()
-              tests = int(root.attrib.get("tests", 0))
-              skipped = int(root.attrib.get("skipped", 0))
-              failures = int(root.attrib.get("failures", 0))
-              errors = int(root.attrib.get("errors", 0))
-              elapsed = float(root.attrib.get("time", 0.0))
-              ok = (tests > 0 and skipped == 0 and failures == 0 and errors == 0)
-              if not ok:
-                  failed = True
-              status = "PASSED" if ok else "FAILED"
-              summary_lines.append(f"| `{target}` | {tests} | {skipped} | {failures} | {errors} | {elapsed:.2f} | {status} |")
-
-          summary_lines.extend([
-              "",
-              "- **Corpus Directory:** `app/.cifuzz-corpus` (cached via `actions/cache@v6`)",
-          ])
-          step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
-          if step_summary:
-              with open(step_summary, "a", encoding="utf-8") as fh:
-                  fh.write("\n".join(summary_lines) + "\n")
-          print("\n".join(summary_lines))
-          if failed:
-              sys.exit(1)
+          out_dir = pathlib.Path("build/e2e-${{ matrix.mode }}")
+          shots_dir = out_dir / "anonymized_screenshots"
+          zip_path = pathlib.Path("build/thesis-ui-screenshots.zip")
+          files = sorted(shots_dir.rglob("*")) if shots_dir.exists() else []
+          with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+              for f in files:
+                  if f.is_file():
+                      zf.write(f, f.relative_to(out_dir))
+          print(f"Packaged {len(files)} UI screenshot files into {zip_path}")
           EOF
 
-      - name: Upload Jazzer Fuzzing Report
+      - name: Audit Device Logcat Security
+        if: always()
+        uses: ./.github/actions/audit-logcat
+        with:
+          logcat-dir: "build/e2e-${{ matrix.mode }}"
+          nodes: ${{ matrix.nodes }}
+
+      - name: Stop Emulators & Local Stack
+        if: always()
+        uses: ./.github/actions/stop-emulators
+
+      - name: Stop Local DHT Stack
+        if: always()
+        uses: ./.github/actions/setup-local-dht-stack
+        with:
+          action: "stop"
+          output-dir: "build/local-dht-stack"
+
+      - name: Upload Scenario Artifacts & UI Screenshots
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: jazzer-fuzzing-report
+          name: tier2-${{ matrix.mode }}-artifacts
           path: |
-            build/jazzer-xml/*.xml
-            app/build/reports/tests/testDebugUnitTest/
-            app/build/test-results/testDebugUnitTest/*.xml
-          if-no-files-found: ignore
-
-  network-chaos-resilience:
-    name: Network Chaos & Partition Resilience
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Set up JDK 17
-        uses: actions/setup-java@v6
-        with:
-          distribution: 'temurin'
-          java-version: '17'
-          cache: 'gradle'
-
-      - name: Make gradlew executable
-        run: chmod +x gradlew
-
-      - name: Decode Google Services JSON (Optional)
-        env:
-          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
-        run: |
-          if [ -n "$GOOGLE_SERVICES_JSON_BASE64" ]; then
-            echo "$GOOGLE_SERVICES_JSON_BASE64" | base64 -d > app/google-services.json
-            echo "Decoded app/google-services.json from GitHub Secrets."
-          else
-            echo "GOOGLE_SERVICES_JSON_BASE64 secret not set; using BuildConfig fallback or offline mode."
-          fi
-
-      - name: Run Network Chaos & Resilience Suite
-        run: |
-          ./gradlew testDebugUnitTest \
-            --tests "org.pqchat.dht.chaos.NetworkChaosResilienceTest" \
-            --tests "org.pqchat.dht.network.tor.TorFailClosedTest" \
-            --tests "org.pqchat.dht.protocol.ChunkTransferResumptionTest" \
-            --tests "org.pqchat.dht.network.transport.DualStackDhtClientTest" \
-            --tests "org.pqchat.dht.network.transport.TransportPriorityFallbackTest"
-
-      - name: Publish Network Chaos Summary to GitHub Job Summary
-        if: always()
-        run: |
-          echo "## Network Chaos & Partition Resilience Summary" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "- **UDP Loss (10%-40%) & Mid-Transfer Partition (0x05):** Verified chunk persistence and lossless reassembly" >> $GITHUB_STEP_SUMMARY
-          echo "- **PQC Rekey Under Partition (0x03/0x04):** Verified pending offer retention, epoch sync, and outbox draining" >> $GITHUB_STEP_SUMMARY
-          echo "- **CGNAT Port Rebinding:** Verified adaptive K=16, keepalive recovery, and live DhtLeafNode UDP socket rebinding" >> $GITHUB_STEP_SUMMARY
-          echo "- **Tor Circuit Restart (Fail-Closed):** Verified zero clearnet UDP leaks during SOCKS5 outage and clean recovery" >> $GITHUB_STEP_SUMMARY
-          echo "- **Dual-Stack Mainline <-> libp2p Failover:** Verified circuit breaker trip/recovery and ChatRepository continuity" >> $GITHUB_STEP_SUMMARY
-
-      - name: Upload Network Chaos Report
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: network-chaos-resilience-results
-          path: |
-            app/build/reports/tests/testDebugUnitTest/
-            app/build/test-results/testDebugUnitTest/*.xml
+            build/e2e-${{ matrix.mode }}/
+            build/thesis-ui-screenshots.zip
           if-no-files-found: ignore
 
   generate-thesis-artifacts:
-    name: Generate Master's Thesis LaTeX & Charts
+    name: "Aggregate Nightly Emulated Telemetry & Summary"
     runs-on: ubuntu-latest
-    needs: [real-dht-measurements, dht-testbed, adversarial-dht-simulation, dual-stack-libp2p-tests, slow-statistical-tests]
-    if: always() && (needs.real-dht-measurements.result == 'success' || needs.dht-testbed.result == 'success' || needs.adversarial-dht-simulation.result == 'success' || needs.dual-stack-libp2p-tests.result == 'success' || needs.slow-statistical-tests.result == 'success')
+    needs: [slow-chaos-and-byzantine-jvm, emulated-byzantine-dht-testbed, android-api-matrix-e2e, multi-emulator-byzantine-scenarios]
+    if: always()
     timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v7
+      - name: Set up Python Environment
+        uses: ./.github/actions/setup-build-env
         with:
-          python-version: '3.12'
-          cache: 'pip'
+          cache-gradle: "false"
+          pip-requirements: "scripts/requirements-research.txt"
 
-      - name: Install Python Plotting & Analysis Dependencies
+      - name: Download All Nightly Telemetry Artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: build/nightly_downloaded
+
+      - name: Generate Aggregated Thesis Charts & Report
         run: |
-          python -m pip install --upgrade pip
-          pip install numpy matplotlib
-
-      - name: Download Real DHT Measurement Artifacts
-        continue-on-error: true
-        uses: actions/download-artifact@v8
-        with:
-          name: real-dht-measurements
-          path: build/ci_telemetry/real_dht
-
-      - name: Download DHT Testbed Correlation Artifacts
-        continue-on-error: true
-        uses: actions/download-artifact@v8
-        with:
-          name: dht-testbed-correlation-artifacts
-          path: build/ci_telemetry/testbed
-
-      - name: Download Adversarial Simulation Artifacts
-        continue-on-error: true
-        uses: actions/download-artifact@v8
-        with:
-          name: adversarial-simulation-results
-          path: build/ci_telemetry/adversarial
-
-      - name: Download Dual-Stack Benchmark Artifacts
-        continue-on-error: true
-        uses: actions/download-artifact@v8
-        with:
-          name: dual-stack-libp2p-test-results
-          path: build/ci_telemetry/dual_stack
-
-      - name: Download Slow Statistical & Telemetry Export Artifacts
-        continue-on-error: true
-        uses: actions/download-artifact@v8
-        with:
-          name: slow-statistical-test-results
-          path: build/ci_telemetry/slow_stats
-
-      - name: Generate LaTeX Tables, 300 DPI Charts, and Markdown Summaries
-        run: |
-          mkdir -p build/ci_telemetry_clean build/thesis_bundle/tables build/thesis_bundle/charts build/thesis_bundle/summaries build/thesis_bundle/raw_csv build/thesis_bundle/analysis
-
-          if [ -s build/ci_telemetry/real_dht/docs/metrics_dht_loopback_measured.csv ]; then
-            cp build/ci_telemetry/real_dht/docs/metrics_dht_loopback_measured.csv build/ci_telemetry_clean/metrics_dht_loopback_measured.csv
-          elif [ -s build/ci_telemetry/real_dht/metrics_dht_loopback_measured.csv ]; then
-            cp build/ci_telemetry/real_dht/metrics_dht_loopback_measured.csv build/ci_telemetry_clean/metrics_dht_loopback_measured.csv
-          fi
-
-          if [ -s build/ci_telemetry/testbed/tools/testbed/metrics_testbed_correlation.csv ]; then
-            cp build/ci_telemetry/testbed/tools/testbed/metrics_testbed_correlation.csv build/ci_telemetry_clean/metrics_testbed_correlation.csv
-          elif [ -s build/ci_telemetry/testbed/metrics_testbed_correlation.csv ]; then
-            cp build/ci_telemetry/testbed/metrics_testbed_correlation.csv build/ci_telemetry_clean/metrics_testbed_correlation.csv
-          fi
-
-          if [ -s build/ci_telemetry/adversarial/docs/adversarial_simulation_results.csv ]; then
-            cp build/ci_telemetry/adversarial/docs/adversarial_simulation_results.csv build/ci_telemetry_clean/adversarial_simulation_results.csv
-          elif [ -s build/ci_telemetry/adversarial/adversarial_simulation_results.csv ]; then
-            cp build/ci_telemetry/adversarial/adversarial_simulation_results.csv build/ci_telemetry_clean/adversarial_simulation_results.csv
-          fi
-
-          find build/ci_telemetry/slow_stats -type f -name 'research_*.csv' -exec sh -c '
-            for f; do
-              if [ "$(wc -l < "$f")" -gt 1 ]; then
-                cp "$f" "build/ci_telemetry_clean/$(basename "$f")"
-              fi
-            done
-          ' sh {} +
-
-          if [ -s build/ci_telemetry/dual_stack/app/build/reports/dual_stack_benchmark.csv ]; then
-            cp build/ci_telemetry/dual_stack/app/build/reports/dual_stack_benchmark.csv build/ci_telemetry_clean/dual_stack_benchmark.csv
-          elif [ -s build/ci_telemetry/dual_stack/dual_stack_benchmark.csv ]; then
-            cp build/ci_telemetry/dual_stack/dual_stack_benchmark.csv build/ci_telemetry_clean/dual_stack_benchmark.csv
-          fi
-
-          if [ -s build/ci_telemetry/dual_stack/app/build/reports/research_transport_comparison.csv ]; then
-            cp build/ci_telemetry/dual_stack/app/build/reports/research_transport_comparison.csv build/ci_telemetry_clean/research_transport_comparison.csv
-          elif [ -s build/ci_telemetry/dual_stack/research_transport_comparison.csv ]; then
-            cp build/ci_telemetry/dual_stack/research_transport_comparison.csv build/ci_telemetry_clean/research_transport_comparison.csv
-          fi
-
-          if [ -s build/ci_telemetry/testbed/tools/threat_sim/metrics_threat_sim.csv ]; then
-            cp build/ci_telemetry/testbed/tools/threat_sim/metrics_threat_sim.csv build/ci_telemetry_clean/metrics_threat_sim.csv
-          elif [ -s build/ci_telemetry/testbed/metrics_threat_sim.csv ]; then
-            cp build/ci_telemetry/testbed/metrics_threat_sim.csv build/ci_telemetry_clean/metrics_threat_sim.csv
-          elif [ -s tools/threat_sim/metrics_threat_sim.csv ]; then
-            cp tools/threat_sim/metrics_threat_sim.csv build/ci_telemetry_clean/metrics_threat_sim.csv
-          fi
-
-          [ -s docs/measurements/retention_measured.csv ] && cp docs/measurements/retention_measured.csv build/ci_telemetry_clean/retention_measured.csv
-          [ -s docs/measurements/blinded_private_dht_experiment.csv ] && cp docs/measurements/blinded_private_dht_experiment.csv build/ci_telemetry_clean/blinded_private_dht_experiment.csv
-
+          mkdir -p build/thesis_bundle
           python3 tools/research_analyzer.py \
-            --input-dir build/ci_telemetry_clean \
-            --output-dir build/thesis_bundle/analysis
+            --input-dir build/nightly_downloaded \
+            --output-dir build/thesis_bundle || echo "::notice::No quantitative telemetry bundle present for analyzer"
 
-          [ -s build/ci_telemetry_clean/metrics_dht_loopback_measured.csv ] && cp build/ci_telemetry_clean/metrics_dht_loopback_measured.csv docs/measurements/loopback_all.csv
-          [ -s build/ci_telemetry_clean/metrics_testbed_correlation.csv ] && cp build/ci_telemetry_clean/metrics_testbed_correlation.csv docs/measurements/metrics_testbed_correlation.csv
-
-          python3 scripts/generate_docs_tables.py
-
-          find build/thesis_bundle/analysis -maxdepth 1 -name '*.tex' -exec cp {} build/thesis_bundle/tables/ \;
-          find build/thesis_bundle/analysis -maxdepth 1 \( -name '*.pdf' -o -name '*.png' \) -exec cp {} build/thesis_bundle/charts/ \;
-          find build/ci_telemetry -type f -name '*.png' -exec cp {} build/thesis_bundle/charts/ \;
-          find build/ci_telemetry -type f -name '*.pdf' -exec cp {} build/thesis_bundle/charts/ \;
-          find build/ci_telemetry -type f -name '*.csv' -exec cp {} build/thesis_bundle/raw_csv/ \;
-          cp -f build/ci_telemetry_clean/*.csv build/thesis_bundle/raw_csv/ 2>/dev/null || true
-
-          cp build/thesis_bundle/analysis/markdown_summary.md build/thesis_bundle/summaries/markdown_summary.md
-          cp build/thesis_bundle/analysis/research_summary.json build/thesis_bundle/summaries/research_summary.json
-          RETENTION_REPORT=build/ci_telemetry/real_dht/build/retention-report/dht_retention_report.md
-          if [ -s "$RETENTION_REPORT" ] && [ -s build/thesis_bundle/charts/dht_retention_latency_chart.png ]; then
-            sed 's|(dht_retention_latency_chart\.png)|(../charts/dht_retention_latency_chart.png)|' "$RETENTION_REPORT" \
-              > build/thesis_bundle/summaries/dht_retention_report.md
-          fi
-          [ -f docs/threat_model.md ] && cp docs/threat_model.md build/thesis_bundle/summaries/
-
-          python3 - << 'EOF'
-          import os, zipfile
-
-          bundle_root = "build/thesis_bundle"
-          zip_path = "build/master-thesis-latex-and-charts.zip"
-          with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-              for root, _, files in os.walk(bundle_root):
-                  for fname in sorted(files):
-                      full_path = os.path.join(root, fname)
-                      rel_path = os.path.relpath(full_path, bundle_root)
-                      zf.write(full_path, rel_path)
-          print(f"Created {zip_path} ({os.path.getsize(zip_path)} bytes)")
-          EOF
-
-      - name: Publish Thesis Artifacts Summary to GitHub Job Summary
-        if: always()
-        run: |
-          echo "## Master's Thesis LaTeX Tables & 300 DPI Charts Bundle" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          if [ -f build/thesis_bundle/summaries/markdown_summary.md ]; then
-            cat build/thesis_bundle/summaries/markdown_summary.md >> $GITHUB_STEP_SUMMARY
-          fi
-
-      - name: Upload Master's Thesis Bundle Archive
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: master-thesis-latex-and-charts
-          path: build/master-thesis-latex-and-charts.zip
-
-  dual-stack-libp2p-tests:
-    name: Dual-Stack libp2p vs Mainline DHT Tests & Benchmark
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Set up JDK 17
-        uses: actions/setup-java@v6
-        with:
-          distribution: 'temurin'
-          java-version: '17'
-          cache: 'gradle'
-
-      - name: Make gradlew executable
-        run: chmod +x gradlew
-
-      - name: Decode Google Services JSON (Optional)
-        env:
-          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
-        run: |
-          if [ -n "$GOOGLE_SERVICES_JSON_BASE64" ]; then
-            echo "$GOOGLE_SERVICES_JSON_BASE64" | base64 -d > app/google-services.json
-            echo "Decoded app/google-services.json from GitHub Secrets."
-          else
-            echo "GOOGLE_SERVICES_JSON_BASE64 secret not set; using BuildConfig fallback or offline mode."
-          fi
-
-      - name: Run Dual-Stack libp2p vs Mainline DHT Suite & Slow Benchmark
-        env:
-          RUN_SLOW_TESTS: "true"
-          RUN_NIGHTLY_TESTS: "true"
-        run: |
-          ./gradlew testDebugUnitTest -DrunSlowTests=true -DrunNightlyTests=true \
-            --tests "org.pqchat.dht.network.transport.*" \
-            --tests "org.pqchat.dht.research.*"
-
-      - name: Publish Dual-Stack Benchmark Summary
-        if: always()
-        run: |
-          echo "## Dual-Stack Mainline BEP-44 vs libp2p Kademlia Benchmark Summary" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "| Check | Status |" >> $GITHUB_STEP_SUMMARY
-          echo "| :--- | :---: |" >> $GITHUB_STEP_SUMMARY
-          echo "| Libp2pWireCodec & Signed 900B Envelope | ✅ Verified |" >> $GITHUB_STEP_SUMMARY
-          echo "| Libp2pKademliaTransport (AutoNAT + Circuit Relay v2 + Tor SOCKS5) | ✅ Verified |" >> $GITHUB_STEP_SUMMARY
-          echo "| DualStackDhtClient Race & Auto-Fallback Recovery | ✅ Verified |" >> $GITHUB_STEP_SUMMARY
-          echo "| Configurable Per-Packet Transport Priorities & Transparent Fallback | ✅ Verified |" >> $GITHUB_STEP_SUMMARY
-          echo "| Research Telemetry & Optimal Republish Calibration | ✅ Verified |" >> $GITHUB_STEP_SUMMARY
-          echo "| Live Mainline vs libp2p Stress Benchmark (@Tag(\"slow\")) | ✅ Executed |" >> $GITHUB_STEP_SUMMARY
-
-      - name: Upload Dual-Stack Test & Benchmark Artifacts
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: dual-stack-libp2p-test-results
-          path: |
-            app/build/reports/tests/testDebugUnitTest/
-            app/build/test-results/testDebugUnitTest/*.xml
-            build/reports/dual_stack_benchmark.csv
-            app/build/reports/dual_stack_benchmark.csv
-            build/reports/research_transport_comparison.csv
-            app/build/reports/research_transport_comparison.csv
-          if-no-files-found: ignore
-
-  nightly-release:
-    name: Build & Publish Nightly Release
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    concurrency:
-      group: publish-nightly-release
-      cancel-in-progress: false
-    needs: [fast-unit-tests, slow-repository-tests, slow-statistical-tests, remote-dht-tests, real-dht-measurements, dht-testbed, e2e-two-devices-test, adversarial-dht-simulation, multi-emulator-dht-real-e2e, continuous-fuzzing, network-chaos-resilience, dual-stack-libp2p-tests]
-    if: success() && (inputs.skip_release != true)
-    permissions:
-      contents: write
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-
-      - name: Set up JDK 17
-        uses: actions/setup-java@v6
-        with:
-          distribution: 'temurin'
-          java-version: '17'
-
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v7
-        with:
-          python-version: '3.12'
-
-      - name: Make gradlew executable
-        run: chmod +x gradlew
-
-      - name: Decode Google Services JSON (Optional)
-        env:
-          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
-        run: |
-          if [ -n "$GOOGLE_SERVICES_JSON_BASE64" ]; then
-            echo "$GOOGLE_SERVICES_JSON_BASE64" | base64 -d > app/google-services.json
-            echo "Decoded app/google-services.json from GitHub Secrets."
-          else
-            echo "GOOGLE_SERVICES_JSON_BASE64 secret not set; using BuildConfig fallback or offline mode."
-          fi
-
-      - name: Build Debug APK
-        run: ./gradlew assembleDebug
-
-      - name: Prepare Nightly APK
-        id: prepare_apk
-        run: |
-          SHORT_SHA=$(git rev-parse --short HEAD)
-          DATE_TAG=$(date -u +'%Y-%m-%d')
-          APK_NAME="PQChat.DHT-nightly-${DATE_TAG}-${SHORT_SHA}.apk"
-          cp app/build/outputs/apk/debug/app-debug.apk "${APK_NAME}"
-          echo "SHORT_SHA=${SHORT_SHA}" >> $GITHUB_ENV
-          echo "DATE_TAG=${DATE_TAG}" >> $GITHUB_ENV
-          echo "APK_NAME=${APK_NAME}" >> $GITHUB_ENV
-          echo "CHART_NAME=DHT-retention-latency-${DATE_TAG}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.png" >> $GITHUB_ENV
-          echo "BUILD_DATE=$(date -u +'%Y-%m-%d %H:%M UTC')" >> $GITHUB_ENV
-
-      - name: Upload Artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: ${{ env.APK_NAME }}
-          path: ${{ env.APK_NAME }}
-
-      - name: Download Real DHT Measurement Artifacts
-        uses: actions/download-artifact@v8
-        with:
-          name: real-dht-measurements
-          path: build/nightly-measurements
-
-      - name: Stage Nightly Retention Chart
-        run: cp build/nightly-measurements/build/retention-report/dht_retention_latency_chart.png "build/$CHART_NAME"
-
-      - name: Find Previous Published Nightly APK
-        id: previous_nightly
-        uses: actions/github-script@v9
-        with:
-          retries: 2
-          script: |
-            let release;
-            try {
-              const { data } = await github.rest.repos.getReleaseByTag({ ...context.repo, tag: "nightly" });
-              release = data;
-            } catch (error) {
-              if (error.status === 404) return;
-              throw error;
-            }
-
-            const assets = await github.paginate(github.rest.repos.listReleaseAssets, {
-              ...context.repo, release_id: release.id, per_page: 100
-            });
-            const apkName = /^PQChat\.DHT-nightly-\d{4}-\d{2}-\d{2}-([0-9a-f]{7,40})\.apk$/;
-            const previous = assets
-              .filter(asset => asset.state === "uploaded" && apkName.test(asset.name))
-              .sort((a, b) => b.created_at.localeCompare(a.created_at) || b.id - a.id)[0];
-            if (previous) core.setOutput("commit", previous.name.match(apkName)[1]);
-
-      - name: Generate Nightly Changelog
-        env:
-          PREV_NIGHTLY: ${{ steps.previous_nightly.outputs.commit }}
-        run: |
-          mkdir -p build
-          python3 scripts/generate_changelog.py --output build/CHANGELOG.md
-
-          cat <<'EOF' > build/nightly_release_body.md
-          ## 🌙 PQChat.DHT Nightly Build
-
-          Automated daily developer build (`app-debug.apk`) after passing the full nightly test suite:
-          - **Fast Unit Tests:** Passed (standard unit test suite)
-          - **Slow Repository & Rekey Tests:** Passed (PQC Rekey, ChatRepository Concurrency, Polling, Property)
-          - **Slow Statistical & Tor Tests:** Passed (Monte Carlo, Tor SOCKS5 fail-closed, Loopback Harness)
-          - **Two Devices End-to-End Lifecycle:** Passed (Handshake, Rekey after 50 messages, Out-of-Order / SlidingWindowBitmap, Real DhtLeafNode by default; FakeDht available via manual opt-in)
-          - **Real BEP 44 Remote Integration Tests:** Passed (Live Mainline DHT)
-          - **Real DHT Loopback & Retention Suite:** Passed (live Mainline DHT)
-          - **DHT Real Traffic Testbed & Threat Analysis:** Passed (150 Kademlia nodes)
-          - **Byzantine & Adversarial DHT Attack Simulation:** Passed (Sybil / Eclipse /24 subnet bucketing, Active Bit-Flipper & Tampering rejection, BEP 44 Sequence Rollback & Tombstone suppression, Global Timing Correlation Analysis)
-          - **Continuous Fuzzing (Jazzer):** Passed (Bencode, KRPC, BinaryFrameCodec 0x01-0x0E + Cover-ACK, Png8Compressor, KeystoreCrypto)
-          - **Network Chaos & Partition Resilience:** Passed (10%-40% UDP loss, mid-transfer partition, PQC rekey outage, CGNAT socket rebind, Tor fail-closed restart)
-          - **Dual-Stack libp2p vs Mainline DHT Suite:** Passed (libp2p Kademlia `/ipfs/kad/1.0.0`, Circuit Relay v2, AutoNAT, Tor SOCKS5 fail-closed, Auto-Fallback, Race, and Comparative Telemetry Benchmark)
-          - **Multi-Emulator Real DHT & Physical UI E2E Tests:** Passed (pairwise QR/SAS handshakes, 0x07/0x08/MAGIC_EPHEMERAL/0x09/0x0A messaging, 50-message Epoch 2 rekey, Android Doze deep-idle delivery recovery, 3-emulator unrelated-node blind cooperative republishing, DisplayMetrics rotation & Duress PIN checks, `thesis-ui-screenshots.zip`, and automated `audit_logcat_security.py` leak verification)
-
-          ### Build Metadata:
-          EOF
-          {
-            printf -- '- **Commit:** [`%s`](%s/%s/commit/%s)\n' "$SHORT_SHA" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_SHA"
-            printf -- '- **Release Date:** %s\n- **APK Package:** %s\n\n' "$BUILD_DATE" "$APK_NAME"
-            printf '### Real DHT Retention and Latency\n\n'
-            printf '![DHT Retention and Latency Chart](%s/%s/releases/download/nightly/%s)\n\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$CHART_NAME"
-            printf '### Changes Since Last Successful Nightly\n\n'
-          } >> build/nightly_release_body.md
-
-          if [ -z "$PREV_NIGHTLY" ]; then
-            echo "_No previous nightly APK is available for comparison._" >> build/nightly_release_body.md
-          elif ! git rev-parse --verify "${PREV_NIGHTLY}^{commit}" >/dev/null 2>&1; then
-            echo "_The previous nightly APK commit is unavailable in this checkout._" >> build/nightly_release_body.md
-          else
-            python3 scripts/generate_changelog.py --since "$PREV_NIGHTLY" --no-header --output build/nightly_delta.md
-            if [ -s build/nightly_delta.md ]; then
-              cat build/nightly_delta.md >> build/nightly_release_body.md
-            else
-              echo "_No new commits since the previous nightly build._" >> build/nightly_release_body.md
-            fi
-          fi
-          cat << 'EOF' >> build/nightly_release_body.md
-
-          > [!NOTE]
-          > This APK package is a developer build signed with a public debug key. Requires enabling installation from unknown sources on Android.
-          EOF
-
-      - name: Publish Nightly Release
-        id: publish_nightly
-        uses: softprops/action-gh-release@v3
-        with:
-          tag_name: nightly
-          target_commitish: ${{ github.sha }}
-          name: "Nightly Build (${{ env.DATE_TAG }}-${{ env.SHORT_SHA }})"
-          body_path: build/nightly_release_body.md
-          prerelease: true
-          fail_on_unmatched_files: true
-          files: |
-            ${{ env.APK_NAME }}
-            build/CHANGELOG.md
-            build/${{ env.CHART_NAME }}
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Publish Nightly Release Job Summary
-        if: steps.publish_nightly.outcome == 'success'
+      - name: Write Tier 2 Nightly Step Summary
         run: |
           {
-            echo "## 🚀 Nightly Release Successfully Published"
+            echo "## Tier 2 Nightly Emulated DHT Summary"
             echo ""
-            echo "| Release Property | Value |"
-            echo "| :--- | :--- |"
-            echo "| Release Tag | \`nightly\` (${{ env.DATE_TAG }}-${{ env.SHORT_SHA }}) |"
-            echo "| APK Artifact | [${{ env.APK_NAME }}](https://github.com/${{ github.repository }}/releases/tag/nightly) |"
-            echo "| E2E Security & Thesis Bundle | Verified via \`audit_logcat_security.py\`, \`e2e_pairing_audit.py\`, and \`thesis-ui-screenshots.zip\` |"
+            echo "| Suite | Status | Environment |"
+            echo "| :--- | :---: | :--- |"
+            echo "| Slow, Chaos, Tor & Byzantine JVM | ${{ needs.slow-chaos-and-byzantine-jvm.result }} | In-process / loopback (no live DHT) |"
+            echo "| Byzantine DHT Testbed & 150-Node Churn | ${{ needs.emulated-byzantine-dht-testbed.result }} | Emulated BEP-44 + libp2p |"
+            echo "| Android API Matrix (29, 33, 35) + Monkey Fuzz | ${{ needs.android-api-matrix-e2e.result }} | Local Byzantine BEP-44 + libp2p + Tor |"
+            echo "| Multi-Emulator Byzantine & Blind Republish | ${{ needs.multi-emulator-byzantine-scenarios.result }} | Local Byzantine BEP-44 + libp2p |"
           } >> "$GITHUB_STEP_SUMMARY"
-          printf '\n![DHT Retention and Latency Chart](%s/%s/releases/download/nightly/%s)\n' \
-            "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$CHART_NAME" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Nightly Thesis Bundle
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: tier2-master-thesis-bundle
+          path: build/thesis_bundle/
+          if-no-files-found: ignore

@@ -1,0 +1,141 @@
+name: "Manage Local Emulated DHT Stack"
+description: "Start or stop local BEP-44 Byzantine cluster, Go libp2p bridge, and optional Tor SOCKS5 proxy."
+
+inputs:
+  action:
+    description: "start or stop"
+    required: true
+  bep44-nodes:
+    description: "Number of BEP-44 nodes in local testbed cluster"
+    required: false
+    default: "15"
+  byzantine-profile:
+    description: "Byzantine profile passed to dht_cluster.py"
+    required: false
+    default: "none"
+  byzantine-fraction:
+    description: "Fraction of malicious nodes in [0.0, 0.45]"
+    required: false
+    default: "0.0"
+  packet-loss-rate:
+    description: "Simulated UDP packet loss rate"
+    required: false
+    default: "0.0"
+  restrictive-nat-ttl-seconds:
+    description: "Simulated symmetric NAT pinhole TTL in seconds"
+    required: false
+    default: "0"
+  with-libp2p:
+    description: "Start local Go libp2p interop host and bridge"
+    required: false
+    default: "true"
+  with-tor:
+    description: "Start local Tor SOCKS5 service when tor binary is installed"
+    required: false
+    default: "false"
+  output-dir:
+    description: "Working/state directory for stack logs and PID files"
+    required: false
+    default: "build/local-dht-stack"
+
+outputs:
+  bep44-bootstrap:
+    description: "Local BEP-44 bootstrap host:port"
+    value: ${{ steps.start.outputs.bep44-bootstrap }}
+  libp2p-bridge:
+    description: "Local libp2p bridge host:port"
+    value: ${{ steps.start.outputs.libp2p-bridge }}
+  tor-socks-port:
+    description: "Local Tor SOCKS5 port if started"
+    value: ${{ steps.start.outputs.tor-socks-port }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Go for local libp2p bridge
+      if: inputs.action == 'start' && inputs.with-libp2p == 'true'
+      uses: actions/setup-go@v7
+      with:
+        go-version: "1.24"
+        cache-dependency-path: tools/libp2p_interop/go.sum
+
+    - name: Start Local DHT / libp2p / Tor Stack
+      id: start
+      if: inputs.action == 'start'
+      shell: bash
+      env:
+        BEP44_NODES: ${{ inputs.bep44-nodes }}
+        BYZ_PROFILE: ${{ inputs.byzantine-profile }}
+        BYZ_FRAC: ${{ inputs.byzantine-fraction }}
+        LOSS_RATE: ${{ inputs.packet-loss-rate }}
+        NAT_TTL_SEC: ${{ inputs.restrictive-nat-ttl-seconds }}
+        WITH_LIBP2P: ${{ inputs.with-libp2p }}
+        WITH_TOR: ${{ inputs.with-tor }}
+        STACK_DIR: ${{ inputs.output-dir }}
+      run: |
+        mkdir -p "$STACK_DIR"
+
+        python3 -m tools.testbed.dht_cluster \
+          --nodes "$BEP44_NODES" \
+          --base-port 6881 \
+          --control-port 8881 \
+          --byzantine-profile "$BYZ_PROFILE" \
+          --byzantine-fraction "$BYZ_FRAC" \
+          --packet-loss "$LOSS_RATE" \
+          --restrictive-nat-ttl-seconds "$NAT_TTL_SEC" \
+          > "$STACK_DIR/bep44_cluster.log" 2>&1 &
+        echo $! > "$STACK_DIR/bep44_cluster.pid"
+
+        for _ in $(seq 1 40); do
+          if curl -sf http://127.0.0.1:8881/status >/dev/null 2>&1; then
+            break
+          fi
+          sleep 0.5
+        done
+        curl -sf http://127.0.0.1:8881/status >/dev/null
+        echo "bep44-bootstrap=127.0.0.1:6881" >> "$GITHUB_OUTPUT"
+
+        if [ "$WITH_LIBP2P" = "true" ]; then
+          (
+            cd tools/libp2p_interop
+            go build -o "../../$STACK_DIR/libp2p-interop-bin" .
+          )
+          "$STACK_DIR/libp2p-interop-bin" --bridge-port 19100 --port 19101 > "$STACK_DIR/libp2p_bridge.log" 2>&1 &
+          echo $! > "$STACK_DIR/libp2p_bridge.pid"
+          for _ in $(seq 1 40); do
+            if grep -q "READY " "$STACK_DIR/libp2p_bridge.log" 2>/dev/null; then
+              break
+            fi
+            sleep 0.5
+          done
+          echo "libp2p-bridge=127.0.0.1:19100" >> "$GITHUB_OUTPUT"
+        else
+          echo "libp2p-bridge=" >> "$GITHUB_OUTPUT"
+        fi
+
+        if [ "$WITH_TOR" = "true" ] && command -v tor >/dev/null 2>&1; then
+          mkdir -p "$STACK_DIR/tor_data"
+          tor --RunAsDaemon 0 --SocksPort 19050 --DataDirectory "$STACK_DIR/tor_data" --ControlPort 0 > "$STACK_DIR/tor.log" 2>&1 &
+          echo $! > "$STACK_DIR/tor.pid"
+          echo "tor-socks-port=19050" >> "$GITHUB_OUTPUT"
+        else
+          echo "tor-socks-port=" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Stop Local DHT Stack
+      if: inputs.action == 'stop'
+      shell: bash
+      env:
+        STACK_DIR: ${{ inputs.output-dir }}
+      run: |
+        if [ -d "$STACK_DIR" ]; then
+          for pidfile in "$STACK_DIR"/*.pid; do
+            if [ -f "$pidfile" ]; then
+              pid=$(cat "$pidfile" || true)
+              if [ -n "$pid" ]; then
+                kill "$pid" >/dev/null 2>&1 || true
+              fi
+              rm -f "$pidfile"
+            fi
+          done
+        fi

@@ -1,0 +1,223 @@
+name: "Tier 4: Research DHT Campaign Cron Ticker"
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+    inputs:
+      force_sample:
+        description: "Force a sampling tick immediately even if next_sample_utc is in the future"
+        required: false
+        default: false
+        type: boolean
+      open_pr_on_complete:
+        description: "Open PR to main when the campaign reaches end_utc and auto-finalizes"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: research-dht-campaign-state
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    name: "Check Campaign Schedule"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run_tick: ${{ steps.gate.outputs.run_tick }}
+      reason: ${{ steps.gate.outputs.reason }}
+      campaign_id: ${{ steps.gate.outputs.campaign_id }}
+      transports: ${{ steps.gate.outputs.transports }}
+    steps:
+      - name: Shallow Checkout research-campaign-state
+        id: state_checkout
+        uses: actions/checkout@v7
+        with:
+          ref: research-campaign-state
+          fetch-depth: 1
+        continue-on-error: true
+
+      - name: Evaluate Ticker Schedule (Zero-Install Fast Gate)
+        id: gate
+        env:
+          FORCE_SAMPLE: ${{ inputs.force_sample }}
+          CHECKOUT_OUTCOME: ${{ steps.state_checkout.outcome }}
+        run: |
+          if [ "$CHECKOUT_OUTCOME" != "success" ] || [ ! -f campaign_state.json ]; then
+            {
+              echo "run_tick=false"
+              echo "reason=no_campaign_state"
+              echo "campaign_id="
+              echo "transports="
+            } >> "$GITHUB_OUTPUT"
+            echo "No active campaign_state.json found; exiting immediately."
+            exit 0
+          fi
+
+          python3 - << 'EOF'
+          import json, os
+          from datetime import datetime, timezone
+
+          state = json.loads(open("campaign_state.json", encoding="utf-8").read())
+
+          def parse_utc(val):
+              s = val.strip()
+              if s.endswith("Z"):
+                  s = s[:-1] + "+00:00"
+              return datetime.fromisoformat(s).astimezone(timezone.utc)
+
+          now = datetime.now(timezone.utc)
+          if not bool(state.get("active", False)):
+              action = "noop_inactive"
+          elif now >= parse_utc(state["end_utc"]):
+              action = "finalize_due"
+          elif now >= parse_utc(state["next_sample_utc"]) or os.environ.get("FORCE_SAMPLE") == "true":
+              action = "sample_due"
+          else:
+              action = "noop_not_due"
+
+          run_tick = action in ("sample_due", "finalize_due")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"run_tick={'true' if run_tick else 'false'}\n")
+              fh.write(f"reason={action}\n")
+              fh.write(f"campaign_id={state.get('campaign_id', '')}\n")
+              fh.write(f"transports={','.join(state.get('transports', []))}\n")
+          print(f"Ticker gate decision: action={action}, run_tick={run_tick}")
+          EOF
+
+  execute-tick:
+    name: "Run Due DHT Sample & Republish Cycle"
+    runs-on: ubuntu-latest
+    needs: [preflight]
+    if: needs.preflight.outputs.run_tick == 'true'
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository tools
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - name: Set up Python Environment
+        uses: ./.github/actions/setup-build-env
+        with:
+          cache-gradle: "false"
+          pip-requirements: "scripts/requirements-ci.txt tools/requirements-e2e.txt"
+
+      - name: Install Research Plotting Dependencies (When Finalizing)
+        if: needs.preflight.outputs.reason == 'finalize_due'
+        run: python3 -m pip install -r scripts/requirements-research.txt
+
+      - name: Set up Go for libp2p Bridge (When libp2p Enabled)
+        if: contains(needs.preflight.outputs.transports, 'libp2p')
+        uses: actions/setup-go@v7
+        with:
+          go-version: "1.24"
+          cache-dependency-path: tools/libp2p_interop/go.sum
+
+      - name: Attach research-campaign-state Worktree
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch origin research-campaign-state:refs/remotes/origin/research-campaign-state --depth=1
+          git worktree add .state_worktree -b research-campaign-state origin/research-campaign-state
+
+      - name: Execute Jitter-Corrected Probe & Republish Cycle
+        id: tick_exec
+        env:
+          FORCE_SAMPLE: ${{ inputs.force_sample }}
+          TRANSPORTS: ${{ needs.preflight.outputs.transports }}
+          DHT_PROBE_MASTER_SEED: ${{ secrets.DHT_PROBE_MASTER_SEED }}
+        run: |
+          BRIDGE_PID=""
+          LIBP2P_ARGS=""
+          if [[ "$TRANSPORTS" == *"libp2p"* ]]; then
+            mkdir -p build/libp2p_tick
+            (
+              cd tools/libp2p_interop
+              go build -o ../../build/libp2p_tick/libp2p-interop-bin .
+            )
+            build/libp2p_tick/libp2p-interop-bin --bridge-port 19100 --port 19101 > build/libp2p_tick/bridge.log 2>&1 &
+            BRIDGE_PID=$!
+            for _ in $(seq 1 40); do
+              if grep -q "READY " build/libp2p_tick/bridge.log 2>/dev/null; then
+                break
+              fi
+              sleep 0.5
+            done
+            LIBP2P_ARGS="--libp2p-peers 127.0.0.1:19100"
+          fi
+          cleanup() {
+            if [ -n "$BRIDGE_PID" ]; then
+              kill "$BRIDGE_PID" >/dev/null 2>&1 || true
+            fi
+          }
+          trap cleanup EXIT
+
+          FORCE_FLAG=""
+          if [ "$FORCE_SAMPLE" = "true" ]; then
+            FORCE_FLAG="--force"
+          fi
+          python3 tools/dht_harness/research_campaign.py tick \
+            --state-dir .state_worktree \
+            $LIBP2P_ARGS \
+            $FORCE_FLAG \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Run Automatic Finalization (Kaplan-Meier, LaTeX & Thesis Figures)
+        if: steps.tick_exec.outputs.finalized == 'true'
+        run: |
+          python3 tools/dht_harness/research_campaign.py finalize \
+            --state-dir .state_worktree
+
+      - name: Commit & Push State Update to research-campaign-state
+        run: |
+          (
+            cd .state_worktree
+            git add -A
+            if ! git diff --cached --quiet; then
+              git commit -m "chore(research): tick sample (${{ needs.preflight.outputs.campaign_id }})"
+              git push origin HEAD:research-campaign-state
+            fi
+          )
+
+      - name: Upload Finalized 90-Day Research Campaign Artifacts
+        if: steps.tick_exec.outputs.finalized == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: research-campaign-final-${{ needs.preflight.outputs.campaign_id }}
+          retention-days: 90
+          path: |
+            .state_worktree/campaign_state.json
+            .state_worktree/observations.csv
+            .state_worktree/republish_events.csv
+            .state_worktree/results/${{ needs.preflight.outputs.campaign_id }}/
+
+      - name: Open PR Archiving Finalized Results to docs/measurements/
+        if: steps.tick_exec.outputs.finalized == 'true' && inputs.open_pr_on_complete != false
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CID: ${{ needs.preflight.outputs.campaign_id }}
+        run: |
+          PR_BRANCH="research/results-${CID}"
+          git checkout -b "$PR_BRANCH"
+          TARGET_DIR="docs/measurements/${CID}"
+          mkdir -p "$TARGET_DIR"
+          cp .state_worktree/observations.csv "$TARGET_DIR/"
+          cp .state_worktree/republish_events.csv "$TARGET_DIR/"
+          cp -r ".state_worktree/results/${CID}/." "$TARGET_DIR/"
+          git add "$TARGET_DIR"
+          if ! git diff --cached --quiet; then
+            git commit -m "docs(research): archive longitudinal DHT study ${CID}"
+            git push origin "$PR_BRANCH"
+            gh pr create \
+              --base main \
+              --head "$PR_BRANCH" \
+              --title "docs(research): archive DHT campaign results ${CID}" \
+              --body "Automated completion archival of Tier-4 longitudinal DHT study \`${CID}\`."
+          fi

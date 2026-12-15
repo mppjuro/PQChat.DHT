@@ -34,6 +34,7 @@ import shutil
 import subprocess
 import sys
 from collections import defaultdict
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 #: Experimental republishing strategy profiles evaluated in the study.
@@ -544,6 +545,575 @@ def generate_latex_report(summary: Dict[str, Any], out_dir: str, compile_pdf: bo
         "report_pdf": pdf_path if pdf_compiled else None,
         "pdf_compiled": pdf_compiled,
     }
+
+
+def _wilson_ci95(successes: int, total: int) -> Tuple[float, float]:
+    """Compute a 95% Wilson score confidence interval for binomial proportions."""
+    if total <= 0:
+        return 0.0, 0.0
+    z = 1.959964
+    p = successes / total
+    denom = 1.0 + (z * z) / total
+    center = (p + (z * z) / (2.0 * total)) / denom
+    half = (z * math.sqrt((p * (1.0 - p) / total) + (z * z) / (4.0 * total * total))) / denom
+    return max(0.0, center - half), min(1.0, center + half)
+
+
+def _linear_interp_quantile(curve: Sequence[Dict[str, float]], target_survival: float) -> Optional[float]:
+    """Return the earliest time ``t`` where survival drops to ``target_survival``."""
+    if not curve:
+        return None
+    if curve[0]["survival"] <= target_survival:
+        return float(curve[0]["time_hours"])
+    for idx in range(1, len(curve)):
+        prev_t = float(curve[idx - 1]["time_hours"])
+        prev_s = float(curve[idx - 1]["survival"])
+        cur_t = float(curve[idx]["time_hours"])
+        cur_s = float(curve[idx]["survival"])
+        if cur_s <= target_survival <= prev_s:
+            if abs(prev_s - cur_s) <= 1e-12:
+                return cur_t
+            frac = (prev_s - target_survival) / (prev_s - cur_s)
+            return prev_t + frac * (cur_t - prev_t)
+    return None
+
+
+def extract_interval_censored_lifetimes(
+    observation_rows: Sequence[Dict[str, Any]],
+    use_message_recovery: bool = True,
+) -> Tuple[List[Tuple[float, float, bool]], int]:
+    """
+    Convert longitudinal probe rows into ``(L, R, is_right_censored)`` lifetimes.
+
+    When ``use_message_recovery`` is True, evaluates each Reed-Solomon message via
+    ``msg_recoverable``; otherwise evaluates individual DHT slots via ``alive``.
+    Returns ``(intervals, initial_publish_failures)``.
+    """
+    grouped: Dict[Tuple[str, ...], List[Dict[str, Any]]] = defaultdict(list)
+    for row in observation_rows:
+        if use_message_recovery:
+            key: Tuple[str, ...] = (
+                str(row.get("cohort_id", "")),
+                str(row.get("transport", "")),
+                str(row.get("msg_id", "")),
+            )
+        else:
+            key = (
+                str(row.get("cohort_id", "")),
+                str(row.get("transport", "")),
+                str(row.get("msg_id", "")),
+                str(row.get("slot_index", "0")),
+            )
+        grouped[key].append(row)
+
+    intervals: List[Tuple[float, float, bool]] = []
+    initial_failures = 0
+    alive_field = "msg_recoverable" if use_message_recovery else "alive"
+
+    for _, group_rows in sorted(grouped.items()):
+        # Collapse duplicate rows per message-sample timestamp when evaluating message level.
+        by_sample: Dict[float, int] = {}
+        for row in group_rows:
+            t = float(row.get("elapsed_hours", 0.0))
+            flag = int(float(row.get(alive_field, 0)))
+            by_sample[t] = max(by_sample.get(t, 0), flag) if use_message_recovery else flag
+
+        timeline = sorted(by_sample.items(), key=lambda pair: pair[0])
+        if not timeline:
+            continue
+        t0, a0 = timeline[0]
+        if a0 == 0 and t0 <= 1e-6:
+            initial_failures += 1
+            continue
+
+        last_alive_t = t0 if a0 == 1 else 0.0
+        first_lost_t: Optional[float] = None
+        for t, a in timeline:
+            if a == 1 and first_lost_t is None:
+                last_alive_t = t
+            elif a == 0 and t > last_alive_t and first_lost_t is None:
+                first_lost_t = t
+                break
+
+        if first_lost_t is None:
+            max_t = timeline[-1][0]
+            intervals.append((max(last_alive_t, max_t), math.inf, True))
+        else:
+            intervals.append((last_alive_t, first_lost_t, False))
+
+    return intervals, initial_failures
+
+
+def compute_interval_censored_km(
+    intervals: Sequence[Tuple[float, float, bool]],
+    max_horizon_hours: Optional[float] = None,
+    max_em_iter: int = 200,
+) -> Dict[str, Any]:
+    """
+    Compute Turnbull NPMLE + midpoint Kaplan-Meier survival curves for interval-censored data.
+
+    Returns survival step coordinates, 95% Greenwood CI from the midpoint KM approximation,
+    RMST, quartile lifetimes, and time-to-loss thresholds (5%, 50%, 95% loss).
+    """
+    n_subjects = len(intervals)
+    if n_subjects == 0:
+        return {
+            "n_subjects": 0,
+            "n_right_censored": 0,
+            "n_events": 0,
+            "rmst_hours": 0.0,
+            "p10_hours": None,
+            "p25_hours": None,
+            "p50_hours": None,
+            "p75_hours": None,
+            "p90_hours": None,
+            "t_loss_5pct_hours": None,
+            "t_loss_50pct_hours": None,
+            "t_loss_95pct_hours": None,
+            "curve": [{"time_hours": 0.0, "survival": 1.0, "km_mid": 1.0, "ci95_low": 1.0, "ci95_high": 1.0}],
+        }
+
+    finite_points = {0.0}
+    n_right_censored = 0
+    for left_t, right_t, is_cens in intervals:
+        finite_points.add(max(0.0, float(left_t)))
+        if is_cens or not math.isfinite(right_t):
+            n_right_censored += 1
+        else:
+            finite_points.add(max(0.0, float(right_t)))
+    if max_horizon_hours is not None and max_horizon_hours > 0.0:
+        finite_points.add(float(max_horizon_hours))
+
+    grid = sorted(finite_points)
+    # Build elementary intervals I_j = (grid[j], grid[j+1]] plus tail (grid[-1], inf).
+    num_finite_intervals = max(0, len(grid) - 1)
+    num_bins = num_finite_intervals + 1
+
+    compatible_bins: List[List[int]] = []
+    for left_t, right_t, is_cens in intervals:
+        bins_for_i: List[int] = []
+        eff_right = math.inf if is_cens else float(right_t)
+        for j in range(num_finite_intervals):
+            low_b, high_b = grid[j], grid[j + 1]
+            if left_t <= low_b + 1e-12 and high_b <= eff_right + 1e-12:
+                bins_for_i.append(j)
+        if not math.isfinite(eff_right):
+            bins_for_i.append(num_finite_intervals)
+        if not bins_for_i:
+            # Fallback to nearest finite bin containing midpoint when intervals are degenerate.
+            mid = left_t if not math.isfinite(eff_right) else 0.5 * (left_t + eff_right)
+            best_j = min(range(num_finite_intervals), key=lambda idx: abs(0.5 * (grid[idx] + grid[idx + 1]) - mid), default=num_finite_intervals)
+            bins_for_i.append(best_j)
+        compatible_bins.append(bins_for_i)
+
+    # Turnbull EM estimation of failure probability mass vector p.
+    probs = [1.0 / num_bins] * num_bins
+    for _ in range(max_em_iter):
+        new_probs = [0.0] * num_bins
+        for bins_for_i in compatible_bins:
+            denom = sum(probs[j] for j in bins_for_i)
+            if denom <= 0.0:
+                share = 1.0 / len(bins_for_i)
+                for j in bins_for_i:
+                    new_probs[j] += share
+            else:
+                for j in bins_for_i:
+                    new_probs[j] += probs[j] / denom
+        new_probs = [val / n_subjects for val in new_probs]
+        max_delta = max(abs(a - b) for a, b in zip(new_probs, probs))
+        probs = new_probs
+        if max_delta < 1e-7:
+            break
+
+    # Midpoint Kaplan-Meier with Greenwood 95% confidence band.
+    mid_subjects: List[Tuple[float, bool]] = []
+    for left_t, right_t, is_cens in intervals:
+        if is_cens or not math.isfinite(right_t):
+            mid_subjects.append((left_t, False))
+        else:
+            mid_subjects.append((0.5 * (left_t + right_t), True))
+
+    def _km_at_time(t_eval: float) -> Tuple[float, float, float]:
+        event_times = sorted({st for st, is_fail in mid_subjects if is_fail and st <= t_eval + 1e-9})
+        surv = 1.0
+        greenwood = 0.0
+        for st in event_times:
+            at_risk = sum(1 for subj_t, _ in mid_subjects if subj_t >= st - 1e-9)
+            fails = sum(1 for subj_t, is_fail in mid_subjects if is_fail and abs(subj_t - st) <= 1e-9)
+            if at_risk <= 0:
+                continue
+            surv *= 1.0 - (fails / at_risk)
+            if at_risk > fails:
+                greenwood += fails / (at_risk * (at_risk - fails))
+        se = surv * math.sqrt(max(0.0, greenwood))
+        return surv, max(0.0, surv - 1.959964 * se), min(1.0, surv + 1.959964 * se)
+
+    curve: List[Dict[str, float]] = []
+    cum_fail = 0.0
+    for idx, t_val in enumerate(grid):
+        if idx > 0:
+            cum_fail += probs[idx - 1]
+        surv_turnbull = max(0.0, min(1.0, 1.0 - cum_fail))
+        km_mid, ci_lo, ci_hi = _km_at_time(t_val)
+        curve.append(
+            {
+                "time_hours": round(t_val, 4),
+                "survival": round(surv_turnbull, 6),
+                "km_mid": round(km_mid, 6),
+                "ci95_low": round(ci_lo, 6),
+                "ci95_high": round(ci_hi, 6),
+            }
+        )
+
+    # Restricted Mean Survival Time (trapezoidal / step integral across grid).
+    rmst = 0.0
+    for idx in range(1, len(curve)):
+        dt = curve[idx]["time_hours"] - curve[idx - 1]["time_hours"]
+        rmst += 0.5 * (curve[idx]["survival"] + curve[idx - 1]["survival"]) * dt
+
+    return {
+        "n_subjects": n_subjects,
+        "n_right_censored": n_right_censored,
+        "n_events": n_subjects - n_right_censored,
+        "rmst_hours": round(rmst, 4),
+        "p10_hours": _linear_interp_quantile(curve, 0.90),
+        "p25_hours": _linear_interp_quantile(curve, 0.75),
+        "p50_hours": _linear_interp_quantile(curve, 0.50),
+        "p75_hours": _linear_interp_quantile(curve, 0.25),
+        "p90_hours": _linear_interp_quantile(curve, 0.10),
+        "t_loss_5pct_hours": _linear_interp_quantile(curve, 0.95),
+        "t_loss_50pct_hours": _linear_interp_quantile(curve, 0.50),
+        "t_loss_95pct_hours": _linear_interp_quantile(curve, 0.05),
+        "curve": curve,
+    }
+
+
+def estimate_minimum_republish_intervals(
+    cohort_summaries: Sequence[Dict[str, Any]],
+    targets: Sequence[float] = (0.95, 0.99, 0.999),
+) -> List[Dict[str, Any]]:
+    """
+    Determine maximum safe republish intervals satisfying target availability SLOs.
+
+    Evaluates each ``(transport, strategy, rs_k, rs_n)`` group and selects the largest
+    tested republish interval meeting ``availability_rate >= target``, falling back to
+    the tightest tested interval or control ``t_loss_alpha`` bound when needed.
+    """
+    by_group: Dict[Tuple[str, str, int, int], List[Dict[str, Any]]] = defaultdict(list)
+    controls: Dict[Tuple[str, int, int], Dict[str, Any]] = {}
+    for entry in cohort_summaries:
+        key = (str(entry["transport"]), str(entry["strategy"]), int(entry["rs_k"]), int(entry["rs_n"]))
+        if entry["strategy"] == "none":
+            controls[(str(entry["transport"]), int(entry["rs_k"]), int(entry["rs_n"]))] = entry
+        else:
+            by_group[key].append(entry)
+
+    recommendations: List[Dict[str, Any]] = []
+    for (transport, strategy, rs_k, rs_n), items in sorted(by_group.items()):
+        ordered = sorted(items, key=lambda c: float(c["republish_interval_hours"]))
+        ctrl = controls.get((transport, rs_k, rs_n)) or controls.get((transport, 1, 1))
+        for target_avail in targets:
+            # Largest interval achieving empirical availability >= target_avail.
+            passing = [c for c in ordered if float(c["availability_rate"]) >= target_avail]
+            if passing:
+                chosen = max(passing, key=lambda c: float(c["republish_interval_hours"]))
+                status = "EMPIRICAL_ACHIEVED"
+            else:
+                chosen = max(ordered, key=lambda c: (float(c["availability_rate"]), -float(c["republish_interval_hours"])))
+                status = "BEST_EFFORT_BELOW_SLO"
+
+            control_bound_h: Optional[float] = None
+            if ctrl:
+                if abs(target_avail - 0.95) < 1e-6:
+                    control_bound_h = ctrl.get("survival", {}).get("t_loss_5pct_hours")
+                elif ctrl.get("survival", {}).get("curve"):
+                    control_bound_h = _linear_interp_quantile(ctrl["survival"]["curve"], target_avail)
+
+            recommendations.append(
+                {
+                    "transport": transport,
+                    "strategy": strategy,
+                    "rs_k": rs_k,
+                    "rs_n": rs_n,
+                    "target_availability": target_avail,
+                    "recommended_interval_hours": float(chosen["republish_interval_hours"]),
+                    "empirical_availability": float(chosen["availability_rate"]),
+                    "ci95_low": float(chosen["availability_ci95_low"]),
+                    "ci95_high": float(chosen["availability_ci95_high"]),
+                    "control_ttl_bound_hours": control_bound_h,
+                    "bytes_per_day_per_msg": float(chosen["bytes_per_day_per_msg"]),
+                    "queries_per_day_per_msg": float(chosen["queries_per_day_per_msg"]),
+                    "status": status,
+                }
+            )
+    return recommendations
+
+
+def analyze_longitudinal_campaign(
+    state_dir: Path | str,
+    output_dir: Optional[Path | str] = None,
+) -> Dict[str, Any]:
+    """
+    Analyze a Tier 4 longitudinal DHT campaign and generate manifest, LaTeX tables, and reports.
+    """
+    base_dir = Path(state_dir)
+    out_dir = Path(output_dir) if output_dir else (base_dir / "results")
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    state_path = base_dir / "campaign_state.json"
+    obs_path = base_dir / "observations.csv"
+    rep_path = base_dir / "republish_events.csv"
+
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    campaign_id = str(state["campaign_id"])
+    obs_bytes = obs_path.read_bytes() if obs_path.exists() else b""
+    rep_bytes = rep_path.read_bytes() if rep_path.exists() else b""
+    obs_sha = hashlib.sha256(obs_bytes).hexdigest()
+    rep_sha = hashlib.sha256(rep_bytes).hexdigest()
+
+    obs_rows: List[Dict[str, Any]] = list(csv.DictReader(obs_path.open("r", encoding="utf-8"))) if obs_path.exists() else []
+    rep_rows: List[Dict[str, Any]] = list(csv.DictReader(rep_path.open("r", encoding="utf-8"))) if rep_path.exists() else []
+
+    max_elapsed = max((float(r.get("elapsed_hours", 0.0)) for r in obs_rows), default=float(state.get("duration_days", 7.0)) * 24.0)
+    duration_days_actual = max(1e-6, max_elapsed / 24.0)
+
+    # Copy canonical raw CSV snapshots into output_dir if writing outside state_dir.
+    manifest = {
+        "campaign_id": campaign_id,
+        "environment": state.get("environment", "live"),
+        "start_utc": state.get("start_utc"),
+        "end_utc": state.get("end_utc"),
+        "completed_utc": state.get("completed_utc"),
+        "duration_days_configured": state.get("duration_days"),
+        "sample_interval_minutes": state.get("sample_interval_minutes"),
+        "transports": state.get("transports", []),
+        "observations_file": obs_path.name,
+        "observations_sha256": obs_sha,
+        "observation_rows": len(obs_rows),
+        "republish_events_file": rep_path.name,
+        "republish_events_sha256": rep_sha,
+        "republish_rows": len(rep_rows),
+    }
+    (out_dir / "campaign_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+    # Group observations by (cohort_id, transport).
+    obs_by_ct: Dict[Tuple[str, str], List[Dict[str, Any]]] = defaultdict(list)
+    for row in obs_rows:
+        obs_by_ct[(str(row["cohort_id"]), str(row["transport"]))].append(row)
+
+    rep_by_ct: Dict[Tuple[str, str], List[Dict[str, Any]]] = defaultdict(list)
+    for row in rep_rows:
+        rep_by_ct[(str(row["cohort_id"]), str(row["transport"]))].append(row)
+
+    cohort_summaries: List[Dict[str, Any]] = []
+    for (cohort_id, transport), rows in sorted(obs_by_ct.items()):
+        sample0 = rows[0]
+        strategy = str(sample0["strategy"])
+        interval_h = float(sample0["republish_interval_hours"])
+        rs_k = int(sample0["rs_k"])
+        rs_n = int(sample0["rs_n"])
+
+        # Deduplicate to message-per-sample-index for availability rate & latency.
+        msg_samples: Dict[Tuple[str, int], Tuple[int, float]] = {}
+        for row in rows:
+            m_key = (str(row["msg_id"]), int(row["sample_index"]))
+            recov = int(float(row.get("msg_recoverable", 0)))
+            lat = float(row.get("latency_ms", 0.0))
+            if m_key not in msg_samples:
+                msg_samples[m_key] = (recov, lat)
+            else:
+                prev_r, prev_l = msg_samples[m_key]
+                msg_samples[m_key] = (max(prev_r, recov), min(prev_l, lat) if recov else max(prev_l, lat))
+
+        post_init = [val for (_, sidx), val in msg_samples.items() if sidx > 0]
+        eval_samples = post_init if post_init else list(msg_samples.values())
+        n_probes = len(eval_samples)
+        n_ok = sum(val[0] for val in eval_samples)
+        avail = (n_ok / n_probes) if n_probes else 0.0
+        ci_lo, ci_hi = _wilson_ci95(n_ok, n_probes)
+        latencies = sorted(val[1] for val in eval_samples if val[1] > 0.0)
+
+        intervals, init_fails = extract_interval_censored_lifetimes(rows, use_message_recovery=True)
+        survival = compute_interval_censored_km(intervals, max_horizon_hours=max_elapsed)
+
+        # Cost accounting across republish events for this (cohort_id, transport).
+        r_events = rep_by_ct.get((cohort_id, transport), [])
+        n_msgs = len({str(row["msg_id"]) for row in rows}) or 1
+        total_put_bytes = sum(float(e.get("bytes_sent", 0.0)) for e in r_events)
+        total_put_queries = sum(float(e.get("queries_sent", 0.0)) for e in r_events)
+        total_puts = len(r_events)
+
+        cohort_summaries.append(
+            {
+                "cohort_id": cohort_id,
+                "transport": transport,
+                "strategy": strategy,
+                "republish_interval_hours": interval_h,
+                "rs_k": rs_k,
+                "rs_n": rs_n,
+                "n_messages": n_msgs,
+                "n_probes": n_probes,
+                "initial_publish_failures": init_fails,
+                "availability_rate": round(avail, 6),
+                "availability_ci95_low": round(ci_lo, 6),
+                "availability_ci95_high": round(ci_hi, 6),
+                "latency_p50_ms": round(_percentile(latencies, 0.50), 2),
+                "latency_p95_ms": round(_percentile(latencies, 0.95), 2),
+                "bytes_per_day_per_msg": round((total_put_bytes / n_msgs) / duration_days_actual, 2),
+                "queries_per_day_per_msg": round((total_put_queries / n_msgs) / duration_days_actual, 2),
+                "puts_per_day_per_msg": round((total_puts / n_msgs) / duration_days_actual, 2),
+                "survival": survival,
+            }
+        )
+
+    thresholds = estimate_minimum_republish_intervals(cohort_summaries)
+    summary: Dict[str, Any] = {
+        "campaign_id": campaign_id,
+        "manifest": manifest,
+        "max_elapsed_hours": round(max_elapsed, 4),
+        "cohorts": cohort_summaries,
+        "min_republish_thresholds": thresholds,
+    }
+
+    (out_dir / "campaign_analysis_summary.json").write_text(
+        json.dumps(summary, indent=2) + "\n", encoding="utf-8"
+    )
+
+    # Generate 3 standalone LaTeX booktabs tables + full campaign_report.tex + campaign_report.md.
+    def _fmt_opt(val: Optional[float], unit: str = "") -> str:
+        return "---" if val is None else f"{val:.2f}{unit}"
+
+    ctrl_lines = [
+        "\\begin{table}[htbp]",
+        "\\centering",
+        "\\caption{Control cohort packet TTL distribution without republishing (Turnbull interval-censored estimator).}",
+        "\\label{tab:control-ttl}",
+        "\\begin{tabular}{llrrrrrrr}",
+        "\\toprule",
+        "Cohort & Transport & RMST (h) & $p_{10}$ (h) & $p_{25}$ (h) & Median (h) & $p_{75}$ (h) & $t_{5\\%\\text{ loss}}$ (h) & $t_{95\\%\\text{ loss}}$ (h) \\\\",
+        "\\midrule",
+    ]
+    for c in cohort_summaries:
+        if c["strategy"] != "none":
+            continue
+        s = c["survival"]
+        ctrl_lines.append(
+            f"\\texttt{{{_tex_escape(c['cohort_id'])}}} & \\texttt{{{_tex_escape(c['transport'])}}} & "
+            f"{s['rmst_hours']:.2f} & {_fmt_opt(s['p10_hours'])} & {_fmt_opt(s['p25_hours'])} & "
+            f"{_fmt_opt(s['p50_hours'])} & {_fmt_opt(s['p75_hours'])} & "
+            f"{_fmt_opt(s['t_loss_5pct_hours'])} & {_fmt_opt(s['t_loss_95pct_hours'])} \\\\"
+        )
+    ctrl_lines.extend(["\\bottomrule", "\\end{tabular}", "\\end{table}", ""])
+    table_ctrl_tex = "\n".join(ctrl_lines)
+    (out_dir / "table_control_ttl_distribution.tex").write_text(table_ctrl_tex, encoding="utf-8")
+
+    rep_lines = [
+        "\\begin{table}[htbp]",
+        "\\centering",
+        "\\caption{Message availability and bandwidth cost across republishing intervals and RS redundancy levels.}",
+        "\\label{tab:republish-scenarios}",
+        "\\begin{tabular}{lllrrrrr}",
+        "\\toprule",
+        "Cohort & Transport & Interval (h) & Avail. (95\\% CI) & $p_{95}$ Lat. (ms) & PUTs/day & KB/day & Queries/day \\\\",
+        "\\midrule",
+    ]
+    for c in cohort_summaries:
+        ci_str = f"{c['availability_rate']*100:.1f}\\% [{c['availability_ci95_low']*100:.1f}, {c['availability_ci95_high']*100:.1f}]"
+        rep_lines.append(
+            f"\\texttt{{{_tex_escape(c['cohort_id'])}}} & \\texttt{{{_tex_escape(c['transport'])}}} & "
+            f"{c['republish_interval_hours']:.1f} & {ci_str} & {c['latency_p95_ms']:.1f} & "
+            f"{c['puts_per_day_per_msg']:.2f} & {c['bytes_per_day_per_msg']/1024.0:.2f} & {c['queries_per_day_per_msg']:.1f} \\\\"
+        )
+    rep_lines.extend(["\\bottomrule", "\\end{tabular}", "\\end{table}", ""])
+    table_rep_tex = "\n".join(rep_lines)
+    (out_dir / "table_republish_scenarios.tex").write_text(table_rep_tex, encoding="utf-8")
+
+    thr_lines = [
+        "\\begin{table}[htbp]",
+        "\\centering",
+        "\\caption{Minimum required republishing frequencies for 95\\%, 99\\%, and 99.9\\% message availability SLOs.}",
+        "\\label{tab:min-republish-thresholds}",
+        "\\begin{tabular}{llrrrrr}",
+        "\\toprule",
+        "Transport / Strategy & Target SLO & Max Interval (h) & Emp. Avail. & Control $t_{\\alpha}$ (h) & KB/day & Queries/day \\\\",
+        "\\midrule",
+    ]
+    for t in thresholds:
+        label = f"{t['transport']}/{t['strategy']} ({t['rs_k']}/{t['rs_n']})"
+        thr_lines.append(
+            f"\\texttt{{{_tex_escape(label)}}} & {t['target_availability']*100:.1f}\\% & "
+            f"{t['recommended_interval_hours']:.1f} & {t['empirical_availability']*100:.2f}\\% & "
+            f"{_fmt_opt(t['control_ttl_bound_hours'])} & {t['bytes_per_day_per_msg']/1024.0:.2f} & "
+            f"{t['queries_per_day_per_msg']:.1f} \\\\"
+        )
+    thr_lines.extend(["\\bottomrule", "\\end{tabular}", "\\end{table}", ""])
+    table_thr_tex = "\n".join(thr_lines)
+    (out_dir / "table_min_republish_thresholds.tex").write_text(table_thr_tex, encoding="utf-8")
+
+    report_tex = "\n".join(
+        [
+            "\\documentclass[11pt,a4paper]{article}",
+            "\\usepackage[margin=2.2cm]{geometry}",
+            "\\usepackage{booktabs}",
+            "\\usepackage{amsmath}",
+            "\\usepackage{hyperref}",
+            f"\\title{{PQChat.DHT Longitudinal DHT Survival Study ({_tex_escape(campaign_id)})}}",
+            "\\author{PQChat.DHT Automated Tier-4 Research Pipeline}",
+            "\\date{\\today}",
+            "\\begin{document}",
+            "\\maketitle",
+            "\\section{Control TTL Distribution}",
+            table_ctrl_tex,
+            "\\section{Republishing Strategy Comparison}",
+            table_rep_tex,
+            "\\section{Minimum Republishing Thresholds}",
+            table_thr_tex,
+            "\\end{document}",
+            "",
+        ]
+    )
+    (out_dir / "campaign_report.tex").write_text(report_tex, encoding="utf-8")
+
+    md_lines = [
+        f"# Longitudinal DHT Study Report: `{campaign_id}`",
+        "",
+        f"- **Environment:** `{manifest['environment']}`",
+        f"- **Window:** `{manifest['start_utc']}` -> `{manifest['completed_utc'] or manifest['end_utc']}` (`{max_elapsed:.2f} h` observed)",
+        f"- **Observations:** `{manifest['observation_rows']}` rows (`sha256:{obs_sha[:12]}...`)",
+        f"- **Republish Events:** `{manifest['republish_rows']}` rows (`sha256:{rep_sha[:12]}...`)",
+        "",
+        "## Control Cohorts (No Republishing)",
+        "",
+        "| Cohort | Transport | RMST (h) | Median TTL (h) | $t_{5\\%\\text{ loss}}$ (h) | $t_{95\\%\\text{ loss}}$ (h) |",
+        "| :--- | :--- | ---: | ---: | ---: | ---: |",
+    ]
+    for c in cohort_summaries:
+        if c["strategy"] != "none":
+            continue
+        s = c["survival"]
+        md_lines.append(
+            f"| `{c['cohort_id']}` | `{c['transport']}` | {s['rmst_hours']:.2f} | "
+            f"{_fmt_opt(s['p50_hours'])} | {_fmt_opt(s['t_loss_5pct_hours'])} | {_fmt_opt(s['t_loss_95pct_hours'])} |"
+        )
+    md_lines.extend(
+        [
+            "",
+            "## Minimum Republishing Thresholds",
+            "",
+            "| Transport / Strategy | RS | Target SLO | Max Interval (h) | Emp. Avail. | KB/day | Queries/day | Status |",
+            "| :--- | :---: | ---: | ---: | ---: | ---: | ---: | :--- |",
+        ]
+    )
+    for t in thresholds:
+        md_lines.append(
+            f"| `{t['transport']}` / `{t['strategy']}` | `{t['rs_k']}/{t['rs_n']}` | "
+            f"{t['target_availability']*100:.1f}% | {t['recommended_interval_hours']:.1f} | "
+            f"{t['empirical_availability']*100:.2f}% | {t['bytes_per_day_per_msg']/1024.0:.2f} | "
+            f"{t['queries_per_day_per_msg']:.1f} | `{t['status']}` |"
+        )
+    (out_dir / "campaign_report.md").write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+
+    return summary
 
 
 def main(argv: Optional[List[str]] = None) -> int:

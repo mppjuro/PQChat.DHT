@@ -12,20 +12,36 @@ bash docs/formal/run_verification.sh
 
 The models abstract cryptographic primitives and wall-clock timing. Android behavior, traffic analysis, implementation defects and real network performance are evaluated separately.
 
-## Local checks
+## Local checks (Tier 1 Equivalent)
 
 ```bash
-./gradlew lintDebug
-./gradlew testDebugUnitTest
-./gradlew testDebugUnitTest -DrunSlowTests=true
+./gradlew :app:lintDebug :app:detektCheck :app:ktlintCheck
+./gradlew testDebugUnitTest jacocoDebugUnitTestReport -DuseFakeDht=true -DrunRealDhtTests=false
+python scripts/summarize_jacoco.py --xml app/build/reports/jacoco/jacocoDebugUnitTestReport/jacocoDebugUnitTestReport.xml --summary-out build/jacoco-summary.md --require-nonzero-lines
+python -m pytest -v
+python docs/formal/check_conformance.py
 python scripts/check_language_unification.py
 ```
 
-The JVM suite includes known-answer tests for ML-KEM-512, SQIsign verification and tampering tests, DHT and bencode tests, and Tor fail-closed tests. Nightly CI also exercises Jazzer fuzzing, live DHT integration and statistical simulations. The [subsystem index](../AGENTS.md) maps changes to targeted JVM suites.
+The Tier 1 suite runs exclusively against simulated DHT (`FakeDht`) with zero live DHT traffic. It validates ML-KEM-512 known-answer tests, SQIsign signatures, bencode bounds, Tor fail-closed guards, JaCoCo line/branch coverage, Detekt/ktlint static rules, and ProVerif-to-code conformance (`check_conformance.py`). The [subsystem index](../AGENTS.md) maps changes to targeted JVM suites.
+
+## Byzantine & Emulated DHT Testbed (Tier 2 Equivalent)
+
+Tier 2 exercises an isolated multi-node BEP-44 + local Go `libp2p` + Tor cluster with adversarial fault injection before any live network release runs:
+
+- **Silent Drop / Lying Storage (`ack_and_drop`, `ack_and_evict_on_get`):** Nodes return valid KRPC PUT ACKs without persisting records (detected and penalized by `Bep44MutableStorage` post-PUT verification audit).
+- **Data Tampering & Stale Replay (`data_tampering`, `stale_replay`):** Nodes mutate values or serve superseded sequence numbers (`seq`), rejected by Ed25519 signature + monotonicity checks.
+- **Sybil / Eclipse / Blackhole Routing:** Colluding peers poison `nodes` responses with dead or colluding endpoints; mitigated by subnet diversification and dual-stack failover.
+- **Churn, Packet Loss, Delays & Restrictive NAT:** Periodic node restarts, UDP drops, latency jitter, and symmetric NAT pinhole timeouts verified via Reed-Solomon ($k$-of-$n$), Poisson scheduling, and `BlindRepublishPool`.
+
+```bash
+python tools/dht_harness/byzantine_dht_harness.py --all-scenarios --output-dir build/byzantine-harness
+./gradlew testDebugUnitTest -DrunSlowTests=true -DrunNightlyTests=true -DuseFakeDht=false -DrunRealDhtTests=false
+```
 
 ## Emulator fault injection
 
-The nightly scenario uses two disposable, headless Android emulators and an isolated network testbed. It cuts the specific ports used by the primary route, checks that the rule intercepted traffic, and verifies both backend attempts and the recipient's UI.
+The nightly scenario uses headless Android emulators across API `29`, `33`, and `35` against the local Byzantine DHT cluster, adding `monkey` UI fuzzing, Doze Mode verification, and automated Logcat leak auditing (`scripts/audit_logcat_security.py`). It also validates physical coordinate gestures and transport port cutovers:
 
 | Fault | Required evidence |
 | --- | --- |
@@ -33,12 +49,13 @@ The nightly scenario uses two disposable, headless Android emulators and an isol
 | Direct libp2p TCP unavailable | The failed attachment switches to distinct DHT chunks. Voice checks require the failed segment batch to be accounted for. |
 | Port rules removed | New text and image sends return to their preferred routes. |
 
-The touch scenario injects physical coordinate gestures using screen size, density and system insets. It verifies the effects through the rendered chat state and exercises off-target gestures to check that they leave the draft unsent.
-
-Run the following command after configuring the emulators and testbed as in the [nightly workflow](../.github/workflows/nightly.yml).
-
 ```bash
 python tools/e2e_emulator_orchestrator.py --nodes 2 --transport-faults --output-dir build/e2e-transport-faults
 ```
+
+## Tier 3 Live DHT Release & Tier 4 Thesis Research Campaign
+
+- **Tier 3 ([`live_dht_release.yml`](../.github/workflows/live_dht_release.yml)):** Manual-only sequential 4-phase validation against the live Mainline DHT, libp2p, and Tor networks (`max-parallel: 1`, `live-dht-single-execution` lock) gating signed APK release publication and SHA-256 verification.
+- **Tier 4 ([`research_dht_study.yml`](../.github/workflows/research_dht_study.yml) + [`research_dht_ticker.yml`](../.github/workflows/research_dht_ticker.yml)):** Multi-day live longitudinal survival campaign (default 7 days, 30 min sampling) backed by the orphan `research-campaign-state` branch, `tools/dht_harness/research_campaign.py`, Turnbull/Kaplan-Meier survival analysis in `tools/republish_study.py`, and 300 DPI thesis figures in `tools/research_analyzer.py`.
 
 The output includes the scenario report and diagnostic artifacts. The [orchestrator source](../tools/e2e_emulator_orchestrator.py) documents the required APK, emulator serials, and other options.

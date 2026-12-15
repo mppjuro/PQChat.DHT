@@ -156,10 +156,11 @@ def verify_bep44_probe_response(
     expected_payload: Optional[bytes] = None,
     expected_payload_sha256: Optional[str] = None,
     min_seq: int = 1,
+    expected_salt: Optional[bytes] = None,
 ) -> Tuple[bool, str]:
     """
     Strictly verifies a BEP 44 GET response against expected target, public key,
-    probe payload content, sequence number, and Ed25519 signature.
+    probe payload content, sequence number, optional salt, and Ed25519 signature.
     """
     if expected_payload is None and expected_payload_sha256 is None:
         raise ValueError("Either expected_payload or expected_payload_sha256 must be provided")
@@ -182,7 +183,12 @@ def verify_bep44_probe_response(
     if k != expected_pk:
         return False, "KEY_MISMATCH"
 
-    computed_target = ed25519.compute_target(k)
+    resp_salt = body.get(b"salt")
+    salt_bytes = resp_salt if isinstance(resp_salt, bytes) and len(resp_salt) > 0 else None
+    if expected_salt is not None and salt_bytes != expected_salt:
+        return False, "SALT_MISMATCH"
+
+    computed_target = ed25519.compute_target(k, salt_bytes)
     if computed_target != expected_target:
         return False, "TARGET_MISMATCH"
 
@@ -203,7 +209,7 @@ def verify_bep44_probe_response(
     if not isinstance(sig, bytes) or len(sig) != 64:
         return False, "MISSING_OR_INVALID_SIG"
 
-    sign_data = bencode.encode_bep44_sign_data(v, seq)
+    sign_data = bencode.encode_bep44_sign_data(v, seq, salt_bytes)
     if not ed25519.verify(k, sign_data, sig):
         return False, "SIGNATURE_INVALID"
 
@@ -362,8 +368,30 @@ class LiveDhtClient:
         sorted_nodes = sorted(self.routing_table.items(), key=lambda item: xor_distance(item[0], target))
         return [addr for _, addr in sorted_nodes[:k]]
 
-    async def put_record(self, target: bytes, pk: bytes, sk: bytes, v: bytes, seq: int) -> Tuple[bool, float, int]:
-        """Performs BEP 44 mutable PUT across closest nodes."""
+    async def put_record(
+        self,
+        target: bytes,
+        pk: bytes,
+        sk: bytes,
+        v: bytes,
+        seq: int,
+        salt: Optional[bytes] = None,
+    ) -> Tuple[bool, float, int]:
+        """Signs and performs BEP 44 mutable PUT across closest nodes."""
+        sign_data = bencode.encode_bep44_sign_data(v, seq, salt)
+        sig = ed25519.sign(sk, sign_data)
+        return await self.put_presigned_record(target=target, pk=pk, sig=sig, v=v, seq=seq, salt=salt)
+
+    async def put_presigned_record(
+        self,
+        target: bytes,
+        pk: bytes,
+        sig: bytes,
+        v: bytes,
+        seq: int,
+        salt: Optional[bytes] = None,
+    ) -> Tuple[bool, float, int]:
+        """Performs BEP 44 mutable PUT using a pre-computed Ed25519 signature (e.g. BlindRepublishPool)."""
         t0 = time.time()
         closest = self.get_closest_peers(target, k=8)
         if not closest:
@@ -385,20 +413,19 @@ class LiveDhtClient:
         if not peers_with_token:
             return False, (time.time() - t0) * 1000.0, len(closest)
 
-        sign_data = bencode.encode_bep44_sign_data(v, seq)
-        sig = ed25519.sign(sk, sign_data)
-
-        put_tasks = [
-            self.send_query(addr, b"put", {
+        put_tasks = []
+        for addr, token in peers_with_token:
+            put_args: Dict[bytes, Any] = {
                 b"id": self.node_id,
                 b"token": token,
                 b"v": v,
                 b"k": pk,
                 b"seq": seq,
                 b"sig": sig,
-            })
-            for addr, token in peers_with_token
-        ]
+            }
+            if salt:
+                put_args[b"salt"] = salt
+            put_tasks.append(self.send_query(addr, b"put", put_args))
         put_results = await asyncio.gather(*put_tasks, return_exceptions=True)
         rtt_ms = (time.time() - t0) * 1000.0
 
@@ -412,10 +439,11 @@ class LiveDhtClient:
         expected_payload: Optional[bytes] = None,
         expected_payload_sha256: Optional[str] = None,
         min_seq: int = 1,
+        expected_salt: Optional[bytes] = None,
     ) -> Tuple[bool, float, int, int, str]:
         """
         Performs BEP 44 mutable GET and strictly verifies expected target,
-        public key, probe payload content, sequence number, and Ed25519 signature.
+        public key, probe payload content, sequence number, optional salt, and Ed25519 signature.
         """
         t0 = time.time()
         closest = self.get_closest_peers(target, k=8)
@@ -441,6 +469,7 @@ class LiveDhtClient:
                     expected_payload=expected_payload,
                     expected_payload_sha256=expected_payload_sha256,
                     min_seq=min_seq,
+                    expected_salt=expected_salt,
                 )
                 if ok:
                     return True, rtt_ms, len(closest), responded, "NONE"
@@ -448,6 +477,334 @@ class LiveDhtClient:
                     last_failure_reason = reason
 
         return False, rtt_ms, len(closest), responded, last_failure_reason
+
+
+#: Default public libp2p bootstrap TCP endpoints matching ``Libp2pKademliaTransport``.
+DEFAULT_LIBP2P_PEERS: List[Tuple[str, int]] = [
+    ("bootstrap.libp2p.io", 4001),
+    ("ipfs.io", 4001),
+]
+
+#: Magic header identifying PQChat 900-byte signed ``PQL1`` records inside libp2p Kademlia.
+PQL1_MAGIC = b"PQL1"
+#: Protocol identifier for multistream-select 1.0 negotiation.
+LIBP2P_MULTISTREAM = "/multistream/1.0.0"
+#: Protocol identifier for libp2p Kademlia RPCs.
+LIBP2P_KAD = "/ipfs/kad/1.0.0"
+
+
+def _encode_uvarint(value: int) -> bytes:
+    """Encode a non-negative integer as an unsigned LEB128 varint."""
+    out = bytearray()
+    v = int(value)
+    while v >= 0x80:
+        out.append((v & 0x7F) | 0x80)
+        v >>= 7
+    out.append(v & 0x7F)
+    return bytes(out)
+
+
+def _decode_uvarint(data: bytes, pos: int = 0) -> Tuple[int, int]:
+    """Decode an unsigned LEB128 varint starting at ``pos`` and return ``(value, next_pos)``."""
+    result = 0
+    shift = 0
+    while pos < len(data) and shift < 64:
+        b = data[pos]
+        pos += 1
+        result |= (b & 0x7F) << shift
+        if (b & 0x80) == 0:
+            return result, pos
+        shift += 7
+    raise ValueError("Malformed protobuf varint")
+
+
+def _proto_bytes(field_num: int, val: bytes) -> bytes:
+    """Encode a protobuf length-delimited bytes field."""
+    return _encode_uvarint((field_num << 3) | 2) + _encode_uvarint(len(val)) + val
+
+
+def _proto_varint(field_num: int, val: int) -> bytes:
+    """Encode a protobuf varint field."""
+    return _encode_uvarint((field_num << 3) | 0) + _encode_uvarint(val)
+
+
+def encode_pql1_envelope(v: bytes, seq: int, pk: bytes, sig: bytes, salt: Optional[bytes] = None) -> bytes:
+    """Encode a 900-byte BEP-44 payload into a PQChat ``PQL1`` signed libp2p record envelope."""
+    if len(v) != FRAME_PAYLOAD_BYTES:
+        raise ValueError(f"Expected {FRAME_PAYLOAD_BYTES} bytes payload, got {len(v)}")
+    salt_b = salt or b""
+    return (
+        PQL1_MAGIC
+        + struct.pack(">q", seq)
+        + pk
+        + sig
+        + struct.pack(">H", len(salt_b))
+        + salt_b
+        + struct.pack(">H", len(v))
+        + v
+    )
+
+
+def verify_pql1_envelope(
+    raw: bytes,
+    expected_target: bytes,
+    expected_pk: bytes,
+    expected_payload: Optional[bytes] = None,
+    expected_payload_sha256: Optional[str] = None,
+    min_seq: int = 1,
+    expected_salt: Optional[bytes] = None,
+) -> Tuple[bool, str]:
+    """Decode and strictly verify a ``PQL1`` signed record envelope."""
+    min_len = 4 + 8 + 32 + 64 + 2 + 2 + FRAME_PAYLOAD_BYTES
+    if len(raw) < min_len or len(raw) > min_len + 64:
+        return False, "INVALID_ENVELOPE_LENGTH"
+    if raw[:4] != PQL1_MAGIC:
+        return False, "INVALID_PQL1_MAGIC"
+    seq = struct.unpack(">q", raw[4:12])[0]
+    if seq < min_seq:
+        return False, "SEQ_TOO_LOW"
+    pk = raw[12:44]
+    if pk != expected_pk:
+        return False, "KEY_MISMATCH"
+    sig = raw[44:108]
+    salt_len = struct.unpack(">H", raw[108:110])[0]
+    if salt_len > 64 or 110 + salt_len + 2 > len(raw):
+        return False, "INVALID_SALT_LENGTH"
+    salt_b = raw[110:110 + salt_len] if salt_len > 0 else None
+    if expected_salt is not None and salt_b != expected_salt:
+        return False, "SALT_MISMATCH"
+    v_len = struct.unpack(">H", raw[110 + salt_len:112 + salt_len])[0]
+    if v_len != FRAME_PAYLOAD_BYTES or 112 + salt_len + v_len != len(raw):
+        return False, "PAYLOAD_LENGTH_MISMATCH"
+    v = raw[112 + salt_len:]
+    if ed25519.compute_target(pk, salt_b) != expected_target:
+        return False, "TARGET_MISMATCH"
+    if expected_payload is not None and v != expected_payload:
+        return False, "PAYLOAD_MISMATCH"
+    if expected_payload_sha256 is not None and hashlib.sha256(v).hexdigest() != expected_payload_sha256.lower():
+        return False, "PAYLOAD_HASH_MISMATCH"
+    if not ed25519.verify(pk, bencode.encode_bep44_sign_data(v, seq, salt_b), sig):
+        return False, "SIGNATURE_INVALID"
+    return True, "OK"
+
+
+def _parse_kad_get_value(rpc_bytes: bytes) -> Optional[bytes]:
+    """Extract the serialized ``KadRecord.value`` bytes from a protobuf ``/ipfs/kad/1.0.0`` response."""
+    pos = 0
+    rec_chunk: Optional[bytes] = None
+    while pos < len(rpc_bytes):
+        tag, pos = _decode_uvarint(rpc_bytes, pos)
+        field_num = tag >> 3
+        wire_type = tag & 0x7
+        if wire_type == 0:
+            _, pos = _decode_uvarint(rpc_bytes, pos)
+        elif wire_type == 2:
+            ln, pos = _decode_uvarint(rpc_bytes, pos)
+            chunk = rpc_bytes[pos:pos + ln]
+            pos += ln
+            if field_num == 3:
+                rec_chunk = chunk
+        else:
+            return None
+    if not rec_chunk:
+        return None
+    rpos = 0
+    while rpos < len(rec_chunk):
+        tag, rpos = _decode_uvarint(rec_chunk, rpos)
+        field_num = tag >> 3
+        wire_type = tag & 0x7
+        if wire_type == 0:
+            _, rpos = _decode_uvarint(rec_chunk, rpos)
+        elif wire_type == 2:
+            ln, rpos = _decode_uvarint(rec_chunk, rpos)
+            chunk = rec_chunk[rpos:rpos + ln]
+            rpos += ln
+            if field_num == 2:
+                return chunk
+        else:
+            return None
+    return None
+
+
+class AsyncRateLimiter:
+    """Async token-pacing rate limiter preventing public DHT query bursts."""
+
+    def __init__(self, qps: float = 4.0):
+        """Initialize the rate limiter with a maximum query rate in queries per second."""
+        #: Minimum delay in seconds between consecutive paced operations.
+        self.min_interval = (1.0 / qps) if qps > 0 else 0.0
+        #: Monotonic timestamp of the most recently permitted operation.
+        self._last_ts = 0.0
+
+    async def wait(self) -> None:
+        """Sleep if needed so consecutive operations respect ``min_interval``."""
+        if self.min_interval <= 0.0:
+            return
+        now = time.monotonic()
+        delta = now - self._last_ts
+        if delta < self.min_interval:
+            await asyncio.sleep(self.min_interval - delta)
+        self._last_ts = time.monotonic()
+
+
+class LiveLibp2pProbeClient:
+    """Async TCP client speaking ``/multistream/1.0.0`` + ``/ipfs/kad/1.0.0`` for PQChat ``PQL1`` probes."""
+
+    def __init__(self, peers: Optional[List[Tuple[str, int]]] = None, timeout: float = 8.0):
+        """Initialize the libp2p probe client with target ``(host, port)`` endpoints and timeout."""
+        #: Target libp2p peer ``(host, port)`` endpoints.
+        self.peers: List[Tuple[str, int]] = list(peers or DEFAULT_LIBP2P_PEERS)
+        #: Per-connection TCP/handshake timeout in seconds.
+        self.timeout = timeout
+        #: Reachable peer endpoints verified during bootstrap probing.
+        self.active_peers: List[Tuple[str, int]] = []
+
+    async def start(self) -> None:
+        """Initialize client state before probing libp2p endpoints."""
+        self.active_peers = []
+
+    def close(self) -> None:
+        """Release any transient peer state held by the libp2p probe client."""
+        self.active_peers = []
+
+    async def _send_kad_rpc(self, peer: Tuple[str, int], rpc_payload: bytes) -> Optional[bytes]:
+        """Open a TCP stream, negotiate ``/ipfs/kad/1.0.0``, send ``rpc_payload``, and read the reply."""
+        host, port = peer
+        writer = None
+        try:
+            reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=self.timeout)
+
+            async def _write_frame(data: bytes) -> None:
+                writer.write(_encode_uvarint(len(data)) + data)
+                await writer.drain()
+
+            async def _read_frame() -> bytes:
+                # Read varint header byte-by-byte
+                val = 0
+                shift = 0
+                for _ in range(5):
+                    b_raw = await asyncio.wait_for(reader.readexactly(1), timeout=self.timeout)
+                    b = b_raw[0]
+                    val |= (b & 0x7F) << shift
+                    if (b & 0x80) == 0:
+                        break
+                    shift += 7
+                if val <= 0 or val > 65536:
+                    raise ValueError(f"Invalid libp2p frame size: {val}")
+                return await asyncio.wait_for(reader.readexactly(val), timeout=self.timeout)
+
+            await _write_frame((LIBP2P_MULTISTREAM + "\n").encode("utf-8"))
+            hdr = (await _read_frame()).decode("utf-8", "ignore").strip()
+            if hdr != LIBP2P_MULTISTREAM:
+                return None
+
+            await _write_frame((LIBP2P_KAD + "\n").encode("utf-8"))
+            ack = (await _read_frame()).decode("utf-8", "ignore").strip()
+            if ack != LIBP2P_KAD:
+                return None
+
+            await _write_frame(rpc_payload)
+            return await _read_frame()
+        except Exception:
+            return None
+        finally:
+            if writer is not None:
+                writer.close()
+                try:
+                    await writer.wait_closed()
+                except Exception:
+                    pass
+
+    async def bootstrap(self) -> int:
+        """Probe configured libp2p peers with ``PING`` and record reachable endpoints."""
+        ping_rpc = _proto_varint(1, 5)
+        tasks = [self._send_kad_rpc(p, ping_rpc) for p in self.peers]
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        self.active_peers = [
+            peer for peer, resp in zip(self.peers, results) if isinstance(resp, bytes) and len(resp) > 0
+        ]
+        return len(self.active_peers)
+
+    async def put_presigned_record(
+        self,
+        target: bytes,
+        pk: bytes,
+        sig: bytes,
+        v: bytes,
+        seq: int,
+        salt: Optional[bytes] = None,
+    ) -> Tuple[bool, float, int]:
+        """Publish a pre-signed ``PQL1`` record to reachable libp2p Kademlia peers."""
+        t0 = time.time()
+        peers = self.active_peers or self.peers
+        if not peers:
+            return False, 0.0, 0
+        kad_key = b"/pqchat/bep44/" + target.hex().encode("ascii")
+        envelope = encode_pql1_envelope(v=v, seq=seq, pk=pk, sig=sig, salt=salt)
+        record_msg = _proto_bytes(1, kad_key) + _proto_bytes(2, envelope)
+        rpc = _proto_varint(1, 0) + _proto_bytes(2, kad_key) + _proto_bytes(3, record_msg)
+        results = await asyncio.gather(*(self._send_kad_rpc(p, rpc) for p in peers), return_exceptions=True)
+        rtt_ms = (time.time() - t0) * 1000.0
+        ok_count = sum(1 for r in results if isinstance(r, bytes) and len(r) > 0)
+        return ok_count > 0, rtt_ms, len(peers)
+
+    async def put_record(
+        self,
+        target: bytes,
+        pk: bytes,
+        sk: bytes,
+        v: bytes,
+        seq: int,
+        salt: Optional[bytes] = None,
+    ) -> Tuple[bool, float, int]:
+        """Sign and publish a ``PQL1`` record to reachable libp2p Kademlia peers."""
+        sig = ed25519.sign(sk, bencode.encode_bep44_sign_data(v, seq, salt))
+        return await self.put_presigned_record(target=target, pk=pk, sig=sig, v=v, seq=seq, salt=salt)
+
+    async def get_record(
+        self,
+        target: bytes,
+        expected_pk: bytes,
+        expected_payload: Optional[bytes] = None,
+        expected_payload_sha256: Optional[str] = None,
+        min_seq: int = 1,
+        expected_salt: Optional[bytes] = None,
+    ) -> Tuple[bool, float, int, int, str]:
+        """Fetch and strictly verify a ``PQL1`` record from reachable libp2p Kademlia peers."""
+        t0 = time.time()
+        peers = self.active_peers or self.peers
+        if not peers:
+            return False, 0.0, 0, 0, "LIBP2P_UNAVAILABLE"
+        kad_key = b"/pqchat/bep44/" + target.hex().encode("ascii")
+        rpc = _proto_varint(1, 1) + _proto_bytes(2, kad_key)
+        results = await asyncio.gather(*(self._send_kad_rpc(p, rpc) for p in peers), return_exceptions=True)
+        rtt_ms = (time.time() - t0) * 1000.0
+
+        responded = 0
+        last_reason = "RETENTION_EXPIRED"
+        for r in results:
+            if not isinstance(r, bytes) or len(r) == 0:
+                continue
+            responded += 1
+            raw_val = _parse_kad_get_value(r)
+            if raw_val is None:
+                continue
+            ok, reason = verify_pql1_envelope(
+                raw=raw_val,
+                expected_target=target,
+                expected_pk=expected_pk,
+                expected_payload=expected_payload,
+                expected_payload_sha256=expected_payload_sha256,
+                min_seq=min_seq,
+                expected_salt=expected_salt,
+            )
+            if ok:
+                return True, rtt_ms, len(peers), responded, "NONE"
+            last_reason = reason
+
+        if responded == 0:
+            return False, rtt_ms, len(peers), 0, "AMBIGUOUS_TIMEOUT"
+        return False, rtt_ms, len(peers), responded, last_reason
 
 
 class MockDhtCluster:

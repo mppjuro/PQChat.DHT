@@ -211,22 +211,19 @@ To validate synthetic curves against physical network behavior, `tools/dht_harne
 
 ## 8. Cloud Measurement Architecture: GitHub Actions
 
-For automated continuous telemetry collection over 24–48 hours and regression testing, a cloud architecture was deployed on GitHub Actions:
+For automated multi-day longitudinal telemetry collection beyond the 6-hour GitHub Actions job limit, a dedicated two-workflow Tier 4 research pipeline is deployed on GitHub Actions:
 
-### 8.1. Workflow `.github/workflows/dht_retention_24h.yml`
+### 8.1. Workflows `.github/workflows/research_dht_study.yml` and `.github/workflows/research_dht_ticker.yml`
 - **Triggers:**
-  - `workflow_dispatch`: Manual execution of measurement series (`publish`, `retrieve`, or `auto`) with parameter $N \ge 300$.
-  - `schedule` (`cron: '0 * * * *'`): Automated query execution every hour.
+  - `research_dht_study.yml` (`workflow_dispatch`): Manual lifecycle control (`start`, `status`, `finalize_now`, `abort`) with configurable `duration_days` (default `7`), `sample_interval_minutes` (default `30`), `cohort_size`, and `transports` (`both`, `bep44`, `libp2p`).
+  - `research_dht_ticker.yml` (`cron: '*/15 * * * *'` + `workflow_dispatch`): Fast-gating ticker with a shared `concurrency` lock that exits in seconds unless `now >= next_sample_utc` or `now >= end_utc`.
 - **Persistent State Relay:**
-  - Because each GitHub Actions runner is an ephemeral virtual machine destroyed after job completion, state is relayed via a dedicated metrics branch: **`metrics-retention`**.
-  - This branch persists seed-free `dht_state.json` with public verification metadata for probe records alongside `metrics_dht_retention_measured.csv`. The workflow uses its configured seed secret separately.
-  - The `publish` step generates $N \ge 300$ records of 900 B each, publishes them to the Mainline DHT, and commits `dht_state.json` to `metrics-retention`.
-  - Hourly `retrieve` runs pull the state, query the Mainline DHT, republish records where enabled, and append rows with `data_source=MEASURED` to the CSV.
+  - Because each GitHub Actions runner is an ephemeral virtual machine destroyed after job completion, state is relayed via the dedicated orphan branch **`research-campaign-state`**.
+  - This branch persists strictly seed-free `campaign_state.json` (verified by `assert_no_private_seeds_in_campaign_state`) alongside raw `observations.csv` and `republish_events.csv` telemetry. Owner republish keys are deterministically re-derived at runtime from the `DHT_PROBE_MASTER_SEED` secret.
+  - Finalization computes Turnbull / Kaplan-Meier interval-censored survival curves, minimum safe republishing intervals (95%, 99%, and 99.9% SLOs), LaTeX `booktabs` tables, and 300 DPI thesis plots, archiving results with an optional PR into `docs/measurements/`.
 - **Public metrics and state:**
-  - Public CSV telemetry files (`metrics_dht_retention_measured.csv`) store strictly aggregated statistics and latency/delivery metrics (`measurement_id, timestamp_epoch_ms, data_source, network_environment, operation, rtt_get_ms, delivery_success, retention_hours, republish_enabled`).
-  - The metrics CSV omits keys, target hashes and payloads. The separate public state file uses probe targets and public verification metadata. Private seeds are excluded from both files.
+  - Public CSV telemetry files (`observations.csv`, `republish_events.csv`, and legacy loopback series `docs/metrics_dht_loopback_measured.csv`) omit message plaintexts and private cryptographic seeds, recording exact UTC probe timestamps to correct cron jitter alongside latency and Reed-Solomon recoverability outcomes.
 
-### 8.2. Integration with Nightly CI (`.github/workflows/nightly.yml`)
-- The `real-dht-measurements` job runs 50 PUT $\to$ GET iterations per profile (WIFI, LTE, RESTRICTIVE_NAT) as a JVM integration test on the GitHub Actions runner.
-- Integration test `RealBep44RemoteIntegrationTest.testRealBep44RemoteFullPercentilesAndDeliverySuccessAcrossProfiles` issues UDP queries to public Mainline DHT, measures full latency percentiles (p50/p90/p99) and delivery success, storing results in `docs/metrics_dht_loopback_measured.csv` labeled `data_source=MEASURED`.
-- The job processes the current CSV and archives the updated report and the four-panel PNG together. Successful nightly releases also attach the chart.
+### 8.2. Nightly Emulation vs. Live Release Verification
+- Automated nightly verification (`.github/workflows/nightly.yml`) runs strictly against an emulated local BEP-44 + Go `libp2p` + Tor cluster with Byzantine fault injection and never hits the live Mainline DHT.
+- Live Mainline DHT end-to-end verification (including `RealBep44RemoteIntegrationTest` and sequential 4-phase live emulator runs) is gated strictly to manual Tier 3 release runs in `.github/workflows/live_dht_release.yml`.
