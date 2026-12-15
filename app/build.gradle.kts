@@ -85,6 +85,7 @@ android {
         versionName = providers.gradleProperty("releaseVersionName").getOrElse("1.0.0")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        testInstrumentationRunnerArguments["timeout_msec"] = "120000"
         val exactResearchMetrics = providers.gradleProperty("pqchatExactResearchMetrics").orNull == "true"
         buildConfigField("boolean", "EXACT_RESEARCH_METRICS", exactResearchMetrics.toString())
         vectorDrawables {

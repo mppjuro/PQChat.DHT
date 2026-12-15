@@ -170,6 +170,18 @@ class FormalConformanceAndWorkflowTests(unittest.TestCase):
         self.assertIn("emulated-byzantine-dht-testbed", nightly_jobs["android-api-matrix-e2e"]["needs"])
         self.assertIn("android-api-matrix-e2e", nightly_jobs["multi-emulator-byzantine-scenarios"]["needs"])
 
+        # Instrumentation timeout watchdog & deferred local DHT stack startup in API matrix
+        app_gradle = (REPO_ROOT / "app" / "build.gradle.kts").read_text(encoding="utf-8")
+        self.assertIn('testInstrumentationRunnerArguments["timeout_msec"]', app_gradle)
+        self.assertIn("timeout ", single_avd_sh)
+        self.assertIn("connectedDebugAndroidTest", single_avd_sh)
+        self.assertIn("-Xmx2048m", single_avd_sh)
+        step_names = [s.get("name", "") for s in api_steps]
+        single_idx = next(i for i, n in enumerate(step_names) if n.startswith("Run Single-AVD Instrumentation Suite"))
+        stack_idx = next(i for i, n in enumerate(step_names) if n == "Start Local Emulated Byzantine DHT + libp2p + Tor Stack")
+        self.assertLess(single_idx, stack_idx)
+        self.assertIn("timeout-minutes", api_steps[single_idx])
+
 
 if __name__ == "__main__":
     unittest.main()

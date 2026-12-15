@@ -13,7 +13,7 @@ adb shell settings put secure show_ime_with_hard_keyboard 1 || true
 adb shell pm enable com.google.android.inputmethod.latin >/dev/null 2>&1 || true
 adb shell pm enable com.android.inputmethod.latin >/dev/null 2>&1 || true
 adb shell settings put global heads_up_notifications_enabled 0 || true
-adb shell cmd notification set_dnd on || true
+adb shell cmd notification set_dnd on >/dev/null 2>&1 || true
 adb shell input keyevent 224 || true
 adb shell wm dismiss-keyguard || true
 adb shell input keyevent 82 || true
@@ -22,10 +22,28 @@ adb shell 'for pkg in com.google.android.settings.intelligence com.android.setti
 adb shell logcat -G 16M || true
 adb shell logcat -c || true
 
+SINGLE_AVD_TIMEOUT="${SINGLE_AVD_TIMEOUT:-15m}"
+(
+  adb logcat -v time -s TestRunner:I 2>/dev/null | grep --line-buffered -E "run started|started:|finished:|failed:|run finished" || true
+) &
+WATCHER_PID=$!
+
 set +e
-./gradlew connectedDebugAndroidTest --continue --stacktrace --warning-mode summary
+timeout --signal=TERM --kill-after=30s "$SINGLE_AVD_TIMEOUT" \
+  ./gradlew --no-daemon connectedDebugAndroidTest \
+    -Dorg.gradle.jvmargs="-Xmx2048m -XX:MaxMetaspaceSize=512m" \
+    --continue --stacktrace --warning-mode summary
 TEST_EXIT=$?
 set -e
+
+pkill -P "$WATCHER_PID" >/dev/null 2>&1 || true
+kill "$WATCHER_PID" >/dev/null 2>&1 || true
+wait "$WATCHER_PID" 2>/dev/null || true
+
+if [ "$TEST_EXIT" -eq 124 ] || [ "$TEST_EXIT" -eq 137 ]; then
+  echo "::error::Single-AVD connectedDebugAndroidTest timed out after ${SINGLE_AVD_TIMEOUT}"
+  adb logcat -d -v time -s TestRunner:V | tail -n 40 || true
+fi
 
 mkdir -p build/single-avd-thesis-screenshots
 adb logcat -d -v threadtime > build/single-avd-logcat.txt || true
