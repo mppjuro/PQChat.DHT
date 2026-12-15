@@ -1687,54 +1687,122 @@ logcat -c
 
     def _find_gallery_image_node(self, filename: str) -> Optional[Tuple[int, int, int, int]]:
         """Finds the staged pairing image tile across Android DocumentsUI and PhotoPicker."""
-        direct = (
-            self.find_node(text=filename)
-            or self.find_node(content_desc=filename)
-            or self.find_node(resource_id="icon_thumbnail")
-            or self.find_node(resource_id="thumbnail")
-            or self.find_node(resource_id="icon_mime_lg")
-        )
-        if direct:
-            return direct
-
         root = self.dump_ui()
         if root is None:
             return None
+
         picker_pkgs = {
             "com.google.android.providers.media.module",
             "com.android.providers.media.module",
             "com.android.documentsui",
             "com.google.android.documentsui",
         }
+        excluded_ids = {
+            "preview_icon",
+            "menu_grid",
+            "menu_list",
+            "option_menu_grid",
+            "option_menu_list",
+            "option_menu_search",
+            "sub_menu_grid",
+            "sub_menu_list",
+            "action_menu_presenter",
+        }
+
+        def _short_id(node: ET.Element) -> str:
+            rid = (node.attrib.get("resource-id") or "").strip()
+            return rid.split("/")[-1].split(":id/")[-1].lower()
+
+        def _is_excluded_picker_chrome(node: ET.Element) -> bool:
+            short_id = _short_id(node)
+            if short_id in excluded_ids or any(tok in short_id for tok in ("preview", "search", "sort", "chip")):
+                return True
+            desc_lower = (node.attrib.get("content-desc") or "").strip().lower()
+            text_lower = (node.attrib.get("text") or "").strip().lower()
+            if desc_lower.startswith((
+                "preview",
+                "grid view",
+                "list view",
+                "sort",
+                "show roots",
+                "more options",
+                "search",
+                "info",
+            )) or desc_lower in ("images", "videos", "audio", "documents"):
+                return True
+            if text_lower in ("images", "videos", "audio", "documents", "large files", "this week", "cancel"):
+                return True
+            return False
+
+        def _valid_bounds(node: ET.Element) -> Optional[Tuple[int, int, int, int]]:
+            bounds = self.parse_bounds(node.attrib.get("bounds", ""))
+            if bounds and bounds[2] > bounds[0] and bounds[3] > bounds[1]:
+                return bounds
+            return None
+
+        # Pass 1: exact thumbnail resource IDs across DocumentsUI (API 29-35) and PhotoPicker.
+        thumb_ids = ("icon_thumb", "icon_thumbnail", "thumbnail", "icon_mime_lg", "icon_mime_sm")
+        for wanted_id in thumb_ids:
+            for node in root.iter("node"):
+                if _is_excluded_picker_chrome(node):
+                    continue
+                if _short_id(node) == wanted_id:
+                    bounds = _valid_bounds(node)
+                    if bounds:
+                        return bounds
+
+        filename_lower = filename.lower()
+
+        # Pass 2: filename match on non-chrome title/item nodes.
         for node in root.iter("node"):
-            pkg = node.attrib.get("package", "")
-            if pkg not in picker_pkgs:
+            if _is_excluded_picker_chrome(node):
                 continue
-            desc = (node.attrib.get("content-desc") or "").strip()
-            text = (node.attrib.get("text") or "").strip()
-            desc_lower = desc.lower()
-            if filename.lower() in desc_lower or filename.lower() in text.lower() or any(
-                tok in desc_lower for tok in ("photo taken", "image", ".png")
-            ):
-                bounds = self.parse_bounds(node.attrib.get("bounds", ""))
+            desc_lower = (node.attrib.get("content-desc") or "").strip().lower()
+            text_lower = (node.attrib.get("text") or "").strip().lower()
+            if filename_lower in text_lower or filename_lower in desc_lower:
+                bounds = _valid_bounds(node)
+                if bounds:
+                    return bounds
+
+        # Pass 3: PhotoPicker / DocumentsUI photo tile description match.
+        for node in root.iter("node"):
+            if _is_excluded_picker_chrome(node):
+                continue
+            if node.attrib.get("package", "") not in picker_pkgs:
+                continue
+            desc_lower = (node.attrib.get("content-desc") or "").strip().lower()
+            if any(tok in desc_lower for tok in ("photo taken", "image", ".png")):
+                bounds = _valid_bounds(node)
+                if bounds and (bounds[2] - bounds[0]) >= 80 and (bounds[3] - bounds[1]) >= 80:
+                    return bounds
+
+        # Pass 4: DocumentsUI item_root or large grid tile fallback.
+        for node in root.iter("node"):
+            if _is_excluded_picker_chrome(node):
+                continue
+            if node.attrib.get("package", "") not in picker_pkgs:
+                continue
+            if _short_id(node) == "item_root":
+                bounds = _valid_bounds(node)
                 if bounds and (bounds[2] - bounds[0]) >= 80 and (bounds[3] - bounds[1]) >= 80:
                     return bounds
 
         for node in root.iter("node"):
-            pkg = node.attrib.get("package", "")
-            if pkg not in picker_pkgs:
+            if _is_excluded_picker_chrome(node):
+                continue
+            if node.attrib.get("package", "") not in picker_pkgs:
                 continue
             cls = node.attrib.get("class", "")
             clickable = node.attrib.get("clickable", "") == "true"
             if cls in ("android.widget.ImageView", "android.widget.FrameLayout") or clickable:
-                bounds = self.parse_bounds(node.attrib.get("bounds", ""))
+                bounds = _valid_bounds(node)
                 if not bounds:
                     continue
                 w = bounds[2] - bounds[0]
                 h = bounds[3] - bounds[1]
                 if (
-                    80 <= w < int(self.screen_width * 0.9)
-                    and 80 <= h < int(self.screen_height * 0.6)
+                    160 <= w < int(self.screen_width * 0.9)
+                    and 160 <= h < int(self.screen_height * 0.6)
                     and bounds[1] >= 150
                     and bounds[3] <= self.screen_height - 100
                 ):
@@ -1801,7 +1869,7 @@ logcat -c
                         if node.attrib.get("package", "") == "org.pqchat.dht":
                             continue
                         btn_text = (node.attrib.get("text") or "").strip()
-                        if btn_text in ("Add", "Done", "Select") or btn_text.startswith("Add ("):
+                        if btn_text in ("Add", "Done", "Select", "Open") or btn_text.startswith("Add ("):
                             confirm_bounds = self.parse_bounds(node.attrib.get("bounds", ""))
                             if confirm_bounds:
                                 self.tap(

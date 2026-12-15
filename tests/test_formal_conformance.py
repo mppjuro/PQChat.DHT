@@ -160,6 +160,16 @@ class FormalConformanceAndWorkflowTests(unittest.TestCase):
         single_avd_sh = (REPO_ROOT / "scripts" / "run_single_avd_tests.sh").read_text(encoding="utf-8")
         self.assertIn("show_ime_with_hard_keyboard 1", single_avd_sh)
 
+        # Tier 2 nightly workflow must run sequentially (one job and one emulator matrix entry at a time)
+        self.assertEqual(nightly_data["concurrency"]["group"], "tier2-nightly-sequential")
+        self.assertEqual(nightly_data["concurrency"]["cancel-in-progress"], False)
+        nightly_jobs = nightly_data["jobs"]
+        self.assertEqual(nightly_jobs["android-api-matrix-e2e"]["strategy"]["max-parallel"], 1)
+        self.assertEqual(nightly_jobs["multi-emulator-byzantine-scenarios"]["strategy"]["max-parallel"], 1)
+        self.assertIn("slow-chaos-and-byzantine-jvm", nightly_jobs["emulated-byzantine-dht-testbed"]["needs"])
+        self.assertIn("emulated-byzantine-dht-testbed", nightly_jobs["android-api-matrix-e2e"]["needs"])
+        self.assertIn("android-api-matrix-e2e", nightly_jobs["multi-emulator-byzantine-scenarios"]["needs"])
+
 
 if __name__ == "__main__":
     unittest.main()

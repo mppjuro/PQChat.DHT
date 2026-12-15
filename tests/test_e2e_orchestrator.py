@@ -241,6 +241,32 @@ class TestE2eOrchestratorAndWorkflows(unittest.TestCase):
             with patch.object(dev, "dump_ui", return_value=docs_xml):
                 self.assertEqual(dev._find_gallery_image_node("pqchat-e2e-abc.png"), (48, 400, 288, 640))
 
+            # API 29 DocumentsUI with chip "Images", corner preview_icon, and icon_thumb tile
+            api29_docs_xml = ET.fromstring(
+                '<hierarchy>'
+                '<node package="com.android.documentsui" text="Images" content-desc="Images" '
+                'bounds="[42,250][260,340]" clickable="true" />'
+                '<node package="com.android.documentsui" resource-id="com.android.documentsui:id/preview_icon" '
+                'content-desc="Preview the file pqchat-e2e-abc.png" bounds="[890,595][1016,721]" clickable="true" />'
+                '<node package="com.android.documentsui" resource-id="com.android.documentsui:id/icon_thumb" '
+                'bounds="[42,460][520,940]" />'
+                '</hierarchy>'
+            )
+            with patch.object(dev, "dump_ui", return_value=api29_docs_xml):
+                self.assertEqual(dev._find_gallery_image_node("pqchat-e2e-abc.png"), (42, 460, 520, 940))
+
+            # API 29 DocumentsUI fallback to item_root when icon_thumb is absent (still skips preview_icon)
+            api29_item_root_xml = ET.fromstring(
+                '<hierarchy>'
+                '<node package="com.android.documentsui" resource-id="com.android.documentsui:id/preview_icon" '
+                'content-desc="Preview the file pqchat-e2e-abc.png" bounds="[890,595][1016,721]" clickable="true" />'
+                '<node package="com.android.documentsui" resource-id="com.android.documentsui:id/item_root" '
+                'bounds="[42,460][520,940]" clickable="true" />'
+                '</hierarchy>'
+            )
+            with patch.object(dev, "dump_ui", return_value=api29_item_root_xml):
+                self.assertEqual(dev._find_gallery_image_node("pqchat-e2e-abc.png"), (42, 460, 520, 940))
+
     def test_scan_pairing_image_uses_mediastore_call_and_dismisses_picker_on_failure(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             img = Path(tmpdir) / "pairing.png"

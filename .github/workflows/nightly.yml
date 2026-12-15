@@ -17,6 +17,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: tier2-nightly-sequential
+  cancel-in-progress: false
+
 env:
   FIREBASE_PROJECT_ID: ${{ secrets.FIREBASE_PROJECT_ID }}
   FIREBASE_APP_ID: ${{ secrets.FIREBASE_APP_ID }}
@@ -76,6 +80,8 @@ jobs:
 
   emulated-byzantine-dht-testbed:
     name: "Local Emulated BEP-44 + libp2p Byzantine DHT Testbed"
+    needs: [slow-chaos-and-byzantine-jvm]
+    if: always() && !cancelled()
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -140,10 +146,13 @@ jobs:
 
   android-api-matrix-e2e:
     name: "Emulated DHT E2E + UI Fuzzing (API ${{ matrix.api_level }})"
+    needs: [emulated-byzantine-dht-testbed]
+    if: always() && !cancelled()
     runs-on: ubuntu-latest
     timeout-minutes: 85
     strategy:
       fail-fast: false
+      max-parallel: 1
       matrix:
         api_level: [ "29", "33", "35" ]
     steps:
@@ -255,10 +264,13 @@ jobs:
 
   multi-emulator-byzantine-scenarios:
     name: "Multi-Emulator E2E — ${{ matrix.label }}"
+    needs: [android-api-matrix-e2e]
+    if: always() && !cancelled()
     runs-on: ubuntu-latest
     timeout-minutes: 85
     strategy:
       fail-fast: false
+      max-parallel: 1
       matrix:
         include:
           - label: "Byzantine Lying Storage (ACK-and-drop)"
