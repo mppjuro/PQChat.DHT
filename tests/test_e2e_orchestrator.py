@@ -373,7 +373,7 @@ class TestE2eOrchestratorAndWorkflows(unittest.TestCase):
                 self.assertEqual((named_bounds[1], named_bounds[3]), (595, 721))
                 self.assertLess((named_bounds[0] + named_bounds[2]) // 2, 890)
 
-    def test_scan_pairing_image_uses_mediastore_call_and_dismisses_picker_on_failure(self):
+    def test_scan_pairing_image_broadcasts_media_scan_and_dismisses_picker_on_failure(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             img = Path(tmpdir) / "pairing.png"
             img.write_bytes(b"png")
@@ -400,8 +400,16 @@ class TestE2eOrchestratorAndWorkflows(unittest.TestCase):
 
             self.assertFalse(ok)
             self.assertGreaterEqual(dismiss_mock.call_count, 2)
-            self.assertTrue(any("content call --uri content://media --method scan_file --arg /sdcard/Pictures/" in c for c in shell_cmds))
-            self.assertTrue(any("content call --uri content://media --method scan_file --arg /sdcard/Download/" in c for c in shell_cmds))
+            self.assertTrue(any(
+                "am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE "
+                "-d file:///sdcard/Pictures/" in c
+                for c in shell_cmds
+            ))
+            self.assertTrue(any(
+                "am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE "
+                "-d file:///sdcard/Download/" in c
+                for c in shell_cmds
+            ))
             self.assertTrue(any("am force-stop com.android.documentsui" in c for c in shell_cmds))
             self.assertTrue(any(c.startswith("rm -f /sdcard/Pictures/pqchat-e2e-") for c in shell_cmds))
             self.assertTrue(any(c.startswith("rm -f /sdcard/Download/pqchat-e2e-") for c in shell_cmds))
