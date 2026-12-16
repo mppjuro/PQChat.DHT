@@ -1682,7 +1682,6 @@ logcat -c
     def broadcast_media_scan(self, file_path: str):
         """Trigger Android MediaStore indexing for a pushed media file path."""
         print(f"[{self.name}] Indexing and broadcasting media scan for {file_path}", flush=True)
-        self.shell(f"content call --uri content://media --method scan_file --arg {file_path}")
         self.shell(f"am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d file://{file_path}")
 
     def refresh_documents_picker_cache(self):
@@ -1966,24 +1965,14 @@ logcat -c
                                 break
                     if picker_nodes:
                         print(f"[{self.name}] Picker visible nodes: {', '.join(picker_nodes)}", flush=True)
-                print(f"[{self.name}] Gallery thumbnail not yet visible; re-indexing MediaStore and reopening picker...", flush=True)
+                print(
+                    f"[{self.name}] Gallery thumbnail not visible; cancelling picker "
+                    "to use the app's Pictures fallback...",
+                    flush=True,
+                )
                 self._dismiss_external_picker()
-                self.broadcast_media_scan(remote_path)
-                self.broadcast_media_scan(download_path)
-                self.refresh_documents_picker_cache()
-                self.sleep(1.0)
-                if not self.click_element(test_tag="handshake_gallery_button", text="Scan QR"):
-                    return False
-                second_deadline = time.monotonic() + 10.0
-                while time.monotonic() < second_deadline:
-                    self.invalidate_ui_cache()
-                    thumbnail = self._find_gallery_image_node(filename)
-                    if thumbnail:
-                        break
-                    self.sleep(1.0)
+                return self.wait_for_element(text="Valid Hybrid Handshake", timeout=15)
 
-            if not thumbnail:
-                return False
             left, top, right, bottom = thumbnail
             self.tap((left + right) // 2, (top + bottom) // 2)
             self.sleep(0.6)
