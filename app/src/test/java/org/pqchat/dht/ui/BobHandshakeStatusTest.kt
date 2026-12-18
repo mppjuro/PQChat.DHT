@@ -5,6 +5,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -285,17 +286,19 @@ class BobHandshakeStatusTest {
         val fakeDht = FakeDhtLeafNode(dropProbability = 1.0)
         val viewModel = createTestViewModel(fakeDht)
 
+        // Reset at the first observable retry transition, before the caller can schedule more work.
+        val reset = CompletableDeferred<Unit>()
+        viewModel.onBobStatusChangedForTesting = { status ->
+            if (status == BobHandshakeStatus.PUT_FAILED_RETRYING && !reset.isCompleted) {
+                viewModel.resetHandshakeState()
+                reset.complete(Unit)
+            }
+        }
         val attempt1Init = HandshakeManager.aliceCreateHandshake()
         viewModel.processBobHandshake(attempt1Init.qrBytes, "AliceAttempt1", intervalMs = 40L)
 
-        withTimeout(5_000L) {
-            while (viewModel.bobHandshakeStatus.value != BobHandshakeStatus.PUT_FAILED_RETRYING) {
-                delay(20L)
-            }
-        }
-
-        // Navigating back cancels Attempt 1's pre-success retry loop and clears state
-        viewModel.resetHandshakeState()
+        withTimeout(5_000L) { reset.await() }
+        viewModel.onBobStatusChangedForTesting = null
         assertEquals(BobHandshakeStatus.IDLE, viewModel.bobHandshakeStatus.value)
         assertNull(viewModel.handshakeCompleted.value)
 

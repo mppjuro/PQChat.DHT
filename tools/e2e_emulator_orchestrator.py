@@ -56,6 +56,12 @@ if hasattr(sys.stdout, "reconfigure"):
         pass
 
 
+#: File pickers that expose document names and storage roots.
+DOCUMENTS_UI_PACKAGES = {"com.android.documentsui", "com.google.android.documentsui"}
+
+#: System photo pickers that can omit filenames from the accessibility tree.
+PHOTO_PICKER_PACKAGES = {"com.android.providers.media.module", "com.google.android.providers.media.module"}
+
 #: Emulator console speed preset and one-way latency in milliseconds.
 NETWORK_PROFILES = {"3g": ("umts", "150"), "edge": ("edge", "350"),
                     "wifi": ("full", "0"), "roaming": ("umts", "250")}
@@ -1691,225 +1697,78 @@ logcat -c
             "am force-stop com.google.android.documentsui 2>/dev/null || true"
         )
 
-    def _find_gallery_image_node(self, filename: str) -> Optional[Tuple[int, int, int, int]]:
-        """Finds the staged pairing image tile across Android DocumentsUI and PhotoPicker."""
-        root = self.dump_ui()
-        if root is None:
-            return None
-
-        picker_pkgs = {
-            "com.google.android.providers.media.module",
-            "com.android.providers.media.module",
-            "com.android.documentsui",
-            "com.google.android.documentsui",
-        }
-        excluded_ids = {
-            "preview_icon",
-            "menu_grid",
-            "menu_list",
-            "option_menu_grid",
-            "option_menu_list",
-            "option_menu_search",
-            "sub_menu_grid",
-            "sub_menu_list",
-            "action_menu_presenter",
-        }
-
-        def _short_id(node: ET.Element) -> str:
-            rid = (node.attrib.get("resource-id") or "").strip()
-            return rid.split("/")[-1].split(":id/")[-1].lower()
-
-        def _is_excluded_picker_chrome(node: ET.Element) -> bool:
-            short_id = _short_id(node)
-            if short_id in excluded_ids or any(tok in short_id for tok in ("preview", "search", "sort", "chip")):
-                return True
-            desc_lower = (node.attrib.get("content-desc") or "").strip().lower()
-            text_lower = (node.attrib.get("text") or "").strip().lower()
-            if desc_lower.startswith((
-                "preview",
-                "grid view",
-                "list view",
-                "sort",
-                "show roots",
-                "more options",
-                "search",
-                "info",
-            )) or desc_lower in ("images", "videos", "audio", "documents"):
-                return True
-            if text_lower in ("images", "videos", "audio", "documents", "large files", "this week", "cancel"):
-                return True
-            return False
-
-        def _valid_bounds(node: ET.Element) -> Optional[Tuple[int, int, int, int]]:
-            bounds = self.parse_bounds(node.attrib.get("bounds", ""))
-            if bounds and bounds[2] > bounds[0] and bounds[3] > bounds[1]:
-                return bounds
-            return None
-
-        empty_state_phrases = (
-            "no items",
-            "nothing here",
-            "no files",
-            "no photos",
-            "no images",
-            "no recent",
-        )
-
-        def _has_empty_state_text(node: ET.Element) -> bool:
-            for desc in node.iter("node"):
-                t = (desc.attrib.get("text") or "").strip().lower()
-                d = (desc.attrib.get("content-desc") or "").strip().lower()
-                if any(phrase in t or phrase in d for phrase in empty_state_phrases):
-                    return True
-            return False
-
-        item_meta_ids = (
-            "title",
-            "icon_thumb",
-            "icon_thumbnail",
-            "thumbnail",
-            "preview_icon",
-            "date",
-            "size",
-            "summary",
-            "mime_type",
-        )
-        max_item_height = int(self.screen_height * 0.55)
-
-        # Pass 1: exact thumbnail resource IDs across DocumentsUI (API 29-35) and PhotoPicker.
-        thumb_ids = ("icon_thumb", "icon_thumbnail", "thumbnail", "icon_mime_lg", "icon_mime_sm")
-        for wanted_id in thumb_ids:
-            for node in root.iter("node"):
-                if _is_excluded_picker_chrome(node):
-                    continue
-                if _short_id(node) == wanted_id:
-                    bounds = _valid_bounds(node)
-                    if bounds:
-                        return bounds
-
-        filename_lower = filename.lower()
-        filename_prefix = filename_lower.rsplit(".", 1)[0][:16]
-
-        # Pass 2: filename match (including ellipsized prefix) on non-chrome title/item nodes.
+    def _find_gallery_image_node(
+        self, root: ET.Element, filename: str
+    ) -> Optional[Tuple[int, int, int, int]]:
+        """Match a DocumentsUI title or grid description before considering anonymous PhotoPicker tiles."""
+        photo_tile = None
         for node in root.iter("node"):
-            if _is_excluded_picker_chrome(node):
+            package = node.get("package", "")
+            if package not in DOCUMENTS_UI_PACKAGES and package not in PHOTO_PICKER_PACKAGES:
                 continue
-            desc_lower = (node.attrib.get("content-desc") or "").strip().lower()
-            text_lower = (node.attrib.get("text") or "").strip().lower()
-            if (
-                filename_lower in text_lower
-                or filename_lower in desc_lower
-                or (len(filename_prefix) >= 10 and (filename_prefix in text_lower or filename_prefix in desc_lower))
-            ):
-                bounds = _valid_bounds(node)
+            resource = node.get("resource-id", "").split("/")[-1]
+            if resource == "preview_icon" or node.get("enabled") == "false":
+                continue
+            bounds = self.parse_bounds(node.get("bounds", ""))
+            if not bounds or bounds[2] <= bounds[0] or bounds[3] <= bounds[1]:
+                continue
+
+            title = node.get("text", "").strip()
+            description = node.get("content-desc", "").strip()
+            # API 29 grid cells have no ID and expose "filename, size, time".
+            if title == filename or description.partition(",")[0].strip() == filename:
+                return bounds
+
+            # PhotoPicker may expose only the capture date. DocumentsUI also has
+            # thumbnails for unrelated documents, so never guess by icon there.
+            if package in PHOTO_PICKER_PACKAGES and photo_tile is None:
+                if ".png" in (title + description).lower():
+                    continue
+                if resource in ("icon_thumb", "icon_thumbnail", "thumbnail", "icon_mime_lg", "icon_mime_sm") or (
+                    description.lower().startswith(("photo taken", "image taken"))
+                    and bounds[2] - bounds[0] >= 80 and bounds[3] - bounds[1] >= 80
+                ):
+                    photo_tile = bounds
+        return photo_tile
+
+    @staticmethod
+    def _gallery_navigation_target(root: ET.Element) -> Optional[Tuple[str, ET.Element]]:
+        """Route an empty PhotoPicker through Browse, then open the Downloads root in DocumentsUI."""
+        for node in root.iter("node"):
+            if node.get("package") in PHOTO_PICKER_PACKAGES:
+                if node.get("text", "").rstrip(".…") == "Browse":
+                    return "Browse", node
+                if node.get("content-desc") == "More options":
+                    return "More options", node
+            elif node.get("package") in DOCUMENTS_UI_PACKAGES:
+                if node.get("resource-id", "").endswith("/roots_list"):
+                    for item in node.iter("node"):
+                        if item.get("text") == "Downloads":
+                            return "Downloads", item
+                if node.get("content-desc") in ("Show roots", "Open navigation drawer"):
+                    return "Show roots", node
+        return None
+
+    def _wait_for_gallery_image(self, filename: str, timeout: float) -> Optional[Tuple[int, int, int, int]]:
+        """Wait for the staged image, navigating each picker control at most once."""
+        deadline = time.monotonic() + timeout
+        tapped = set()
+        while time.monotonic() < deadline:
+            self.invalidate_ui_cache()
+            root = self.dump_ui()
+            if root is not None:
+                bounds = self._find_gallery_image_node(root, filename)
                 if bounds:
                     return bounds
-
-        # Pass 3: PhotoPicker / DocumentsUI photo tile description match.
-        for node in root.iter("node"):
-            if _is_excluded_picker_chrome(node):
-                continue
-            if node.attrib.get("package", "") not in picker_pkgs:
-                continue
-            desc_lower = (node.attrib.get("content-desc") or "").strip().lower()
-            if any(tok in desc_lower for tok in ("photo taken", "image", ".png")):
-                bounds = _valid_bounds(node)
-                if bounds and (bounds[2] - bounds[0]) >= 80 and (bounds[3] - bounds[1]) >= 80:
-                    return bounds
-
-        # Pass 4: DocumentsUI item_root or large grid tile fallback.
-        for node in root.iter("node"):
-            if _is_excluded_picker_chrome(node) or _has_empty_state_text(node):
-                continue
-            if node.attrib.get("package", "") not in picker_pkgs:
-                continue
-            if _short_id(node) == "item_root":
-                bounds = _valid_bounds(node)
-                if (
-                    bounds
-                    and (bounds[2] - bounds[0]) >= 80
-                    and 80 <= (bounds[3] - bounds[1]) < max_item_height
-                ):
-                    return bounds
-
-        # Pass 4a: preview_icon whose content-desc names the staged file (API 29 DocumentsUI) — tap to its left.
-        for node in root.iter("node"):
-            if node.attrib.get("package", "") not in picker_pkgs:
-                continue
-            if _short_id(node) != "preview_icon":
-                continue
-            desc_lower = (node.attrib.get("content-desc") or "").strip().lower()
-            if (
-                filename_lower in desc_lower
-                or (len(filename_prefix) >= 10 and filename_prefix in desc_lower)
-            ):
-                pb = _valid_bounds(node)
-                if pb and pb[0] >= 200 and pb[1] >= 150 and pb[3] <= self.screen_height - 80:
-                    return (max(40, pb[0] - 360), pb[1], max(120, pb[0] - 24), pb[3])
-
-        # Pass 4b: DocumentsUI dir_list direct children (grid cards or full-width list rows),
-        # rejecting oversized/empty-state containers and trimming the right edge if a preview_icon is present.
-        for node in root.iter("node"):
-            if node.attrib.get("package", "") not in picker_pkgs:
-                continue
-            if _short_id(node) != "dir_list":
-                continue
-            for child in list(node):
-                if child.tag != "node" or _is_excluded_picker_chrome(child) or _has_empty_state_text(child):
-                    continue
-                bounds = _valid_bounds(child)
-                if not bounds:
-                    continue
-                left, top, right, bottom = bounds
-                w = right - left
-                h = bottom - top
-                if w < 120 or h < 90 or h >= max_item_height or top < 150 or bottom > self.screen_height - 80:
-                    continue
-                has_selectable_or_meta = (
-                    child.attrib.get("clickable") == "true"
-                    or any(
-                        desc_node.attrib.get("clickable") == "true" or _short_id(desc_node) in item_meta_ids
-                        for desc_node in child.iter("node")
-                    )
-                )
-                if not has_selectable_or_meta:
-                    continue
-                for desc_node in child.iter("node"):
-                    if _short_id(desc_node) == "preview_icon":
-                        pb = _valid_bounds(desc_node)
-                        if pb and pb[0] > left + (w // 2):
-                            return (left, top, max(left + 40, pb[0] - 8), bottom)
-                return bounds
-
-        # Pass 4c: Standalone preview_icon anchor (API 29 DocumentsUI) — tap to its left on the same row.
-        for node in root.iter("node"):
-            if node.attrib.get("package", "") not in picker_pkgs:
-                continue
-            if _short_id(node) == "preview_icon":
-                pb = _valid_bounds(node)
-                if pb and pb[0] >= 200 and pb[1] >= 150 and pb[3] <= self.screen_height - 80:
-                    return (max(40, pb[0] - 360), pb[1], max(120, pb[0] - 24), pb[3])
-
-        for node in root.iter("node"):
-            if _is_excluded_picker_chrome(node):
-                continue
-            if node.attrib.get("package", "") not in picker_pkgs:
-                continue
-            cls = node.attrib.get("class", "")
-            clickable = node.attrib.get("clickable", "") == "true"
-            if cls in ("android.widget.ImageView", "android.widget.FrameLayout") or clickable:
-                bounds = _valid_bounds(node)
-                if not bounds:
-                    continue
-                w = bounds[2] - bounds[0]
-                h = bounds[3] - bounds[1]
-                if (
-                    160 <= w < int(self.screen_width * 0.9)
-                    and 160 <= h < int(self.screen_height * 0.6)
-                    and bounds[1] >= 150
-                    and bounds[3] <= self.screen_height - 100
-                ):
-                    return bounds
+                target = self._gallery_navigation_target(root)
+                if target and target[0] not in tapped:
+                    action, node = target
+                    bounds = self.parse_bounds(node.get("bounds", ""))
+                    if bounds and bounds[2] > bounds[0] and bounds[3] > bounds[1]:
+                        print(f"[{self.name}] Image picker: {action}", flush=True)
+                        self.tap((bounds[0] + bounds[2]) // 2, (bounds[1] + bounds[3]) // 2)
+                        tapped.add(action)
+            self.sleep(0.5)
         return None
 
     def _dismiss_external_picker(self, package: str = "org.pqchat.dht"):
@@ -1940,38 +1799,10 @@ logcat -c
             if not self.click_element(test_tag="handshake_gallery_button", text="Scan QR"):
                 return False
 
-            thumbnail: Optional[Tuple[int, int, int, int]] = None
-            first_deadline = time.monotonic() + 18.0
-            while time.monotonic() < first_deadline:
-                self.invalidate_ui_cache()
-                thumbnail = self._find_gallery_image_node(filename)
-                if thumbnail:
-                    break
-                self.sleep(1.0)
-
+            thumbnail = self._wait_for_gallery_image(filename, timeout=18)
             if not thumbnail:
-                diag_root = self.dump_ui()
-                if diag_root is not None:
-                    picker_nodes = []
-                    for n in diag_root.iter("node"):
-                        pkg = n.attrib.get("package", "")
-                        if "documentsui" in pkg or "providers.media" in pkg:
-                            rid = (n.attrib.get("resource-id") or "").split("/")[-1].split(":id/")[-1]
-                            cls = (n.attrib.get("class") or "").split(".")[-1]
-                            b = n.attrib.get("bounds", "")
-                            clk = n.attrib.get("clickable", "")
-                            picker_nodes.append(f"{rid or cls}[{b},clk={clk}]")
-                            if len(picker_nodes) >= 8:
-                                break
-                    if picker_nodes:
-                        print(f"[{self.name}] Picker visible nodes: {', '.join(picker_nodes)}", flush=True)
-                print(
-                    f"[{self.name}] Gallery thumbnail not visible; cancelling picker "
-                    "to use the app's Pictures fallback...",
-                    flush=True,
-                )
-                self._dismiss_external_picker()
-                return self.wait_for_element(text="Valid Hybrid Handshake", timeout=15)
+                print(f"[{self.name}] Staged QR image not found in the Android picker", flush=True)
+                return False
 
             left, top, right, bottom = thumbnail
             self.tap((left + right) // 2, (top + bottom) // 2)
@@ -2731,15 +2562,11 @@ class MultiEmulatorOrchestrator:
                 alice.refresh_documents_picker_cache()
                 if not alice.click_element(content_desc="Attach Image", auto_scroll=False):
                     raise RuntimeError("Could not open the attachment picker")
-                deadline = time.monotonic() + 25
-                while time.monotonic() < deadline:
-                    if bounds := alice._find_gallery_image_node(source.name):
-                        left, top, right, bottom = bounds
-                        alice.inject_touch(((left + right) // 2, (top + bottom) // 2))
-                        break
-                    self.sleep(0.5)
-                else:
+                bounds = alice._wait_for_gallery_image(source.name, timeout=25)
+                if not bounds:
                     raise RuntimeError("The generated PNG did not appear in the attachment picker")
+                left, top, right, bottom = bounds
+                alice.inject_touch(((left + right) // 2, (top + bottom) // 2))
                 if not alice.wait_for_element(text="Send image?", timeout=15):
                     raise RuntimeError("The attachment picker did not hand the PNG to PQChat")
                 if before_send:

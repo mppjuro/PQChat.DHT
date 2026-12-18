@@ -2462,21 +2462,21 @@
         <error line="306" column="18" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
         <error line="438" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
         <error line="500" column="76" severity="error" message="Function body should be replaced with body expression" source="standard:function-expression-body" />
-        <error line="573" column="95" severity="error" message="Function body should be replaced with body expression" source="standard:function-expression-body" />
-        <error line="701" column="117" severity="error" message="Function body should be replaced with body expression" source="standard:function-expression-body" />
-        <error line="967" column="94" severity="error" message="Function body should be replaced with body expression" source="standard:function-expression-body" />
-        <error line="996" column="84" severity="error" message="Function body should be replaced with body expression" source="standard:function-expression-body" />
-        <error line="1012" column="95" severity="error" message="Function body should be replaced with body expression" source="standard:function-expression-body" />
-        <error line="1028" column="65" severity="error" message="Function body should be replaced with body expression" source="standard:function-expression-body" />
-        <error line="1047" column="86" severity="error" message="Function body should be replaced with body expression" source="standard:function-expression-body" />
-        <error line="1057" column="86" severity="error" message="Function body should be replaced with body expression" source="standard:function-expression-body" />
-        <error line="1579" column="80" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
-        <error line="1583" column="94" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
-        <error line="1587" column="95" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
-        <error line="1707" column="25" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="1707" column="34" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="1707" column="46" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="2203" column="78" severity="error" message="Newline expected before operand in multiline condition" source="standard:condition-wrapping" />
-        <error line="2207" column="65" severity="error" message="Newline expected before operand in multiline condition" source="standard:condition-wrapping" />
+        <error line="570" column="95" severity="error" message="Function body should be replaced with body expression" source="standard:function-expression-body" />
+        <error line="698" column="117" severity="error" message="Function body should be replaced with body expression" source="standard:function-expression-body" />
+        <error line="964" column="94" severity="error" message="Function body should be replaced with body expression" source="standard:function-expression-body" />
+        <error line="993" column="84" severity="error" message="Function body should be replaced with body expression" source="standard:function-expression-body" />
+        <error line="1009" column="95" severity="error" message="Function body should be replaced with body expression" source="standard:function-expression-body" />
+        <error line="1025" column="65" severity="error" message="Function body should be replaced with body expression" source="standard:function-expression-body" />
+        <error line="1044" column="86" severity="error" message="Function body should be replaced with body expression" source="standard:function-expression-body" />
+        <error line="1054" column="86" severity="error" message="Function body should be replaced with body expression" source="standard:function-expression-body" />
+        <error line="1576" column="80" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
+        <error line="1580" column="94" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
+        <error line="1584" column="95" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
+        <error line="1704" column="25" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="1704" column="34" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="1704" column="46" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="2195" column="78" severity="error" message="Newline expected before operand in multiline condition" source="standard:condition-wrapping" />
+        <error line="2199" column="65" severity="error" message="Newline expected before operand in multiline condition" source="standard:condition-wrapping" />
     </file>
 </checkstyle>

@@ -13,7 +13,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.isActive
-import kotlinx.coroutines.job
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
@@ -360,7 +360,7 @@ class ChatViewModel @JvmOverloads constructor(
     /** Restored backup peer currently queued for mandatory QR re-pairing, or `null`. */
     val restoredPeerForPairing = _restoredPeerForPairing.asStateFlow()
 
-    private val isBobHandshakeProcessing = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val bobHandshakeJob = java.util.concurrent.atomic.AtomicReference<Job?>(null)
 
     private val _bobHandshakeDetail = MutableStateFlow<String?>(null)
 
@@ -523,10 +523,7 @@ class ChatViewModel @JvmOverloads constructor(
         }
         aliceHandshakeJob?.cancel()
         aliceHandshakeJob = null
-        bobHandshakeJob?.cancel()
-        bobHandshakeJob = null
-        bobRetryJob?.cancel()
-        bobRetryJob = null
+        bobHandshakeJob.getAndSet(null)?.cancel()
         try {
             pollingScheduler.stop()
         } catch (_: Throwable) {
@@ -1741,8 +1738,6 @@ class ChatViewModel @JvmOverloads constructor(
      * Generates QR code data, begins polling Target_0 on DHT.
      */
     private var aliceHandshakeJob: Job? = null
-    private var bobHandshakeJob: Job? = null
-    private var bobRetryJob: Job? = null
     private var bobPostSuccessRepublishJob: Job? = null
     private val handshakeRepublishScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
@@ -1919,14 +1914,8 @@ class ChatViewModel @JvmOverloads constructor(
         intervalMs: Long = 15_000L
     ) {
         if (_restoredPeerForPairing.value != null) return
-        if (!isBobHandshakeProcessing.compareAndSet(false, true)) {
-            org.pqchat.dht.debug.SecureLog.w("BobHandshake", "Bob handshake is already running, ignoring duplicate invocation")
-            return
-        }
-        bobRetryJob?.cancel()
-        bobRetryJob = null
-        bobHandshakeJob?.cancel()
-        bobHandshakeJob = viewModelScope.launch(Dispatchers.IO) {
+        val attempt = viewModelScope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
+            val attemptScope = this
             _isHandshaking.value = true
             _statusNotification.value = "Encapsulating Post-Quantum secret and sending to DHT..."
             setBobHandshakeStatus(BobHandshakeStatus.SCANNING_QR)
@@ -1934,7 +1923,6 @@ class ChatViewModel @JvmOverloads constructor(
             if (qrBytes.size != HandshakeManager.QR_DATA_SIZE) {
                 setBobHandshakeStatus(BobHandshakeStatus.FAILED)
                 _isHandshaking.value = false
-                isBobHandshakeProcessing.set(false)
                 _statusNotification.value = "Invalid QR code data size: ${qrBytes.size}, expected ${HandshakeManager.QR_DATA_SIZE}"
                 return@launch
             }
@@ -2026,11 +2014,12 @@ class ChatViewModel @JvmOverloads constructor(
                         } else {
                             "Put weakly replicated - retrying (attempt 1) [Q:$q R:$r H:$h T:$tokens P:$putSent A:$putAck Err:${lastErr ?: "none"} Tor:$tor]"
                         }
-                        setBobHandshakeStatus(BobHandshakeStatus.PUT_FAILED_RETRYING)
                         _statusNotification.value = "Record not yet well-replicated in DHT, retrying in background..."
                         _isHandshaking.value = false
+                        setBobHandshakeStatus(BobHandshakeStatus.PUT_FAILED_RETRYING)
+                        // The retry belongs to this attempt, outside the initial publication timeout.
+                        attemptScope.startBobRepublishLoop(bobResult, seedInitCopy, contactName, intervalMs, coding)
                         transferSeedInitToRetry = true
-                        startBobRepublishLoop(bobResult, seedInitCopy, contactName, intervalMs, coding)
                         return@withTimeoutOrNull true
                     }
 
@@ -2073,22 +2062,18 @@ class ChatViewModel @JvmOverloads constructor(
                     )
                     verifiedSlotSeed?.fill(0)
 
-                    bobResult.destroySensitiveKeys()
-                    isBobHandshakeProcessing.set(false)
                     true
-                } catch (e: kotlin.coroutines.cancellation.CancellationException) {
-                    isBobHandshakeProcessing.set(false)
+                } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
                     org.pqchat.dht.debug.SecureLog.e("BobHandshake", "Bob handshake failed (${e.javaClass.simpleName})")
                     _statusNotification.value = "Failed to process QR: ${e.message}"
                     setBobHandshakeStatus(BobHandshakeStatus.FAILED)
                     _isHandshaking.value = false
-                    isBobHandshakeProcessing.set(false)
-                    bobResult?.destroySensitiveKeys()
                     true
                 } finally {
                     if (!transferSeedInitToRetry) {
+                        bobResult?.destroySensitiveKeys()
                         seedInitCopy?.fill(0)
                     }
                 }
@@ -2097,9 +2082,16 @@ class ChatViewModel @JvmOverloads constructor(
             if (completed == null) {
                 setBobHandshakeStatus(BobHandshakeStatus.TIMEOUT)
                 _isHandshaking.value = false
-                isBobHandshakeProcessing.set(false)
             }
         }
+        // Register before publishing any status, so even an immediate reset cancels the right attempt.
+        if (!bobHandshakeJob.compareAndSet(null, attempt)) {
+            attempt.cancel()
+            org.pqchat.dht.debug.SecureLog.w("BobHandshake", "Bob handshake is already running, ignoring duplicate invocation")
+            return
+        }
+        attempt.invokeOnCompletion { bobHandshakeJob.compareAndSet(attempt, null) }
+        attempt.start()
     }
 
     private data class HandshakeSlotVerifyOutcome(
@@ -2274,22 +2266,21 @@ class ChatViewModel @JvmOverloads constructor(
         }
     }
 
-    private fun startBobRepublishLoop(
+    private fun CoroutineScope.startBobRepublishLoop(
         bobResult: HandshakeManager.BobHandshakeResult,
         seedInitCopy: ByteArray,
         contactName: String = "Alice",
         intervalMs: Long = 15_000L,
         coding: AttachmentCoding = settingsManager.attachmentCoding.value
     ) {
-        bobRetryJob?.cancel()
         val effectiveIntervalMs = if (DhtLeafNode.isFastTestMode) minOf(intervalMs, 3_000L) else intervalMs
         val initialBackoffs = listOf(
             minOf(effectiveIntervalMs, 3_000L),
             minOf(effectiveIntervalMs, 5_000L),
             minOf(effectiveIntervalMs, 8_000L)
         )
-        bobRetryJob = handshakeRepublishScope.launch {
-            val myRetryJob = coroutineContext.job
+        // Enter the cleanup block even if reset cancelled the parent at the retry transition.
+        launch(start = CoroutineStart.UNDISPATCHED) {
             try {
                 var republishCount = 0
                 while (isActive && republishCount < 40) {
@@ -2406,10 +2397,6 @@ class ChatViewModel @JvmOverloads constructor(
             } finally {
                 seedInitCopy.fill(0)
                 bobResult.destroySensitiveKeys()
-                if (bobRetryJob === myRetryJob) {
-                    bobRetryJob = null
-                    isBobHandshakeProcessing.set(false)
-                }
             }
         }
     }
@@ -2514,12 +2501,8 @@ class ChatViewModel @JvmOverloads constructor(
     fun resetHandshakeState(keepRestoredPeer: Boolean = false) {
         aliceHandshakeJob?.cancel()
         aliceHandshakeJob = null
-        bobHandshakeJob?.cancel()
-        bobHandshakeJob = null
-        bobRetryJob?.cancel()
-        bobRetryJob = null
+        bobHandshakeJob.getAndSet(null)?.cancel()
         // bobPostSuccessRepublishJob is preserved across resetHandshakeState to complete background replica refreshes for Alice
-        isBobHandshakeProcessing.set(false)
         _bobHandshakeDetail.value = null
         setBobHandshakeStatus(BobHandshakeStatus.IDLE)
         _aliceHandshakeState.value?.destroySensitiveKeys()
@@ -2725,8 +2708,6 @@ class ChatViewModel @JvmOverloads constructor(
         super.onCleared()
         voiceRecorder.cancel()
         voicePlayer.stop()
-        bobRetryJob?.cancel()
-        bobRetryJob = null
         bobPostSuccessRepublishJob?.cancel()
         bobPostSuccessRepublishJob = null
         handshakeRepublishScope.cancel()
