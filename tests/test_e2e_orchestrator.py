@@ -385,21 +385,21 @@ class TestE2eOrchestratorAndWorkflows(unittest.TestCase):
                 shell_cmds.append(cmd)
                 return 0, "", ""
 
-            monotonic_values = iter([0.0, 19.0, 20.0, 31.0])
             with (
                 patch.object(dev, "checked", return_value=""),
                 patch.object(dev, "push_file"),
                 patch.object(dev, "shell", side_effect=fake_shell),
                 patch.object(dev, "sleep"),
                 patch.object(dev, "click_element", return_value=True),
-                patch.object(dev, "_find_gallery_image_node", return_value=None),
+                patch.object(dev, "_wait_for_gallery_image", return_value=None),
                 patch.object(dev, "_dismiss_external_picker") as dismiss_mock,
-                patch("tools.e2e_emulator_orchestrator.time.monotonic", side_effect=lambda: next(monotonic_values, 99.0)),
+                patch.object(dev, "wait_for_element") as wait_for_validation,
             ):
                 ok = dev.scan_pairing_image(img)
 
             self.assertFalse(ok)
-            self.assertGreaterEqual(dismiss_mock.call_count, 2)
+            dismiss_mock.assert_called_once()
+            wait_for_validation.assert_not_called()
             self.assertTrue(any(
                 "am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE "
                 "-d file:///sdcard/Pictures/" in c

@@ -1698,16 +1698,27 @@ logcat -c
         )
 
     def _find_gallery_image_node(
-        self, root: ET.Element, filename: str
+        self, filename: str, root: Optional[ET.Element] = None
     ) -> Optional[Tuple[int, int, int, int]]:
-        """Match a DocumentsUI title or grid description before considering anonymous PhotoPicker tiles."""
+        """Prefer the staged filename over anonymous picker tiles and avoid preview buttons."""
+        if root is None:
+            root = self.dump_ui()
+        if root is None:
+            return None
+
+        thumbnail_ids = ("icon_thumb", "icon_thumbnail", "thumbnail", "icon_mime_lg", "icon_mime_sm")
         photo_tile = None
+        unnamed_tiles = []
+        preview_rows = []
+        matching_preview = None
+        truncated_title = None
+        other_file_visible = False
         for node in root.iter("node"):
             package = node.get("package", "")
             if package not in DOCUMENTS_UI_PACKAGES and package not in PHOTO_PICKER_PACKAGES:
                 continue
             resource = node.get("resource-id", "").split("/")[-1]
-            if resource == "preview_icon" or node.get("enabled") == "false":
+            if node.get("enabled") == "false":
                 continue
             bounds = self.parse_bounds(node.get("bounds", ""))
             if not bounds or bounds[2] <= bounds[0] or bounds[3] <= bounds[1]:
@@ -1715,20 +1726,52 @@ logcat -c
 
             title = node.get("text", "").strip()
             description = node.get("content-desc", "").strip()
+            if resource == "preview_icon":
+                # Some compressed list rows expose only a right-side preview action.
+                # Select the row immediately to its left, never the action itself.
+                left, top, _, bottom = bounds
+                if left >= 200:
+                    row = (max(0, left - 360), top, left - 24, bottom)
+                    if description.endswith(" " + filename):
+                        matching_preview = row
+                    elif description in ("", "Preview"):
+                        preview_rows.append(row)
+                    else:
+                        other_file_visible = True
+                continue
+
             # API 29 grid cells have no ID and expose "filename, size, time".
             if title == filename or description.partition(",")[0].strip() == filename:
                 return bounds
 
-            # PhotoPicker may expose only the capture date. DocumentsUI also has
-            # thumbnails for unrelated documents, so never guess by icon there.
-            if package in PHOTO_PICKER_PACKAGES and photo_tile is None:
-                if ".png" in (title + description).lower():
-                    continue
-                if resource in ("icon_thumb", "icon_thumbnail", "thumbnail", "icon_mime_lg", "icon_mime_sm") or (
-                    description.lower().startswith(("photo taken", "image taken"))
-                    and bounds[2] - bounds[0] >= 80 and bounds[3] - bounds[1] >= 80
+            width, height = bounds[2] - bounds[0], bounds[3] - bounds[1]
+            if package in DOCUMENTS_UI_PACKAGES:
+                if title.endswith("…") and filename.startswith(title[:-1]):
+                    truncated_title = bounds
+                elif ".png" in (title + description).lower() or (resource == "title" and title):
+                    other_file_visible = True
+                elif resource in (*thumbnail_ids, "item_root") and 80 <= height < self.screen_height * 0.55:
+                    unnamed_tiles.append(bounds)
+            elif photo_tile is None and ".png" not in (title + description).lower():
+                # PhotoPicker may expose only a capture date or an unlabeled image.
+                if resource in thumbnail_ids or (
+                    description.lower().startswith(("photo taken", "image taken")) and min(width, height) >= 80
+                ) or (
+                    not title and not description and node.get("class") == "android.widget.ImageView"
+                    and node.get("clickable") == "true" and min(width, height) >= 160
+                    and width < self.screen_width * 0.9 and height < self.screen_height * 0.6
                 ):
                     photo_tile = bounds
+
+        if matching_preview and truncated_title:
+            if truncated_title[1] < matching_preview[3] and truncated_title[3] > matching_preview[1]:
+                return truncated_title
+        if not other_file_visible and len(unnamed_tiles) == 1:
+            return unnamed_tiles[0]
+        if matching_preview:
+            return matching_preview
+        if not other_file_visible and not unnamed_tiles and len(preview_rows) == 1:
+            return preview_rows[0]
         return photo_tile
 
     @staticmethod
@@ -1757,7 +1800,7 @@ logcat -c
             self.invalidate_ui_cache()
             root = self.dump_ui()
             if root is not None:
-                bounds = self._find_gallery_image_node(root, filename)
+                bounds = self._find_gallery_image_node(filename, root)
                 if bounds:
                     return bounds
                 target = self._gallery_navigation_target(root)

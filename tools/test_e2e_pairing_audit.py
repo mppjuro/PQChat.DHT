@@ -91,10 +91,11 @@ class PairingImageScanTest(unittest.TestCase):
 
     def setUp(self):
         """Use real picker matching with scripted UIAutomator snapshots and no ADB calls."""
-        self.device = AdbDevice.__new__(AdbDevice)
-        self.device.name = "Bob"
+        #: Responder with simulated device I/O and the standard emulator screen geometry.
+        self.device = AdbDevice("emulator-5556", "Bob", Path("."), dry_run=True)
         self.device.dry_run = False
         token = "0123456789abcdef0123456789abcdef"
+        #: Exact image name expected in the simulated DocumentsUI listing.
         self.filename = f"pqchat-e2e-{token}.png"
         self.enterContext(patch("tools.e2e_emulator_orchestrator.uuid.uuid4")).return_value.hex = token
         for method in ("checked", "push_file", "broadcast_media_scan", "refresh_documents_picker_cache",
