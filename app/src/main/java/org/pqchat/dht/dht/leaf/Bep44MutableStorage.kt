@@ -258,6 +258,7 @@ class Bep44MutableStorage(
                 val resp = KrpcMessage.createPingResponse(myNodeIdProvider(), msg.transactionId)
                 transport.sendKrpcResponse(resp.toBencoded(), sender)
             }
+
             "find_node" -> {
                 val target = msg.arguments["target"] as? ByteArray
                 val closest = if (target != null && target.size == 20) {
@@ -272,6 +273,7 @@ class Bep44MutableStorage(
                 )
                 transport.sendKrpcResponse(resp.toBencoded(), sender)
             }
+
             "get" -> {
                 val target = msg.arguments["target"] as? ByteArray ?: return
                 val targetHex = CryptoUtils.toHex(target)
@@ -297,6 +299,7 @@ class Bep44MutableStorage(
                 val resp = KrpcMessage.Response(msg.transactionId, respMap)
                 transport.sendKrpcResponse(resp.toBencoded(), sender)
             }
+
             "get_peers" -> {
                 val infoHash = msg.arguments["info_hash"] as? ByteArray ?: return
                 val token = generateLocalWriteToken(sender)
@@ -312,6 +315,7 @@ class Bep44MutableStorage(
                 val resp = KrpcMessage.Response(msg.transactionId, respMap)
                 transport.sendKrpcResponse(resp.toBencoded(), sender)
             }
+
             "put" -> {
                 val token = msg.arguments["token"] as? ByteArray
                 if (!verifyLocalWriteToken(sender, token)) {
@@ -958,10 +962,12 @@ class Bep44MutableStorage(
                             routing.ingestDiscoveredNodes(nodesBytes, candidatePool, isLocalMode)
                         }
                     }
+
                     is DhtLeafNode.QueryResult.Error -> {
                         hopResponses?.incrementAndGet()
                         lastOpError = "[${res.code}] ${res.message}"
                     }
+
                     is DhtLeafNode.QueryResult.Failure -> {
                         if (lastOpError == null) lastOpError = res.reason
                     }
@@ -1271,12 +1277,14 @@ class Bep44MutableStorage(
                                         (listOf(successfulPeer) + currentCached).distinctBy { it.address }.take(8)
                                     )
                                 }
+
                                 is DhtLeafNode.QueryResult.Error -> {
                                     lastOpError = "[${res.code}] ${res.message}"
                                     if (isLiveNetwork) {
                                         penalizePutPeer(peer.address)
                                     }
                                 }
+
                                 is DhtLeafNode.QueryResult.Failure -> {
                                     if (lastOpError == null) lastOpError = res.reason
                                 }

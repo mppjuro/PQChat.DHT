@@ -291,6 +291,7 @@ internal class DirectMessageRepository(
                 )
                 false
             }
+
             is KeyRevocationManager.FrameRevocationVerification.Verified -> {
                 val alert = verification.alert
                 ctx.recordVerifiedRevocation(alert)
@@ -1502,6 +1503,7 @@ internal class DirectMessageRepository(
                         ctx.skippedKeyDao.deleteSkippedKey(contactId, sk.slotIndex)
                         anyProcessed = true
                     }
+
                     BinaryFrameCodec.TYPE_CHUNK_DATA -> {
                         val chunkPayload = frameMsg.payload as BinaryFrameCodec.DecodedPayload.ChunkData
                         val transferIdHex = CryptoUtils.toHex(chunkPayload.transferId)
@@ -1525,6 +1527,7 @@ internal class DirectMessageRepository(
                         ctx.skippedKeyDao.deleteSkippedKey(contactId, sk.slotIndex)
                         anyProcessed = true
                     }
+
                     BinaryFrameCodec.TYPE_REACTION -> {
                         val reactionPayload = frameMsg.payload as BinaryFrameCodec.DecodedPayload.Reaction
                         applyIncomingReaction(contactId, reactionPayload)
@@ -1540,6 +1543,7 @@ internal class DirectMessageRepository(
                         ctx.skippedKeyDao.deleteSkippedKey(contactId, sk.slotIndex)
                         anyProcessed = true
                     }
+
                     BinaryFrameCodec.TYPE_LOCATION_PIN -> {
                         val locPayload = frameMsg.payload as BinaryFrameCodec.DecodedPayload.LocationPin
                         val seqEpoch = sk.slotIndex / 65536
@@ -1584,6 +1588,7 @@ internal class DirectMessageRepository(
                         ctx.skippedKeyDao.deleteSkippedKey(contactId, sk.slotIndex)
                         anyProcessed = true
                     }
+
                     BinaryFrameCodec.TYPE_VOICE_NOTE -> {
                         if (ctx.database != null && !isSelf) {
                             if (ctx.durableDirectDelivery.storeVoiceSegment(
@@ -1637,6 +1642,7 @@ internal class DirectMessageRepository(
                         ctx.skippedKeyDao.deleteSkippedKey(contactId, sk.slotIndex)
                         anyProcessed = true
                     }
+
                     BinaryFrameCodec.TYPE_GROUP_CONTROL -> {
                         val controlPayload = frameMsg.payload as BinaryFrameCodec.DecodedPayload.GroupControl
                         ctx.groupChatRepo.processIncomingGroupControl(
@@ -1667,6 +1673,7 @@ internal class DirectMessageRepository(
                         }
                         anyProcessed = true
                     }
+
                     BinaryFrameCodec.TYPE_SEALED_GROUP_INVITE -> {
                         val invitePayload = frameMsg.payload as BinaryFrameCodec.DecodedPayload.SealedGroupInvite
                         ctx.groupChatRepo.processIncomingSealedGroupInvite(contactId, invitePayload, sk.rawMsgKey)
@@ -1693,6 +1700,7 @@ internal class DirectMessageRepository(
                         }
                         anyProcessed = true
                     }
+
                     BinaryFrameCodec.TYPE_SAFETY_CANARY -> {
                         val canaryPayload = frameMsg.payload as BinaryFrameCodec.DecodedPayload.SafetyCanary
                         val seqEpoch = sk.slotIndex / 65536
@@ -1749,12 +1757,15 @@ internal class DirectMessageRepository(
                         }
                         anyProcessed = true
                     }
+
                     BinaryFrameCodec.TYPE_COMPRESSED_MICRO_DOC -> {
                         val payloadText = when (val docPayload = frameMsg.payload) {
                             is BinaryFrameCodec.DecodedPayload.CompressedMicroDoc ->
                                 CompressedMicroDocData(docPayload.title, docPayload.markdownBody).toPayloadText()
+
                             is BinaryFrameCodec.DecodedPayload.ContactIntroducer ->
                                 ContactIntroducerData(docPayload.introducedName, docPayload.qrPayload).toPayloadText()
+
                             else -> null
                         }
                         val ttl = (frameMsg.payload as? BinaryFrameCodec.DecodedPayload.CompressedMicroDoc)?.ephemeralTtlSeconds ?: 0L
@@ -1807,6 +1818,7 @@ internal class DirectMessageRepository(
                         }
                         anyProcessed = true
                     }
+
                     else -> {}
                 }
             } catch (_: Exception) {
@@ -2518,8 +2530,10 @@ internal class DirectMessageRepository(
                     val payloadText = when (val docPayload = frameMsg.payload) {
                         is BinaryFrameCodec.DecodedPayload.CompressedMicroDoc ->
                             CompressedMicroDocData(docPayload.title, docPayload.markdownBody).toPayloadText()
+
                         is BinaryFrameCodec.DecodedPayload.ContactIntroducer ->
                             ContactIntroducerData(docPayload.introducedName, docPayload.qrPayload).toPayloadText()
+
                         else -> null
                     }
                     val ttl = (frameMsg.payload as? BinaryFrameCodec.DecodedPayload.CompressedMicroDoc)?.ephemeralTtlSeconds ?: 0L

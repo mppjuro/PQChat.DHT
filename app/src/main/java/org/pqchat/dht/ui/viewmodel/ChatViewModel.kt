@@ -545,6 +545,7 @@ class ChatViewModel @JvmOverloads constructor(
     }
 
     // Offline Shamir's Secret Sharing (k=2, n=3 over GF(256)) Identity Recovery
+
     /** Short hexadecimal fingerprint of the device's master identity seed. */
     val masterIdentityFingerprint: StateFlow<String> = settingsManager.masterIdentityFingerprint
 
@@ -592,6 +593,7 @@ class ChatViewModel @JvmOverloads constructor(
     }
 
     // Offline Steganographic PNG-8 Backup (Contacts, Master Identity Seed & Local Config)
+
     /**
      * Summary returned after successfully importing an encrypted PNG-8 steganographic backup.
      *
@@ -772,6 +774,7 @@ class ChatViewModel @JvmOverloads constructor(
     }
 
     // Safety Canary / Dead Man's Switch
+
     /** Whether the inactivity Dead Man's Switch safety canary is enabled. */
     val isDeadManSwitchEnabled: StateFlow<Boolean> = settingsManager.isDeadManSwitchEnabled
 
@@ -855,6 +858,7 @@ class ChatViewModel @JvmOverloads constructor(
     }
 
     // Master's Thesis Research Telemetry & Offline Experiment Export
+
     /** Whether anonymous aggregated research telemetry upload is enabled. */
     val isAnonymousStatsEnabled: StateFlow<Boolean> = settingsManager.isAnonymousStatsEnabled
 
@@ -893,6 +897,7 @@ class ChatViewModel @JvmOverloads constructor(
     val researchSyncStatus: StateFlow<String> = researchTelemetry?.syncStatus ?: MutableStateFlow("Disabled")
 
     // Dual-Stack Mainline BEP-44 + libp2p Kademlia transport & telemetry state
+
     /** Configured dual-stack DHT transport mode (Mainline, libp2p, or Auto). */
     val transportMode: StateFlow<org.pqchat.dht.network.transport.TransportMode> = settingsManager.transportMode
 
@@ -1903,11 +1908,6 @@ class ChatViewModel @JvmOverloads constructor(
         }
     }
 
-    /**
-     * Bob joins Handshake:
-     * Scans QR bytes, encapsulates ML-KEM-512 secret, checks putMutable result,
-     * and sets up periodic republish to DHT at Target_0.
-     */
     /**
      * Bob joins Handshake:
      * Scans QR bytes, encapsulates ML-KEM-512 secret, checks putMutable result,

@@ -959,12 +959,16 @@ fun SettingsScreen(
                             val (label, subtitle) = when (mode) {
                                 TransportMode.AUTO_FALLBACK ->
                                     "Auto Failover" to "Mainline BEP-44 primary with automatic libp2p Kademlia failover"
+
                                 TransportMode.PRIORITY_ROUTED ->
                                     "Configurable Packet Priorities" to "Per-packet-type preferred path with automatic fallback (DHT for handshakes/text, direct libp2p for graphics & LPC-10 voice)"
+
                                 TransportMode.DUAL_STACK_RACE ->
                                     "Dual-Stack Race (Default)" to "Parallel writes and first-hit race reads across Mainline BEP-44 & libp2p"
+
                                 TransportMode.MAINLINE_BEP44_ONLY ->
                                     "Mainline BEP-44 Only" to "BitTorrent Mainline Kademlia DHT (UDP / Tor TCP relay)"
+
                                 TransportMode.LIBP2P_ONLY ->
                                     "libp2p Kademlia Only" to "Streamed /ipfs/kad/1.0.0 with Circuit Relay v2 & AutoNAT"
                             }
@@ -3250,6 +3254,7 @@ private fun TorBridgeOptions(
         }
         when (settings.mode) {
             TorBridgeMode.DIRECT -> Unit
+
             TorBridgeMode.OBFS4 -> {
                 var bridge by remember(settings.obfs4Bridge) { mutableStateOf(settings.obfs4Bridge) }
                 val validBridge = TorBridgeSettings.normalizeObfs4(bridge)
@@ -3267,6 +3272,7 @@ private fun TorBridgeOptions(
                     onClick = { onBridgeSaved(bridge).let {} }
                 ) { Text("Save bridge") }
             }
+
             TorBridgeMode.SNOWFLAKE -> Text(
                 "Uses the built-in Tor Project Snowflake bridge.",
                 style = MaterialTheme.typography.bodySmall
@@ -3323,21 +3329,25 @@ fun TorStatusCard(
                             badgeColor = appColors.textSecondary.copy(alpha = 0.2f)
                             badgeBorder = appColors.border
                         }
+
                         is TorState.Starting -> {
                             badgeText = "Starting"
                             badgeColor = Color(0xFFFF9800).copy(alpha = 0.2f)
                             badgeBorder = Color(0xFFFF9800)
                         }
+
                         is TorState.Bootstrapping -> {
                             badgeText = "Bootstrap: ${torState.progress}%"
                             badgeColor = NeonCyan.copy(alpha = 0.2f)
                             badgeBorder = NeonCyan
                         }
+
                         is TorState.Connected -> {
                             badgeText = "Connected"
                             badgeColor = ElectricGreen.copy(alpha = 0.2f)
                             badgeBorder = ElectricGreen
                         }
+
                         is TorState.Error -> {
                             badgeText = "Error"
                             badgeColor = Color(0xFFE53935).copy(alpha = 0.2f)
@@ -3378,6 +3388,7 @@ fun TorStatusCard(
                             color = appColors.textSecondary
                         )
                     }
+
                     is TorState.Starting -> {
                         Text(
                             text = "Starting embedded Tor engine and generating torrc...",
@@ -3391,6 +3402,7 @@ fun TorStatusCard(
                             trackColor = appColors.border
                         )
                     }
+
                     is TorState.Bootstrapping -> {
                         Text(
                             text = "Connecting to Tor relays: ${torState.progress}% ${if (torState.summary.isNotBlank()) "— ${torState.summary}" else ""}",
@@ -3406,6 +3418,7 @@ fun TorStatusCard(
                             trackColor = appColors.border
                         )
                     }
+
                     is TorState.Connected -> {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Icon(
@@ -3430,6 +3443,7 @@ fun TorStatusCard(
                             modifier = Modifier.padding(top = 4.dp)
                         )
                     }
+
                     is TorState.Error -> {
                         Text(
                             text = "Tor client error: ${torState.message}",

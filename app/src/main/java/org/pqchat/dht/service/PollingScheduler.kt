@@ -156,6 +156,7 @@ class PollingScheduler(
                     AdaptivePollingManager.PollingState.APP_ACTIVE_OTHER -> {
                         cancelDozeAlarm()
                     }
+
                     AdaptivePollingManager.PollingState.BACKGROUND_IDLE,
                     AdaptivePollingManager.PollingState.DOZE_SLEEP -> {
                         scheduleNextDozeAlarm()

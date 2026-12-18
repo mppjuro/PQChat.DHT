@@ -77,8 +77,11 @@ fun ContactListScreen(
     val timerLabel = remember(nextPollInMs) {
         when {
             nextPollInMs < 0L -> "Doze"
+
             nextPollInMs == 0L -> "…"
+
             nextPollInMs < 60_000L -> "${nextPollInMs / 1000}s"
+
             else -> {
                 val m = nextPollInMs / 60_000
                 val s = (nextPollInMs % 60_000) / 1000

@@ -887,6 +887,7 @@ internal class RepublishAndPollingCoordinator(
                             ctx.skippedKeyDao?.deleteSkippedKey(contactId, skippedKey.slotIndex)
                             true
                         }
+
                         BinaryFrameCodec.TYPE_REACTION -> {
                             val reactionPayload = frameMsg.payload as BinaryFrameCodec.DecodedPayload.Reaction
                             ctx.directMessageRepo.applyIncomingReaction(contactId, reactionPayload)
@@ -902,6 +903,7 @@ internal class RepublishAndPollingCoordinator(
                             ctx.skippedKeyDao?.deleteSkippedKey(contactId, skippedKey.slotIndex)
                             true
                         }
+
                         BinaryFrameCodec.TYPE_LOCATION_PIN -> {
                             val locPayload = frameMsg.payload as BinaryFrameCodec.DecodedPayload.LocationPin
                             val seqEpoch = skippedKey.slotIndex / 65536
@@ -939,6 +941,7 @@ internal class RepublishAndPollingCoordinator(
                             ctx.skippedKeyDao?.deleteSkippedKey(contactId, skippedKey.slotIndex)
                             true
                         }
+
                         BinaryFrameCodec.TYPE_VOICE_NOTE -> {
                             if (ctx.database != null && !isSelf) {
                                 val processed = ctx.durableDirectDelivery.storeVoiceSegment(
@@ -983,6 +986,7 @@ internal class RepublishAndPollingCoordinator(
                             ctx.skippedKeyDao?.deleteSkippedKey(contactId, skippedKey.slotIndex)
                             true
                         }
+
                         BinaryFrameCodec.TYPE_GROUP_CONTROL -> {
                             val controlPayload = frameMsg.payload as BinaryFrameCodec.DecodedPayload.GroupControl
                             ctx.groupChatRepo.processIncomingGroupControl(
@@ -1013,6 +1017,7 @@ internal class RepublishAndPollingCoordinator(
                             }
                             true
                         }
+
                         BinaryFrameCodec.TYPE_SEALED_GROUP_INVITE -> {
                             val invitePayload = frameMsg.payload as BinaryFrameCodec.DecodedPayload.SealedGroupInvite
                             ctx.groupChatRepo.processIncomingSealedGroupInvite(contactId, invitePayload, skippedKey.rawMsgKey)
@@ -1039,6 +1044,7 @@ internal class RepublishAndPollingCoordinator(
                             }
                             true
                         }
+
                         BinaryFrameCodec.TYPE_SAFETY_CANARY -> {
                             val canaryPayload = frameMsg.payload as BinaryFrameCodec.DecodedPayload.SafetyCanary
                             val seqEpoch = skippedKey.slotIndex / 65536
@@ -1093,12 +1099,15 @@ internal class RepublishAndPollingCoordinator(
                             }
                             true
                         }
+
                         BinaryFrameCodec.TYPE_COMPRESSED_MICRO_DOC -> {
                             val payloadText = when (val docPayload = frameMsg.payload) {
                                 is BinaryFrameCodec.DecodedPayload.CompressedMicroDoc ->
                                     CompressedMicroDocData(docPayload.title, docPayload.markdownBody).toPayloadText()
+
                                 is BinaryFrameCodec.DecodedPayload.ContactIntroducer ->
                                     ContactIntroducerData(docPayload.introducedName, docPayload.qrPayload).toPayloadText()
+
                                 else -> null
                             }
                             val ttl = (frameMsg.payload as? BinaryFrameCodec.DecodedPayload.CompressedMicroDoc)?.ephemeralTtlSeconds ?: 0L
@@ -1151,6 +1160,7 @@ internal class RepublishAndPollingCoordinator(
                             }
                             true
                         }
+
                         BinaryFrameCodec.TYPE_KEY_REVOCATION -> {
                             val revPayload = frameMsg.payload as BinaryFrameCodec.DecodedPayload.KeyRevocation
                             val deferredRotations = mutableListOf<String>()
@@ -1189,6 +1199,7 @@ internal class RepublishAndPollingCoordinator(
                             }
                             true
                         }
+
                         else -> {
                             harvestUndecryptableItem(skippedKey.target, item)
                             false

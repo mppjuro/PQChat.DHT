@@ -191,22 +191,27 @@ fun MainAppNavigation(
                 viewModel.unselectContact()
                 currentScreen = Screen.ContactList
             }
+
             is Screen.Settings -> {
                 if (requiresLock) {
                     onLockRequested()
                 }
                 currentScreen = Screen.ContactList
             }
+
             is Screen.ExportResearchData -> {
                 currentScreen = Screen.Settings
             }
+
             is Screen.Handshake -> {
                 viewModel.resetHandshakeState()
                 currentScreen = Screen.ContactList
             }
+
             is Screen.Diagnostics -> {
                 currentScreen = Screen.ContactList
             }
+
             Screen.ContactList -> {}
         }
     }

@@ -474,6 +474,7 @@ class ChatRepository(
     fun getGroupMutex(groupId: String): Mutex = ctx.getGroupMutex(groupId)
 
     // Handshake & contact delegates
+
     /** Returns a cold `Flow` emitting the list of all persisted contacts. */
     fun getAllContactsFlow(): Flow<List<ContactEntity>> = handshakeRepo.getAllContactsFlow()
     /** Returns a cold `Flow` of restored backup peers awaiting re-pairing. */
@@ -507,6 +508,7 @@ class ChatRepository(
         handshakeRepo.pollRatchetResyncFallback(contactId)
 
     // Media & chunk transfer delegates
+
     /** Loads persisted pending chunk transfers and updates `imageDownloadProgress`. */
     suspend fun loadPendingTransfersProgress() = mediaTransferRepo.loadPendingTransfersProgress()
     /** Encodes `pcm16Samples` with LPC-10 and sends the resulting micro-voice note to `contactId`. */
@@ -539,6 +541,7 @@ class ChatRepository(
         mediaTransferRepo.resumePendingChunkTransfers(contactId)
 
     // Direct messaging delegates
+
     /** Returns a cold `Flow` of all messages for `contactId`. */
     fun getMessagesFlow(contactId: String): Flow<List<MessageEntity>> = directMessageRepo.getMessagesFlow(contactId)
     /** Encrypts and queues Type `0x0B` safety-canary alerts for trusted emergency contacts. */
@@ -608,6 +611,7 @@ class ChatRepository(
     suspend fun purgeSingleExpiredMessage(msg: MessageEntity) = directMessageRepo.purgeSingleExpiredMessage(msg)
 
     // Group chat delegates
+
     /** Returns a cold `Flow` of all persisted groups. */
     fun getAllGroupsFlow(): Flow<List<GroupEntity>> = groupChatRepo.getAllGroupsFlow()
     /** Returns a cold `Flow` of members belonging to `groupId`. */
@@ -760,6 +764,7 @@ class ChatRepository(
     suspend fun broadcastMyGroupSenderKey(groupId: String) = groupChatRepo.broadcastMyGroupSenderKey(groupId)
 
     // Republish, cover-traffic, & polling coordinator delegates
+
     /** Marks `messageId` as `EXPIRED_OFFLINE` and unregisters any active republish task. */
     suspend fun markMessageExpiredOffline(messageId: Long) = pollingCoordinator.markMessageExpiredOffline(messageId)
     /** Marks pending-delivery messages older than `maxTtlMs` at `currentTimeMs` as `EXPIRED_OFFLINE`. */

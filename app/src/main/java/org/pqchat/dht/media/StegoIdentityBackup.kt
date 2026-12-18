@@ -269,8 +269,10 @@ object StegoIdentityBackup {
             if (other !is BackupPayload) return false
             val seedEq = when {
                 masterIdentitySeed == null && other.masterIdentitySeed == null -> true
+
                 masterIdentitySeed != null && other.masterIdentitySeed != null ->
                     masterIdentitySeed.contentEquals(other.masterIdentitySeed)
+
                 else -> false
             }
             return exportedAtEpochMs == other.exportedAtEpochMs &&
@@ -819,6 +821,7 @@ object StegoIdentityBackup {
                                 g = (55 + 95 * ny + 45 * sunGlow + 18 * cloud).toInt().coerceIn(0, 255)
                                 b = (115 + 75 * (1.0 - ny) + 20 * cloud).toInt().coerceIn(0, 255)
                             }
+
                             ny < ridge2 -> {
                                 // Mid-ground misty mountain ridge
                                 val tex = 0.5 + 0.5 * sin(nx * 28.0 + ny * 34.0 + phaseB)
@@ -826,6 +829,7 @@ object StegoIdentityBackup {
                                 g = (62 + 34 * (ny - ridge1) * 5.0 + 22 * tex).toInt().coerceIn(0, 255)
                                 b = (88 + 42 * (ny - ridge1) * 5.0 + 18 * tex).toInt().coerceIn(0, 255)
                             }
+
                             else -> {
                                 // Alpine lake reflection + foreground shore ripples
                                 val ripple = 0.5 + 0.5 * sin(ny * 75.0 + 4.0 * sin(nx * 16.0 + phaseA))
@@ -838,6 +842,7 @@ object StegoIdentityBackup {
                     }
                 }
             }
+
             CoverArtStyle.GEOMETRIC_MOSAIC -> {
                 val tileSize = (width / 12).coerceAtLeast(12)
                 for (y in 0 until height) {

@@ -823,8 +823,10 @@ fun HandshakeScreen(
                                             imageVector = when (bobHandshakeStatus) {
                                                 BobHandshakeStatus.PLACED_IN_DHT,
                                                 BobHandshakeStatus.AWAITING_ALICE -> Icons.Default.CheckCircle
+
                                                 BobHandshakeStatus.TIMEOUT,
                                                 BobHandshakeStatus.FAILED -> Icons.Default.Warning
+
                                                 else -> Icons.Default.Info
                                             },
                                             contentDescription = null,

@@ -372,6 +372,7 @@ class DefaultTorProcessRunner(
                             `in`.read(ip)
                             InetAddress.getByAddress(ip)
                         }
+
                         0x03 -> {
                             val len = `in`.read()
                             val domainBytes = ByteArray(len)
@@ -383,11 +384,13 @@ class DefaultTorProcessRunner(
                                 InetAddress.getByName("127.0.0.1")
                             }
                         }
+
                         0x04 -> {
                             val ip = ByteArray(16)
                             `in`.read(ip)
                             InetAddress.getByAddress(ip)
                         }
+
                         else -> {
                             clientSocket.close()
                             return@withContext
@@ -438,10 +441,12 @@ class DefaultTorProcessRunner(
                     // Read DST.ADDR / PORT from client
                     when (atyp) {
                         0x01 -> `in`.skip(4)
+
                         0x03 -> {
                             val len = `in`.read()
                             `in`.skip(len.toLong())
                         }
+
                         0x04 -> `in`.skip(16)
                     }
                     `in`.skip(2) // DST.PORT
@@ -479,6 +484,7 @@ class DefaultTorProcessRunner(
                                         val p = bb.short.toInt() and 0xFFFF
                                         InetSocketAddress(InetAddress.getByAddress(ip), p)
                                     }
+
                                     0x03 -> {
                                         val len = bb.get().toInt() and 0xFF
                                         val domain = ByteArray(len)
@@ -486,6 +492,7 @@ class DefaultTorProcessRunner(
                                         val p = bb.short.toInt() and 0xFFFF
                                         InetSocketAddress(InetAddress.getByName(String(domain)), p)
                                     }
+
                                     else -> continue
                                 }
 
@@ -546,6 +553,7 @@ class DefaultTorProcessRunner(
                         relayUdpSocket.close()
                     }
                 }
+
                 else -> {
                     clientSocket.close()
                 }

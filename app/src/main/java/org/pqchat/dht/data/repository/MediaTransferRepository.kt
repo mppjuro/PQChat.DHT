@@ -559,7 +559,9 @@ internal class MediaTransferRepository(
                     val routeStarted = System.nanoTime()
                     when (trySendDirectPersistedImage(checkNotNull(dualClient), contact, rawBytes)) {
                         DirectMediaOutcome.SENT -> return@withLock true
+
                         DirectMediaOutcome.ABORT_TOR_BLOCKED -> return@withLock false
+
                         DirectMediaOutcome.FALLBACK_TO_DHT -> {
                             val accepted = reservePersistedImage(
                                 contact, rawBytes, plan = plan, dhtFallbackTiming = routeStarted to System.nanoTime()
@@ -1136,7 +1138,9 @@ internal class MediaTransferRepository(
                 val routeStarted = System.nanoTime()
                 when (trySendDirectPersistedImage(checkNotNull(dualClient), currentContact, rawBytes, existing = msg)) {
                     DirectMediaOutcome.SENT -> return true
+
                     DirectMediaOutcome.ABORT_TOR_BLOCKED -> return false
+
                     DirectMediaOutcome.FALLBACK_TO_DHT -> {
                         val accepted = reservePersistedImage(
                             currentContact, rawBytes, plan = null, existing = msg,

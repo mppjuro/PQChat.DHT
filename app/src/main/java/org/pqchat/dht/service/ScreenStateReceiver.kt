@@ -67,6 +67,7 @@ class ScreenStateReceiver(
             Intent.ACTION_SCREEN_OFF -> {
                 onScreenOffCallback()
             }
+
             Intent.ACTION_SCREEN_ON -> {
                 val isAppForegrounded = isAppForegroundProvider()
                 onScreenOnCallback(isAppForegrounded)

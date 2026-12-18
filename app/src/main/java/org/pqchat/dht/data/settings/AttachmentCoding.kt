@@ -50,10 +50,15 @@ data class AttachmentCoding(
         /** Parses a persisted preference string or returns the default delivery profile. */
         internal fun fromStoredValue(value: String?): AttachmentCoding = when (value) {
             null -> DEFAULT
+
             "OFF" -> OFF
+
             "TWO_OF_THREE" -> TWO_OF_THREE
+
             "THREE_OF_FOUR" -> THREE_OF_FOUR
+
             "THREE_OF_FIVE" -> THREE_OF_FIVE
+
             else -> {
                 val data = value.substringBefore(':').toIntOrNull()
                 val total = value.substringAfter(':', "").toIntOrNull()

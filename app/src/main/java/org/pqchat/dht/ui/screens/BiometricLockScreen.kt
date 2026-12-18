@@ -83,10 +83,12 @@ fun BiometricLockScreen(
                 errorMessage = null
                 onUnlockSuccess?.invoke()
             }
+
             PinAuthResult.DURESS_TRIGGERED -> {
                 errorMessage = null
                 onDuressTriggered?.invoke()
             }
+
             PinAuthResult.INVALID -> {
                 errorMessage = "Invalid PIN code"
                 pinState.clearText()
@@ -212,12 +214,14 @@ fun BiometricLockScreen(
                                                 pinState.clearText()
                                                 errorMessage = null
                                             }
+
                                             "⌫" -> {
                                                 if (pinState.text.isNotEmpty()) {
                                                     pinState.edit { delete(length - 1, length) }
                                                     errorMessage = null
                                                 }
                                             }
+
                                             else -> {
                                                 if (pinState.text.length < 16) {
                                                     pinState.edit { append(key) }

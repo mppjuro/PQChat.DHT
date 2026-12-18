@@ -89,10 +89,15 @@ object SecureLog {
         try {
             when (priority) {
                 Log.VERBOSE -> if (tr != null) Log.v(tag, msg, tr) else Log.v(tag, msg)
+
                 Log.DEBUG -> if (tr != null) Log.d(tag, msg, tr) else Log.d(tag, msg)
+
                 Log.INFO -> if (tr != null) Log.i(tag, msg, tr) else Log.i(tag, msg)
+
                 Log.WARN -> if (tr != null) Log.w(tag, msg, tr) else Log.w(tag, msg)
+
                 Log.ERROR -> if (tr != null) Log.e(tag, msg, tr) else Log.e(tag, msg)
+
                 else -> {
                     val body = if (tr != null) "$msg (${tr.javaClass.simpleName}: ${tr.message})" else msg
                     Log.println(priority, tag, body)

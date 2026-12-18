@@ -37,6 +37,7 @@ val TextSecondary = Color(0xFF8F9BB3)
 val BorderGlass = Color(0x3300E5FF)
 
 // Light Cyber-Clean Palette
+
 /** Primary light-theme canvas background color. */
 val LightBackground = Color(0xFFF3F6FA)
 /** Primary light-theme elevated surface color. */

@@ -148,6 +148,7 @@ object BinaryFrameCodec {
     // version(1) + flags(1) + reasonCode(1) + revokedEpoch(8) + revokedAtTimestampUtc(8)
     // + groupId(16) + compromisedIdentityHash(32) + offlineMasterPublicKey(32)
     // + offlineMasterSignature(64) + idLen(1) + noteLen(1) = 165 bytes
+
     /**
      * Fixed header byte size of a Type `0x0F` key revocation body before variable-length strings (`165` bytes).
      */
@@ -164,6 +165,7 @@ object BinaryFrameCodec {
         "PQCHAT_KEY_REVOCATION_FRAME_V1".toByteArray(Charsets.UTF_8)
 
     // Micro-Reply 8-byte embedded header: MAGIC_REPLY (2B) + replyToSeqEpoch (2B) + replyToSeqNum (4B)
+
     /**
      * Magic 16-bit prefix (`0x5250`, ASCII `"RP"`) indicating an embedded micro-reply header.
      */
@@ -174,6 +176,7 @@ object BinaryFrameCodec {
     const val REPLY_HEADER_SIZE = 8
 
     // Type 0x0E (Ratchet Resync Beacon) constants
+
     /**
      * Wire format version for Type `0x0E` ratchet resync beacons (`0x01`).
      */
@@ -188,6 +191,7 @@ object BinaryFrameCodec {
     const val RATCHET_RESYNC_HEADER_SIZE = 20 // version(1) + flags(1) + epoch(4) + counterOut(4) + timestampUtc(8) + hybridPkLen(2)
 
     // Type 0x0D (Sealed Group Invite) constants: zero third-party member metadata in a single 900B frame
+
     /**
      * Wire format version for Type `0x0D` sealed group invites (`0x01`).
      */
@@ -276,6 +280,7 @@ object BinaryFrameCodec {
 
     // ML-KEM-512 public key = 768 bytes encoding 512 coefficients in [0, 3328] + 32B rho.
     // Packing all 512 mod-3329 coefficients in radix 3329 requires ceil(512 * log2(3329) / 8) = 749 bytes lossless.
+
     /**
      * ML-KEM prime modulus `q` (`3329`) used for radix packing of introducer public keys.
      */
@@ -396,6 +401,7 @@ object BinaryFrameCodec {
     const val T8_MAX_NOTE_SIZE = 829 // 859 - 30 (lat:8, lon:8, alt:8, acc:4, len:2)
 
     // Type 0x09 limits: VoiceClipId (8 B) + SegIdx (1 B) + TotSeg (1 B) + DurMs (2 B) + Mode (1 B) + TTL (4 B) + DataLen (2 B) = 19 B header
+
     /**
      * Fixed header size in bytes of a Type `0x09` micro-voice note payload (`19` bytes).
      */
@@ -410,6 +416,7 @@ object BinaryFrameCodec {
     const val T9_MAX_VOICE_SIZE_WITH_REPLY = T9_MAX_VOICE_SIZE - REPLY_HEADER_SIZE // 832
 
     // Type 0x01 limits: Hybrid ct (800 B: 768 B ML-KEM + 32 B X25519) + Salt (24 B) + Tag (32 B) = 856 <= 859
+
     /**
      * Hybrid KEM ciphertext size in Type `0x01` handshake finalize frames (`800` bytes).
      */
@@ -428,6 +435,7 @@ object BinaryFrameCodec {
     const val T1_PADDING_SIZE = 3 // 859 - 856
 
     // Type 0x02 limits
+
     /**
      * Maximum UTF-8 byte length of a Type `0x02` text message without reply or ephemeral headers (`857` bytes).
      */
@@ -449,6 +457,7 @@ object BinaryFrameCodec {
     }
 
     // Type 0x03 limits: Combined pk (832 B: 800 B ML-KEM + 32 B X25519) + RekeyEpoch (4 B) = 836 <= 859
+
     /**
      * Hybrid KEM public key size in Type `0x03` rekey offer frames (`832` bytes).
      */
@@ -459,6 +468,7 @@ object BinaryFrameCodec {
     const val T3_PADDING_SIZE = 23 // 859 - 836
 
     // Type 0x04 limits: Hybrid ct (800 B: 768 B ML-KEM + 32 B X25519) + RekeyEpoch (4 B) = 804 <= 859
+
     /**
      * Hybrid KEM ciphertext size in Type `0x04` rekey response frames (`800` bytes).
      */
@@ -469,6 +479,7 @@ object BinaryFrameCodec {
     const val T4_PADDING_SIZE = 55 // 859 - 804
 
     // Type 0x05 limits
+
     /**
      * Transfer identifier size in bytes for Type `0x05` chunked transfers (`16` bytes).
      */
@@ -2975,6 +2986,7 @@ object BinaryFrameCodec {
                     buffer.get(confTag)
                     DecodedPayload.HandshakeFinalize(ct, salt, confTag)
                 }
+
                 TYPE_TEXT_MESSAGE -> {
                     require(buffer.remaining() >= 2) { "Malformed text message: missing length" }
                     val firstShort = buffer.short
@@ -3018,6 +3030,7 @@ object BinaryFrameCodec {
                         sqiSignPublicKey = readTextSignature(buffer, plaintext, aad)
                     )
                 }
+
                 TYPE_REKEY_OFFER -> {
                     require(buffer.remaining() >= 4 + T3_PUBLIC_KEY_SIZE) { "Malformed rekey offer payload" }
                     val epoch = buffer.int.toLong() and 0xFFFFFFFFL
@@ -3025,6 +3038,7 @@ object BinaryFrameCodec {
                     buffer.get(pk)
                     DecodedPayload.RekeyOffer(epoch, pk)
                 }
+
                 TYPE_REKEY_RESPONSE -> {
                     require(buffer.remaining() >= 4 + T4_CIPHERTEXT_SIZE) { "Malformed rekey response payload" }
                     val epoch = buffer.int.toLong() and 0xFFFFFFFFL
@@ -3032,6 +3046,7 @@ object BinaryFrameCodec {
                     buffer.get(ct)
                     DecodedPayload.RekeyResponse(epoch, ct)
                 }
+
                 TYPE_CHUNK_DATA -> {
                     require(buffer.remaining() >= T5_TRANSFER_ID_SIZE + 6) { "Malformed chunk data header" }
                     val transferId = ByteArray(T5_TRANSFER_ID_SIZE)
@@ -3056,6 +3071,7 @@ object BinaryFrameCodec {
                     }
                     DecodedPayload.ChunkData(transferId, chunkIndex, totalChunks, data, ttl)
                 }
+
                 TYPE_GROUP_CONTROL -> {
                     require(buffer.remaining() >= 1 + 16 + 4 + 16 + 64 + 4 + 2) { "Malformed group control header" }
                     val subType = buffer.get()
@@ -3124,6 +3140,7 @@ object BinaryFrameCodec {
                         )
                     }
                 }
+
                 TYPE_REACTION -> {
                     require(buffer.remaining() >= 7) { "Malformed reaction payload: expected at least 7 bytes" }
                     val targetEpoch = buffer.int
@@ -3136,6 +3153,7 @@ object BinaryFrameCodec {
                     buffer.get(emojiBytes)
                     DecodedPayload.Reaction(targetEpoch, targetSeq, String(emojiBytes, Charsets.UTF_8))
                 }
+
                 TYPE_LOCATION_PIN -> {
                     require(buffer.remaining() >= 30) { "Malformed location pin payload: expected at least 30 bytes" }
                     val lat = buffer.double
@@ -3160,6 +3178,7 @@ object BinaryFrameCodec {
                     }
                     DecodedPayload.LocationPin(lat, lon, alt, acc, String(noteBytes, Charsets.UTF_8), ttl)
                 }
+
                 TYPE_VOICE_NOTE -> {
                     require(buffer.remaining() >= T9_HEADER_SIZE) {
                         "Malformed voice note payload: expected at least $T9_HEADER_SIZE bytes"
@@ -3205,6 +3224,7 @@ object BinaryFrameCodec {
                         replyToSeqNum = replyToSeqNum
                     )
                 }
+
                 TYPE_GROUP_POLL -> {
                     require(buffer.remaining() >= 1) { "Malformed group poll payload: missing subtype" }
                     val subType = buffer.get()
@@ -3248,6 +3268,7 @@ object BinaryFrameCodec {
                                 options = optionsList
                             )
                         }
+
                         POLL_SUBTYPE_VOTE -> {
                             require(buffer.remaining() >= 16 + 1 + 8) {
                                 "Malformed poll vote payload: expected at least 25 bytes"
@@ -3262,6 +3283,7 @@ object BinaryFrameCodec {
                                 voteTimestamp = voteTs
                             )
                         }
+
                         POLL_SUBTYPE_CLOSE -> {
                             require(buffer.remaining() >= 16 + 8) {
                                 "Malformed poll close payload: expected at least 24 bytes"
@@ -3274,9 +3296,11 @@ object BinaryFrameCodec {
                                 closedTimestamp = closedTs
                             )
                         }
+
                         else -> throw IllegalArgumentException("Unknown group poll subtype: 0x%02X".format(subType))
                     }
                 }
+
                 TYPE_SAFETY_CANARY -> {
                     val minSize = 1 + 16 + 8 + 8 + 8 + 2
                     require(buffer.remaining() >= minSize) {
@@ -3304,6 +3328,7 @@ object BinaryFrameCodec {
                         note = noteStr
                     )
                 }
+
                 TYPE_COMPRESSED_MICRO_DOC -> {
                     require(buffer.remaining() >= MICRO_DOC_INTRODUCER_HEADER_SIZE) {
                         "Malformed Type 0x0C micro-doc payload: missing header"
@@ -3332,12 +3357,14 @@ object BinaryFrameCodec {
                                     expectedUncompressedLen = uncompressedLen,
                                     maxBytes = MICRO_DOC_MAX_DECOMPRESSED_BYTES
                                 )
+
                                 MICRO_DOC_COMPRESSION_NONE -> {
                                     require(encodedBytes.size == uncompressedLen) {
                                         "Uncompressed length mismatch: header=$uncompressedLen actual=${encodedBytes.size}"
                                     }
                                     encodedBytes
                                 }
+
                                 else -> throw IllegalArgumentException("Unsupported micro-doc compression alg: 0x%02X".format(alg))
                             }
                             require(rawStream.size >= 2) { "Malformed micro-doc inner stream" }
@@ -3354,6 +3381,7 @@ object BinaryFrameCodec {
                                 compressionAlg = alg
                             )
                         }
+
                         MICRO_DOC_SUBTYPE_INTRODUCER -> {
                             val alg = buffer.get()
                             require(alg == MICRO_DOC_COMPRESSION_MLKEM512_BASE3329) {
@@ -3376,9 +3404,11 @@ object BinaryFrameCodec {
                                 qrPayload = restoredQr
                             )
                         }
+
                         else -> throw IllegalArgumentException("Unknown Type 0x0C micro-doc subtype: 0x%02X".format(subType))
                     }
                 }
+
                 TYPE_SEALED_GROUP_INVITE -> {
                     require(buffer.remaining() >= SEALED_INVITE_FIXED_HEADER_SIZE) {
                         "Malformed Type 0x0D sealed group invite header"
@@ -3439,6 +3469,7 @@ object BinaryFrameCodec {
                         dhtBootstrapHint = String(hintBytes, Charsets.UTF_8)
                     )
                 }
+
                 TYPE_RATCHET_RESYNC -> {
                     require(buffer.remaining() >= RATCHET_RESYNC_HEADER_SIZE) {
                         "Malformed Type 0x0E ratchet resync header"
@@ -3473,6 +3504,7 @@ object BinaryFrameCodec {
                         hybridPublicKey = hybridPk
                     )
                 }
+
                 TYPE_KEY_REVOCATION -> {
                     require(buffer.remaining() >= KEY_REVOCATION_FIXED_HEADER_SIZE) {
                         "Truncated Type 0x0F key revocation header: ${buffer.remaining()} bytes"
@@ -3513,6 +3545,7 @@ object BinaryFrameCodec {
                         note = String(noteBytes, Charsets.UTF_8)
                     )
                 }
+
                 else -> throw IllegalArgumentException("Unknown message type: 0x%02X".format(msgType))
             }
 

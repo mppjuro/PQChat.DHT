@@ -151,8 +151,11 @@ class DualStackDhtClient(
         _transportMode.value = mode
         _activeBackend.value = when (mode) {
             TransportMode.LIBP2P_ONLY -> TransportBackend.LIBP2P_KADEMLIA
+
             TransportMode.MAINLINE_BEP44_ONLY -> TransportBackend.MAINLINE_BEP44
+
             TransportMode.DUAL_STACK_RACE -> lastSuccessfulBackend
+
             TransportMode.AUTO_FALLBACK,
             TransportMode.PRIORITY_ROUTED ->
                 if (isPrimaryDegraded.value) TransportBackend.LIBP2P_KADEMLIA else TransportBackend.MAINLINE_BEP44
@@ -212,7 +215,9 @@ class DualStackDhtClient(
     override val isTorRoutingActive: Boolean
         get() = when (_transportMode.value) {
             TransportMode.MAINLINE_BEP44_ONLY -> primaryDht.isTorRoutingActive
+
             TransportMode.LIBP2P_ONLY -> secondaryLibp2p.isTorRoutingActive
+
             TransportMode.DUAL_STACK_RACE,
             TransportMode.AUTO_FALLBACK,
             TransportMode.PRIORITY_ROUTED ->
@@ -227,7 +232,9 @@ class DualStackDhtClient(
             if (torConfig?.enabled == true) {
                 return when (mode) {
                     TransportMode.MAINLINE_BEP44_ONLY -> pMode
+
                     TransportMode.LIBP2P_ONLY -> sMode
+
                     TransportMode.DUAL_STACK_RACE,
                     TransportMode.AUTO_FALLBACK,
                     TransportMode.PRIORITY_ROUTED ->
@@ -258,7 +265,9 @@ class DualStackDhtClient(
 
     override fun getActivePeerCount(): Int = when (_transportMode.value) {
         TransportMode.MAINLINE_BEP44_ONLY -> primaryDht.getActivePeerCount()
+
         TransportMode.LIBP2P_ONLY -> secondaryLibp2p.getActivePeerCount()
+
         TransportMode.DUAL_STACK_RACE,
         TransportMode.AUTO_FALLBACK,
         TransportMode.PRIORITY_ROUTED ->
@@ -268,7 +277,9 @@ class DualStackDhtClient(
     override suspend fun rebootstrap(force: Boolean): Boolean = coroutineScope {
         when (_transportMode.value) {
             TransportMode.MAINLINE_BEP44_ONLY -> primaryDht.rebootstrap(force)
+
             TransportMode.LIBP2P_ONLY -> secondaryLibp2p.rebootstrap(force)
+
             TransportMode.DUAL_STACK_RACE,
             TransportMode.AUTO_FALLBACK,
             TransportMode.PRIORITY_ROUTED -> {
@@ -295,8 +306,10 @@ class DualStackDhtClient(
         return when (_transportMode.value) {
             TransportMode.LIBP2P_ONLY ->
                 secondaryLibp2p.verifyMutableStored(target, expectedValue, minSeq, salt, timeoutMs)
+
             TransportMode.MAINLINE_BEP44_ONLY ->
                 primaryDht.verifyMutableStored(target, expectedValue, minSeq, salt, timeoutMs)
+
             else ->
                 primaryDht.verifyMutableStored(target, expectedValue, minSeq, salt, timeoutMs) ||
                     secondaryLibp2p.verifyMutableStored(target, expectedValue, minSeq, salt, timeoutMs)
@@ -305,7 +318,9 @@ class DualStackDhtClient(
 
     override suspend fun preWarmTarget(target: ByteArray): List<DhtLeafNode.DhtPeer> = when (_transportMode.value) {
         TransportMode.MAINLINE_BEP44_ONLY -> primaryDht.preWarmTarget(target)
+
         TransportMode.LIBP2P_ONLY -> secondaryLibp2p.preWarmTarget(target)
+
         TransportMode.DUAL_STACK_RACE,
         TransportMode.AUTO_FALLBACK,
         TransportMode.PRIORITY_ROUTED -> {
@@ -400,6 +415,7 @@ class DualStackDhtClient(
                     packetType = packetType
                 )
             }
+
             TransportPathPreference.LIBP2P_ONLY -> {
                 executeGetSingle(
                     client = secondaryLibp2p,
@@ -416,6 +432,7 @@ class DualStackDhtClient(
                     packetType = packetType
                 )
             }
+
             TransportPathPreference.DUAL_STACK_RACE -> {
                 executeRaceGet(
                     mode = mode,
@@ -429,6 +446,7 @@ class DualStackDhtClient(
                     packetType = packetType
                 )
             }
+
             TransportPathPreference.DHT_PRIMARY_LIBP2P_FALLBACK -> {
                 executeAutoFallbackGet(
                     mode = mode,
@@ -442,6 +460,7 @@ class DualStackDhtClient(
                     packetType = packetType
                 )
             }
+
             TransportPathPreference.LIBP2P_DIRECT_PRIMARY_DHT_FALLBACK -> {
                 executeLibp2pFirstGet(
                     mode = mode,
@@ -616,6 +635,7 @@ class DualStackDhtClient(
                     wasFallback = false
                 )
             }
+
             TransportPathPreference.LIBP2P_ONLY -> {
                 executeLibp2pOnlyBatch(
                     mode = mode,
@@ -626,6 +646,7 @@ class DualStackDhtClient(
                     preferredDirectPeer = preferredDirectPeer
                 )
             }
+
             TransportPathPreference.DUAL_STACK_RACE -> {
                 executeRaceBatch(
                     mode = mode,
@@ -635,6 +656,7 @@ class DualStackDhtClient(
                     skipLocalStore = skipLocalStore
                 )
             }
+
             TransportPathPreference.DHT_PRIMARY_LIBP2P_FALLBACK -> {
                 executeDhtPrimaryLibp2pFallbackBatch(
                     mode = mode,
@@ -645,6 +667,7 @@ class DualStackDhtClient(
                     preferredDirectPeer = preferredDirectPeer
                 )
             }
+
             TransportPathPreference.LIBP2P_DIRECT_PRIMARY_DHT_FALLBACK -> {
                 executeLibp2pDirectPrimaryDhtFallbackBatch(
                     mode = mode,
@@ -1029,12 +1052,15 @@ class DualStackDhtClient(
 
     override suspend fun sendKeepalivePing(): Boolean = when (_transportMode.value) {
         TransportMode.MAINLINE_BEP44_ONLY -> primaryDht.sendKeepalivePing()
+
         TransportMode.LIBP2P_ONLY -> secondaryLibp2p.sendKeepalivePing()
+
         TransportMode.DUAL_STACK_RACE -> coroutineScope {
             val p = async { primaryDht.sendKeepalivePing() }
             val s = async { secondaryLibp2p.sendKeepalivePing() }
             p.await() || s.await()
         }
+
         TransportMode.AUTO_FALLBACK,
         TransportMode.PRIORITY_ROUTED -> {
             if (isPrimaryDegraded.value) secondaryLibp2p.sendKeepalivePing()
@@ -1609,6 +1635,7 @@ class DualStackDhtClient(
         val libp2pAvailable = when (val lib = secondaryLibp2p) {
             is Libp2pKademliaTransport ->
                 lib.directStreamEnabled && (preferredDirectPeer != null || lib.getActivePeerCount() > 0)
+
             else -> secondaryLibp2p.getActivePeerCount() > 0 || DhtLeafNode.isTestLoopbackMode
         }
         val plan = fallbackCoordinator.planLibp2pPrimaryExecution(
@@ -1854,11 +1881,13 @@ class DualStackDhtClient(
                 lastSuccessfulBackend = TransportBackend.MAINLINE_BEP44
                 _activeBackend.value = TransportBackend.MAINLINE_BEP44
             }
+
             TransportBackend.LIBP2P_KADEMLIA -> {
                 _lastOperationMetrics.set(sMetrics)
                 lastSuccessfulBackend = TransportBackend.LIBP2P_KADEMLIA
                 _activeBackend.value = TransportBackend.LIBP2P_KADEMLIA
             }
+
             null -> {
                 val combinedErr = listOfNotNull(pMetrics.dhtError, sMetrics.dhtError).distinct().joinToString("; ").ifBlank { null }
                 _lastOperationMetrics.set(

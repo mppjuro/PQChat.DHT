@@ -694,18 +694,23 @@ class Libp2pKademliaTransport(
                 Libp2pWireCodec.PROTOCOL_KAD -> {
                     handleKadStream(socket, input, output)
                 }
+
                 Libp2pWireCodec.PROTOCOL_DIRECT_STREAM -> {
                     handleDirectStream(socket, input, output)
                 }
+
                 Libp2pWireCodec.PROTOCOL_AUTONAT -> {
                     handleAutoNatStream(socket, input, output)
                 }
+
                 Libp2pWireCodec.PROTOCOL_RELAY_HOP -> {
                     handleRelayHopStream(socket, input, output)
                 }
+
                 Libp2pWireCodec.PROTOCOL_RELAY_STOP -> {
                     handleRelayStopStream(socket, input, output)
                 }
+
                 else -> if (!alreadyAccepted) socket.close()
             }
         } catch (_: Exception) {
@@ -729,6 +734,7 @@ class Libp2pKademliaTransport(
 
                 val resp = when (req.type) {
                     Libp2pWireCodec.KAD_PING -> Libp2pWireCodec.KadRpcMessage(type = Libp2pWireCodec.KAD_PING)
+
                     Libp2pWireCodec.KAD_FIND_NODE -> {
                         val lookupTarget = if (req.key.size == 20) req.key else CryptoUtils.sha1(req.key)
                         Libp2pWireCodec.KadRpcMessage(
@@ -737,6 +743,7 @@ class Libp2pKademliaTransport(
                             closerPeers = selectClosestPeers(lookupTarget, count = 16).map { it.toWirePeerInfo() }
                         )
                     }
+
                     Libp2pWireCodec.KAD_PUT_VALUE -> {
                         val rec = req.record
                         val target = rec?.key?.let { Libp2pWireCodec.extractTargetFromKadKey(it) }
@@ -769,6 +776,7 @@ class Libp2pKademliaTransport(
                             Libp2pWireCodec.KadRpcMessage(type = Libp2pWireCodec.KAD_PUT_VALUE, key = req.key)
                         }
                     }
+
                     Libp2pWireCodec.KAD_GET_VALUE -> {
                         val target = Libp2pWireCodec.extractTargetFromKadKey(req.key)
                         val stored = target?.let { t ->
@@ -792,6 +800,7 @@ class Libp2pKademliaTransport(
                             closerPeers = selectClosestPeers(lookupTarget, count = 16).map { it.toWirePeerInfo() }
                         )
                     }
+
                     else -> Libp2pWireCodec.KadRpcMessage(type = req.type, key = req.key)
                 }
                 sendWireFrame(output, Libp2pWireCodec.encodeKadRpc(resp))
@@ -1055,6 +1064,7 @@ class Libp2pKademliaTransport(
                     )
                     keepOpenForStandby = true
                 }
+
                 Libp2pWireCodec.RELAY_HOP_CONNECT -> {
                     val targetHex = CryptoUtils.toHex(req.peerId)
                     var res = relayReservations[targetHex]
@@ -1856,7 +1866,9 @@ class Libp2pKademliaTransport(
         val candidates = LinkedHashMap<String, Libp2pPeer>()
         when {
             preferredPeer != null -> candidates[preferredPeer.endpointKey] = preferredPeer
+
             directPeers.isNotEmpty() -> directPeers.values.forEach { candidates.putIfAbsent(it.endpointKey, it) }
+
             else -> selectClosestPeers(frames.first().target, count = 4).forEach {
                 candidates.putIfAbsent(it.endpointKey, it)
             }

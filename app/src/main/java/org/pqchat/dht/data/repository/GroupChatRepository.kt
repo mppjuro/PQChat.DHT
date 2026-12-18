@@ -466,6 +466,7 @@ internal class GroupChatRepository(
                         outboundCollector = null
                     )
                 }
+
                 is ChatRepositoryContext.DeferredGroupControlAction.RekeyOrControl -> {
                     sendGroupControlRekeyOrInviteInternal(
                         contactId = contactId,
@@ -479,6 +480,7 @@ internal class GroupChatRepository(
                         outboundCollector = null
                     )
                 }
+
                 is ChatRepositoryContext.DeferredGroupControlAction.KeysBundle -> {
                     sendGroupControlKeysBundleInternal(
                         contactId = contactId,
@@ -963,6 +965,7 @@ internal class GroupChatRepository(
                 groupName = groupName,
                 obfuscateTimestamp = true
             )
+
             BinaryFrameCodec.GROUP_SUBTYPE_LEAVE -> BinaryFrameCodec.encodeGroupLeave(
                 seqNum = contact.counterOut and 0xFFFF,
                 ackNum = contact.counterIn and 0xFFFF,
@@ -973,6 +976,7 @@ internal class GroupChatRepository(
                 groupName = groupName,
                 obfuscateTimestamp = true
             )
+
             else -> BinaryFrameCodec.encodeGroupControl(
                 seqNum = contact.counterOut and 0xFFFF,
                 ackNum = contact.counterIn and 0xFFFF,
@@ -1434,6 +1438,7 @@ internal class GroupChatRepository(
                     BinaryFrameCodec.GROUP_SUBTYPE_INVITE,
                     BinaryFrameCodec.GROUP_SUBTYPE_REKEY,
                     BinaryFrameCodec.GROUP_SUBTYPE_KEY_BUNDLE -> retransmitPendingControlTasks(listOf(record))
+
                     else -> false
                 }
                 if (success) {
@@ -1750,6 +1755,7 @@ internal class GroupChatRepository(
                     }
                 }
             }
+
             BinaryFrameCodec.GROUP_SUBTYPE_INVITE -> {
                 var rekeyResponseKeys: Pair<ByteArray, ByteArray>? = null
                 val earlyControls = ctx.getGroupMemberStateLock(groupId).withLock {
@@ -1951,6 +1957,7 @@ internal class GroupChatRepository(
                     }
                 }
             }
+
             BinaryFrameCodec.GROUP_SUBTYPE_REKEY -> {
                 val processedRekey = ctx.getGroupMemberStateLock(groupId).withLock {
                     val existingGroup = ctx.groupDao?.getGroupById(groupId)
@@ -2047,6 +2054,7 @@ internal class GroupChatRepository(
                     relayMissingGroupKeys(groupId, force = false, currentLockedContactId = contactId)
                 }
             }
+
             BinaryFrameCodec.GROUP_SUBTYPE_LEAVE -> {
                 ctx.getGroupMemberStateLock(groupId).withLock {
                     ctx.groupMemberDao?.markMemberInactive(groupId, senderMemberId)
@@ -3770,6 +3778,7 @@ internal class GroupChatRepository(
                     return Pair(textPayload.text, false)
                 }
             }
+
             BinaryFrameCodec.TYPE_REACTION -> {
                 val reactionPayload = frameMsg.payload as BinaryFrameCodec.DecodedPayload.Reaction
                 ctx.messageDao.updateMessageReactionAnyDirection(
@@ -3779,6 +3788,7 @@ internal class GroupChatRepository(
                     reactionPayload.emoji
                 )
             }
+
             BinaryFrameCodec.TYPE_LOCATION_PIN -> {
                 val locPayload = frameMsg.payload as BinaryFrameCodec.DecodedPayload.LocationPin
                 val seqEpoch = slot.counter / 65536
@@ -3811,6 +3821,7 @@ internal class GroupChatRepository(
                     return Pair(locText, false)
                 }
             }
+
             BinaryFrameCodec.TYPE_VOICE_NOTE -> {
                 val voicePayload = frameMsg.payload as BinaryFrameCodec.DecodedPayload.VoiceNote
                 val assembled = ctx.voiceSegmentAssembler.ingest(voicePayload)
@@ -3842,6 +3853,7 @@ internal class GroupChatRepository(
                     }
                 }
             }
+
             BinaryFrameCodec.TYPE_GROUP_POLL -> {
                 when (val pollPayload = frameMsg.payload) {
                     is BinaryFrameCodec.DecodedPayload.GroupPollCreate -> {
@@ -3882,6 +3894,7 @@ internal class GroupChatRepository(
                             return Pair("[Poll] ${pollPayload.question}", false)
                         }
                     }
+
                     is BinaryFrameCodec.DecodedPayload.GroupPollVote -> {
                         val pollIdStr = ctx.bytesToUuidString(pollPayload.pollId)
                         val existingPoll = ctx.pollDao?.getPoll(pollIdStr)
@@ -3897,6 +3910,7 @@ internal class GroupChatRepository(
                             )
                         }
                     }
+
                     is BinaryFrameCodec.DecodedPayload.GroupPollClose -> {
                         val pollIdStr = ctx.bytesToUuidString(pollPayload.pollId)
                         val existingPoll = ctx.pollDao?.getPoll(pollIdStr)
@@ -3904,15 +3918,19 @@ internal class GroupChatRepository(
                             ctx.pollDao.closePoll(pollIdStr)
                         }
                     }
+
                     else -> {}
                 }
             }
+
             BinaryFrameCodec.TYPE_COMPRESSED_MICRO_DOC -> {
                 val payloadText = when (val docPayload = frameMsg.payload) {
                     is BinaryFrameCodec.DecodedPayload.CompressedMicroDoc ->
                         CompressedMicroDocData(docPayload.title, docPayload.markdownBody).toPayloadText()
+
                     is BinaryFrameCodec.DecodedPayload.ContactIntroducer ->
                         ContactIntroducerData(docPayload.introducedName, docPayload.qrPayload).toPayloadText()
+
                     else -> null
                 }
                 val ttl = (frameMsg.payload as? BinaryFrameCodec.DecodedPayload.CompressedMicroDoc)?.ephemeralTtlSeconds ?: 0L
@@ -3944,6 +3962,7 @@ internal class GroupChatRepository(
                     return Pair(preview, false)
                 }
             }
+
             BinaryFrameCodec.TYPE_KEY_REVOCATION -> {
                 val revPayload = frameMsg.payload as BinaryFrameCodec.DecodedPayload.KeyRevocation
                 val signerId = if (revPayload.reasonCode == BinaryFrameCodec.REVOCATION_REASON_GROUP_MEMBER_REJECTED) {
@@ -3967,6 +3986,7 @@ internal class GroupChatRepository(
                     return Pair("[VERIFIED KEY REVOCATION] ${revPayload.revokedIdentifier}", false)
                 }
             }
+
             else -> {}
         }
         return null

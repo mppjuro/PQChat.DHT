@@ -114,8 +114,11 @@ class TransportPriorityFallback(
         packetType: TransportPacketType
     ): TransportPathPreference = when (mode) {
         TransportMode.MAINLINE_BEP44_ONLY -> TransportPathPreference.DHT_ONLY
+
         TransportMode.LIBP2P_ONLY -> TransportPathPreference.LIBP2P_ONLY
+
         TransportMode.DUAL_STACK_RACE -> TransportPathPreference.DUAL_STACK_RACE
+
         TransportMode.AUTO_FALLBACK,
         TransportMode.PRIORITY_ROUTED -> policy.preferenceFor(packetType)
     }

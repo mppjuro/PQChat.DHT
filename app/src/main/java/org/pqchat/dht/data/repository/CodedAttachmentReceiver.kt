@@ -332,6 +332,7 @@ internal class CodedAttachmentReceiver(private val ctx: ChatRepositoryContext) {
                     totalChunks = plan.dataShards * plan.stripeCount
                 ))
             }
+
             Result.COMPLETE -> {
                 ctx.imageDownloadProgressFlow.update { it - id }
                 if (!skipped) ctx.preWarmNextIncomingTarget(slot.nextChainKey, slot.counter + 1)
@@ -341,6 +342,7 @@ internal class CodedAttachmentReceiver(private val ctx: ChatRepositoryContext) {
                 }
                 ctx.researchTelemetry?.recordAttachmentRecovery(plan.dataShards, plan.totalShards, stored.received, stored.usedParity)
             }
+
             Result.NONE -> Unit
         }
         stored.result

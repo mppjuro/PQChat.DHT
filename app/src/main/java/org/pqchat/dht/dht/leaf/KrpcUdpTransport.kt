@@ -331,6 +331,7 @@ class KrpcUdpTransport(
                         assoc.send(bytes, targetAddress)
                         _totalBytesSent.addAndGet(bytes.size.toLong())
                     }
+
                     TorTransportMode.SOCKS5_TCP -> {
                         val tcpClient = torTcpTunnelClient
                         if (tcpClient == null) {
@@ -360,6 +361,7 @@ class KrpcUdpTransport(
                             DhtLeafNode.QueryResult.Failure(errStr)
                         }
                     }
+
                     else -> {
                         println("[PQChat] DhtLeafNode: Clearnet transmission blocked: Tor is enabled but routing mode is $torTransportMode (Fail-Closed).")
                         return@withContext DhtLeafNode.QueryResult.Failure("Tor blocked")

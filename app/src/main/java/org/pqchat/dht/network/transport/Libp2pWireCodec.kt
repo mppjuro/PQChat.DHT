@@ -75,6 +75,7 @@ object Libp2pWireCodec {
     private const val WIRE_FIXED32 = 5
 
     // /ipfs/kad/1.0.0 Message.MessageType
+
     /** Kademlia RPC type for storing a signed mutable BEP-44 record. */
     const val KAD_PUT_VALUE = 0
 
@@ -88,6 +89,7 @@ object Libp2pWireCodec {
     const val KAD_PING = 5
 
     // /libp2p/circuit/relay/0.2.0/hop HopMessage.Type & Status
+
     /** Circuit Relay v2 hop message requesting a relay reservation. */
     const val RELAY_HOP_RESERVE = 0
 
@@ -116,6 +118,7 @@ object Libp2pWireCodec {
     const val RELAY_STATUS_CONNECTION_FAILED = 400
 
     // /libp2p/autonat/1.0.0 Message.MessageType & ResponseStatus
+
     /** AutoNAT message requesting a dial-back reachability probe. */
     const val AUTONAT_DIAL = 0
 
@@ -132,6 +135,7 @@ object Libp2pWireCodec {
     const val AUTONAT_E_INTERNAL_ERROR = 300
 
     // /pqchat/direct/1.0.0 DirectStreamMessage.Type & Status
+
     /** Direct-stream message pushing an authenticated 900-byte frame. */
     const val DIRECT_STREAM_PUSH = 0
 
@@ -644,19 +648,23 @@ object Libp2pWireCodec {
         fun skipField(wireType: Int) {
             when (wireType) {
                 WIRE_VARINT -> readVarint64()
+
                 WIRE_FIXED64 -> {
                     if (pos + 8 > buf.size) throw IOException("Truncated fixed64 field")
                     pos += 8
                 }
+
                 WIRE_BYTES -> {
                     val len = readVarint32()
                     if (len < 0 || pos + len > buf.size) throw IOException("Truncated delimited field")
                     pos += len
                 }
+
                 WIRE_FIXED32 -> {
                     if (pos + 4 > buf.size) throw IOException("Truncated fixed32 field")
                     pos += 4
                 }
+
                 else -> throw IOException("Unsupported protobuf wire type: $wireType")
             }
         }
@@ -712,18 +720,22 @@ object Libp2pWireCodec {
                     if (wireType != WIRE_VARINT) throw IOException("Invalid wire type for Kad type")
                     type = reader.readVarint32()
                 }
+
                 2 -> {
                     if (wireType != WIRE_BYTES) throw IOException("Invalid wire type for Kad key")
                     key = reader.readBytes()
                 }
+
                 3 -> {
                     if (wireType != WIRE_BYTES) throw IOException("Invalid wire type for Kad record")
                     record = decodeKadRecord(reader.readBytes())
                 }
+
                 8 -> {
                     if (wireType != WIRE_BYTES) throw IOException("Invalid wire type for closerPeer")
                     decodeKadPeerInfo(reader.readBytes())?.let { closerPeers.add(it) }
                 }
+
                 else -> reader.skipField(wireType)
             }
         }
@@ -744,14 +756,17 @@ object Libp2pWireCodec {
                     if (wireType != WIRE_BYTES) throw IOException("Invalid record key wire type")
                     key = reader.readBytes()
                 }
+
                 2 -> {
                     if (wireType != WIRE_BYTES) throw IOException("Invalid record value wire type")
                     value = reader.readBytes()
                 }
+
                 5 -> {
                     if (wireType != WIRE_BYTES) throw IOException("Invalid timeReceived wire type")
                     timeReceived = String(reader.readBytes(), StandardCharsets.UTF_8)
                 }
+
                 else -> reader.skipField(wireType)
             }
         }
@@ -771,10 +786,12 @@ object Libp2pWireCodec {
                     if (wireType != WIRE_BYTES) throw IOException("Invalid peer id wire type")
                     peerId = reader.readBytes()
                 }
+
                 2 -> {
                     if (wireType != WIRE_BYTES) throw IOException("Invalid peer endpoint wire type")
                     endpoint = String(reader.readBytes(), StandardCharsets.UTF_8)
                 }
+
                 else -> reader.skipField(wireType)
             }
         }
@@ -832,10 +849,12 @@ object Libp2pWireCodec {
                     if (wireType != WIRE_VARINT) throw IOException("Invalid RelayHop type wire type")
                     type = reader.readVarint32()
                 }
+
                 2 -> {
                     if (wireType != WIRE_BYTES) throw IOException("Invalid RelayHop peerId wire type")
                     peerId = reader.readBytes()
                 }
+
                 3 -> {
                     if (wireType != WIRE_BYTES) throw IOException("Invalid RelayHop addr wire type")
                     val parsed = parseHostPort(String(reader.readBytes(), StandardCharsets.UTF_8))
@@ -844,10 +863,12 @@ object Libp2pWireCodec {
                         stopPort = parsed.second
                     }
                 }
+
                 4 -> {
                     if (wireType != WIRE_VARINT) throw IOException("Invalid RelayHop status wire type")
                     status = reader.readVarint32()
                 }
+
                 else -> reader.skipField(wireType)
             }
         }
@@ -879,14 +900,17 @@ object Libp2pWireCodec {
                     if (wireType != WIRE_VARINT) throw IOException("Invalid RelayStop type wire type")
                     type = reader.readVarint32()
                 }
+
                 2 -> {
                     if (wireType != WIRE_BYTES) throw IOException("Invalid RelayStop peerId wire type")
                     peerId = reader.readBytes()
                 }
+
                 3 -> {
                     if (wireType != WIRE_VARINT) throw IOException("Invalid RelayStop status wire type")
                     status = reader.readVarint32()
                 }
+
                 else -> reader.skipField(wireType)
             }
         }
@@ -925,6 +949,7 @@ object Libp2pWireCodec {
                     if (wireType != WIRE_VARINT) throw IOException("Invalid AutoNat type wire type")
                     type = reader.readVarint32()
                 }
+
                 2 -> {
                     if (wireType != WIRE_BYTES) throw IOException("Invalid AutoNat dialAddr wire type")
                     val parsed = parseHostPort(String(reader.readBytes(), StandardCharsets.UTF_8))
@@ -933,14 +958,17 @@ object Libp2pWireCodec {
                         dialPort = parsed.second
                     }
                 }
+
                 3 -> {
                     if (wireType != WIRE_VARINT) throw IOException("Invalid AutoNat status wire type")
                     status = reader.readVarint32()
                 }
+
                 4 -> {
                     if (wireType != WIRE_BYTES) throw IOException("Invalid AutoNat observedAddr wire type")
                     observedAddr = String(reader.readBytes(), StandardCharsets.UTF_8)
                 }
+
                 else -> reader.skipField(wireType)
             }
         }
@@ -984,34 +1012,42 @@ object Libp2pWireCodec {
                     if (wireType != WIRE_VARINT) throw IOException("Invalid DirectStream type wire type")
                     type = reader.readVarint32()
                 }
+
                 2 -> {
                     if (wireType != WIRE_VARINT) throw IOException("Invalid DirectStream packetTypeCode wire type")
                     packetTypeCode = reader.readVarint32()
                 }
+
                 3 -> {
                     if (wireType != WIRE_VARINT) throw IOException("Invalid DirectStream totalFrames wire type")
                     totalFrames = reader.readVarint32()
                 }
+
                 4 -> {
                     if (wireType != WIRE_VARINT) throw IOException("Invalid DirectStream frameIndex wire type")
                     frameIndex = reader.readVarint32()
                 }
+
                 5 -> {
                     if (wireType != WIRE_BYTES) throw IOException("Invalid DirectStream target wire type")
                     target = reader.readBytes()
                 }
+
                 6 -> {
                     if (wireType != WIRE_BYTES) throw IOException("Invalid DirectStream recordValue wire type")
                     recordValue = reader.readBytes()
                 }
+
                 7 -> {
                     if (wireType != WIRE_VARINT) throw IOException("Invalid DirectStream status wire type")
                     status = reader.readVarint32()
                 }
+
                 8 -> {
                     if (wireType != WIRE_VARINT) throw IOException("Invalid DirectStream acceptedCount wire type")
                     acceptedCount = reader.readVarint32()
                 }
+
                 else -> reader.skipField(wireType)
             }
         }

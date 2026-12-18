@@ -409,6 +409,7 @@ class KeyRevocationManager {
             }
             when (val res = applyRevocation(cert)) {
                 is RevocationResult.AcceptedNewEpoch -> applied++
+
                 is RevocationResult.Rejected -> {
                     return OfflineReconciliationResult(false, startEpoch, peerStates[contactId]!!.currentEpoch, applied, res.reason)
                 }

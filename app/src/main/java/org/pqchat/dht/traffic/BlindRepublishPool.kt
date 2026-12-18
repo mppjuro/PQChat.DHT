@@ -35,7 +35,7 @@ data class BlindRepublishEntry(
                 seq == other.seq &&
                 v.contentEquals(other.v) &&
                 sig.contentEquals(other.sig) &&
-                (salt == null && other.salt == null || (salt != null && other.salt != null && salt.contentEquals(other.salt)))
+                ((salt == null && other.salt == null) || (salt != null && other.salt != null && salt.contentEquals(other.salt)))
     }
 
     /** Computes content-based hash code over all byte arrays and [seq]. */

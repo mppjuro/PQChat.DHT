@@ -186,12 +186,14 @@ fun CameraQrScanner(
                                                 }
                                             }
                                         }
+
                                         is org.pqchat.dht.ui.util.QrCodeUtil.MultipartQrAssembler.AssembleResult.Progress -> {
                                             previewView.post {
                                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                                 progressState = Pair(result.scannedCount, result.totalCount)
                                             }
                                         }
+
                                         is org.pqchat.dht.ui.util.QrCodeUtil.MultipartQrAssembler.AssembleResult.Complete -> {
                                             if (isScannedAtomic.compareAndSet(false, true)) {
                                                 hasScanned = true
@@ -202,6 +204,7 @@ fun CameraQrScanner(
                                                 }
                                             }
                                         }
+
                                         is org.pqchat.dht.ui.util.QrCodeUtil.MultipartQrAssembler.AssembleResult.Error -> {
                                             // Ignore corrupted frame, keep scanning
                                         }
@@ -390,14 +393,17 @@ private fun decodeQrFromImage(image: ImageProxy): String? {
             val rotated = rotateYuv90(data, width, height)
             PlanarYUVLuminanceSource(rotated, height, width, 0, 0, height, width, false)
         }
+
         180 -> {
             val rotated = rotateYuv180(data, width, height)
             PlanarYUVLuminanceSource(rotated, width, height, 0, 0, width, height, false)
         }
+
         270 -> {
             val rotated = rotateYuv270(data, width, height)
             PlanarYUVLuminanceSource(rotated, height, width, 0, 0, height, width, false)
         }
+
         else -> PlanarYUVLuminanceSource(data, width, height, 0, 0, width, height, false)
     }
 

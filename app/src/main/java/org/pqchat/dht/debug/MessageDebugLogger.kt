@@ -564,6 +564,7 @@ object MessageDebugLogger {
                 "textByteLength" to p.text.toByteArray(Charsets.UTF_8).size,
                 "description" to "Decoded message payload (plaintext omitted per AGENTS.md §8.1)"
             )
+
             is BinaryFrameCodec.DecodedPayload.HandshakeFinalize -> linkedMapOf<String, Any?>(
                 "type" to "HandshakeFinalize (0x01)",
                 "pqcCiphertext_Hybrid" to linkedMapOf(
@@ -573,6 +574,7 @@ object MessageDebugLogger {
                 ),
                 "saltBytesCount" to p.saltParameter.size
             )
+
             is BinaryFrameCodec.DecodedPayload.RekeyOffer -> linkedMapOf<String, Any?>(
                 "type" to "RekeyOffer (0x03)",
                 "rekeyEpoch" to p.rekeyEpoch,
@@ -582,6 +584,7 @@ object MessageDebugLogger {
                     "description" to "Sender's new public key for KDF rotation"
                 )
             )
+
             is BinaryFrameCodec.DecodedPayload.RekeyResponse -> linkedMapOf<String, Any?>(
                 "type" to "RekeyResponse (0x04)",
                 "rekeyEpoch" to p.rekeyEpoch,
@@ -591,6 +594,7 @@ object MessageDebugLogger {
                     "description" to "Hybrid encrypted new rotation secret SS_rekey"
                 )
             )
+
             is BinaryFrameCodec.DecodedPayload.ChunkData -> linkedMapOf<String, Any?>(
                 "type" to "ChunkData (0x05)",
                 "transferIdHex" to CryptoUtils.toHex(p.transferId),
@@ -598,6 +602,7 @@ object MessageDebugLogger {
                 "totalChunks" to p.totalChunks,
                 "dataSizeBytes" to p.data.size
             )
+
             is BinaryFrameCodec.DecodedPayload.GroupControl -> linkedMapOf<String, Any?>(
                 "type" to "GroupControl (0x06)",
                 "controlSubType" to when (p.controlSubType) {
@@ -613,6 +618,7 @@ object MessageDebugLogger {
                 "memberCount" to p.members.size,
                 "description" to "Decentralized group control PQ Sender Keys over BEP 44 (group name redacted)"
             )
+
             is BinaryFrameCodec.DecodedPayload.Reaction -> linkedMapOf<String, Any?>(
                 "type" to "Reaction (0x07)",
                 "targetSeqEpoch" to p.targetSeqEpoch,
@@ -620,6 +626,7 @@ object MessageDebugLogger {
                 "emojiSha256" to SecureLog.sha256Token(p.emoji),
                 "description" to "Single-frame micro-payload: Emoji reaction linked to message (emoji redacted)"
             )
+
             is BinaryFrameCodec.DecodedPayload.LocationPin -> linkedMapOf<String, Any?>(
                 "type" to "LocationPin (0x08)",
                 "latitude" to p.latitude,
@@ -630,6 +637,7 @@ object MessageDebugLogger {
                 "noteByteLength" to p.note.toByteArray(Charsets.UTF_8).size,
                 "description" to "Single-frame micro-payload: Geographic coordinates pin / Security status (note redacted)"
             )
+
             is BinaryFrameCodec.DecodedPayload.VoiceNote -> linkedMapOf<String, Any?>(
                 "type" to "VoiceNote (0x09)",
                 "voiceClipId" to p.voiceClipId,
@@ -641,6 +649,7 @@ object MessageDebugLogger {
                 "ephemeralTtlSeconds" to p.ephemeralTtlSeconds,
                 "description" to "Ultra-low-bitrate PTT micro-voice note over BEP 44"
             )
+
             is BinaryFrameCodec.DecodedPayload.GroupPollCreate -> linkedMapOf<String, Any?>(
                 "type" to "GroupPollCreate (0x0A:0x01)",
                 "pollIdSha256" to SecureLog.sha256Token(p.pollId),
@@ -651,6 +660,7 @@ object MessageDebugLogger {
                 "expirationTimestamp" to p.expirationTimestamp,
                 "description" to "Single-frame cryptographic group poll creation (question redacted)"
             )
+
             is BinaryFrameCodec.DecodedPayload.GroupPollVote -> linkedMapOf<String, Any?>(
                 "type" to "GroupPollVote (0x0A:0x02)",
                 "pollIdSha256" to SecureLog.sha256Token(p.pollId),
@@ -658,12 +668,14 @@ object MessageDebugLogger {
                 "voteTimestamp" to p.voteTimestamp,
                 "description" to "Single-frame cryptographic group poll vote sealed with Group AAD"
             )
+
             is BinaryFrameCodec.DecodedPayload.GroupPollClose -> linkedMapOf<String, Any?>(
                 "type" to "GroupPollClose (0x0A:0x03)",
                 "pollIdSha256" to SecureLog.sha256Token(p.pollId),
                 "closedTimestamp" to p.closedTimestamp,
                 "description" to "Single-frame cryptographic group poll closure sealed with Group AAD"
             )
+
             is BinaryFrameCodec.DecodedPayload.SafetyCanary -> linkedMapOf<String, Any?>(
                 "type" to "SafetyCanary (0x0B)",
                 "triggerReason" to p.triggerReason,
@@ -675,6 +687,7 @@ object MessageDebugLogger {
                 "noteByteLength" to p.note.toByteArray(Charsets.UTF_8).size,
                 "description" to "Dead Man's Switch / Duress safety canary alarm frame (note redacted)"
             )
+
             is BinaryFrameCodec.DecodedPayload.CompressedMicroDoc -> linkedMapOf<String, Any?>(
                 "type" to "CompressedMicroDoc (0x0C:0x01)",
                 "titleByteLength" to p.title.toByteArray(Charsets.UTF_8).size,
@@ -683,11 +696,13 @@ object MessageDebugLogger {
                 "ephemeralTtlSeconds" to p.ephemeralTtlSeconds,
                 "description" to "Single-frame Deflate compressed Markdown/code micro-doc (content omitted)"
             )
+
             is BinaryFrameCodec.DecodedPayload.ContactIntroducer -> linkedMapOf<String, Any?>(
                 "type" to "ContactIntroducer (0x0C:0x02)",
                 "qrPayloadByteLength" to p.qrPayload.size,
                 "description" to "Single-frame Trusted Contact Introducer card (keys/seed omitted)"
             )
+
             is BinaryFrameCodec.DecodedPayload.SealedGroupInvite -> linkedMapOf<String, Any?>(
                 "type" to "SealedGroupInvite (0x0D)",
                 "groupEpoch" to p.groupEpoch,
@@ -696,6 +711,7 @@ object MessageDebugLogger {
                 "sealedKeyBytes" to p.sealedGroupKey.size,
                 "description" to "Single-frame zero-metadata sealed group invite (no third-party member list)"
             )
+
             is BinaryFrameCodec.DecodedPayload.RatchetResync -> linkedMapOf<String, Any?>(
                 "type" to "RatchetResync (0x0E)",
                 "resyncEpoch" to p.resyncEpoch,
@@ -704,6 +720,7 @@ object MessageDebugLogger {
                 "hasHybridPublicKey" to (p.hybridPublicKey != null),
                 "description" to "Deterministic rendezvous ratchet resync beacon"
             )
+
             is BinaryFrameCodec.DecodedPayload.KeyRevocation -> linkedMapOf<String, Any?>(
                 "type" to "KeyRevocation (0x0F)",
                 "revokedEpoch" to p.revokedEpoch,
@@ -721,17 +738,20 @@ object MessageDebugLogger {
                 "pqcAlgorithm" to "ML-KEM-512",
                 "description" to "Received ML-KEM-512 capsule. Requires decapsulation with private key sk_A to recover SS_init."
             )
+
             BinaryFrameCodec.TYPE_REKEY_OFFER -> linkedMapOf(
                 "isDirectPqcCiphertextInPayload" to false,
                 "isPqcPublicKeyInPayload" to true,
                 "pqcAlgorithm" to "ML-KEM-512",
                 "description" to "Received new PQC public key pk_new. Will be used to encapsulate new rotation secret SS_rekey."
             )
+
             BinaryFrameCodec.TYPE_REKEY_RESPONSE -> linkedMapOf(
                 "isDirectPqcCiphertextInPayload" to true,
                 "pqcAlgorithm" to "ML-KEM-512",
                 "description" to "Received capsule of new rotation secret. Will be decapsulated with key sk_new to update KDF chain."
             )
+
             else -> linkedMapOf(
                 "isDirectPqcCiphertextInPayload" to false,
                 "pqcAlgorithm" to "ML-KEM-512",
@@ -812,6 +832,7 @@ object MessageDebugLogger {
             BinaryFrameCodec.TYPE_LOCATION_PIN,
             BinaryFrameCodec.TYPE_REACTION,
             BinaryFrameCodec.TYPE_COMPRESSED_MICRO_DOC -> TrafficPacketCategory.REAL_MESSAGE
+
             else -> TrafficPacketCategory.CONTROL_FRAME
         }
         recordTrafficEvent(
@@ -953,9 +974,13 @@ object MessageDebugLogger {
     fun toJsonString(value: Any?, indentLevel: Int = 0): String {
         return when (value) {
             null -> "null"
+
             is Boolean -> value.toString()
+
             is Number -> value.toString()
+
             is String -> escapeJsonString(value)
+
             is Map<*, *> -> {
                 if (value.isEmpty()) return "{}"
                 val indent = "  ".repeat(indentLevel)
@@ -965,6 +990,7 @@ object MessageDebugLogger {
                 }
                 "{\n" + entries.joinToString(",\n") + "\n$indent}"
             }
+
             is Collection<*> -> {
                 if (value.isEmpty()) return "[]"
                 val indent = "  ".repeat(indentLevel)
@@ -974,9 +1000,11 @@ object MessageDebugLogger {
                 }
                 "[\n" + items.joinToString(",\n") + "\n$indent]"
             }
+
             is Array<*> -> {
                 toJsonString(value.toList(), indentLevel)
             }
+
             else -> escapeJsonString(value.toString())
         }
     }
@@ -986,12 +1014,19 @@ object MessageDebugLogger {
         for (ch in s) {
             when (ch) {
                 '\\' -> sb.append("\\\\")
+
                 '"' -> sb.append("\\\"")
+
                 '\b' -> sb.append("\\b")
+
                 '\u000C' -> sb.append("\\f")
+
                 '\n' -> sb.append("\\n")
+
                 '\r' -> sb.append("\\r")
+
                 '\t' -> sb.append("\\t")
+
                 else -> {
                     if (ch.code < 32) {
                         sb.append(String.format("\\u%04x", ch.code))

@@ -64,8 +64,11 @@ data class LocationPinData(
                         if (kv.size == 2) {
                             when (kv[0]) {
                                 "alt" -> alt = kv[1].toDoubleOrNull() ?: 0.0
+
                                 "acc" -> acc = kv[1].toFloatOrNull() ?: 0.0f
+
                                 "note" -> note = URLDecoder.decode(kv[1], "UTF-8")
+
                                 "q" -> {
                                     if (note.isBlank()) {
                                         val qVal = URLDecoder.decode(kv[1], "UTF-8")

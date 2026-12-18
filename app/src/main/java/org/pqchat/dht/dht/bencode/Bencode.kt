@@ -310,13 +310,16 @@ object Bencode {
                 out.write(obj.toLong().toString().toByteArray(StandardCharsets.US_ASCII))
                 out.write('e'.code)
             }
+
             is String -> {
                 val bytes = obj.toByteArray(StandardCharsets.UTF_8)
                 encodeByteString(bytes, out)
             }
+
             is ByteArray -> {
                 encodeByteString(obj, out)
             }
+
             is List<*> -> {
                 out.write('l'.code)
                 for (item in obj) {
@@ -324,6 +327,7 @@ object Bencode {
                 }
                 out.write('e'.code)
             }
+
             is Map<*, *> -> {
                 out.write('d'.code)
                 // Keys MUST be sorted lexicographically by raw byte encoding
@@ -343,6 +347,7 @@ object Bencode {
                 }
                 out.write('e'.code)
             }
+
             else -> throw IllegalArgumentException("Unsupported type for bencoding: ${obj.javaClass.name}")
         }
     }

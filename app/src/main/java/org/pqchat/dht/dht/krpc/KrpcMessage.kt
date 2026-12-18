@@ -165,6 +165,7 @@ sealed class KrpcMessage {
                     }
                     Query(t, q, a, ro)
                 }
+
                 "r" -> {
                     val rRaw = decoded["r"]
                     val r = if (rRaw is Map<*, *>) {
@@ -185,6 +186,7 @@ sealed class KrpcMessage {
                     }
                     Response(t, r)
                 }
+
                 "e" -> {
                     val e = (decoded["e"] as? List<*>)
                         ?: throw IllegalArgumentException("KRPC error element 'e' must be a list")
@@ -200,6 +202,7 @@ sealed class KrpcMessage {
                         ?: "Unknown error"
                     Error(t, code, msg)
                 }
+
                 else -> throw IllegalArgumentException("Unknown KRPC message type 'y': '$y'")
             }
         }

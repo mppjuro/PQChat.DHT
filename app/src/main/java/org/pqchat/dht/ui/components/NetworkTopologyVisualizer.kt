@@ -372,6 +372,7 @@ fun NetworkTopologyVisualizer(
                         adversaryMode = true
                     )
                 }
+
                 VisualizerPerspective.DEVELOPER -> {
                     TopologyGraphCard(
                         title = "Developer View (Color-Coded Ground Truth)",
@@ -381,6 +382,7 @@ fun NetworkTopologyVisualizer(
                         adversaryMode = false
                     )
                 }
+
                 VisualizerPerspective.ADVERSARY -> {
                     TopologyGraphCard(
                         title = "Adversary View (External DHT / Network Observer)",
@@ -621,9 +623,13 @@ private fun TimelineLaneCard(
                 } else {
                     when (marker.category) {
                         TrafficPacketCategory.REAL_MESSAGE -> size.height * 0.85f
+
                         TrafficPacketCategory.CONTROL_FRAME -> size.height * 0.72f
+
                         TrafficPacketCategory.COVER_TRAFFIC -> size.height * 0.56f
+
                         TrafficPacketCategory.POISSON_NOISE -> size.height * 0.48f
+
                         TrafficPacketCategory.COVER_ACK,
                         TrafficPacketCategory.BLIND_REPUBLISH -> size.height * 0.62f
                     }

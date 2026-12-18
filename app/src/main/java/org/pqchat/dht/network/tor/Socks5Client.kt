@@ -240,6 +240,7 @@ class Socks5Client(
                 `in`.readFully(addrBytes)
                 InetAddress.getByAddress(addrBytes)
             }
+
             0x03 -> { // Domain name
                 val len = `in`.readUnsignedByte()
                 val domainBytes = ByteArray(len)
@@ -251,11 +252,13 @@ class Socks5Client(
                     InetAddress.getByName("127.0.0.1")
                 }
             }
+
             0x04 -> { // IPv6
                 val addrBytes = ByteArray(16)
                 `in`.readFully(addrBytes)
                 InetAddress.getByAddress(addrBytes)
             }
+
             else -> throw IOException("Unsupported SOCKS5 address type: $atyp")
         }
     }
@@ -340,6 +343,7 @@ class Socks5Client(
                     val port = bb.short.toInt() and 0xFFFF
                     InetSocketAddress(InetAddress.getByAddress(ip), port)
                 }
+
                 0x03 -> { // Domain name
                     val domainLen = bb.get().toInt() and 0xFF
                     val domainBytes = ByteArray(domainLen)
@@ -348,12 +352,14 @@ class Socks5Client(
                     val host = String(domainBytes, StandardCharsets.US_ASCII)
                     InetSocketAddress.createUnresolved(host, port)
                 }
+
                 0x04 -> { // IPv6
                     val ip = ByteArray(16)
                     bb.get(ip)
                     val port = bb.short.toInt() and 0xFFFF
                     InetSocketAddress(InetAddress.getByAddress(ip), port)
                 }
+
                 else -> return null
             }
 

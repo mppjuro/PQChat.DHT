@@ -894,6 +894,7 @@ class ResearchTelemetryManager(
                     )
                 }
             }
+
             PacketRole.OWN_REPUBLISH -> {
                 _ownRepublishCount.value += 1
                 val tracker = inFlightRepublishes[targetPrefix]
@@ -904,6 +905,7 @@ class ResearchTelemetryManager(
                     }
                 }
             }
+
             PacketRole.CROWD_REPUBLISH -> {
                 _crowdRepublishCount.value += 1
                 val tracker = inFlightRepublishes[targetPrefix]
@@ -918,9 +920,11 @@ class ResearchTelemetryManager(
                     )
                 }
             }
+
             PacketRole.PACKET_RECEIVED -> {
                 _packetsReceivedCount.value += 1
             }
+
             else -> {}
         }
 
@@ -1188,12 +1192,14 @@ class ResearchTelemetryManager(
                 if (sample.success) acc.getSuccessOps.incrementAndGet()
                 if (sample.rttMs >= 0L && acc.getRttSamples.size < 5000) acc.getRttSamples.add(sample.rttMs)
             }
+
             opUpper.startsWith("REPUBLISH") || sample.republishAttempt > 0 -> {
                 acc.republishOps.incrementAndGet()
                 acc.putOps.incrementAndGet()
                 if (sample.success) acc.putSuccessOps.incrementAndGet()
                 if (sample.rttMs >= 0L && acc.putRttSamples.size < 5000) acc.putRttSamples.add(sample.rttMs)
             }
+
             else -> {
                 acc.putOps.incrementAndGet()
                 if (sample.success) acc.putSuccessOps.incrementAndGet()
@@ -1751,9 +1757,11 @@ class ResearchTelemetryManager(
                 val dx = a2Star - 0.12
                 kotlin.math.exp(-5.8 * dx * dx)
             }
+
             a2Star < 0.60 -> {
                 kotlin.math.exp(0.28370357 - 1.04706567 * a2Star - 1.82138258 * a2Star * a2Star)
             }
+
             else -> {
                 val x = a2Star.coerceAtMost(13.0)
                 kotlin.math.exp(0.72367984 - 2.93819843 * x + 0.11173838 * x * x)
@@ -3424,12 +3432,19 @@ class ResearchTelemetryManager(
         for (ch in value) {
             when (ch) {
                 '\\' -> sb.append("\\\\")
+
                 '"' -> sb.append("\\\"")
+
                 '\b' -> sb.append("\\b")
+
                 '\u000C' -> sb.append("\\f")
+
                 '\n' -> sb.append("\\n")
+
                 '\r' -> sb.append("\\r")
+
                 '\t' -> sb.append("\\t")
+
                 else -> {
                     if (ch.code < 0x20) {
                         sb.append(String.format(java.util.Locale.US, "\\u%04x", ch.code))
@@ -3447,12 +3462,19 @@ class ResearchTelemetryManager(
         val childPad = "  ".repeat(indent + 1)
         return when (value) {
             null -> "null"
+
             is Boolean -> value.toString()
+
             is Int, is Long, is Short, is Byte -> value.toString()
+
             is Double -> if (value.isFinite()) String.format(java.util.Locale.US, "%.6f", value) else "0.0"
+
             is Float -> if (value.isFinite()) String.format(java.util.Locale.US, "%.6f", value.toDouble()) else "0.0"
+
             is Number -> value.toString()
+
             is String -> "\"${escapeJson(value)}\""
+
             is Map<*, *> -> {
                 if (value.isEmpty()) "{}"
                 else value.entries.joinToString(
@@ -3463,6 +3485,7 @@ class ResearchTelemetryManager(
                     "$childPad\"${escapeJson(k.toString())}\": ${toJsonString(v, indent + 1)}"
                 }
             }
+
             is Collection<*> -> {
                 if (value.isEmpty()) "[]"
                 else value.joinToString(
@@ -3473,6 +3496,7 @@ class ResearchTelemetryManager(
                     "$childPad${toJsonString(item, indent + 1)}"
                 }
             }
+
             else -> "\"${escapeJson(value.toString())}\""
         }
     }

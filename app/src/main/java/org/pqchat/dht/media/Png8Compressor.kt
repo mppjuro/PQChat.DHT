@@ -247,9 +247,11 @@ object Png8Compressor {
                     box.rangeR >= box.rangeG && box.rangeR >= box.rangeB -> {
                         box.items.sortBy { it.r }
                     }
+
                     box.rangeG >= box.rangeB -> {
                         box.items.sortBy { it.g }
                     }
+
                     else -> {
                         box.items.sortBy { it.b }
                     }
@@ -506,12 +508,14 @@ object Png8Compressor {
                         )
                     }
                 }
+
                 "IDAT" -> {
                     if (idatBaos.size().toLong() + chunkLenLong > MAX_STEGO_SCANLINES_BYTES) {
                         return null
                     }
                     idatBaos.write(pngBytes, dataOffset, chunkLen)
                 }
+
                 "IEND" -> {
                     break
                 }

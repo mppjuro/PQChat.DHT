@@ -675,10 +675,12 @@ open class DhtLeafNode(
                 }
                 transport.completePendingResponse(txKey, msg)
             }
+
             is KrpcMessage.Error -> {
                 bep44Storage.lastDhtError.set("[${msg.code}] ${msg.message}")
                 transport.failPendingError(txKey, msg.code, msg.message)
             }
+
             is KrpcMessage.Query -> {
                 bep44Storage.handleIncomingQuery(msg, sender)
             }

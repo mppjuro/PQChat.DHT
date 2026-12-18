@@ -116,9 +116,13 @@ enum class TransportPacketType(
                 BinaryFrameCodec.TYPE_SEALED_GROUP_INVITE,
                 BinaryFrameCodec.TYPE_RATCHET_RESYNC,
                 BinaryFrameCodec.TYPE_KEY_REVOCATION -> HANDSHAKE
+
                 BinaryFrameCodec.TYPE_CHUNK_DATA -> VECTOR_GRAPHIC
+
                 BinaryFrameCodec.TYPE_VOICE_NOTE -> VOICE_NOTE_LPC10
+
                 BinaryFrameCodec.TYPE_SAFETY_CANARY -> COVER_AND_BACKGROUND
+
                 else -> SMALL_TEXT
             }
         }
@@ -126,9 +130,12 @@ enum class TransportPacketType(
         /** Maps an outbound queue [PacketClass] to its corresponding [TransportPacketType]. */
         fun fromPacketClass(packetClass: PacketClass): TransportPacketType = when (packetClass) {
             PacketClass.URGENT_CONTROL -> HANDSHAKE
+
             PacketClass.DIRECT_MESSAGE,
             PacketClass.GROUP_MESSAGE -> SMALL_TEXT
+
             PacketClass.IMAGE_CHUNK -> VECTOR_GRAPHIC
+
             PacketClass.BACKGROUND_COVER -> COVER_AND_BACKGROUND
         }
     }
@@ -287,24 +294,31 @@ fun classifyTransportFailure(
     }
     return when {
         "tor blocked" in msg || "fail-closed" in msg || "tor fail-closed" in msg -> TransportFailureReason.TOR_BLOCKED
+
         "[203]" in msg || "[206]" in msg || "bad token" in msg || "invalid token" in msg ||
             "token mismatch" in msg || "token expired" in msg || "tokenmap empty" in msg ||
             "missing token" in msg || "unauthorized" in msg || "authentication" in msg ||
             "auth error" in msg || "auth failed" in msg || "forbidden" in msg ||
             "401" in msg || "403" in msg || "signature" in msg -> TransportFailureReason.AUTH_ERROR
+
         "timeout" in msg || "timed out" in msg || "deadline" in msg -> TransportFailureReason.TIMEOUT
+
         "isp" in msg || "blocked" in msg || "permission denied" in msg ||
             "network is unreachable" in msg || "host is unreachable" in msg ||
             "connection refused" in msg || "enetunreach" in msg || "econnrefused" in msg ||
             "ehostunreach" in msg -> TransportFailureReason.ISP_BLOCKED
+
         "no libp2p peers" in msg || "no dht peers" in msg || "no direct" in msg ||
             "no peers" in msg || "no nodes" in msg || "zero peers" in msg ||
             "routing table empty" in msg || "0 peers" in msg ||
             "peer list empty" in msg -> TransportFailureReason.NO_PEERS
+
         "invalid" in msg || "rejected" in msg || "malformed" in msg -> TransportFailureReason.REJECTED
+
         activePeerCount == 0 &&
             ("put failed" in msg || "zero acks" in msg || "transport put failed" in msg) ->
             TransportFailureReason.NO_PEERS
+
         else -> TransportFailureReason.NETWORK_ERROR
     }
 }
