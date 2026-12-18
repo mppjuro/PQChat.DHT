@@ -483,7 +483,7 @@ dependencies {
 
     // Static Analysis CLI tools (AGP 9.x built-in Kotlin safe)
     add(detektCli.name, "io.gitlab.arturbosch.detekt:detekt-cli:1.23.8")
-    add(ktlintCli.name, "com.pinterest.ktlint:ktlint-cli:1.5.0")
+    add(ktlintCli.name, "com.pinterest.ktlint:ktlint-cli:1.8.0")
 }
 
 dokka {

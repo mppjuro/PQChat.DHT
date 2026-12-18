@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from e2e_emulator_orchestrator import MultiEmulatorOrchestrator
+from e2e_emulator_orchestrator import AdbDevice, MultiEmulatorOrchestrator
 from e2e_pairing_audit import PairingAudit
 
 
@@ -83,6 +83,50 @@ class PairingAuditTest(unittest.TestCase):
         self.assertIn("[Pairing audit] Scanned", console.getvalue())
         self.assertTrue(base64.b64encode(self.payload).decode("ascii") not in console.getvalue(),
                         "Pairing data appeared in console output")
+
+
+class PairingImageScanTest(unittest.TestCase):
+    """Regression tests for the Android gallery handoff used by E2E pairing."""
+
+    def test_empty_gallery_uses_app_pictures_fallback(self):
+        """Cancel an empty picker and accept the app's built-in Pictures scan."""
+        device = AdbDevice.__new__(AdbDevice)
+        device.name = "Bob"
+        device.serial = "emulator-5556"
+        device.dry_run = False
+
+        with tempfile.TemporaryDirectory() as temporary_dir:
+            image_path = Path(temporary_dir) / "pairing.png"
+            image_path.write_bytes(b"synthetic pairing image")
+            with (
+                patch.object(device, "checked"),
+                patch.object(device, "shell"),
+                patch.object(device, "push_file"),
+                patch.object(device, "broadcast_media_scan"),
+                patch.object(device, "refresh_documents_picker_cache"),
+                patch.object(device, "sleep"),
+                patch.object(device, "click_element", return_value=True),
+                patch.object(device, "_find_gallery_image_node", return_value=None),
+                patch.object(device, "dump_ui", return_value=None),
+                patch.object(device, "_dismiss_external_picker") as dismiss_picker,
+                patch.object(device, "wait_for_element", return_value=True) as wait_for_payload,
+                patch("e2e_emulator_orchestrator.time.monotonic", side_effect=[0, 19]),
+            ):
+                self.assertTrue(device.scan_pairing_image(image_path))
+
+        dismiss_picker.assert_called()
+        wait_for_payload.assert_called_once_with(text="Valid Hybrid Handshake", timeout=15)
+
+    def test_media_scan_uses_supported_android_broadcast(self):
+        """Avoid the obsolete MediaProvider call that fails with a null URI."""
+        device = AdbDevice.__new__(AdbDevice)
+        device.name = "Bob"
+        with patch.object(device, "shell") as shell:
+            device.broadcast_media_scan("/sdcard/Pictures/pairing.png")
+        shell.assert_called_once_with(
+            "am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE "
+            "-d file:///sdcard/Pictures/pairing.png"
+        )
 
 
 if __name__ == "__main__":
