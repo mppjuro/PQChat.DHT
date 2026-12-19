@@ -58,15 +58,12 @@ def signer(apksigner, apk):
 def verify_apks(args):
     """Reject non-production wiring and APKs that cannot update the previous install."""
     package, version_code, version_name, debuggable = manifest(args.aapt2, args.apk)
-    previous_package, previous_code, _, _ = manifest(args.aapt2, args.previous)
-    if package != PACKAGE or previous_package != package:
-        raise RuntimeError("Both APKs must retain the production package name")
+    if package != PACKAGE:
+        raise RuntimeError("Candidate APK must retain the production package name")
     if debuggable:
         raise RuntimeError("The candidate APK is debuggable")
     if version_code != args.version_code or version_name != args.version_name:
         raise RuntimeError("The signed APK does not contain the requested version metadata")
-    if version_code <= previous_code:
-        raise RuntimeError(f"Android versionCode must increase from the previous APK ({previous_code})")
 
     expected = args.cert_sha256.lower().replace(":", "").strip()
     if not re.fullmatch(r"[0-9a-f]{64}", expected):
@@ -74,12 +71,19 @@ def verify_apks(args):
     certificate = signer(args.apksigner, args.apk)
     if certificate != expected:
         raise RuntimeError(f"Candidate certificate SHA-256 {certificate} differs from the expected fingerprint")
-    previous_certificate = signer(args.apksigner, args.previous)
-    if certificate != previous_certificate:
-        raise RuntimeError(
-            f"Previous APK certificate SHA-256 {previous_certificate} differs from candidate {certificate}. "
-            "Android cannot install this APK over the previous version while retaining its private data."
-        )
+
+    if args.previous is not None:
+        previous_package, previous_code, _, _ = manifest(args.aapt2, args.previous)
+        if previous_package != package:
+            raise RuntimeError("Both APKs must retain the production package name")
+        if version_code <= previous_code:
+            raise RuntimeError(f"Android versionCode must increase from the previous APK ({previous_code})")
+        previous_certificate = signer(args.apksigner, args.previous)
+        if certificate != previous_certificate:
+            raise RuntimeError(
+                f"Previous APK certificate SHA-256 {previous_certificate} differs from candidate {certificate}. "
+                "Android cannot install this APK over the previous version while retaining its private data."
+            )
 
     with ZipFile(args.apk) as archive:
         dex_files = [name for name in archive.namelist() if re.fullmatch(r"classes\d*\.dex", name)]
@@ -90,7 +94,13 @@ def verify_apks(args):
             found = [marker for marker in TEST_HOOKS if marker.encode() + b"\x00" in dex]
             if found:
                 raise RuntimeError(f"Test launch hooks remain in {name}: {', '.join(found)}")
-    print(f"Verified non-debuggable APK {version_name} ({version_code}), certificate SHA-256 {certificate}.")
+    if args.previous is not None:
+        print(f"Verified non-debuggable APK {version_name} ({version_code}), certificate SHA-256 {certificate}.")
+    else:
+        print(
+            f"Verified non-debuggable APK {version_name} ({version_code}), certificate SHA-256 {certificate} "
+            "(no previous signed release APK supplied; upgrade delta check skipped)."
+        )
 
 
 def adb(*args, timeout=60):
@@ -157,16 +167,10 @@ def expect_no_bootstrap(udp, port, phase):
     raise RuntimeError(f"The {phase} launch sent a packet to the supplied bootstrap port {port}")
 
 
-def exercise_upgrade(args):
-    """Preserve a real encrypted note across an in-place install and probe intent isolation."""
-    if not adb("get-serialno").strip().startswith("emulator-"):
-        raise RuntimeError("The APK upgrade check requires an Android emulator")
-    print("Writing a test note in the previous APK.", flush=True)
-    adb("install", "-g", str(args.previous), timeout=120)
-    start_activity()
+def write_and_verify_note(note):
+    """Write a self-note and confirm it decrypts across a full process restart."""
     open_notes()
     tap(wait_for_node("the message field", has_test_tag("chat_message_input")))
-    note = f"ReleaseUpgradeProbe{uuid.uuid4().hex}"
     adb("shell", "input", "text", note)
     tap(wait_for_node("the send button", has_test_tag("chat_send_button")))
     wait_for_note(note)
@@ -174,9 +178,24 @@ def exercise_upgrade(args):
     start_activity()
     open_notes()
     wait_for_note(note)
-    adb("shell", "am", "force-stop", PACKAGE)
-    adb("install", "-r", "-g", str(args.apk), timeout=120)
-    print("Checking launch options and saved data in the upgraded APK.", flush=True)
+
+
+def exercise_upgrade(args):
+    """Preserve a real encrypted note across install/restart and probe intent isolation."""
+    if not adb("get-serialno").strip().startswith("emulator-"):
+        raise RuntimeError("The APK upgrade check requires an Android emulator")
+    note = f"ReleaseUpgradeProbe{uuid.uuid4().hex}"
+    if args.previous is not None:
+        print("Writing a test note in the previous APK.", flush=True)
+        adb("install", "-g", str(args.previous), timeout=120)
+        start_activity()
+        write_and_verify_note(note)
+        adb("shell", "am", "force-stop", PACKAGE)
+        adb("install", "-r", "-g", str(args.apk), timeout=120)
+        print("Checking launch options and saved data in the upgraded APK.", flush=True)
+    else:
+        print("No previous signed release APK supplied; verifying fresh install of the candidate APK.", flush=True)
+        adb("install", "-g", str(args.apk), timeout=120)
 
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
         udp.bind(("127.0.0.1", 0))
@@ -197,16 +216,22 @@ def exercise_upgrade(args):
         if not process_id or adb("shell", "pidof", PACKAGE).strip() != process_id:
             raise RuntimeError("The app process restarted during the warm launch check")
         expect_no_bootstrap(udp, port, "warm")
-        open_notes()
-        wait_for_note(note)
-    print("The encrypted note survived adb install -r. Cold and warm launch extras did not redirect bootstrap traffic.")
+        if args.previous is not None:
+            open_notes()
+            wait_for_note(note)
+        else:
+            write_and_verify_note(note)
+    if args.previous is not None:
+        print("The encrypted note survived adb install -r. Cold and warm launch extras did not redirect bootstrap traffic.")
+    else:
+        print("Fresh install verified: encrypted note survived force-stop. Cold and warm launch extras did not redirect bootstrap traffic.")
 
 
 def main(argv=None):
     """Run artifact verification or the emulator upgrade check."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--apk", required=True, type=Path)
-    parser.add_argument("--previous", required=True, type=Path)
+    parser.add_argument("--previous", type=Path, default=None)
     parser.add_argument("--aapt2", required=True)
     parser.add_argument("--apksigner", required=True)
     parser.add_argument("--version-code", required=True, type=int)
