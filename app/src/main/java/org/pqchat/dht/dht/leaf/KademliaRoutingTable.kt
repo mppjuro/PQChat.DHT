@@ -1,5 +1,6 @@
 package org.pqchat.dht.dht.leaf
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -11,6 +12,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.pqchat.dht.crypto.CryptoUtils
@@ -55,6 +58,7 @@ class KademliaRoutingTable(
     private var bootstrapJob: Job? = null
     private val isBootstrapping = AtomicBoolean(false)
     private val lastBootstrapTime = AtomicLong(0L)
+    private val inFlightPreWarms = ConcurrentHashMap<String, CompletableDeferred<List<PeerContact>>>()
 
     /** Returns the number of active peers in [routingTable], floored at 8 in loopback test mode. */
     fun getActivePeerCount(): Int =
@@ -579,26 +583,29 @@ class KademliaRoutingTable(
 
                 coroutineScope {
                     val queryTimeout = if (isLocalMode) 1200L else 2500L
+                    val findNodeSemaphore = Semaphore(if (isLocalMode) 6 else 8)
                     val hopResponses = AtomicInteger(0)
                     val hopJobs = currentHopNodes.map { peer ->
                         launch {
-                            try {
-                                val query = KrpcMessage.createFindNodeQuery(myNodeIdProvider(), target)
-                                val resp = sendQueryProvider(peer.address, query, queryTimeout)
-                                if (resp != null) {
-                                    hopResponses.incrementAndGet()
-                                    val respId = resp.responseData["id"] as? ByteArray
-                                    if (respId != null && respId.size == 20 && !isBootstrapRouter(peer.address)) {
-                                        val verifiedPeer = DhtLeafNode.DhtPeer(respId, peer.address)
-                                        verifiedNodes[peer.address] = verifiedPeer
-                                        addPeer(respId, peer.address)
+                            findNodeSemaphore.withPermit {
+                                try {
+                                    val query = KrpcMessage.createFindNodeQuery(myNodeIdProvider(), target)
+                                    val resp = sendQueryProvider(peer.address, query, queryTimeout)
+                                    if (resp != null) {
+                                        hopResponses.incrementAndGet()
+                                        val respId = resp.responseData["id"] as? ByteArray
+                                        if (respId != null && respId.size == 20 && !isBootstrapRouter(peer.address)) {
+                                            val verifiedPeer = DhtLeafNode.DhtPeer(respId, peer.address)
+                                            verifiedNodes[peer.address] = verifiedPeer
+                                            addPeer(respId, peer.address)
+                                        }
+                                        val nodesBytes = resp.responseData["nodes"] as? ByteArray
+                                        if (nodesBytes != null) {
+                                            ingestDiscoveredNodes(nodesBytes, candidatePool, isLocalMode)
+                                        }
                                     }
-                                    val nodesBytes = resp.responseData["nodes"] as? ByteArray
-                                    if (nodesBytes != null) {
-                                        ingestDiscoveredNodes(nodesBytes, candidatePool, isLocalMode)
-                                    }
+                                } catch (_: Exception) {
                                 }
-                            } catch (_: Exception) {
                             }
                         }
                     }
@@ -681,9 +688,32 @@ class KademliaRoutingTable(
         if (!existing.isNullOrEmpty()) {
             return@withContext existing
         }
-        val closest = iterativeFindClosestNodes(target, k = 8)
-        logInfo(DhtLeafNode.TAG, "[PQChat] Pre-warmed target with ${closest.size} closest nodes in TargetRouteCache")
-        closest
+        val targetHex = CryptoUtils.toHex(target)
+        val newDeferred = CompletableDeferred<List<PeerContact>>()
+        val existingDeferred = inFlightPreWarms.putIfAbsent(targetHex, newDeferred)
+        if (existingDeferred != null) {
+            return@withContext existingDeferred.await()
+        }
+        try {
+            val cached = targetRouteCache[target]
+            val closest = if (!cached.isNullOrEmpty()) {
+                cached
+            } else {
+                iterativeFindClosestNodes(target, k = 8).also {
+                    logInfo(DhtLeafNode.TAG, "[PQChat] Pre-warmed target with ${it.size} closest nodes in TargetRouteCache")
+                }
+            }
+            newDeferred.complete(closest)
+            closest
+        } catch (e: CancellationException) {
+            newDeferred.complete(emptyList())
+            throw e
+        } catch (e: Throwable) {
+            newDeferred.completeExceptionally(e)
+            throw e
+        } finally {
+            inFlightPreWarms.remove(targetHex, newDeferred)
+        }
     }
 
     /**

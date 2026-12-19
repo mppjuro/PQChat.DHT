@@ -50,6 +50,8 @@ class KrpcUdpTransport(
     var isRunning: Boolean = false
         private set
 
+    private val queryDispatcher = Dispatchers.IO.limitedParallelism(MAX_CONCURRENT_QUERIES)
+
     /** Map from hex KRPC transaction ID to the awaiting response deferred. */
     val pendingTransactions = ConcurrentHashMap<String, CompletableDeferred<KrpcMessage.Response>>()
 
@@ -309,7 +311,7 @@ class KrpcUdpTransport(
         targetAddress: InetSocketAddress,
         query: KrpcMessage.Query,
         timeoutMs: Long = DhtLeafNode.TIMEOUT_MS
-    ): DhtLeafNode.QueryResult = withContext(Dispatchers.IO) {
+    ): DhtLeafNode.QueryResult = withContext(queryDispatcher) {
         maybeRotateNodeId().let {}
         val deferred = CompletableDeferred<KrpcMessage.Response>()
         val txKey = CryptoUtils.toHex(query.transactionId)
@@ -431,5 +433,11 @@ class KrpcUdpTransport(
         }
         socket = null
         pendingTransactions.clear()
+    }
+
+    /** Internal transport tuning constants. */
+    companion object {
+        /** Upper bound on concurrent outbound KRPC queries to prevent exhausting `Dispatchers.IO`. */
+        const val MAX_CONCURRENT_QUERIES = 16
     }
 }

@@ -41,6 +41,7 @@ import org.pqchat.dht.traffic.PollingWorker
 import org.pqchat.dht.traffic.RepublishPolicy
 import org.pqchat.dht.traffic.putScheduledFrame
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Coordinates cover-traffic ACKs, cyclic BEP-44 message republishing, decoy GET/PUT traffic,
@@ -51,6 +52,7 @@ internal class RepublishAndPollingCoordinator(
 ) {
     private val poissonFlushMutex = Mutex()
     private val consecutiveEmptyPollsByContact = ConcurrentHashMap<String, Int>()
+    private val isPreWarming = AtomicBoolean(false)
 
     /** Marks `messageId` as `EXPIRED_OFFLINE` and unregisters any active republish task for it. */
     suspend fun markMessageExpiredOffline(messageId: Long) = withContext(Dispatchers.IO) {
@@ -534,61 +536,67 @@ internal class RepublishAndPollingCoordinator(
         if (ctx.isFastTestMode || DhtLeafNode.isFastTestMode || budget <= 0) {
             return@withContext 0
         }
-
-        val selectedTargets = mutableListOf<ByteArray>()
-        fun addUniqueTarget(target: ByteArray) {
-            if (selectedTargets.size < budget && target.size == 20 && selectedTargets.none { it.contentEquals(target) }) {
-                selectedTargets.add(target.copyOf())
-            }
+        if (!isPreWarming.compareAndSet(false, true)) {
+            return@withContext 0
         }
-
-        if (focusContactId != null && focusContactId != ChatRepository.SELF_CONTACT_ID) {
-            ctx.contactDao.getContactById(focusContactId)?.let { focusContact ->
-                addUniqueTarget(RatchetChain.getNextExpectedTarget(focusContact.chainKeyIn, focusContact.counterIn))
-            }
-        }
-
-        while (selectedTargets.size < budget) {
-            val queued = ctx.pendingPreWarmQueue.pollFirst() ?: break
-            addUniqueTarget(queued)
-        }
-
-        if (selectedTargets.size < budget) {
-            val contacts = ctx.contactDao.getAllContactsFlow().firstOrNull() ?: emptyList()
-            for (contact in contacts) {
-                if (selectedTargets.size >= budget) break
-                if (contact.id == ChatRepository.SELF_CONTACT_ID) continue
-                addUniqueTarget(RatchetChain.getNextExpectedTarget(contact.chainKeyIn, contact.counterIn))
-            }
-        }
-
-        val countNeeded = (budget - selectedTargets.size).coerceAtLeast(0)
-        if (countNeeded > 0) {
-            val decoyTargets = ctx.decoyTargetPool.getDecoyTargets(countNeeded) {
-                runBlocking { collectExpiringAndPastTargets(focusContactId) }
-            }
-            for (decoy in decoyTargets) {
-                addUniqueTarget(decoy)
-            }
-            while (selectedTargets.size < budget) {
-                addUniqueTarget(CryptoUtils.sha1(CryptoUtils.secureRandomBytes(32)))
-            }
-        }
-
-        val shuffled = selectedTargets.take(budget).shuffled(ctx.pollBatchRandom)
-        for (i in shuffled.indices) {
-            try {
-                ctx.dhtLeafNode.preWarmTarget(shuffled[i])
-            } catch (_: Exception) {}
-            if (i < shuffled.size - 1 && ctx.intraBatchJitterMaxMs > 0L) {
-                val span = (ctx.intraBatchJitterMaxMs - ctx.intraBatchJitterMinMs).coerceAtLeast(1L)
-                val jitter = ctx.intraBatchJitterMinMs + (ctx.pollBatchRandom.nextDouble() * span).toLong()
-                if (jitter > 0L) {
-                    delay(jitter)
+        try {
+            val selectedTargets = mutableListOf<ByteArray>()
+            fun addUniqueTarget(target: ByteArray) {
+                if (selectedTargets.size < budget && target.size == 20 && selectedTargets.none { it.contentEquals(target) }) {
+                    selectedTargets.add(target.copyOf())
                 }
             }
+
+            if (focusContactId != null && focusContactId != ChatRepository.SELF_CONTACT_ID) {
+                ctx.contactDao.getContactById(focusContactId)?.let { focusContact ->
+                    addUniqueTarget(RatchetChain.getNextExpectedTarget(focusContact.chainKeyIn, focusContact.counterIn))
+                }
+            }
+
+            while (selectedTargets.size < budget) {
+                val queued = ctx.pendingPreWarmQueue.pollFirst() ?: break
+                addUniqueTarget(queued)
+            }
+
+            if (selectedTargets.size < budget) {
+                val contacts = ctx.contactDao.getAllContactsFlow().firstOrNull() ?: emptyList()
+                for (contact in contacts) {
+                    if (selectedTargets.size >= budget) break
+                    if (contact.id == ChatRepository.SELF_CONTACT_ID) continue
+                    addUniqueTarget(RatchetChain.getNextExpectedTarget(contact.chainKeyIn, contact.counterIn))
+                }
+            }
+
+            val countNeeded = (budget - selectedTargets.size).coerceAtLeast(0)
+            if (countNeeded > 0) {
+                val decoyTargets = ctx.decoyTargetPool.getDecoyTargets(countNeeded) {
+                    runBlocking { collectExpiringAndPastTargets(focusContactId) }
+                }
+                for (decoy in decoyTargets) {
+                    addUniqueTarget(decoy)
+                }
+                while (selectedTargets.size < budget) {
+                    addUniqueTarget(CryptoUtils.sha1(CryptoUtils.secureRandomBytes(32)))
+                }
+            }
+
+            val shuffled = selectedTargets.take(budget).shuffled(ctx.pollBatchRandom)
+            for (i in shuffled.indices) {
+                try {
+                    ctx.dhtLeafNode.preWarmTarget(shuffled[i])
+                } catch (_: Exception) {}
+                if (i < shuffled.size - 1 && ctx.intraBatchJitterMaxMs > 0L) {
+                    val span = (ctx.intraBatchJitterMaxMs - ctx.intraBatchJitterMinMs).coerceAtLeast(1L)
+                    val jitter = ctx.intraBatchJitterMinMs + (ctx.pollBatchRandom.nextDouble() * span).toLong()
+                    if (jitter > 0L) {
+                        delay(jitter)
+                    }
+                }
+            }
+            shuffled.size
+        } finally {
+            isPreWarming.set(false)
         }
-        shuffled.size
     }
 
     /** Pre-warms the next expected incoming targets across all contacts within the default batch budget. */
@@ -1926,7 +1934,7 @@ internal class RepublishAndPollingCoordinator(
                 }
             }
 
-            val pollConcurrency = if (ctx.isFastLocalTestbedMode) 8 else 4
+            val pollConcurrency = 4
             val semaphore = Semaphore(pollConcurrency)
             val fetchedResults = coroutineScope {
                 finalTasks.indices.map { i ->

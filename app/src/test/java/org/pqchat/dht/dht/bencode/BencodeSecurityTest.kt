@@ -233,4 +233,34 @@ class BencodeSecurityTest {
         assertEquals(201, parsedError.code)
         assertEquals("Generic Error", parsedError.message)
     }
+
+    @Test
+    fun testEncodeLongBoundariesAndCanonicalMapOrdering() {
+        val values = listOf(0L, 1L, -1L, -42L, 900L, Long.MAX_VALUE, Long.MIN_VALUE)
+        for (value in values) {
+            val encoded = Bencode.encode(value)
+            assertEquals("i${value}e", String(encoded, StandardCharsets.US_ASCII))
+            assertEquals(value, Bencode.decode(encoded))
+        }
+
+        val single = linkedMapOf<String, Any?>("z" to 7L, "skip" to null)
+        assertEquals("d1:zi7ee", String(Bencode.encode(single), StandardCharsets.US_ASCII))
+
+        val unsorted = linkedMapOf<String, Any?>(
+            "y" to "q",
+            "a" to mapOf("id" to ByteArray(2) { 0x41 }),
+            "t" to "aa",
+            "drop" to null
+        )
+        assertEquals(
+            "d1:ad2:id2:AAe1:t2:aa1:y1:qe",
+            String(Bencode.encode(unsorted), StandardCharsets.US_ASCII)
+        )
+
+        val payload = ByteArray(900) { 0x5A }
+        val signWithoutSalt = Bencode.encodeBep44SignData(payload, Long.MAX_VALUE, null)
+        assertTrue(String(signWithoutSalt, StandardCharsets.US_ASCII).startsWith("3:seqi${Long.MAX_VALUE}e1:v900:"))
+        val signWithSalt = Bencode.encodeBep44SignData(payload, 0L, "s".toByteArray(StandardCharsets.US_ASCII))
+        assertTrue(String(signWithSalt, StandardCharsets.US_ASCII).startsWith("4:salt1:s3:seqi0e1:v900:"))
+    }
 }

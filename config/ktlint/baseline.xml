@@ -953,24 +953,24 @@
     </file>
     <file name="src/main/java/org/pqchat/dht/data/repository/RepublishAndPollingCoordinator.kt">
         <error line="3" column="1" severity="error" message="Imports must be ordered in lexicographic order without any empty lines in-between" source="standard:import-ordering" />
-        <error line="217" column="84" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
+        <error line="219" column="84" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
         <error line="396" column="49" severity="error" message="Newline expected before operand in multiline condition" source="standard:condition-wrapping" />
         <error line="396" column="75" severity="error" message="Newline expected before operand in multiline condition" source="standard:condition-wrapping" />
-        <error line="691" column="80" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
-        <error line="706" column="80" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
-        <error line="948" column="46" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="948" column="68" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="948" column="87" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="949" column="69" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="949" column="79" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="949" column="87" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="1060" column="40" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
-        <error line="1950" column="69" severity="error" message="Missing newline after &quot;(&quot;" source="standard:wrapping" />
-        <error line="1950" column="69" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="1950" column="82" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="1951" column="70" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="1951" column="97" severity="error" message="Missing newline before &quot;)&quot;" source="standard:wrapping" />
-        <error line="1951" column="98" severity="error" message="Missing newline before &quot;)&quot;" source="standard:argument-list-wrapping" />
+        <error line="699" column="80" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
+        <error line="714" column="80" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
+        <error line="956" column="46" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="956" column="68" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="956" column="87" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="957" column="69" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="957" column="79" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="957" column="87" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="1068" column="40" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
+        <error line="1958" column="69" severity="error" message="Missing newline after &quot;(&quot;" source="standard:wrapping" />
+        <error line="1958" column="69" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="1958" column="82" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="1959" column="70" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="1959" column="97" severity="error" message="Missing newline before &quot;)&quot;" source="standard:wrapping" />
+        <error line="1959" column="98" severity="error" message="Missing newline before &quot;)&quot;" source="standard:argument-list-wrapping" />
     </file>
     <file name="src/main/java/org/pqchat/dht/data/settings/AppSettingsManager.kt">
         <error line="3" column="1" severity="error" message="Imports must be ordered in lexicographic order without any empty lines in-between" source="standard:import-ordering" />
@@ -1088,14 +1088,14 @@
         <error line="3" column="1" severity="error" message="Imports must be ordered in lexicographic order without any empty lines in-between" source="standard:import-ordering" />
         <error line="336" column="34" severity="error" message="Newline expected before operand in multiline condition" source="standard:condition-wrapping" />
         <error line="337" column="36" severity="error" message="Newline expected before operand in multiline condition" source="standard:condition-wrapping" />
-        <error line="554" column="94" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
-        <error line="554" column="125" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
+        <error line="556" column="94" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
+        <error line="556" column="125" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
         <error line="729" column="68" severity="error" message="Newline expected before operand in multiline condition" source="standard:condition-wrapping" />
         <error line="782" column="91" severity="error" message="Newline expected before operand in multiline condition" source="standard:condition-wrapping" />
-        <error line="933" column="76" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
-        <error line="933" column="84" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
-        <error line="1302" column="25" severity="error" message="Missing newline after &quot;(&quot;" source="standard:wrapping" />
-        <error line="1303" column="135" severity="error" message="Missing newline before &quot;)&quot;" source="standard:wrapping" />
+        <error line="938" column="76" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
+        <error line="938" column="84" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
+        <error line="1307" column="25" severity="error" message="Missing newline after &quot;(&quot;" source="standard:wrapping" />
+        <error line="1308" column="135" severity="error" message="Missing newline before &quot;)&quot;" source="standard:wrapping" />
     </file>
     <file name="src/main/java/org/pqchat/dht/dht/leaf/DhtClient.kt">
         <error line="32" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
@@ -1139,22 +1139,22 @@
     </file>
     <file name="src/main/java/org/pqchat/dht/dht/leaf/KademliaRoutingTable.kt">
         <error line="3" column="1" severity="error" message="Imports must be ordered in lexicographic order without any empty lines in-between" source="standard:import-ordering" />
-        <error line="60" column="36" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
-        <error line="324" column="127" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
+        <error line="64" column="36" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
+        <error line="328" column="127" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
         <error line="366" column="49" severity="error" message="Newline expected before operand in multiline condition" source="standard:condition-wrapping" />
         <error line="367" column="32" severity="error" message="Newline expected before operand in multiline condition" source="standard:condition-wrapping" />
         <error line="367" column="52" severity="error" message="Newline expected before operand in multiline condition" source="standard:condition-wrapping" />
         <error line="368" column="40" severity="error" message="Newline expected before operand in multiline condition" source="standard:condition-wrapping" />
         <error line="368" column="68" severity="error" message="Newline expected before operand in multiline condition" source="standard:condition-wrapping" />
-        <error line="451" column="16" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
-        <error line="508" column="100" severity="error" message="Function body should be replaced with body expression" source="standard:function-expression-body" />
-        <error line="519" column="123" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
-        <error line="709" column="16" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
+        <error line="455" column="16" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
+        <error line="512" column="100" severity="error" message="Function body should be replaced with body expression" source="standard:function-expression-body" />
+        <error line="523" column="123" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
+        <error line="739" column="16" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
     </file>
     <file name="src/main/java/org/pqchat/dht/dht/leaf/KrpcUdpTransport.kt">
         <error line="3" column="1" severity="error" message="Imports must be ordered in lexicographic order without any empty lines in-between" source="standard:import-ordering" />
-        <error line="92" column="14" severity="error" message="Missing newline after &quot;(&quot;" source="standard:wrapping" />
-        <error line="93" column="63" severity="error" message="Missing newline before &quot;)&quot;" source="standard:wrapping" />
+        <error line="94" column="14" severity="error" message="Missing newline after &quot;(&quot;" source="standard:wrapping" />
+        <error line="95" column="63" severity="error" message="Missing newline before &quot;)&quot;" source="standard:wrapping" />
     </file>
     <file name="src/main/java/org/pqchat/dht/media/Png8Compressor.kt">
         <error line="25" column="24" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
@@ -1762,12 +1762,12 @@
     </file>
     <file name="src/main/java/org/pqchat/dht/traffic/AdaptivePollingManager.kt">
         <error line="128" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="282" column="25" severity="error" message="Function body should be replaced with body expression" source="standard:function-expression-body" />
-        <error line="307" column="1" severity="error" message="Unexpected indentation (16) (should be 12)" source="standard:indent" />
+        <error line="283" column="25" severity="error" message="Function body should be replaced with body expression" source="standard:function-expression-body" />
         <error line="308" column="1" severity="error" message="Unexpected indentation (16) (should be 12)" source="standard:indent" />
         <error line="309" column="1" severity="error" message="Unexpected indentation (16) (should be 12)" source="standard:indent" />
-        <error line="326" column="38" severity="error" message="Function body should be replaced with body expression" source="standard:function-expression-body" />
-        <error line="605" column="1" severity="error" message="Needless blank line(s)" source="standard:no-consecutive-blank-lines" />
+        <error line="310" column="1" severity="error" message="Unexpected indentation (16) (should be 12)" source="standard:indent" />
+        <error line="327" column="38" severity="error" message="Function body should be replaced with body expression" source="standard:function-expression-body" />
+        <error line="609" column="1" severity="error" message="Needless blank line(s)" source="standard:no-consecutive-blank-lines" />
     </file>
     <file name="src/main/java/org/pqchat/dht/traffic/BlindRepublishPool.kt">
         <error line="34" column="1" severity="error" message="Unexpected indentation (16) (should be 12)" source="standard:indent" />

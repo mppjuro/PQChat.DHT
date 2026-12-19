@@ -246,4 +246,50 @@ class AdaptivePollingStateMachineTest {
         val elapsed = System.currentTimeMillis() - start
         assertTrue("500 full state transition cycles should execute instantaneously (< 500ms), took ${elapsed}ms", elapsed < 500)
     }
+
+    @Test(timeout = 5000)
+    fun testIdlePreWarmDoesNotOverlapWhileActive() {
+        val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val startedFirst = java.util.concurrent.CountDownLatch(1)
+        val completedFirst = java.util.concurrent.CountDownLatch(1)
+        val startedSecond = java.util.concurrent.CountDownLatch(1)
+        val preWarmStarts = java.util.concurrent.atomic.AtomicInteger(0)
+        val pollCount = java.util.concurrent.atomic.AtomicInteger(0)
+        val secondPollSeen = java.util.concurrent.CountDownLatch(1)
+
+        val m = AdaptivePollingManager(
+            onPollRequested = {
+                if (pollCount.incrementAndGet() >= 2) {
+                    secondPollSeen.countDown()
+                }
+            },
+            onIdlePreWarm = {
+                val n = preWarmStarts.incrementAndGet()
+                if (n == 1) {
+                    startedFirst.countDown()
+                    gate.await()
+                    completedFirst.countDown()
+                } else {
+                    startedSecond.countDown()
+                }
+            }
+        )
+        try {
+            m.jitterRatio = 0.0
+            m.updateIntervals(foreground = 1_000L, appActive = 1_000L, bgIdle = 1_000L, doze = 1_000L)
+            m.transitionTo(PollingState.APP_ACTIVE_OTHER)
+
+            assertTrue("First pre-warm should start", startedFirst.await(2, java.util.concurrent.TimeUnit.SECONDS))
+            assertTrue("Second poll should run while first pre-warm is blocked", secondPollSeen.await(3, java.util.concurrent.TimeUnit.SECONDS))
+            Thread.sleep(150L)
+            assertEquals("Overlapping idle pre-warm must not launch while prior batch is active", 1, preWarmStarts.get())
+
+            gate.complete(Unit)
+            assertTrue("First pre-warm should complete once unblocked", completedFirst.await(2, java.util.concurrent.TimeUnit.SECONDS))
+            assertTrue("Subsequent pre-warm should start after prior batch finishes", startedSecond.await(3, java.util.concurrent.TimeUnit.SECONDS))
+        } finally {
+            gate.complete(Unit)
+            m.stop()
+        }
+    }
 }

@@ -151,6 +151,7 @@ class AdaptivePollingManager(
 
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private var pollingJob: Job? = null
+    private var idlePreWarmJob: Job? = null
     private var immediateSignal: CompletableDeferred<Unit>? = null
 
     private val _currentState = MutableStateFlow(PollingState.APP_ACTIVE_OTHER)
@@ -516,9 +517,9 @@ class AdaptivePollingManager(
                     }
                 }
 
-                // During idle period between polls, run pre-warming in background to warm routes before next poll
-                if (onIdlePreWarm != null && isActive && !isFastMode) {
-                    scope.launch {
+                // During idle period between polls, run pre-warming in background without overlapping prior batches
+                if (onIdlePreWarm != null && isActive && !isFastMode && idlePreWarmJob?.isActive != true) {
+                    idlePreWarmJob = scope.launch {
                         try {
                             onIdlePreWarm?.invoke(activeChatContactId)
                         } catch (e: Exception) {
@@ -594,6 +595,9 @@ class AdaptivePollingManager(
     /** Stops the polling loop, cancels NAT keepalives, and shuts down the internal scope. */
     fun stop() {
         stopKeepaliveLoop()
+        val preWarm = idlePreWarmJob
+        idlePreWarmJob = null
+        preWarm?.cancel()
         val job = pollingJob
         pollingJob = null
         job?.cancel()

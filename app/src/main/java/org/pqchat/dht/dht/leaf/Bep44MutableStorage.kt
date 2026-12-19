@@ -8,6 +8,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.job
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.pqchat.dht.crypto.BinaryFrameCodec
 import org.pqchat.dht.crypto.CryptoUtils
@@ -564,93 +566,96 @@ class Bep44MutableStorage(
             hopsExecuted = hop
 
             coroutineScope {
+                val getSemaphore = Semaphore(if (isLocalMode) 6 else 8)
                 val hopResponses = AtomicInteger(0)
                 val firstFreshHitAtMs = AtomicLong(-1L)
                 var queryJobs: List<Job> = emptyList()
                 queryJobs = currentHopNodes.map { peer ->
                     launch {
-                        try {
-                            val query = KrpcMessage.createBep44GetQuery(myNodeIdProvider(), target)
-                            val resp = sendQueryProvider(peer.address, query, effectiveQueryTimeoutMs) ?: return@launch
-                            totalResponses.incrementAndGet()
-                            hopResponses.incrementAndGet()
+                        getSemaphore.withPermit {
+                            try {
+                                val query = KrpcMessage.createBep44GetQuery(myNodeIdProvider(), target)
+                                val resp = sendQueryProvider(peer.address, query, effectiveQueryTimeoutMs) ?: return@withPermit
+                                totalResponses.incrementAndGet()
+                                hopResponses.incrementAndGet()
 
-                            val respId = resp.responseData["id"] as? ByteArray
-                            if (respId != null && respId.size == 20 && !routing.isBootstrapRouter(peer.address)) {
-                                candidatePool[peer.address] = DhtLeafNode.DhtPeer(respId, peer.address)
-                                routing.addPeer(respId, peer.address)
-                            }
+                                val respId = resp.responseData["id"] as? ByteArray
+                                if (respId != null && respId.size == 20 && !routing.isBootstrapRouter(peer.address)) {
+                                    candidatePool[peer.address] = DhtLeafNode.DhtPeer(respId, peer.address)
+                                    routing.addPeer(respId, peer.address)
+                                }
 
-                            val token = resp.responseData["token"] as? ByteArray
-                            if (isValidDhtToken(token)) {
-                                tokensReceived.incrementAndGet()
-                            }
+                                val token = resp.responseData["token"] as? ByteArray
+                                if (isValidDhtToken(token)) {
+                                    tokensReceived.incrementAndGet()
+                                }
 
-                            val nodesBytes = resp.responseData["nodes"] as? ByteArray
-                            if (nodesBytes != null) {
-                                routing.ingestDiscoveredNodes(nodesBytes, candidatePool, isLocalMode)
-                            }
+                                val nodesBytes = resp.responseData["nodes"] as? ByteArray
+                                if (nodesBytes != null) {
+                                    routing.ingestDiscoveredNodes(nodesBytes, candidatePool, isLocalMode)
+                                }
 
-                            val verified = parseAndVerifyGetResult(resp, target, salt, peer.address)
-                            if (verified != null) {
-                                verifiedResponses.incrementAndGet()
-                                verifiedSubnets.add(DhtLeafNode.getSubnet24Prefix(peer.address))
+                                val verified = parseAndVerifyGetResult(resp, target, salt, peer.address)
+                                if (verified != null) {
+                                    verifiedResponses.incrementAndGet()
+                                    verifiedSubnets.add(DhtLeafNode.getSubnet24Prefix(peer.address))
 
-                                while (true) {
-                                    val current = foundItem.get()
-                                    if (current == null || verified.seq > current.seq) {
-                                        if (foundItem.compareAndSet(current, verified)) {
+                                    while (true) {
+                                        val current = foundItem.get()
+                                        if (current == null || verified.seq > current.seq) {
+                                            if (foundItem.compareAndSet(current, verified)) {
+                                                break
+                                            }
+                                        } else {
                                             break
                                         }
-                                    } else {
-                                        break
                                     }
-                                }
 
-                                val isFresh = minSeq < 0L || verified.seq > minSeq
-                                if (isFresh) {
-                                    firstFreshHitAtMs.compareAndSet(-1L, System.currentTimeMillis())
-                                }
-                                if (!probeAllReplicas && isFresh) {
-                                    val currBest = foundItem.get()
-                                    val currSeq = currBest?.seq ?: 0L
-                                    val isTombstoneOrOverwrite = currSeq > DhtClient.DEFAULT_MUTABLE_SEQ
-                                    val minQuorum = minOf(3, currentHopNodes.size)
-                                    val canTerminate = (wasPrewarmed && (isTombstoneOrOverwrite || currentHopNodes.size <= 1)) ||
-                                        (isTombstoneOrOverwrite && verifiedResponses.get() >= minOf(2, currentHopNodes.size)) ||
-                                        (verifiedResponses.get() >= minQuorum && verifiedSubnets.size >= minOf(2, minQuorum)) ||
-                                        (verifiedResponses.get() >= minOf(5, currentHopNodes.size))
-                                    if (canTerminate) {
-                                        queryJobs.forEach { job ->
-                                            if (job != coroutineContext.job) job.cancel()
-                                        }
-                                        return@launch
+                                    val isFresh = minSeq < 0L || verified.seq > minSeq
+                                    if (isFresh) {
+                                        firstFreshHitAtMs.compareAndSet(-1L, System.currentTimeMillis())
                                     }
-                                }
-                            } else {
-                                emptyResponses.add(peer.address)
-
-                                val hasFreshItem = foundItem.get() != null && (minSeq < 0L || foundItem.get()!!.seq > minSeq)
-                                if (!isLiveNetwork && !probeAllReplicas && !DhtLeafNode.enableLocalPutVerificationAudit && hop >= minHops && !hasFreshItem && foundItem.get() == null) {
-                                    val eligible = candidatePool.values.filter { !routing.isBootstrapRouter(it.address) }
-                                    val top3 = eligible.sortedWith { a, b ->
-                                        DhtLeafNode.compareBytes(
-                                            DhtLeafNode.xorDistance(a.nodeId, target),
-                                            DhtLeafNode.xorDistance(b.nodeId, target)
-                                        )
-                                    }.take(3)
-                                    val required = minOf(3, eligible.size)
-                                    if (top3.size >= required && top3.take(required).all { it.address in emptyResponses }) {
-                                        val storedAddrs = storedPeers.map { it.address }.toSet()
-                                        if (storedAddrs.all { it in emptyResponses }) {
+                                    if (!probeAllReplicas && isFresh) {
+                                        val currBest = foundItem.get()
+                                        val currSeq = currBest?.seq ?: 0L
+                                        val isTombstoneOrOverwrite = currSeq > DhtClient.DEFAULT_MUTABLE_SEQ
+                                        val minQuorum = minOf(3, currentHopNodes.size)
+                                        val canTerminate = (wasPrewarmed && (isTombstoneOrOverwrite || currentHopNodes.size <= 1)) ||
+                                            (isTombstoneOrOverwrite && verifiedResponses.get() >= minOf(2, currentHopNodes.size)) ||
+                                            (verifiedResponses.get() >= minQuorum && verifiedSubnets.size >= minOf(2, minQuorum)) ||
+                                            (verifiedResponses.get() >= minOf(5, currentHopNodes.size))
+                                        if (canTerminate) {
                                             queryJobs.forEach { job ->
                                                 if (job != coroutineContext.job) job.cancel()
+                                            }
+                                            return@withPermit
+                                        }
+                                    }
+                                } else {
+                                    emptyResponses.add(peer.address)
+
+                                    val hasFreshItem = foundItem.get() != null && (minSeq < 0L || foundItem.get()!!.seq > minSeq)
+                                    if (!isLiveNetwork && !probeAllReplicas && !DhtLeafNode.enableLocalPutVerificationAudit && hop >= minHops && !hasFreshItem && foundItem.get() == null) {
+                                        val eligible = candidatePool.values.filter { !routing.isBootstrapRouter(it.address) }
+                                        val top3 = eligible.sortedWith { a, b ->
+                                            DhtLeafNode.compareBytes(
+                                                DhtLeafNode.xorDistance(a.nodeId, target),
+                                                DhtLeafNode.xorDistance(b.nodeId, target)
+                                            )
+                                        }.take(3)
+                                        val required = minOf(3, eligible.size)
+                                        if (top3.size >= required && top3.take(required).all { it.address in emptyResponses }) {
+                                            val storedAddrs = storedPeers.map { it.address }.toSet()
+                                            if (storedAddrs.all { it in emptyResponses }) {
+                                                queryJobs.forEach { job ->
+                                                    if (job != coroutineContext.job) job.cancel()
+                                                }
                                             }
                                         }
                                     }
                                 }
+                            } catch (_: Exception) {
                             }
-                        } catch (_: Exception) {
                         }
                     }
                 }
@@ -1266,7 +1271,7 @@ class Bep44MutableStorage(
                                 is DhtLeafNode.QueryResult.Success -> {
                                     ackedAddresses.add(peer.address)
                                     putAcks.incrementAndGet()
-                                    remoteStoredPeers.computeIfAbsent(targetHex) { CopyOnWriteArrayList() }.add(peer.address)
+                                    remoteStoredPeers.computeIfAbsent(targetHex) { CopyOnWriteArrayList() }.addIfAbsent(peer.address)
                                     val successfulPeer = DhtLeafNode.DhtPeer(
                                         if (peer.nodeId.any { it != 0.toByte() }) peer.nodeId else target,
                                         peer.address

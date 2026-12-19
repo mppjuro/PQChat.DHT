@@ -297,7 +297,7 @@ object Bencode {
      * Encodes object into Bencode format.
      */
     fun encode(obj: Any): ByteArray {
-        val baos = ByteArrayOutputStream()
+        val baos = ByteArrayOutputStream(256)
         encodeToStream(obj, baos)
         return baos.toByteArray()
     }
@@ -307,7 +307,7 @@ object Bencode {
         when (obj) {
             is Number -> {
                 out.write('i'.code)
-                out.write(obj.toLong().toString().toByteArray(StandardCharsets.US_ASCII))
+                writeAsciiLong(obj.toLong(), out)
                 out.write('e'.code)
             }
 
@@ -331,17 +331,20 @@ object Bencode {
             is Map<*, *> -> {
                 out.write('d'.code)
                 // Keys MUST be sorted lexicographically by raw byte encoding
-                val entriesWithBytes = obj.entries.mapNotNull { (k, v) ->
-                    if (v == null) null
-                    else {
-                        val keyBytes = k.toString().toByteArray(StandardCharsets.UTF_8)
-                        Triple(keyBytes, k.toString(), v)
+                val sorted = ArrayList<Pair<ByteArray, Any>>(obj.size)
+                for ((k, v) in obj) {
+                    if (v != null) {
+                        val keyStr = if (k is String) k else k.toString()
+                        sorted.add(keyStr.toByteArray(StandardCharsets.UTF_8) to v)
                     }
-                }.sortedWith { o1, o2 ->
-                    compareRawBytesUnsigned(o1.first, o2.first)
+                }
+                if (sorted.size > 1) {
+                    sorted.sortWith { o1, o2 ->
+                        compareRawBytesUnsigned(o1.first, o2.first)
+                    }
                 }
 
-                for ((keyBytes, _, value) in entriesWithBytes) {
+                for ((keyBytes, value) in sorted) {
                     encodeByteString(keyBytes, out)
                     encodeToStream(value, out)
                 }
@@ -353,9 +356,33 @@ object Bencode {
     }
 
     private fun encodeByteString(bytes: ByteArray, out: ByteArrayOutputStream) {
-        out.write(bytes.size.toString().toByteArray(StandardCharsets.US_ASCII))
+        writeAsciiLong(bytes.size.toLong(), out)
         out.write(':'.code)
         out.write(bytes)
+    }
+
+    private fun writeAsciiLong(value: Long, out: ByteArrayOutputStream) {
+        if (value == 0L) {
+            out.write('0'.code)
+            return
+        }
+        if (value == Long.MIN_VALUE) {
+            val s = value.toString()
+            for (i in s.indices) out.write(s[i].code)
+            return
+        }
+        var v = value
+        if (v < 0L) {
+            out.write('-'.code)
+            v = -v
+        }
+        val buf = ByteArray(20)
+        var pos = buf.size
+        while (v > 0L) {
+            buf[--pos] = ('0'.code + (v % 10L).toInt()).toByte()
+            v /= 10L
+        }
+        out.write(buf, pos, buf.size - pos)
     }
 
     /**
@@ -364,13 +391,13 @@ object Bencode {
      * With salt: "4:salt<len>:<salt>3:seqi<seq>e1:v<len>:<v>"
      */
     fun encodeBep44SignData(v: ByteArray, seq: Long, salt: ByteArray? = null): ByteArray {
-        val out = ByteArrayOutputStream()
+        val out = ByteArrayOutputStream(v.size + (salt?.size ?: 0) + 48)
         if (salt != null && salt.isNotEmpty()) {
             out.write("4:salt".toByteArray(StandardCharsets.US_ASCII))
             encodeByteString(salt, out)
         }
         out.write("3:seqi".toByteArray(StandardCharsets.US_ASCII))
-        out.write(seq.toString().toByteArray(StandardCharsets.US_ASCII))
+        writeAsciiLong(seq, out)
         out.write("e1:v".toByteArray(StandardCharsets.US_ASCII))
         encodeByteString(v, out)
         return out.toByteArray()
