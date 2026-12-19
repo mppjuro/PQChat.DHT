@@ -241,8 +241,8 @@ jobs:
       - name: Install Built Debug APKs into Expected Gradle Paths
         run: |
           mkdir -p app/build/outputs/apk/debug app/build/outputs/apk/androidTest/debug
-          cp build/downloaded_apks/app-debug.apk app/build/outputs/apk/debug/app-debug.apk
-          cp build/downloaded_apks/app-debug-androidTest.apk app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+          cp build/downloaded_apks/app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/debug/app-debug.apk
+          cp build/downloaded_apks/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
 
       - name: Set up 2 AVDs for Live Core Verification
         uses: ./.github/actions/setup-android-sdk
@@ -313,7 +313,7 @@ jobs:
       - name: Install Built Debug APK
         run: |
           mkdir -p app/build/outputs/apk/debug
-          cp build/downloaded_apks/app-debug.apk app/build/outputs/apk/debug/app-debug.apk
+          cp build/downloaded_apks/app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/debug/app-debug.apk
 
       - name: Run Live BEP-44 Remote Integration & Tor Fail-Closed JVM Checks
         run: |
@@ -395,7 +395,7 @@ jobs:
       - name: Install Built Debug APK
         run: |
           mkdir -p app/build/outputs/apk/debug
-          cp build/all_phases/phase-1-apks/app-debug.apk app/build/outputs/apk/debug/app-debug.apk
+          cp build/all_phases/phase-1-apks/app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/debug/app-debug.apk
 
       - name: Set up 2 AVDs for Background Doze & Republish Verification
         uses: ./.github/actions/setup-android-sdk
