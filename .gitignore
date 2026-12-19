@@ -53,3 +53,5 @@ docs/formal/bin/
 app/google-services.json
 **/google-services.json
 .antigravity/
+*.jks
+
