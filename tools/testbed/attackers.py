@@ -1126,7 +1126,7 @@ class GlobalGroupIntersectionAttacker:
         num_users: int = 25,
         group_size: int = 5,
         rounds: int = 20,
-        trials: int = 40,
+        trials: int = 100,
         global_observer_fraction: float = 0.25
     ) -> Dict[float, Dict[str, float]]:
         """
@@ -1258,13 +1258,20 @@ class GlobalGroupIntersectionAttacker:
 
             mean_precision = float(np.mean(trial_precisions))
             mean_entropy = float(np.mean(trial_entropies))
+            std_precision = float(np.std(trial_precisions, ddof=1)) if trials > 1 else 0.0
+            std_entropy = float(np.std(trial_entropies, ddof=1)) if trials > 1 else 0.0
+            ci95_precision = 1.96 * std_precision / math.sqrt(trials) if trials > 1 else 0.0
+            ci95_entropy = 1.96 * std_entropy / math.sqrt(trials) if trials > 1 else 0.0
             results[lam] = {
                 "lambda_pkt_per_sec": lam,
                 "defended": float(1.0 if is_defended else 0.0),
+                "trials": float(trials),
                 "top_m_precision": mean_precision,
+                "top_m_precision_ci95_half": ci95_precision,
                 "random_baseline": random_baseline,
                 "adversary_advantage": max(0.0, mean_precision - random_baseline),
                 "shannon_entropy_ratio": mean_entropy,
+                "entropy_ratio_ci95_half": ci95_entropy,
                 "co_observed_events": float(total_co_obs) / trials,
                 "sender_targets_emitted": float(total_sender_emitted) / trials,
             }
@@ -1834,8 +1841,22 @@ def run_adversarial_suite(
         lam_label = "burst_0" if lam == 0.0 else f"lambda_{int(round(lam * 100)):02d}"
         is_def = str(lam > 0.0)
         is_mit = str(lam > 0.0 and m["top_m_precision"] <= 0.40)
-        rows.append({"metric_category": "Global_Group_Intersection", "attack_parameter": f"top_m_precision_{lam_label}_pct", "value": f"{m['top_m_precision']*100:.2f}", "defense_active": is_def, "mitigated": is_mit})
-        rows.append({"metric_category": "Global_Group_Intersection", "attack_parameter": f"entropy_ratio_{lam_label}_pct", "value": f"{m['shannon_entropy_ratio']*100:.2f}", "defense_active": is_def, "mitigated": is_mit})
+        rows.append({
+            "metric_category": "Global_Group_Intersection",
+            "attack_parameter": f"top_m_precision_{lam_label}_pct",
+            "value": f"{m['top_m_precision']*100:.2f}",
+            "defense_active": is_def,
+            "mitigated": is_mit,
+            "ci95_half": f"{m['top_m_precision_ci95_half']*100:.2f}",
+        })
+        rows.append({
+            "metric_category": "Global_Group_Intersection",
+            "attack_parameter": f"entropy_ratio_{lam_label}_pct",
+            "value": f"{m['shannon_entropy_ratio']*100:.2f}",
+            "defense_active": is_def,
+            "mitigated": is_mit,
+            "ci95_half": f"{m['entropy_ratio_ci95_half']*100:.2f}",
+        })
 
     csv_targets = [output_csv]
     if os.path.abspath(docs_csv) != os.path.abspath(output_csv):
@@ -1843,7 +1864,11 @@ def run_adversarial_suite(
     for path in csv_targets:
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
         with open(path, "w", newline="", encoding="utf-8") as f:
-            writer = csv.DictWriter(f, fieldnames=["metric_category", "attack_parameter", "value", "defense_active", "mitigated"])
+            writer = csv.DictWriter(
+                f,
+                fieldnames=["metric_category", "attack_parameter", "value", "defense_active", "mitigated", "ci95_half"],
+                restval="",
+            )
             writer.writeheader()
             writer.writerows(rows)
         print(f"  -> Exported CSV: {path}")

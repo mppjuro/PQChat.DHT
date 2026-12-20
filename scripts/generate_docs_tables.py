@@ -122,15 +122,15 @@ def generate_dht_retention_tables(
         return ""
 
     env_labels = {
-        "WIFI": "**Wi-Fi (Stable)**",
-        "LTE": "**Mobile LTE**",
-        "RESTRICTIVE_NAT": "**Restrictive NAT/CGNAT**"
+        "WIFI": "**Profile K=8 / 3s (Wi-Fi cfg, no tc netem)**",
+        "LTE": "**Profile K=16 / 4.5s (LTE cfg, no tc netem)**",
+        "RESTRICTIVE_NAT": "**Profile K=16 / 5s (NAT cfg, no tc netem)**"
     }
 
     env_labels_sec4 = {
-        "WIFI": "**Stable Wi-Fi**",
-        "LTE": "**Mobile LTE**",
-        "RESTRICTIVE_NAT": "**Restrictive NAT / CGNAT**"
+        "WIFI": "**Profile K=8 / 3s (no tc netem)**",
+        "LTE": "**Profile K=16 / 4.5s (no tc netem)**",
+        "RESTRICTIVE_NAT": "**Profile K=16 / 5s (no tc netem)**"
     }
 
     # Build Section 1.1 Table

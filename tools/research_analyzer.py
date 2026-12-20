@@ -2558,7 +2558,7 @@ class ResearchAnalyzer:
                 continue
             block_id = str(row.get("block_id") or "0")
             records.append({
-                "layer": "BEP44_DHT_FRAGMENTATION",
+                "layer": "LOCAL_TESTBED_REPUBLISH",
                 "node_id": f"testbed_block_{block_id}",
                 "payload_bytes": net_bytes,
                 "chunk_count": max(1, math.ceil(net_bytes / float(BEP44_FRAME_BYTES))),
@@ -2617,7 +2617,7 @@ class ResearchAnalyzer:
             inter_node_cv = 0.0
             inter_node_spread = 0.0
 
-        layers_order = ["LIBP2P_OOB", "LIBP2P_KADEMLIA", "BEP44_DHT_FRAGMENTATION", "BEP44_PUBLIC_LOOPBACK"]
+        layers_order = ["LIBP2P_OOB", "LIBP2P_KADEMLIA", "BEP44_DHT_FRAGMENTATION", "LOCAL_TESTBED_REPUBLISH", "BEP44_PUBLIC_LOOPBACK"]
         by_layer: Dict[str, Dict[str, Any]] = {}
 
         for layer in layers_order:
@@ -2718,12 +2718,10 @@ class ResearchAnalyzer:
             if oob_recs:
                 oob_effective_layer = "LIBP2P_KADEMLIA_FALLBACK"
 
+        # Keep local chunk-transfer DHT data strictly separate from public Mainline 900B loopback
+        # so convergence comparisons and chunk-scaling curves never mix environments.
         dht_recs = [r for r in records if r["layer"] == "BEP44_DHT_FRAGMENTATION"]
         dht_layer_key = "BEP44_DHT_FRAGMENTATION"
-        if not dht_recs:
-            dht_recs = [r for r in records if r["layer"] == "BEP44_PUBLIC_LOOPBACK"]
-            if dht_recs:
-                dht_layer_key = "BEP44_PUBLIC_LOOPBACK"
 
         oob_lats = [float(r["latency_ms"]) for r in oob_recs]
         dht_lats = [float(r["latency_ms"]) for r in dht_recs]
@@ -2941,10 +2939,11 @@ class ResearchAnalyzer:
             "LIBP2P_OOB": "libp2p OOB",
             "LIBP2P_KADEMLIA": "libp2p Kademlia",
             "BEP44_DHT_FRAGMENTATION": "BEP-44 DHT Frag.",
+            "LOCAL_TESTBED_REPUBLISH": "Local Testbed Republish (agg. cost)",
             "BEP44_PUBLIC_LOOPBACK": "BEP-44 Public DHT (900 B)",
         }
         has_rows = False
-        for layer_key in ("LIBP2P_OOB", "LIBP2P_KADEMLIA", "BEP44_DHT_FRAGMENTATION", "BEP44_PUBLIC_LOOPBACK"):
+        for layer_key in ("LIBP2P_OOB", "LIBP2P_KADEMLIA", "BEP44_DHT_FRAGMENTATION", "LOCAL_TESTBED_REPUBLISH", "BEP44_PUBLIC_LOOPBACK"):
             l_stats = chunk_corr.get("by_layer", {}).get(layer_key, {})
             if not l_stats or l_stats.get("sample_count", 0) == 0:
                 continue

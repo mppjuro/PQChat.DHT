@@ -369,6 +369,48 @@ class TestResearchAnalyzer(unittest.TestCase):
         self.assertAlmostEqual(group["latency_by_group_size"][3]["avg_ms"], 130.0, places=6)
         self.assertEqual(group["key_rotation_convergence"]["count"], 1)
 
+    def test_republish_and_public_loopback_stay_isolated_from_bep44_fragmentation(self):
+        """Aggregate testbed republish bytes and public Mainline 900B loopback must not contaminate BEP44_DHT_FRAGMENTATION."""
+        ds = ra.ResearchDataset()
+        ds.republish_observations.append(
+            {
+                "block_id": "1",
+                "profile": "REPUBLISH_TRIAL",
+                "phone_delivered": True,
+                "delivery_latency_ms": 5000.0,
+                "network_cost_bytes": 18000,
+            }
+        )
+        ds.loopback_rows.extend(
+            [
+                {
+                    "data_source": "MEASURED",
+                    "delivery_success": True,
+                    "rtt_total_ms": 6400.0,
+                    "network_environment": "WIFI",
+                },
+                {
+                    "data_source": "MEASURED",
+                    "delivery_success": True,
+                    "rtt_total_ms": 7200.0,
+                    "network_environment": "LTE",
+                },
+            ]
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            analyzer = ra.ResearchAnalyzer(ds, tmpdir)
+            chunk_corr = analyzer.analyze_chunk_propagation_correlation()
+            conv = analyzer.analyze_oob_vs_dht_convergence(chunk_corr=chunk_corr)
+
+        self.assertEqual(chunk_corr["by_layer"]["BEP44_DHT_FRAGMENTATION"]["sample_count"], 0)
+        self.assertEqual(chunk_corr["by_layer"]["LOCAL_TESTBED_REPUBLISH"]["sample_count"], 1)
+        self.assertEqual(chunk_corr["by_layer"]["BEP44_PUBLIC_LOOPBACK"]["sample_count"], 2)
+        self.assertEqual(conv["milestones"]["bep44_dht_fragmentation"]["sample_count"], 0)
+        self.assertEqual(conv["milestones"]["bep44_dht_fragmentation"]["data_source"], "NO_SAMPLES")
+        for pt in conv["chunk_scaling_curve"]:
+            self.assertEqual(pt["bep44_dht"]["source"], "NO_SAMPLES")
+
 
 if __name__ == "__main__":
     unittest.main()
