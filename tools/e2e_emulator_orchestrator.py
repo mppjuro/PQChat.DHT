@@ -2180,6 +2180,21 @@ class MultiEmulatorOrchestrator:
         with open(self.report_path, "w", encoding="utf-8") as f:
             f.write(report_text)
 
+        summary_payload = {
+            "timestamp": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "live_phase": getattr(self.args, "live_phase", "all"),
+            "nodes": self.nodes_count,
+            "fast_mode": bool(getattr(self.args, "e2e_fast_mode", True)),
+            "manual_sync_allowed": not bool(getattr(self.args, "no_manual_sync", False)),
+            "total_steps": len(self.report_entries),
+            "passed": passes,
+            "failed": fails,
+            "missing_required": list(missing_required),
+            "overall_passed": fails == 0,
+        }
+        summary_path = self.output_dir / "e2e_summary.json"
+        summary_path.write_text(json.dumps(summary_payload, indent=2) + "\n", encoding="utf-8")
+
     def audit_publication(self) -> bool:
         """Scan current device logs and immutable artifact snapshots before permitting upload."""
         if self.dry_run:

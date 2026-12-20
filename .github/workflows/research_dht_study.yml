@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       action:
-        description: "Campaign lifecycle action"
+        description: "Campaign lifecycle action (select 'start' to launch a new campaign; default 'status' is read-only)"
         required: true
         default: "status"
         type: choice

@@ -36,6 +36,13 @@ class TestE2eOrchestratorAndWorkflows(unittest.TestCase):
             tree = ET.parse(junit_path)
             self.assertEqual(tree.getroot().attrib.get("failures"), "0")
             self.assertTrue((Path(tmpdir) / "anonymized_screenshots").is_dir())
+            summary_path = Path(tmpdir) / "e2e_summary.json"
+            self.assertTrue(summary_path.is_file())
+            import json
+            summary_data = json.loads(summary_path.read_text(encoding="utf-8"))
+            self.assertTrue(summary_data["overall_passed"])
+            self.assertEqual(summary_data["nodes"], 3)
+            self.assertEqual(summary_data["failed"], 0)
             expected_thesis = [
                 "01_handshake_qr.png",
                 "02_sas_verification.png",
@@ -95,6 +102,11 @@ class TestE2eOrchestratorAndWorkflows(unittest.TestCase):
         self.assertIn("./.github/actions/audit-logcat", nightly)
         self.assertIn("byzantine_dht_harness.py", nightly)
         self.assertNotIn("--real-dht", nightly)
+        self.assertNotIn("org.pqchat.dht.fuzz.*", nightly)
+        self.assertNotIn("Fuzz targets executed", nightly)
+        for target in ("fuzzBencode", "fuzzKrpcMessage", "fuzzBinaryFrameCodec", "fuzzPng8Compressor", "fuzzKeystoreCrypto"):
+            self.assertIn(target, nightly)
+        self.assertIn("org.pqchat.dht.dht.fuzz.JazzerFuzzTest.${TARGET}", nightly)
 
         self.assertIn('branches: [ "**" ]', commit_wf)
         self.assertIn("pull_request:", commit_wf)
