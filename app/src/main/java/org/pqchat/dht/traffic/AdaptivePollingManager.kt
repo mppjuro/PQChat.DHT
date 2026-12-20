@@ -494,7 +494,7 @@ class AdaptivePollingManager(
             while (isActive) {
                 _isSyncing.value = true
                 val pollStartMs = System.currentTimeMillis()
-                val cycleTimeout = if (isFastMode) 35_000L else 45_000L
+                val cycleTimeout = if (isFastMode) 35_000L else 65_000L
                 try {
                     withTimeoutOrNull(cycleTimeout) {
                         onPollRequested(activeChatContactId)
@@ -522,6 +522,8 @@ class AdaptivePollingManager(
                     idlePreWarmJob = scope.launch {
                         try {
                             onIdlePreWarm?.invoke(activeChatContactId)
+                        } catch (e: CancellationException) {
+                            throw e
                         } catch (e: Exception) {
                             org.pqchat.dht.debug.SecureLog.w("AdaptivePollingManager", "Idle pre-warming failed", e)
                         }

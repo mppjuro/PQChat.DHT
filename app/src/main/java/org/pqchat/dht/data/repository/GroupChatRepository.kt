@@ -1615,6 +1615,8 @@ internal class GroupChatRepository(
                         anyBundleSent = true
                         ctx.relayedGroupMemberKeys[relayCacheKey] = alreadyRelayed + newlyRelayedMemberIds
                     }
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     ctx.logW("GroupKeySync", "Failed to relay key bundle to " + recipientContactId + ": " + e.message)
                 }

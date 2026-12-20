@@ -566,7 +566,7 @@ class Bep44MutableStorage(
             hopsExecuted = hop
 
             coroutineScope {
-                val getSemaphore = Semaphore(if (isLocalMode) 6 else 8)
+                val getSemaphore = Semaphore(if (isLocalMode) 6 else LIVE_HOP_CONCURRENCY)
                 val hopResponses = AtomicInteger(0)
                 val firstFreshHitAtMs = AtomicLong(-1L)
                 var queryJobs: List<Job> = emptyList()
@@ -666,7 +666,7 @@ class Bep44MutableStorage(
                     val hopMaxWaitMs = if (isLocalMode) {
                         effectiveQueryTimeoutMs
                     } else {
-                        minOf(effectiveQueryTimeoutMs, 1150L)
+                        minOf(effectiveQueryTimeoutMs, LIVE_GET_HOP_MAX_WAIT_MS)
                     }
                     val hopStartMs = System.currentTimeMillis()
                     var quorumReachedAtMs = -1L
@@ -936,7 +936,7 @@ class Bep44MutableStorage(
         val isLiveNetwork = !isLocalMode && candidatePool.values.any { !DhtLeafNode.isLoopbackOrLocal(it.address) }
         val maxLookupHops = if (isLiveNetwork) 6 else 5
         val maxLookupQueries = if (isLiveNetwork) 64 else if (isLocalMode) 32 else 48
-        val queryTimeoutMs = if (isLocalMode) 1200L else 1800L
+        val queryTimeoutMs = if (isLocalMode) 1200L else LIVE_PUT_TOKEN_QUERY_TIMEOUT_MS
         val repK = replicationKProvider()
         val desiredTokenCount = maxOf(16, repK)
 
@@ -990,7 +990,7 @@ class Bep44MutableStorage(
                     launch { queryPeerForToken(peer, hopResponses) }
                 }
                 val minHopResponses = minOf(peers.size, maxOf(3, peers.size / 2))
-                val hopMaxWaitMs = if (isLocalMode) 1200L else 900L
+                val hopMaxWaitMs = if (isLocalMode) 1200L else LIVE_PUT_TOKEN_HOP_MAX_WAIT_MS
                 val hopStartMs = System.currentTimeMillis()
                 var quorumReachedAtMs = -1L
                 while (hopJobs.any { it.isActive }) {
@@ -1422,6 +1422,10 @@ class Bep44MutableStorage(
     companion object {
         internal const val PUT_PEER_PENALTY_TTL_MS = 5 * 60_000L
         private const val MAX_PENALIZED_PUT_PEERS = 512
+        internal const val LIVE_HOP_CONCURRENCY = 16
+        internal const val LIVE_GET_HOP_MAX_WAIT_MS = 1650L
+        internal const val LIVE_PUT_TOKEN_QUERY_TIMEOUT_MS = 2000L
+        internal const val LIVE_PUT_TOKEN_HOP_MAX_WAIT_MS = 1600L
     }
 
     /**

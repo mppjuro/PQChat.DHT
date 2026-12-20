@@ -1798,6 +1798,74 @@ class ThreeNodeGroupTest {
     }
 
     @Test
+    fun testPollConstantBatchSkipsAlreadyReceivedLookaheadGroupSlots() = runBlocking {
+        val dhtNode = FakeDht()
+        val queriedTargets = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+        val recordingBobDht = object : org.pqchat.dht.dht.leaf.DhtClient by dhtNode {
+            override suspend fun getMutable(
+                target: ByteArray,
+                salt: ByteArray?,
+                skipLocalStore: Boolean,
+                timeoutMs: Long,
+                probeAllReplicas: Boolean,
+                minSeq: Long
+            ): org.pqchat.dht.dht.leaf.DhtLeafNode.MutableItem? {
+                queriedTargets.add(CryptoUtils.toHex(target))
+                return dhtNode.getMutable(target, salt, skipLocalStore, timeoutMs, probeAllReplicas, minSeq)
+            }
+        }
+        val alice = createRegressionPeer(dhtNode)
+        val bob = createRegressionPeer(recordingBobDht)
+
+        try {
+            setupRegressionPairwiseChannel(alice, bob, "alice", "Alice", "bob", "Bob")
+            val group = alice.repo.createGroup("Skip_Received_Lookahead_Group", listOf("bob"))
+            val groupId = group.groupId
+            val groupIdBytes = testUuidStringToBytes(groupId)
+
+            assertTrue(bob.repo.pollContactIncoming("alice"))
+            val bobGroup = bob.groupDao.getGroupById(groupId)!!
+            val aliceInBob = bob.groupMemberDao.getMember(groupId, group.myMemberId)!!
+            fun slotHex(counter: Int): String = CryptoUtils.toHex(
+                RatchetChain.deriveGroupRecipientSlot(
+                    chainKey = aliceInBob.rawChainKeyIn,
+                    counter = counter,
+                    groupId = groupIdBytes,
+                    senderMemberId = testUuidStringToBytes(group.myMemberId),
+                    recipientMemberId = testUuidStringToBytes(bobGroup.myMemberId)
+                ).target
+            )
+            val slot0Hex = slotHex(0)
+            val slot1Hex = slotHex(1)
+            val slot2Hex = slotHex(2)
+
+            assertTrue(alice.repo.sendGroupMessage(groupId, "Gap_Skip_0"))
+            assertTrue(alice.repo.sendGroupMessage(groupId, "Gap_Skip_1"))
+            assertTrue(alice.repo.sendGroupMessage(groupId, "Gap_Skip_2"))
+
+            // Withhold slot 0 so lookahead delivers and marks slots 1 & 2 received while counterIn stays at 0.
+            val withheld0 = dhtNode.storage.remove(slot0Hex)
+            assertNotNull(withheld0)
+
+            assertTrue(bob.repo.pollConstantBatch(groupId))
+            assertEquals(0, bob.groupMemberDao.getMember(groupId, group.myMemberId)!!.counterIn)
+            assertEquals(1, bob.messageDao.messages.count { it.textContent?.raw == "Gap_Skip_1" && !it.isOutgoing })
+            assertEquals(1, bob.messageDao.messages.count { it.textContent?.raw == "Gap_Skip_2" && !it.isOutgoing })
+
+            queriedTargets.clear()
+            bob.repo.pollConstantBatch(groupId)
+
+            assertTrue("Missing counter 0 slot must still be polled", slot0Hex in queriedTargets)
+            assertFalse("Already-received lookahead slot 1 must not be re-polled", slot1Hex in queriedTargets)
+            assertFalse("Already-received lookahead slot 2 must not be re-polled", slot2Hex in queriedTargets)
+        } finally {
+            alice.repo.close()
+            bob.repo.close()
+            dhtNode.stop()
+        }
+    }
+
+    @Test
     fun testPollGroupIncomingIngestsEpoch2RekeyEvenDuringActiveEpoch1Burst() = runBlocking {
         val dhtNode = FakeDht()
         val alice = createRegressionPeer(dhtNode)

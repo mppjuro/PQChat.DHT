@@ -3690,7 +3690,7 @@ class MultiEmulatorOrchestrator:
             dev.scroll_down()
             ok = self.args.dry_run or (
                 dev.wait_for_element(text=loc_note, timeout=msg_timeout, sync_chip_tag=sync_tag, on_tick=bob_tick)
-                or dev.find_node(text="Location Pin") is not None
+                or dev.find_node(text="Location Pin / Status") is not None
             )
             loc_delivered.append((dev.name, ok))
         sc_loc = self.charlie.screencap("08c_charlie_location_pin_0x08")

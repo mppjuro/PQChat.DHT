@@ -1741,6 +1741,7 @@ internal class RepublishAndPollingCoordinator(
                 }
 
                 if (ctx.pollLookaheadWindowSize > 0) {
+                    val contactBitmap = SlidingWindowBitmap(contact.receivedBitmapBase, 1024, contact.receivedBitmap)
                     val laSlots = RatchetChain.computeLookaheadSlots(
                         startChainKey = contact.chainKeyIn,
                         startCounter = contact.counterIn,
@@ -1748,6 +1749,8 @@ internal class RepublishAndPollingCoordinator(
                     )
                     for (k in 1 until laSlots.size) {
                         val laSlot = laSlots[k]
+                        // Skip already-received lookahead slots so tombstoned items do not consume polling budget.
+                        if (contactBitmap.isReceived(laSlot.counter)) continue
                         tasks.add(
                             ContactSlotPollTask(
                                 target = laSlot.target,
@@ -1810,6 +1813,7 @@ internal class RepublishAndPollingCoordinator(
                     )
 
                     if (ctx.pollLookaheadWindowSize > 0) {
+                        val memberBitmap = SlidingWindowBitmap(member.receivedBitmapBase, 1024, member.receivedBitmap)
                         val groupLaSlots = RatchetChain.computeGroupLookaheadSlots(
                             startChainKey = expectedChainKey,
                             startCounter = member.counterIn,
@@ -1820,6 +1824,8 @@ internal class RepublishAndPollingCoordinator(
                         )
                         for (k in 1 until groupLaSlots.size) {
                             val laSlot = groupLaSlots[k]
+                            // Skip already-received lookahead slots so tombstoned items do not consume polling budget.
+                            if (memberBitmap.isReceived(laSlot.counter)) continue
                             tasks.add(
                                 GroupMemberSlotPollTask(
                                     target = laSlot.target,
@@ -1922,7 +1928,7 @@ internal class RepublishAndPollingCoordinator(
             }
 
             var anyReceived = false
-            val taskTimeout = if (ctx.isFastLocalTestbedMode) 6_000L else 20_000L
+            val taskTimeout = if (ctx.isFastLocalTestbedMode) 6_000L else 25_000L
             val staggerOffsetsMs = LongArray(finalTasks.size)
             if (!ctx.isFastTestMode && finalTasks.size > 1 && intraBatchJitterMaxMs > 0L) {
                 val span = (intraBatchJitterMaxMs - intraBatchJitterMinMs).coerceAtLeast(1L)
@@ -2012,6 +2018,8 @@ internal class RepublishAndPollingCoordinator(
             for (group in groups) {
                 try {
                     ctx.groupChatRepo.relayMissingGroupKeys(group.groupId, force = false)
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (_: Exception) {}
             }
 

@@ -583,7 +583,7 @@ class KademliaRoutingTable(
 
                 coroutineScope {
                     val queryTimeout = if (isLocalMode) 1200L else 2500L
-                    val findNodeSemaphore = Semaphore(if (isLocalMode) 6 else 8)
+                    val findNodeSemaphore = Semaphore(if (isLocalMode) 6 else Bep44MutableStorage.LIVE_HOP_CONCURRENCY)
                     val hopResponses = AtomicInteger(0)
                     val hopJobs = currentHopNodes.map { peer ->
                         launch {
@@ -610,7 +610,7 @@ class KademliaRoutingTable(
                         }
                     }
                     val minHopResponses = minOf(currentHopNodes.size, maxOf(3, currentHopNodes.size / 2))
-                    val hopMaxWaitMs = if (isLocalMode) 900L else 1000L
+                    val hopMaxWaitMs = if (isLocalMode) 900L else 1500L
                     val hopStartMs = System.currentTimeMillis()
                     var quorumReachedAtMs = -1L
                     while (hopJobs.any { it.isActive }) {
