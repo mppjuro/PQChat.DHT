@@ -8,6 +8,7 @@ import kotlinx.coroutines.*
 import org.pqchat.dht.crypto.BinaryFrameCodec
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.sqrt
@@ -32,6 +33,8 @@ class VoiceRecorder(
     }
 
     private val isRecording = AtomicBoolean(false)
+    private val stopLock = Any()
+    private val pendingAutoStopResult = AtomicReference<RecordingResult?>(null)
     private var recordJob: Job? = null
     private var audioRecord: AudioRecord? = null
     private var segmentCapacity = BinaryFrameCodec.T9_MAX_VOICE_SIZE
@@ -98,6 +101,7 @@ class VoiceRecorder(
         if (!isRecording.compareAndSet(false, true)) {
             return false
         }
+        pendingAutoStopResult.set(null)
 
         synchronized(bufferLock) {
             sampleBuffer.clear()
@@ -243,7 +247,7 @@ class VoiceRecorder(
             }
 
             if (reachedLimit && isRecording.get()) {
-                val result = stopInternal(cancelRecordJob = false)
+                val result = stopInternal(cancelRecordJob = false, stashForManualStop = true)
                 if (result != null) {
                     onAutoStop?.invoke(result)
                 }
@@ -254,17 +258,27 @@ class VoiceRecorder(
     }
 
     /**
-     * Stops recording and returns the recorded PCM-16 audio.
+     * Stops recording and returns the recorded PCM-16 audio, or consumes a pending auto-stop
+     * result if the recorder just hit the frame limit before this call acquired the lock.
      */
-    fun stop(): RecordingResult? {
-        if (!isRecording.get()) return null
-        return stopInternal(cancelRecordJob = true)
+    fun stop(): RecordingResult? = synchronized(stopLock) {
+        if (!isRecording.get()) {
+            return pendingAutoStopResult.getAndSet(null)
+        }
+        pendingAutoStopResult.set(null)
+        return stopInternalLocked(cancelRecordJob = true, stashForManualStop = false)
     }
+
+    /**
+     * Consumes and clears any recording result stashed by an auto-stop completion.
+     */
+    fun consumePendingAutoStopResult(): RecordingResult? = pendingAutoStopResult.getAndSet(null)
 
     /**
      * Cancels recording without returning any data.
      */
-    fun cancel() {
+    fun cancel() = synchronized(stopLock) {
+        pendingAutoStopResult.set(null)
         isRecording.set(false)
         recordJob?.cancel()
         recordJob = null
@@ -278,8 +292,14 @@ class VoiceRecorder(
         }
     }
 
-    private fun stopInternal(cancelRecordJob: Boolean): RecordingResult? {
-        isRecording.set(false)
+    private fun stopInternal(cancelRecordJob: Boolean, stashForManualStop: Boolean): RecordingResult? = synchronized(stopLock) {
+        stopInternalLocked(cancelRecordJob, stashForManualStop)
+    }
+
+    private fun stopInternalLocked(cancelRecordJob: Boolean, stashForManualStop: Boolean): RecordingResult? {
+        if (!isRecording.compareAndSet(true, false)) {
+            return null
+        }
         if (cancelRecordJob) {
             recordJob?.cancel()
         }
@@ -303,11 +323,15 @@ class VoiceRecorder(
         val bytesCount = speechFrames * VoiceCodec.BYTES_PER_FRAME
         val dhtFrames = ((bytesCount + segmentCapacity - 1) / segmentCapacity).coerceIn(1, 3)
 
-        return RecordingResult(
+        val result = RecordingResult(
             pcm16Samples = samples,
             durationMs = durationMs,
             estimatedCompressedBytes = bytesCount,
             framesCount = dhtFrames
         )
+        if (stashForManualStop) {
+            pendingAutoStopResult.set(result)
+        }
+        return result
     }
 }

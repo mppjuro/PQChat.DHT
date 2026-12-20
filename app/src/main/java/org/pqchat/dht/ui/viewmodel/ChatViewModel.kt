@@ -2633,7 +2633,12 @@ class ChatViewModel @JvmOverloads constructor(
             return
         }
 
-        val result = preStoppedResult ?: voiceRecorder.stop()
+        val result = if (preStoppedResult != null) {
+            voiceRecorder.consumePendingAutoStopResult()
+            preStoppedResult
+        } else {
+            voiceRecorder.stop()
+        }
         if (result == null || result.pcm16Samples.isEmpty()) {
             _statusNotification.value = "No audio recorded"
             return

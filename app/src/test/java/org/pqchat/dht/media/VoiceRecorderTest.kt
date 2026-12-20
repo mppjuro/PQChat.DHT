@@ -5,6 +5,7 @@ import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.pqchat.dht.media.voice.VoiceCodec
@@ -76,5 +77,56 @@ class VoiceRecorderTest {
         assertNotNull("Auto-stop must deliver RecordingResult to caller", result)
         assertEquals("Single-frame budget must report framesCount=1", 1, result!!.framesCount)
         assertTrue("Auto-stopped recording must fill single-frame sample budget", result.pcm16Samples.size >= 42_000)
+    }
+
+    @Test
+    fun testManualStopAfterAutoStopConsumesResultExactlyOnce() = runBlocking {
+        VoiceRecorder.isSyntheticAudioTestMode = true
+        val recorder = VoiceRecorder()
+        val autoStopped = AtomicReference<VoiceRecorder.RecordingResult?>(null)
+
+        assertTrue(
+            recorder.startRecording(
+                maxFrames = 1,
+                onAutoStop = { result -> autoStopped.set(result) }
+            )
+        )
+
+        val deadlineMs = System.currentTimeMillis() + 8_000L
+        while (System.currentTimeMillis() < deadlineMs && autoStopped.get() == null) {
+            delay(50L)
+        }
+
+        val autoResult = autoStopped.get()
+        assertNotNull("Auto-stop must complete before racing manual stop check", autoResult)
+
+        // Simulate UI thread calling stop() right after auto-stop released AudioRecord.
+        val manualResult = recorder.stop()
+        assertNotNull("Manual stop racing right after auto-stop must receive the stashed result", manualResult)
+        assertEquals(autoResult, manualResult)
+        assertNull("Subsequent stop() must return null so the recording is never sent twice", recorder.stop())
+    }
+
+    @Test
+    fun testCancelDiscardsPendingAutoStopResult() = runBlocking {
+        VoiceRecorder.isSyntheticAudioTestMode = true
+        val recorder = VoiceRecorder()
+        val autoStopped = AtomicReference<VoiceRecorder.RecordingResult?>(null)
+
+        assertTrue(
+            recorder.startRecording(
+                maxFrames = 1,
+                onAutoStop = { result -> autoStopped.set(result) }
+            )
+        )
+
+        val deadlineMs = System.currentTimeMillis() + 8_000L
+        while (System.currentTimeMillis() < deadlineMs && autoStopped.get() == null) {
+            delay(50L)
+        }
+        assertNotNull(autoStopped.get())
+
+        recorder.cancel()
+        assertNull("cancel() must discard any stashed auto-stop result", recorder.stop())
     }
 }

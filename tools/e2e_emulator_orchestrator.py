@@ -3900,9 +3900,10 @@ class MultiEmulatorOrchestrator:
         self.sleep(1.0)
         sc_rec = self.alice.screencap("10_alice_voice_recording")
         sent_clicked = self.alice.click_element(test_tag="chat_voice_send_button", content_desc="Send voice note", auto_scroll=False)
+        auto_stopped = (not sent_clicked) and (self.alice.find_node(test_tag="chat_voice_send_button") is None)
         self.sleep(2.0 if not self.args.real_dht else 5.0)
         self.alice.click_element(test_tag="chat_sync_chip", capture_on_fail=False, auto_scroll=False)
-        alice_bubble = sent_clicked and self.alice.wait_for_element(
+        alice_bubble = (sent_clicked or auto_stopped) and self.alice.wait_for_element(
             test_tag_prefix="voice_note_bubble_",
             timeout=15
         )
