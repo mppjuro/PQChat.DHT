@@ -211,9 +211,11 @@ class ResearchAnalyzerLibp2pBep44Test(unittest.TestCase):
         self.assertGreaterEqual(chunk_corr["distinct_nodes"], 4)
         oob_stats = chunk_corr["by_layer"]["LIBP2P_OOB"]
         dht_stats = chunk_corr["by_layer"]["BEP44_DHT_FRAGMENTATION"]
+        repub_stats = chunk_corr["by_layer"]["LOCAL_TESTBED_REPUBLISH"]
 
         self.assertEqual(oob_stats["sample_count"], 7)
-        self.assertEqual(dht_stats["sample_count"], 7)
+        self.assertEqual(dht_stats["sample_count"], 6)
+        self.assertEqual(repub_stats["sample_count"], 1)
         self.assertGreater(oob_stats["pearson"]["r"], 0.9)
         self.assertGreater(oob_stats["spearman"]["rho"], 0.9)
         self.assertGreater(dht_stats["pearson"]["r"], 0.5)
@@ -306,10 +308,12 @@ class ResearchAnalyzerLibp2pBep44Test(unittest.TestCase):
         analyzer = ResearchAnalyzer(ds, os.path.join(self.root, "mixed_out"))
         corr = analyzer.analyze_chunk_propagation_correlation()
         bep_frag = corr["by_layer"]["BEP44_DHT_FRAGMENTATION"]
+        bep_repub = corr["by_layer"]["LOCAL_TESTBED_REPUBLISH"]
         bep_pub = corr["by_layer"]["BEP44_PUBLIC_LOOPBACK"]
-        self.assertEqual(bep_frag["sample_count"], 2)
+        self.assertEqual(bep_frag["sample_count"], 0)
+        self.assertEqual(bep_repub["sample_count"], 2)
         self.assertEqual(bep_pub["sample_count"], 10)
-        self.assertGreaterEqual(bep_frag["pearson"]["r"], 0.0)
+        self.assertGreaterEqual(bep_repub["pearson"]["r"], 0.0)
 
     def test_retention_measured_csv_populates_latex_table(self):
         """Verify retention_measured.csv populates table_retention_survival.tex instead of leaving dashes."""
