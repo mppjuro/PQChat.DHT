@@ -17,6 +17,9 @@ import java.net.DatagramSocket
 import java.net.InetSocketAddress
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.locks.ReentrantReadWriteLock
+import kotlin.concurrent.read
+import kotlin.concurrent.write
 
 /**
  * Low-level KRPC UDP and fail-closed Tor SOCKS5 transport layer for [DhtLeafNode].
@@ -51,6 +54,8 @@ class KrpcUdpTransport(
         private set
 
     private val queryDispatcher = Dispatchers.IO.limitedParallelism(MAX_CONCURRENT_QUERIES)
+
+    private val transportLock = ReentrantReadWriteLock()
 
     /** Map from hex KRPC transaction ID to the awaiting response deferred. */
     val pendingTransactions = ConcurrentHashMap<String, CompletableDeferred<KrpcMessage.Response>>()
@@ -102,8 +107,7 @@ class KrpcUdpTransport(
      * Configures or clears Tor SOCKS5 proxy routing, switching between direct UDP,
      * SOCKS5 UDP ASSOCIATE, SOCKS5 TCP tunneling, or fail-closed [TorTransportMode.BLOCKED_ERROR].
      */
-    @Synchronized
-    fun setTorProxy(config: TorProxyConfig?) {
+    fun setTorProxy(config: TorProxyConfig?): Unit = transportLock.write {
         val previousConfig = torProxyConfig
         val previousMode = torTransportMode
         torProxyConfig = config
@@ -194,8 +198,7 @@ class KrpcUdpTransport(
     /**
      * Initializes and binds the local [DatagramSocket] if not already open, falling back to an ephemeral port on conflict.
      */
-    @Synchronized
-    fun initSocket(): DatagramSocket {
+    fun initSocket(): DatagramSocket = transportLock.write {
         val existing = socket
         if (existing != null && !existing.isClosed && existing.isBound) {
             return existing
@@ -289,8 +292,7 @@ class KrpcUdpTransport(
     /**
      * Sends a pre-encoded KRPC response [bencoded] to [recipient], respecting fail-closed Tor routing.
      */
-    @Synchronized
-    fun sendKrpcResponse(bencoded: ByteArray, recipient: InetSocketAddress) {
+    fun sendKrpcResponse(bencoded: ByteArray, recipient: InetSocketAddress) = transportLock.read {
         if (torProxyConfig?.enabled == true) {
             if (torTransportMode == TorTransportMode.SOCKS5_UDP) {
                 torUdpAssociation?.send(bencoded, recipient)
@@ -370,7 +372,7 @@ class KrpcUdpTransport(
                     }
                 }
             } else {
-                synchronized(this@KrpcUdpTransport) {
+                transportLock.read {
                     if (torProxyConfig?.enabled == true) {
                         return@withContext DhtLeafNode.QueryResult.Failure("Tor route changed")
                     }
@@ -417,7 +419,7 @@ class KrpcUdpTransport(
     /**
      * Stops the transport, cancels Tor relay listeners, closes sockets, and clears pending transactions.
      */
-    fun stop() {
+    fun stop() = transportLock.write {
         isRunning = false
         torListenerJob?.cancel()
         torListenerJob = null

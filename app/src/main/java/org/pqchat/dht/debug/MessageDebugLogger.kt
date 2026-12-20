@@ -933,34 +933,35 @@ object MessageDebugLogger {
     // JSON FORMATTER & CONSOLE EMITTER
     // ==========================================
 
+    private const val HEX_DIGITS = "0123456789abcdef"
+
     private fun emitLog(title: String, jsonMap: Map<String, Any?>) {
         if (!BuildConfig.DEBUG || !isEnabled) return
         emitCount.incrementAndGet()
-        val jsonString = toJsonString(jsonMap, indentLevel = 0)
-        val banner = SecureLog.redactAndHash(
-            buildString {
-                appendLine("╔══════════════════════════════════════════════════════════════════════════════")
-                appendLine("║ [PQChat-DEBUG] $title")
-                appendLine("╚══════════════════════════════════════════════════════════════════════════════")
-                append(jsonString)
-            }
-        )
+        val rawBanner = StringBuilder(512).apply {
+            appendLine("╔══════════════════════════════════════════════════════════════════════════════")
+            appendLine("║ [PQChat-DEBUG] $title")
+            appendLine("╚══════════════════════════════════════════════════════════════════════════════")
+            appendJsonValue(this, jsonMap, indentLevel = 0)
+        }.toString()
+        val banner = SecureLog.redactAndHash(rawBanner)
 
-        // 1. Output to standard console / terminal (stdout)
-        println(banner)
-
-        // 2. Output to Android Logcat via SecureLog (split into safe chunk sizes to avoid Logcat's 4KB truncation)
-        val lines = banner.split("\n")
-        val chunk = java.lang.StringBuilder()
-        for (line in lines) {
-            if (chunk.length + line.length + 1 > 3500) {
-                SecureLog.i("PQChat-Debug", chunk.toString())
-                chunk.setLength(0)
+        // Emit once via SecureLog to avoid duplicate System.out banners and GC pressure on Android.
+        // Pure JVM unit tests still receive output via SecureLog's stdout fallback.
+        var start = 0
+        var chunkStart = 0
+        val totalLen = banner.length
+        while (start < totalLen) {
+            val nl = banner.indexOf('\n', start)
+            val lineEnd = if (nl < 0) totalLen else nl + 1
+            if (lineEnd - chunkStart > 3500 && start > chunkStart) {
+                SecureLog.i("PQChat-Debug", banner.substring(chunkStart, start).trimEnd())
+                chunkStart = start
             }
-            chunk.append(line).append("\n")
+            start = lineEnd
         }
-        if (chunk.isNotEmpty()) {
-            SecureLog.i("PQChat-Debug", chunk.toString().trimEnd())
+        if (chunkStart < totalLen) {
+            SecureLog.i("PQChat-Debug", banner.substring(chunkStart, totalLen).trimEnd())
         }
     }
 
@@ -972,45 +973,86 @@ object MessageDebugLogger {
      * @return Formatted JSON representation.
      */
     fun toJsonString(value: Any?, indentLevel: Int = 0): String {
-        return when (value) {
-            null -> "null"
+        val sb = StringBuilder(256)
+        appendJsonValue(sb, value, indentLevel)
+        return sb.toString()
+    }
 
-            is Boolean -> value.toString()
-
-            is Number -> value.toString()
-
-            is String -> escapeJsonString(value)
-
-            is Map<*, *> -> {
-                if (value.isEmpty()) return "{}"
-                val indent = "  ".repeat(indentLevel)
-                val childIndent = "  ".repeat(indentLevel + 1)
-                val entries = value.entries.map { (k, v) ->
-                    "$childIndent\"$k\": ${toJsonString(v, indentLevel + 1)}"
-                }
-                "{\n" + entries.joinToString(",\n") + "\n$indent}"
-            }
-
-            is Collection<*> -> {
-                if (value.isEmpty()) return "[]"
-                val indent = "  ".repeat(indentLevel)
-                val childIndent = "  ".repeat(indentLevel + 1)
-                val items = value.map { v ->
-                    "$childIndent${toJsonString(v, indentLevel + 1)}"
-                }
-                "[\n" + items.joinToString(",\n") + "\n$indent]"
-            }
-
-            is Array<*> -> {
-                toJsonString(value.toList(), indentLevel)
-            }
-
-            else -> escapeJsonString(value.toString())
+    private fun appendIndent(sb: StringBuilder, indentLevel: Int) {
+        repeat(indentLevel) {
+            sb.append("  ")
         }
     }
 
-    private fun escapeJsonString(s: String): String {
-        val sb = StringBuilder("\"")
+    private fun appendJsonValue(sb: StringBuilder, value: Any?, indentLevel: Int) {
+        when (value) {
+            null -> sb.append("null")
+
+            is Boolean -> sb.append(value)
+
+            is Number -> sb.append(value)
+
+            is String -> appendEscapedJsonString(sb, value)
+
+            is Map<*, *> -> {
+                if (value.isEmpty()) {
+                    sb.append("{}")
+                    return
+                }
+                sb.append("{\n")
+                var first = true
+                for ((k, v) in value.entries) {
+                    if (!first) sb.append(",\n")
+                    first = false
+                    appendIndent(sb, indentLevel + 1)
+                    sb.append('"').append(k).append("\": ")
+                    appendJsonValue(sb, v, indentLevel + 1)
+                }
+                sb.append('\n')
+                appendIndent(sb, indentLevel)
+                sb.append('}')
+            }
+
+            is Collection<*> -> {
+                if (value.isEmpty()) {
+                    sb.append("[]")
+                    return
+                }
+                sb.append("[\n")
+                var first = true
+                for (v in value) {
+                    if (!first) sb.append(",\n")
+                    first = false
+                    appendIndent(sb, indentLevel + 1)
+                    appendJsonValue(sb, v, indentLevel + 1)
+                }
+                sb.append('\n')
+                appendIndent(sb, indentLevel)
+                sb.append(']')
+            }
+
+            is Array<*> -> {
+                if (value.isEmpty()) {
+                    sb.append("[]")
+                    return
+                }
+                sb.append("[\n")
+                for (i in value.indices) {
+                    if (i > 0) sb.append(",\n")
+                    appendIndent(sb, indentLevel + 1)
+                    appendJsonValue(sb, value[i], indentLevel + 1)
+                }
+                sb.append('\n')
+                appendIndent(sb, indentLevel)
+                sb.append(']')
+            }
+
+            else -> appendEscapedJsonString(sb, value.toString())
+        }
+    }
+
+    private fun appendEscapedJsonString(sb: StringBuilder, s: String) {
+        sb.append('"')
         for (ch in s) {
             when (ch) {
                 '\\' -> sb.append("\\\\")
@@ -1028,15 +1070,17 @@ object MessageDebugLogger {
                 '\t' -> sb.append("\\t")
 
                 else -> {
-                    if (ch.code < 32) {
-                        sb.append(String.format("\\u%04x", ch.code))
+                    val code = ch.code
+                    if (code < 32) {
+                        sb.append("\\u00")
+                        sb.append(HEX_DIGITS[(code ushr 4) and 0xF])
+                        sb.append(HEX_DIGITS[code and 0xF])
                     } else {
                         sb.append(ch)
                     }
                 }
             }
         }
-        sb.append("\"")
-        return sb.toString()
+        sb.append('"')
     }
 }

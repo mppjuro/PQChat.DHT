@@ -1153,8 +1153,8 @@
     </file>
     <file name="src/main/java/org/pqchat/dht/dht/leaf/KrpcUdpTransport.kt">
         <error line="3" column="1" severity="error" message="Imports must be ordered in lexicographic order without any empty lines in-between" source="standard:import-ordering" />
-        <error line="94" column="14" severity="error" message="Missing newline after &quot;(&quot;" source="standard:wrapping" />
-        <error line="95" column="63" severity="error" message="Missing newline before &quot;)&quot;" source="standard:wrapping" />
+        <error line="99" column="14" severity="error" message="Missing newline after &quot;(&quot;" source="standard:wrapping" />
+        <error line="100" column="63" severity="error" message="Missing newline before &quot;)&quot;" source="standard:wrapping" />
     </file>
     <file name="src/main/java/org/pqchat/dht/media/Png8Compressor.kt">
         <error line="25" column="24" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
