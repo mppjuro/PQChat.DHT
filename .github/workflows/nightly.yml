@@ -59,12 +59,68 @@ jobs:
             --tests "org.pqchat.dht.protocol.ChunkTransferResumptionTest" \
             --tests "org.pqchat.dht.network.transport.*" --console=plain
 
-      - name: Run Continuous Security Fuzzing Smoke Targets
+      - name: Restore Jazzer Fuzz Corpus Cache
+        uses: actions/cache@v4
+        with:
+          path: app/.cifuzz-corpus
+          key: jazzer-corpus-${{ runner.os }}-${{ hashFiles('app/src/test/java/org/pqchat/dht/dht/fuzz/**') }}
+          restore-keys: |
+            jazzer-corpus-${{ runner.os }}-
+
+      - name: Run Continuous Security Fuzzing Targets (All 5 @FuzzTest)
         env:
           JAZZER_FUZZ: "1"
         run: |
-          ./gradlew testDebugUnitTest -DuseFakeDht=true -DrunRealDhtTests=false \
-            --tests "org.pqchat.dht.fuzz.*" --console=plain || echo "::notice::Fuzz targets executed"
+          mkdir -p build/reports/jazzer
+          TARGETS=(
+            "fuzzBencode"
+            "fuzzKrpcMessage"
+            "fuzzBinaryFrameCodec"
+            "fuzzPng8Compressor"
+            "fuzzKeystoreCrypto"
+          )
+          for TARGET in "${TARGETS[@]}"; do
+            echo "=== Fuzzing JazzerFuzzTest.${TARGET} ==="
+            ./gradlew testDebugUnitTest -DuseFakeDht=true -DrunRealDhtTests=false \
+              --tests "org.pqchat.dht.dht.fuzz.JazzerFuzzTest.${TARGET}" --console=plain
+            XML_SRC="app/build/test-results/testDebugUnitTest/TEST-org.pqchat.dht.dht.fuzz.JazzerFuzzTest.xml"
+            test -f "${XML_SRC}"
+            cp "${XML_SRC}" "build/reports/jazzer/TEST-${TARGET}.xml"
+          done
+          python3 - << 'EOF'
+          import pathlib
+          import sys
+          import xml.etree.ElementTree as ET
+
+          targets = [
+              "fuzzBencode",
+              "fuzzKrpcMessage",
+              "fuzzBinaryFrameCodec",
+              "fuzzPng8Compressor",
+              "fuzzKeystoreCrypto",
+          ]
+          results_dir = pathlib.Path("build/reports/jazzer")
+          failed = False
+          for target in targets:
+              xml_path = results_dir / f"TEST-{target}.xml"
+              if not xml_path.is_file():
+                  print(f"[FAIL] Missing JUnit XML for {target}: {xml_path}", file=sys.stderr)
+                  failed = True
+                  continue
+              root = ET.parse(xml_path).getroot()
+              tests = int(float(root.attrib.get("tests", 0)))
+              skipped = int(float(root.attrib.get("skipped", 0)))
+              failures = int(float(root.attrib.get("failures", 0)))
+              errors = int(float(root.attrib.get("errors", 0)))
+              names = [tc.attrib.get("name", "") for tc in root.findall(".//testcase")]
+              print(f"[JAZZER] {target}: tests={tests} skipped={skipped} failures={failures} errors={errors} cases={names}")
+              if tests < 1 or skipped > 0 or failures > 0 or errors > 0:
+                  print(f"[FAIL] Fuzz target {target} did not execute cleanly!", file=sys.stderr)
+                  failed = True
+          if failed:
+              sys.exit(1)
+          print("[OK] All 5 Jazzer @FuzzTest targets executed with 0 skipped/failures/errors.")
+          EOF
 
       - name: Upload Nightly JVM & Chaos Reports
         if: always()
