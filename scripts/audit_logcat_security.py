@@ -66,6 +66,18 @@ AEAD_EXCEPTION_RE = re.compile(r"\b(?:javax\.crypto\.)?AEADBadTagException\b")
 STRICT_MODE_RE = re.compile(
     r"(?:StrictMode policy violation|android\.os\.StrictMode\$[A-Za-z]*Violation\b)"
 )
+#: Threadtime header extractor for correlating paired FinalizerDaemon StrictMode lines.
+THREADTIME_HEADER_RE = re.compile(
+    r"^(?:\d{4}-)?(\d{2}-\d{2})\s+(\d{2}):(\d{2}):(\d{2})\.(\d{3})\s+(\d+)\s+(\d+)\s+[VDIWEF]\s+StrictMode:\s+"
+)
+#: Narrow exemption for Android's built-in Contacts provider SQLite cursor leak during finalization.
+SYSTEM_CONTACTS_STRICTMODE_RE = re.compile(
+    r"android\.os\.strictmode\.SqliteObjectLeakedViolation:.*database\s*=\s*/data/user/\d+/com\.android\.providers\.contacts/"
+)
+#: Companion CloseGuard line emitted immediately after SqliteObjectLeakedViolation on the same FinalizerDaemon thread.
+SYSTEM_CONTACTS_CLOSEGUARD_RE = re.compile(
+    r"android\.os\.strictmode\.LeakedClosableViolation:\s+A resource was acquired at attached stack trace but never released\."
+)
 # Android `uiautomator dump` unconditionally logs `AccessibilityNodeInfo.toString()` for
 # scrolled/clipped UI nodes via `Log.i("AccessibilityNodeInfoDumper", "Skipping invisible child: ...")`.
 # Rendered chat bubbles legitimately expose message text to Accessibility/UI Automator, so these
@@ -186,6 +198,16 @@ def scan_line(
     return findings
 
 
+def _parse_threadtime_strictmode_key(line: str) -> Optional[Tuple[str, str, int]]:
+    """Returns `(pid, tid, timestamp_ms)` for a threadtime StrictMode line, or None if unmatched."""
+    match = THREADTIME_HEADER_RE.match(line)
+    if not match:
+        return None
+    _, hh, mm, ss, ms, pid, tid = match.groups()
+    ts_ms = ((int(hh) * 3600 + int(mm) * 60 + int(ss)) * 1000) + int(ms)
+    return (pid, tid, ts_ms)
+
+
 def audit_files(
     files: Sequence[Path],
     forbidden_plaintexts: Optional[Sequence[str]] = None,
@@ -195,9 +217,21 @@ def audit_files(
     findings: List[AuditFinding] = []
     for path in files:
         label = path.as_posix()
+        exempt_contacts_finalizer: Dict[Tuple[str, str], int] = {}
         with path.open("r", encoding="utf-8", errors="replace") as handle:
             for idx, line in enumerate(handle, start=1):
-                findings.extend(scan_line(line, label, idx, probes))
+                line_findings = scan_line(line, label, idx, probes)
+                if any(f.category == "STRICT_MODE_VIOLATION" for f in line_findings) and "org.pqchat.dht" not in line:
+                    tt = _parse_threadtime_strictmode_key(line)
+                    if SYSTEM_CONTACTS_STRICTMODE_RE.search(line):
+                        if tt is not None:
+                            exempt_contacts_finalizer[(tt[0], tt[1])] = tt[2]
+                        line_findings = [f for f in line_findings if f.category != "STRICT_MODE_VIOLATION"]
+                    elif tt is not None and SYSTEM_CONTACTS_CLOSEGUARD_RE.search(line):
+                        prev_ts = exempt_contacts_finalizer.get((tt[0], tt[1]))
+                        if prev_ts is not None and 0 <= tt[2] - prev_ts <= 1000:
+                            line_findings = [f for f in line_findings if f.category != "STRICT_MODE_VIOLATION"]
+                findings.extend(line_findings)
     return findings
 
 

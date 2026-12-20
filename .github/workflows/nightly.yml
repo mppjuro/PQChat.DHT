@@ -60,7 +60,7 @@ jobs:
             --tests "org.pqchat.dht.network.transport.*" --console=plain
 
       - name: Restore Jazzer Fuzz Corpus Cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: app/.cifuzz-corpus
           key: jazzer-corpus-${{ runner.os }}-${{ hashFiles('app/src/test/java/org/pqchat/dht/dht/fuzz/**') }}

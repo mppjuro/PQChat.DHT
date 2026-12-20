@@ -98,6 +98,37 @@ class AuditLogcatSecurityTest(unittest.TestCase):
             self.assertIn("PLAINTEXT_MESSAGE_LEAK", summary_md)
             self.assertNotIn(custom_secret, summary_md)
 
+    def test_exempts_android_contacts_provider_finalizer_strictmode_pair(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            log_file = Path(tmpdir) / "single_avd_logcat.txt"
+            log_file.write_text(
+                "12-20 20:45:09.678  1658  1756 D StrictMode: StrictMode policy violation: "
+                "android.os.strictmode.SqliteObjectLeakedViolation: Finalizing a Cursor that has not been deactivated or closed. "
+                "database = /data/user/0/com.android.providers.contacts/databases/contacts2.db, table = raw_contacts\n"
+                "12-20 20:45:09.680  1658  1756 D StrictMode: StrictMode policy violation: "
+                "android.os.strictmode.LeakedClosableViolation: A resource was acquired at attached stack trace but never released.\n",
+                encoding="utf-8",
+            )
+            findings = auditor.audit_files([log_file])
+            self.assertEqual(findings, [])
+
+    def test_still_flags_other_pid_or_pqchat_strictmode_violations(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            log_file = Path(tmpdir) / "single_avd_logcat.txt"
+            log_file.write_text(
+                "12-20 20:45:09.678  1658  1756 D StrictMode: StrictMode policy violation: "
+                "android.os.strictmode.SqliteObjectLeakedViolation: Finalizing a Cursor that has not been deactivated or closed. "
+                "database = /data/user/0/com.android.providers.contacts/databases/contacts2.db, table = raw_contacts\n"
+                "12-20 20:45:09.682  5966  5980 D StrictMode: StrictMode policy violation: "
+                "android.os.strictmode.LeakedClosableViolation: A resource was acquired at attached stack trace but never released.\n"
+                "12-20 20:45:09.690  1658  1756 D StrictMode: StrictMode policy violation: "
+                "android.os.strictmode.DiskReadViolation: org.pqchat.dht database = /data/user/0/com.android.providers.contacts/databases/contacts2.db\n",
+                encoding="utf-8",
+            )
+            findings = auditor.audit_files([log_file])
+            self.assertEqual([f.line_number for f in findings], [2, 3])
+            self.assertTrue(all(f.category == "STRICT_MODE_VIOLATION" for f in findings))
+
 
 if __name__ == "__main__":
     unittest.main()
