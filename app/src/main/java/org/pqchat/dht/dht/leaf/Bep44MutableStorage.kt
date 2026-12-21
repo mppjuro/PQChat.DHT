@@ -938,7 +938,7 @@ class Bep44MutableStorage(
         val maxLookupQueries = if (isLiveNetwork) 64 else if (isLocalMode) 32 else 48
         val queryTimeoutMs = if (isLocalMode) 1200L else LIVE_PUT_TOKEN_QUERY_TIMEOUT_MS
         val repK = replicationKProvider()
-        val desiredTokenCount = if (isLiveNetwork) maxOf(12, repK) else maxOf(16, repK)
+        val desiredTokenCount = maxOf(16, repK)
 
         suspend fun queryPeerForToken(peer: DhtLeafNode.DhtPeer, hopResponses: AtomicInteger? = null) {
             try {
@@ -1001,7 +1001,7 @@ class Bep44MutableStorage(
                         if (quorumReachedAtMs < 0L) {
                             quorumReachedAtMs = now
                         }
-                        if (now - quorumReachedAtMs >= 150L) {
+                        if (now - quorumReachedAtMs >= 250L) {
                             break
                         }
                     } else if (respCount > 0 && elapsed >= hopMaxWaitMs) {
@@ -1267,7 +1267,7 @@ class Bep44MutableStorage(
                                 salt = salt,
                                 readOnly = false
                             )
-                            when (val res = sendQueryWithResultProvider(peer.address, putQuery, if (isLocalMode) 2000L else 2500L)) {
+                            when (val res = sendQueryWithResultProvider(peer.address, putQuery, if (isLocalMode) 2000L else 3000L)) {
                                 is DhtLeafNode.QueryResult.Success -> {
                                     ackedAddresses.add(peer.address)
                                     putAcks.incrementAndGet()
@@ -1317,10 +1317,10 @@ class Bep44MutableStorage(
 
         val initialRequiredAcks = when {
             isLocalMode -> minOf(8, targetPutNodes.size)
-            isLiveNetwork -> minOf(maxOf(8, minOf(repK, 10)), targetPutNodes.size)
+            isLiveNetwork -> minOf(12, targetPutNodes.size)
             else -> minOf(8, targetPutNodes.size)
         }
-        runPutWave(targetPutNodes, 3000L, initialRequiredAcks)
+        runPutWave(targetPutNodes, if (isLocalMode) 3000L else 4500L, initialRequiredAcks)
 
         // Audit a sample of ACKing peers to detect silent-dropping / lying-storage nodes.
         if (auditEnabled && !DhtLeafNode.isTestLoopbackMode && ackedAddresses.isNotEmpty()) {
@@ -1340,7 +1340,7 @@ class Bep44MutableStorage(
                     launch {
                         try {
                             val checkQuery = KrpcMessage.createBep44GetQuery(myNodeIdProvider(), target)
-                            val res = sendQueryWithResultProvider(addr, checkQuery, 1000L)
+                            val res = sendQueryWithResultProvider(addr, checkQuery, 1500L)
                             if (res is DhtLeafNode.QueryResult.Success) {
                                 val verified = parseAndVerifyGetResult(res.response, target, salt, addr)
                                 if (verified == null || verified.seq < seqToPut) {
