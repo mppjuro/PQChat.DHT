@@ -23,6 +23,7 @@ import base64
 import csv
 import hashlib
 import hmac
+import ipaddress
 import json
 import math
 import os
@@ -32,7 +33,7 @@ import struct
 import sys
 import time
 import uuid
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 #: Absolute repository root path added to ``sys.path`` for local package imports.
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -50,6 +51,7 @@ DEFAULT_BOOTSTRAP_NODES: List[Tuple[str, int]] = [
     ("router.bittorrent.com", 6881),
     ("dht.transmissionbt.com", 6881),
     ("router.utorrent.com", 6881),
+    ("dht.aelitis.com", 6881),
     ("dht.libtorrent.org", 25401),
 ]
 
@@ -149,6 +151,52 @@ def derive_probe_material(master_seed: bytes, series_id: str, record_id: int) ->
     return seed, payload
 
 
+def _bget(mapping: Any, key: str, default: Any = None) -> Any:
+    """Read ``key`` from a bdecoded dictionary regardless of ``str`` or ``bytes`` key encoding."""
+    if not isinstance(mapping, dict):
+        return default
+    if key in mapping:
+        return mapping[key]
+    bkey = key.encode("utf-8")
+    if bkey in mapping:
+        return mapping[bkey]
+    return default
+
+
+def _bcontains(mapping: Any, key: str) -> bool:
+    """Return True if ``key`` exists in ``mapping`` under either ``str`` or ``bytes`` form."""
+    if not isinstance(mapping, dict):
+        return False
+    return key in mapping or key.encode("utf-8") in mapping
+
+
+def _is_private_or_loopback_host(host: str) -> bool:
+    """Return True when ``host`` is localhost, loopback, or an RFC-1918/private IP address."""
+    lowered = host.strip().lower()
+    if lowered in ("localhost", "127.0.0.1", "::1"):
+        return True
+    try:
+        addr = ipaddress.ip_address(lowered)
+        return addr.is_loopback or addr.is_private or addr.is_link_local
+    except ValueError:
+        return False
+
+
+def _is_routable_peer(ip: str, port: int, allow_private: bool = False) -> bool:
+    """Validate that a discovered compact node IPv4 endpoint is usable for KRPC queries."""
+    if port <= 0 or port > 65535:
+        return False
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    if addr.is_unspecified or addr.is_multicast:
+        return False
+    if not allow_private and (addr.is_loopback or addr.is_private or addr.is_link_local or addr.is_reserved):
+        return False
+    return True
+
+
 def verify_bep44_probe_response(
     response: Any,
     expected_target: bytes,
@@ -167,26 +215,31 @@ def verify_bep44_probe_response(
 
     if not isinstance(response, dict):
         return False, "MALFORMED_RESPONSE"
-    body = response.get(b"r")
+    body = _bget(response, "r")
     if not isinstance(body, dict):
         return False, "MISSING_RESPONSE_BODY"
 
-    v = body.get(b"v")
+    v = _bget(body, "v")
     if v is None:
         return False, "VALUE_NOT_FOUND"
     if not isinstance(v, bytes) or len(v) != FRAME_PAYLOAD_BYTES:
         return False, "PAYLOAD_LENGTH_MISMATCH"
 
-    k = body.get(b"k")
+    k = _bget(body, "k")
     if not isinstance(k, bytes) or len(k) != 32:
         return False, "MISSING_OR_INVALID_KEY"
     if k != expected_pk:
         return False, "KEY_MISMATCH"
 
-    resp_salt = body.get(b"salt")
-    salt_bytes = resp_salt if isinstance(resp_salt, bytes) and len(resp_salt) > 0 else None
-    if expected_salt is not None and salt_bytes != expected_salt:
-        return False, "SALT_MISMATCH"
+    resp_salt = _bget(body, "salt")
+    if isinstance(resp_salt, bytes) and len(resp_salt) > 0:
+        if expected_salt is not None and resp_salt != expected_salt:
+            return False, "SALT_MISMATCH"
+        salt_bytes: Optional[bytes] = resp_salt
+    else:
+        # Per BEP-44, responders omit 'salt' from GET responses; bind target and signature
+        # against the caller's expected_salt instead.
+        salt_bytes = expected_salt if (expected_salt is not None and len(expected_salt) > 0) else None
 
     computed_target = ed25519.compute_target(k, salt_bytes)
     if computed_target != expected_target:
@@ -199,13 +252,13 @@ def verify_bep44_probe_response(
         if actual_sha != expected_payload_sha256.lower():
             return False, "PAYLOAD_HASH_MISMATCH"
 
-    seq = body.get(b"seq")
+    seq = _bget(body, "seq")
     if isinstance(seq, bool) or not isinstance(seq, int):
         return False, "MISSING_OR_INVALID_SEQ"
     if seq < min_seq:
         return False, "SEQ_TOO_LOW"
 
-    sig = body.get(b"sig")
+    sig = _bget(body, "sig")
     if not isinstance(sig, bytes) or len(sig) != 64:
         return False, "MISSING_OR_INVALID_SIG"
 
@@ -248,8 +301,8 @@ class DhtProtocol(asyncio.DatagramProtocol):
             msg = bencode.bdecode(data)
             if not isinstance(msg, dict):
                 return
-            tx_id = msg.get(b"t")
-            if tx_id in self.pending_queries:
+            tx_id = _bget(msg, "t")
+            if isinstance(tx_id, bytes) and tx_id in self.pending_queries:
                 fut = self.pending_queries.pop(tx_id)
                 if not fut.done():
                     fut.set_result((msg, addr))
@@ -262,16 +315,42 @@ class DhtProtocol(asyncio.DatagramProtocol):
 
 
 class LiveDhtClient:
-    """Async UDP KRPC client for live Mainline DHT or private Kademlia testbed."""
+    """Async UDP KRPC client performing iterative Kademlia lookups for live Mainline DHT or private testbed."""
 
-    def __init__(self, bootstrap_nodes: Optional[List[Tuple[str, int]]] = None, timeout: float = 8.0):
-        """Initialize client node ID, bootstrap targets, and routing state."""
+    #: Maximum number of discovered peers retained in the routing table.
+    MAX_ROUTING_TABLE_SIZE: int = 512
+
+    def __init__(
+        self,
+        bootstrap_nodes: Optional[List[Tuple[str, int]]] = None,
+        timeout: float = 8.0,
+        per_query_timeout: Optional[float] = None,
+        k: int = 8,
+        alpha: int = 6,
+        max_hops: int = 6,
+        allow_private_peers: Optional[bool] = None,
+    ):
+        """Initialize client node ID, bootstrap targets, and iterative Kademlia lookup parameters."""
         #: Ephemeral 20-byte Kademlia node identifier for this probe session.
         self.node_id = os.urandom(20)
         #: Initial ``(host, port)`` bootstrap nodes used for peer discovery.
         self.bootstrap_nodes = bootstrap_nodes or list(DEFAULT_BOOTSTRAP_NODES)
-        #: Per-query UDP response timeout in seconds.
-        self.timeout = timeout
+        #: Overall operation timeout budget in seconds.
+        self.timeout = float(timeout)
+        #: Per-query UDP response timeout in seconds used within each iterative hop.
+        self.per_query_timeout = float(per_query_timeout) if per_query_timeout is not None else min(float(timeout), 3.0)
+        #: Target Kademlia replication factor ``k`` for closest-node convergence and PUT quorum.
+        self.k = max(1, int(k))
+        #: Concurrent query parallelism ``alpha`` per iterative lookup hop.
+        self.alpha = max(1, int(alpha))
+        #: Maximum number of iterative Kademlia hops executed per lookup.
+        self.max_hops = max(1, int(max_hops))
+        #: Whether loopback and private RFC-1918 peer endpoints are permitted (auto-enabled for local testbeds).
+        self.allow_private_peers = (
+            bool(allow_private_peers)
+            if allow_private_peers is not None
+            else any(_is_private_or_loopback_host(host) for host, _ in self.bootstrap_nodes)
+        )
         #: Discovered DHT peers mapping 20-byte node ID to ``(ip, port)``.
         self.routing_table: Dict[bytes, Tuple[str, int]] = {}
         #: Active asyncio UDP datagram transport, if started.
@@ -299,7 +378,41 @@ class LiveDhtClient:
         self._tx_counter = (self._tx_counter + 1) & 0xFFFF
         return struct.pack("!H", self._tx_counter)
 
-    async def send_query(self, addr: Tuple[str, int], query_name: bytes, args: dict) -> Optional[dict]:
+    def _add_peer(self, node_id: bytes, addr: Tuple[str, int]) -> bool:
+        """Insert a validated 20-byte node into ``routing_table`` within bounded capacity."""
+        if not isinstance(node_id, bytes) or len(node_id) != 20:
+            return False
+        ip, port = addr
+        if not _is_routable_peer(ip, port, allow_private=self.allow_private_peers):
+            return False
+        if node_id not in self.routing_table and len(self.routing_table) >= self.MAX_ROUTING_TABLE_SIZE:
+            # Evict the node farthest from our own ephemeral node ID.
+            farthest_id = max(self.routing_table.keys(), key=lambda nid: xor_distance(nid, self.node_id))
+            self.routing_table.pop(farthest_id, None)
+        self.routing_table[node_id] = (ip, int(port))
+        return True
+
+    def _resolve_bootstrap_ipv4(self, host: str, port: int) -> Optional[Tuple[str, int]]:
+        """Resolve a bootstrap hostname to an IPv4 ``(ip, port)`` tuple."""
+        try:
+            infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_DGRAM)
+            if infos:
+                return (infos[0][4][0], int(infos[0][4][1]))
+        except Exception:
+            pass
+        try:
+            ip = socket.gethostbyname(host)
+            return (ip, int(port))
+        except Exception:
+            return None
+
+    async def send_query(
+        self,
+        addr: Tuple[str, int],
+        query_name: bytes,
+        args: dict,
+        timeout_override: Optional[float] = None,
+    ) -> Optional[dict]:
         """Send a Bencode KRPC query to ``addr`` and await its decoded response."""
         tx_id = self._next_tx()
         payload = bencode.bencode({
@@ -312,52 +425,67 @@ class LiveDhtClient:
         fut = loop.create_future()
         self.protocol.pending_queries[tx_id] = fut
 
+        wait_timeout = float(timeout_override) if timeout_override is not None else self.per_query_timeout
         try:
             self.transport.sendto(payload, addr)
-            resp, _from_addr = await asyncio.wait_for(fut, timeout=self.timeout)
+            resp, _from_addr = await asyncio.wait_for(fut, timeout=wait_timeout)
             return resp
         except Exception:
             self.protocol.pending_queries.pop(tx_id, None)
             return None
 
     async def bootstrap(self) -> int:
-        """Resolves bootstrap nodes and queries them to populate active DHT peers."""
+        """Resolve bootstrap nodes and perform iterative ``find_node`` expansion to populate active DHT peers."""
         tasks = []
         resolved_addrs: List[Tuple[str, int]] = []
         for host, port in self.bootstrap_nodes:
-            try:
-                ip = socket.gethostbyname(host)
-                resolved_addrs.append((ip, port))
-                args = {b"id": self.node_id, b"target": self.node_id}
-                tasks.append(self.send_query((ip, port), b"find_node", args))
-            except Exception:
+            resolved = self._resolve_bootstrap_ipv4(host, port)
+            if resolved is None:
                 continue
+            resolved_addrs.append(resolved)
+            args = {b"id": self.node_id, b"target": self.node_id}
+            tasks.append(self.send_query(resolved, b"find_node", args, timeout_override=max(self.per_query_timeout, 3.0)))
 
         if not tasks:
             return 0
 
         results = await asyncio.gather(*tasks, return_exceptions=True)
         for addr, r in zip(resolved_addrs, results):
-            if isinstance(r, dict) and b"r" in r:
-                resp_id = r[b"r"].get(b"id")
+            body = _bget(r, "r")
+            if isinstance(body, dict):
+                resp_id = _bget(body, "id")
                 if isinstance(resp_id, bytes) and len(resp_id) == 20:
-                    self.routing_table[resp_id] = addr
-                nodes_bytes = r[b"r"].get(b"nodes", b"")
-                for nid, ip, port in parse_compact_nodes(nodes_bytes):
-                    self.routing_table[nid] = (ip, port)
-
-        sample_peers = list(self.routing_table.values())[:10]
-        sub_tasks = [
-            self.send_query(addr, b"find_node", {b"id": self.node_id, b"target": os.urandom(20)})
-            for addr in sample_peers
-        ]
-        if sub_tasks:
-            sub_results = await asyncio.gather(*sub_tasks, return_exceptions=True)
-            for r in sub_results:
-                if isinstance(r, dict) and b"r" in r:
-                    nodes_bytes = r[b"r"].get(b"nodes", b"")
+                    self._add_peer(resp_id, addr)
+                nodes_bytes = _bget(body, "nodes", b"")
+                if isinstance(nodes_bytes, bytes):
                     for nid, ip, port in parse_compact_nodes(nodes_bytes):
-                        self.routing_table[nid] = (ip, port)
+                        self._add_peer(nid, (ip, port))
+
+        # Two iterative expansion rounds so the routing table spans the 160-bit Kademlia keyspace.
+        queried_bootstrap: Set[Tuple[str, int]] = set(resolved_addrs)
+        for round_idx in range(2):
+            candidates = [addr for addr in self.routing_table.values() if addr not in queried_bootstrap]
+            if not candidates:
+                break
+            random.shuffle(candidates)
+            sample_peers = candidates[:16]
+            queried_bootstrap.update(sample_peers)
+            lookup_target = self.node_id if round_idx == 0 else os.urandom(20)
+            sub_tasks = [
+                self.send_query(addr, b"find_node", {b"id": self.node_id, b"target": lookup_target})
+                for addr in sample_peers
+            ]
+            sub_results = await asyncio.gather(*sub_tasks, return_exceptions=True)
+            for addr, r in zip(sample_peers, sub_results):
+                body = _bget(r, "r")
+                if isinstance(body, dict):
+                    resp_id = _bget(body, "id")
+                    if isinstance(resp_id, bytes) and len(resp_id) == 20:
+                        self._add_peer(resp_id, addr)
+                    nodes_bytes = _bget(body, "nodes", b"")
+                    if isinstance(nodes_bytes, bytes):
+                        for nid, ip, port in parse_compact_nodes(nodes_bytes):
+                            self._add_peer(nid, (ip, port))
 
         return len(self.routing_table)
 
@@ -367,6 +495,131 @@ class LiveDhtClient:
             return []
         sorted_nodes = sorted(self.routing_table.items(), key=lambda item: xor_distance(item[0], target))
         return [addr for _, addr in sorted_nodes[:k]]
+
+    async def iterative_get_lookup(
+        self,
+        target: bytes,
+        k: Optional[int] = None,
+        alpha: Optional[int] = None,
+        max_hops: Optional[int] = None,
+        stop_on_valid: Optional[Callable[[Any, Tuple[str, int]], Tuple[bool, str]]] = None,
+        collect_tokens: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Execute an iterative Kademlia BEP-44 ``get`` lookup converging toward ``target``.
+
+        Follows ``nodes`` referrals across up to ``max_hops`` hops, collecting verified
+        values (for ``get_record``) and closest-node write tokens (for ``put_presigned_record``).
+        """
+        target_k = max(1, int(k if k is not None else self.k))
+        hop_alpha = max(1, int(alpha if alpha is not None else self.alpha))
+        hop_limit = max(1, int(max_hops if max_hops is not None else self.max_hops))
+
+        if not self.routing_table:
+            return {
+                "found": False,
+                "queried": 0,
+                "responded": 0,
+                "hops": 0,
+                "tokens": [],
+                "last_failure_reason": "NO_PEERS",
+            }
+
+        # Seed candidate pool from the closest known peers in the routing table.
+        initial_sorted = sorted(self.routing_table.items(), key=lambda item: xor_distance(item[0], target))
+        candidates: Dict[Tuple[str, int], bytes] = {}
+        for nid, addr in initial_sorted[: max(target_k * 2, 16)]:
+            candidates[addr] = nid
+
+        queried: Set[Tuple[str, int]] = set()
+        responded_peers: Dict[Tuple[str, int], bytes] = {}
+        tokens: Dict[Tuple[str, int], Tuple[bytes, bytes]] = {}
+        found = False
+        hops_executed = 0
+        last_failure_reason = "RETENTION_EXPIRED"
+
+        for hop in range(1, hop_limit + 1):
+            unqueried = [
+                (addr, nid)
+                for addr, nid in candidates.items()
+                if addr not in queried
+            ]
+            if not unqueried:
+                break
+            unqueried.sort(key=lambda item: xor_distance(item[1], target))
+
+            # Standard Kademlia convergence check once k responsive peers are known.
+            if len(responded_peers) >= target_k:
+                closest_responded = sorted(
+                    responded_peers.values(),
+                    key=lambda nid: xor_distance(nid, target),
+                )
+                kth_dist = xor_distance(closest_responded[target_k - 1], target)
+                best_unqueried_dist = xor_distance(unqueried[0][1], target)
+                if best_unqueried_dist >= kth_dist:
+                    if not collect_tokens or len(tokens) >= target_k:
+                        break
+
+            batch_size = max(target_k, hop_alpha) if hop == 1 else hop_alpha
+            batch = unqueried[:batch_size]
+            for addr, _ in batch:
+                queried.add(addr)
+
+            hops_executed = hop
+            get_tasks = [
+                self.send_query(addr, b"get", {b"id": self.node_id, b"target": target})
+                for addr, _ in batch
+            ]
+            results = await asyncio.gather(*get_tasks, return_exceptions=True)
+
+            for (addr, known_nid), resp in zip(batch, results):
+                body = _bget(resp, "r")
+                if not isinstance(body, dict):
+                    continue
+                resp_id = _bget(body, "id")
+                effective_nid = resp_id if isinstance(resp_id, bytes) and len(resp_id) == 20 else known_nid
+                responded_peers[addr] = effective_nid
+                self._add_peer(effective_nid, addr)
+
+                token = _bget(body, "token")
+                if isinstance(token, bytes) and len(token) > 0:
+                    tokens[addr] = (effective_nid, token)
+
+                nodes_bytes = _bget(body, "nodes")
+                if isinstance(nodes_bytes, bytes) and nodes_bytes:
+                    for nid, ip, port in parse_compact_nodes(nodes_bytes):
+                        peer_addr = (ip, port)
+                        if _is_routable_peer(ip, port, allow_private=self.allow_private_peers):
+                            if peer_addr not in candidates:
+                                candidates[peer_addr] = nid
+                            self._add_peer(nid, peer_addr)
+
+                if stop_on_valid is not None and not found:
+                    ok, reason = stop_on_valid(resp, addr)
+                    if ok:
+                        found = True
+                        last_failure_reason = "NONE"
+                    elif reason != "VALUE_NOT_FOUND":
+                        last_failure_reason = reason
+
+            if found:
+                break
+
+        sorted_tokens = sorted(
+            [(addr, tok, nid) for addr, (nid, tok) in tokens.items()],
+            key=lambda item: xor_distance(item[2], target),
+        )
+        if not found and len(responded_peers) == 0 and len(queried) > 0:
+            last_failure_reason = "AMBIGUOUS_TIMEOUT"
+
+        return {
+            "found": found,
+            "queried": len(queried),
+            "responded": len(responded_peers),
+            "hops": hops_executed,
+            "tokens": [(addr, tok) for addr, tok, _ in sorted_tokens],
+            "last_failure_reason": last_failure_reason,
+        }
 
     async def put_record(
         self,
@@ -391,27 +644,22 @@ class LiveDhtClient:
         seq: int,
         salt: Optional[bytes] = None,
     ) -> Tuple[bool, float, int]:
-        """Performs BEP 44 mutable PUT using a pre-computed Ed25519 signature (e.g. BlindRepublishPool)."""
+        """Perform iterative BEP 44 mutable PUT using a pre-computed Ed25519 signature."""
         t0 = time.time()
-        closest = self.get_closest_peers(target, k=8)
-        if not closest:
+        if not self.routing_table:
             return False, 0.0, 0
 
-        get_tasks = [
-            self.send_query(addr, b"get", {b"id": self.node_id, b"target": target})
-            for addr in closest
-        ]
-        get_results = await asyncio.gather(*get_tasks, return_exceptions=True)
-
-        peers_with_token = []
-        for addr, r in zip(closest, get_results):
-            if isinstance(r, dict) and b"r" in r:
-                token = r[b"r"].get(b"token")
-                if token:
-                    peers_with_token.append((addr, token))
+        lookup = await self.iterative_get_lookup(
+            target=target,
+            k=self.k,
+            alpha=self.alpha,
+            max_hops=self.max_hops,
+            collect_tokens=True,
+        )
+        peers_with_token: List[Tuple[Tuple[str, int], bytes]] = lookup["tokens"][: max(self.k, 8)]
 
         if not peers_with_token:
-            return False, (time.time() - t0) * 1000.0, len(closest)
+            return False, (time.time() - t0) * 1000.0, 0
 
         put_tasks = []
         for addr, token in peers_with_token:
@@ -429,8 +677,8 @@ class LiveDhtClient:
         put_results = await asyncio.gather(*put_tasks, return_exceptions=True)
         rtt_ms = (time.time() - t0) * 1000.0
 
-        successes = sum(1 for r in put_results if isinstance(r, dict) and b"r" in r)
-        return successes > 0, rtt_ms, len(closest)
+        successes = sum(1 for r in put_results if isinstance(r, dict) and _bcontains(r, "r"))
+        return successes > 0, rtt_ms, successes
 
     async def get_record(
         self,
@@ -442,41 +690,36 @@ class LiveDhtClient:
         expected_salt: Optional[bytes] = None,
     ) -> Tuple[bool, float, int, int, str]:
         """
-        Performs BEP 44 mutable GET and strictly verifies expected target,
+        Perform iterative BEP 44 mutable GET and strictly verify expected target,
         public key, probe payload content, sequence number, optional salt, and Ed25519 signature.
         """
         t0 = time.time()
-        closest = self.get_closest_peers(target, k=8)
-        if not closest:
+        if not self.routing_table:
             return False, 0.0, 0, 0, "NO_PEERS"
 
-        get_tasks = [
-            self.send_query(addr, b"get", {b"id": self.node_id, b"target": target})
-            for addr in closest
-        ]
-        results = await asyncio.gather(*get_tasks, return_exceptions=True)
+        def _verify_callback(resp: Any, _addr: Tuple[str, int]) -> Tuple[bool, str]:
+            return verify_bep44_probe_response(
+                response=resp,
+                expected_target=target,
+                expected_pk=expected_pk,
+                expected_payload=expected_payload,
+                expected_payload_sha256=expected_payload_sha256,
+                min_seq=min_seq,
+                expected_salt=expected_salt,
+            )
+
+        lookup = await self.iterative_get_lookup(
+            target=target,
+            k=self.k,
+            alpha=self.alpha,
+            max_hops=self.max_hops,
+            stop_on_valid=_verify_callback,
+            collect_tokens=False,
+        )
         rtt_ms = (time.time() - t0) * 1000.0
-
-        responded = 0
-        last_failure_reason = "RETENTION_EXPIRED"
-        for r in results:
-            if isinstance(r, dict) and b"r" in r:
-                responded += 1
-                ok, reason = verify_bep44_probe_response(
-                    response=r,
-                    expected_target=target,
-                    expected_pk=expected_pk,
-                    expected_payload=expected_payload,
-                    expected_payload_sha256=expected_payload_sha256,
-                    min_seq=min_seq,
-                    expected_salt=expected_salt,
-                )
-                if ok:
-                    return True, rtt_ms, len(closest), responded, "NONE"
-                if reason != "VALUE_NOT_FOUND":
-                    last_failure_reason = reason
-
-        return False, rtt_ms, len(closest), responded, last_failure_reason
+        if lookup["found"]:
+            return True, rtt_ms, lookup["queried"], lookup["responded"], "NONE"
+        return False, rtt_ms, lookup["queried"], lookup["responded"], lookup["last_failure_reason"]
 
 
 #: Default public libp2p bootstrap TCP endpoints matching ``Libp2pKademliaTransport``.
@@ -745,7 +988,7 @@ class LiveLibp2pProbeClient:
         rpc = _proto_varint(1, 0) + _proto_bytes(2, kad_key) + _proto_bytes(3, record_msg)
         results = await asyncio.gather(*(self._send_kad_rpc(p, rpc) for p in peers), return_exceptions=True)
         rtt_ms = (time.time() - t0) * 1000.0
-        ok_count = sum(1 for r in results if isinstance(r, bytes) and len(r) > 0)
+        ok_count = sum(1 for r in results if isinstance(r, bytes) and _parse_kad_get_value(r) is not None)
         return ok_count > 0, rtt_ms, len(peers)
 
     async def put_record(

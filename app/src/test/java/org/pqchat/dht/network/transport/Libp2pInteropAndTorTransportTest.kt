@@ -226,11 +226,21 @@ class Libp2pInteropAndTorTransportTest {
         assertArrayEquals(payloadUnsalted, gotUnsalted!!.v)
         localConformanceRows.add("| Custom `/pqchat/bep44/` + Unsalted PUT/GET | PASS | Verified 900B signed record without salt |")
 
-        // 2. PUT & GET with salt
+        // 2. PUT & GET with salt (BEP-44 target == SHA-1(pk || salt))
         val kpSalted = Ed25519Engine.generateEphemeralKeyPair()
-        val targetSalted = Ed25519Engine.computeTarget(kpSalted.publicKey)
         val salt = "pqchat-salt-v1".toByteArray(Charsets.UTF_8)
+        val targetSalted = Ed25519Engine.computeTarget(kpSalted.publicKey, salt)
         val payloadSalted = CryptoUtils.secureRandomBytes(BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES)
+        assertFalse(
+            client.putMutable(
+                Ed25519Engine.computeTarget(kpSalted.publicKey),
+                payloadSalted,
+                DhtClient.DEFAULT_MUTABLE_SEQ,
+                salt,
+                kpSalted.seed,
+                skipLocalStore = true
+            )
+        )
         assertTrue(client.putMutable(targetSalted, payloadSalted, DhtClient.DEFAULT_MUTABLE_SEQ, salt, kpSalted.seed, skipLocalStore = true))
         val gotSalted = client.getMutable(targetSalted, salt, skipLocalStore = true, timeoutMs = 3000L)
         assertNotNull(gotSalted)
@@ -347,8 +357,8 @@ class Libp2pInteropAndTorTransportTest {
         assertArrayEquals(payload1, got1!!.v)
 
         val kp2 = Ed25519Engine.generateEphemeralKeyPair()
-        val target2 = Ed25519Engine.computeTarget(kp2.publicKey)
         val salt = "go-interop-salt".toByteArray(Charsets.UTF_8)
+        val target2 = Ed25519Engine.computeTarget(kp2.publicKey, salt)
         val payload2 = CryptoUtils.secureRandomBytes(BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES)
         assertTrue(client.putMutable(target2, payload2, DhtClient.DEFAULT_MUTABLE_SEQ, salt, kp2.seed, skipLocalStore = true))
         val got2 = client.getMutable(target2, salt, skipLocalStore = true, timeoutMs = 3000L)

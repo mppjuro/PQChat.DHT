@@ -105,7 +105,21 @@ runs:
             cd tools/libp2p_interop
             go build -o "$STACK_ABS/libp2p-interop-bin" .
           )
-          "$STACK_ABS/libp2p-interop-bin" --bridge-port 19100 --libp2p-port 19101 > "$STACK_ABS/libp2p_bridge.log" 2>&1 &
+          "$STACK_ABS/libp2p-interop-bin" --bridge-port 19102 --libp2p-port 19101 > "$STACK_ABS/libp2p_bootstrap.log" 2>&1 &
+          echo $! > "$STACK_ABS/libp2p_bootstrap.pid"
+          for _ in $(seq 1 40); do
+            if grep -q "READY " "$STACK_ABS/libp2p_bootstrap.log" 2>/dev/null; then
+              break
+            fi
+            sleep 0.5
+          done
+          if ! grep -q "READY " "$STACK_ABS/libp2p_bootstrap.log" 2>/dev/null; then
+            echo "::error::libp2p bootstrap peer failed to become ready"
+            cat "$STACK_ABS/libp2p_bootstrap.log" || true
+            exit 1
+          fi
+          BOOT_ADDR=$(grep -m1 '^READY ' "$STACK_ABS/libp2p_bootstrap.log" | sed -E 's/.*libp2p=([^ ]+).*/\1/')
+          "$STACK_ABS/libp2p-interop-bin" --bridge-port 19100 --libp2p-port 19103 --bootstrap "$BOOT_ADDR" > "$STACK_ABS/libp2p_bridge.log" 2>&1 &
           echo $! > "$STACK_ABS/libp2p_bridge.pid"
           for _ in $(seq 1 40); do
             if grep -q "READY " "$STACK_ABS/libp2p_bridge.log" 2>/dev/null; then

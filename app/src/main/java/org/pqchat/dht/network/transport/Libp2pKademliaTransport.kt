@@ -1382,8 +1382,12 @@ class Libp2pKademliaTransport(
         skipLocalStore: Boolean
     ): Boolean {
         val kp = Ed25519Engine.generateKeyPairFromSeed(sk)
-        val signData = Bencode.encodeBep44SignData(v, seq, salt)
-        val sig = Ed25519Engine.sign(sk, signData)
+        val sig = try {
+            val signData = Bencode.encodeBep44SignData(v, seq, salt)
+            Ed25519Engine.sign(sk, signData)
+        } finally {
+            kp.seed.fill(0)
+        }
         return putMutablePreSigned(target, v, seq, salt, kp.publicKey, sig, skipLocalStore)
     }
 
@@ -1405,7 +1409,7 @@ class Libp2pKademliaTransport(
             return@withContext false
         }
         val signData = Bencode.encodeBep44SignData(v, seq, salt)
-        if (!Ed25519Engine.computeTarget(pk).contentEquals(target) || !Ed25519Engine.verify(pk, signData, sig)) {
+        if (!Ed25519Engine.computeTarget(pk, salt).contentEquals(target) || !Ed25519Engine.verify(pk, signData, sig)) {
             _lastOperationMetrics.set(DhtOpMetrics(dhtError = "Invalid Ed25519 signature"))
             return@withContext false
         }
@@ -1559,13 +1563,11 @@ class Libp2pKademliaTransport(
         }
     }
 
-    private fun selectClosestPeers(target: ByteArray, count: Int): List<Libp2pPeer> {
-        return routingPeers.values
-            .sortedWith { a, b ->
-                Libp2pWireCodec.compareKadDistance(target, a.nodeId, b.nodeId)
-            }
-            .take(count)
-    }
+    private fun selectClosestPeers(target: ByteArray, count: Int): List<Libp2pPeer> = routingPeers.values
+        .sortedWith { a, b ->
+            Libp2pWireCodec.compareKadDistance(target, a.nodeId, b.nodeId)
+        }
+        .take(count)
 
     private fun sendKadRpcToPeer(peer: Libp2pPeer, reqBytes: ByteArray): Libp2pWireCodec.KadRpcMessage {
         val (sock, usedRelay) = connectToPeerWithRelayFallback(peer)
@@ -1628,7 +1630,7 @@ class Libp2pKademliaTransport(
             return@withContext false
         }
         val signData = Bencode.encodeBep44SignData(encryptedPayload, seq, salt)
-        if (!Ed25519Engine.computeTarget(pk).contentEquals(target) ||
+        if (!Ed25519Engine.computeTarget(pk, salt).contentEquals(target) ||
             !Ed25519Engine.verify(pk, signData, sig)
         ) {
             val err = "Invalid Ed25519 signature"
@@ -1716,20 +1718,29 @@ class Libp2pKademliaTransport(
                     }
                     lastErr.set("Direct media stream rejected with status=${ack.status}")
                 } catch (ce: CancellationException) {
-                    try { sock?.close() } catch (_: Throwable) {}
+                    try {
+                        sock?.close()
+                    } catch (_: Throwable) {
+                    }
                     throw ce
                 } catch (e: Exception) {
                     lastErr.set(e.message ?: "Direct libp2p media stream failed")
                 } finally {
                     activeSocket.compareAndSet(sock, null)
-                    try { sock?.close() } catch (_: Throwable) {}
+                    try {
+                        sock?.close()
+                    } catch (_: Throwable) {
+                    }
                 }
             }
             false
         }
 
         if (completedWithinTimeout == null) {
-            try { activeSocket.getAndSet(null)?.close() } catch (_: Throwable) {}
+            try {
+                activeSocket.getAndSet(null)?.close()
+            } catch (_: Throwable) {
+            }
             val err = "Timeout waiting for direct libp2p media stream (${effectiveTimeout}ms)"
             lastDirectStreamError = err
             _lastOperationMetrics.set(
@@ -1830,7 +1841,7 @@ class Libp2pKademliaTransport(
                 return@withContext false
             }
             val signData = Bencode.encodeBep44SignData(unit.payload, unit.seq, unit.salt)
-            if (!Ed25519Engine.computeTarget(unit.publicKey).contentEquals(unit.target) ||
+            if (!Ed25519Engine.computeTarget(unit.publicKey, unit.salt).contentEquals(unit.target) ||
                 !Ed25519Engine.verify(unit.publicKey, signData, unit.signature)
             ) {
                 val err = "Invalid Ed25519 signature"
@@ -1931,20 +1942,29 @@ class Libp2pKademliaTransport(
                     }
                     lastErr.set("Direct stream rejected with status=${ack.status}")
                 } catch (ce: CancellationException) {
-                    try { sock?.close() } catch (_: Throwable) {}
+                    try {
+                        sock?.close()
+                    } catch (_: Throwable) {
+                    }
                     throw ce
                 } catch (e: Exception) {
                     lastErr.set(e.message ?: "Direct libp2p stream failed")
                 } finally {
                     activeSocket.compareAndSet(sock, null)
-                    try { sock?.close() } catch (_: Throwable) {}
+                    try {
+                        sock?.close()
+                    } catch (_: Throwable) {
+                    }
                 }
             }
             false
         }
 
         if (completedWithinTimeout == null) {
-            try { activeSocket.getAndSet(null)?.close() } catch (_: Throwable) {}
+            try {
+                activeSocket.getAndSet(null)?.close()
+            } catch (_: Throwable) {
+            }
             val err = "Timeout waiting for direct libp2p stream (${effectiveTimeout}ms)"
             lastDirectStreamError = err
             _lastOperationMetrics.set(
@@ -1994,13 +2014,11 @@ class Libp2pKademliaTransport(
         ok
     }
 
-    private fun Libp2pPeer.toWirePeerInfo(): Libp2pWireCodec.KadPeerInfo {
-        return Libp2pWireCodec.KadPeerInfo(
-            peerId = nodeId,
-            host = host,
-            port = port,
-            relayHost = relayHost,
-            relayPort = relayPort
-        )
-    }
+    private fun Libp2pPeer.toWirePeerInfo(): Libp2pWireCodec.KadPeerInfo = Libp2pWireCodec.KadPeerInfo(
+        peerId = nodeId,
+        host = host,
+        port = port,
+        relayHost = relayHost,
+        relayPort = relayPort
+    )
 }

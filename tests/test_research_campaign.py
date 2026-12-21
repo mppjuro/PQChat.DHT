@@ -16,6 +16,8 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from tools.dht_harness.research_campaign import (
+    OBSERVATION_CSV_FIELDS,
+    REPUBLISH_CSV_FIELDS,
     SimulatedDhtBackend,
     advance_next_republish_utc,
     assert_no_private_seeds_in_campaign_state,
@@ -25,8 +27,10 @@ from tools.dht_harness.research_campaign import (
     format_utc,
     is_republish_due,
     parse_utc,
+    resolve_transport_data_source,
     start_campaign,
     tick_campaign,
+    validate_campaign_transport_config,
 )
 from tools.republish_study import (
     analyze_longitudinal_campaign,
@@ -171,6 +175,249 @@ class ResearchCampaignSurvivalAndEndToEndTests(unittest.TestCase):
                 by_ct[("owner_1h", "bep44")]["availability_rate"],
                 by_ct[("control_single", "bep44")]["availability_rate"],
             )
+
+    def test_tick_executes_probe_strictly_before_republish(self):
+        """Regression: tick_campaign must probe survival BEFORE republishing due slots."""
+        import csv
+
+        seed_hex = "1122334455667788" * 4
+        call_log = []
+
+        class RecordingBackend(SimulatedDhtBackend):
+            async def put_presigned_record(self, target, pk, sig, v, seq, salt=None, timestamp_utc=None):
+                call_log.append(("put", target.hex()[:8], seq))
+                return await super().put_presigned_record(
+                    target, pk, sig, v, seq, salt=salt, timestamp_utc=timestamp_utc
+                )
+
+            async def get_record(
+                self,
+                target,
+                expected_pk,
+                expected_payload=None,
+                expected_payload_sha256=None,
+                min_seq=1,
+                expected_salt=None,
+                now_utc=None,
+            ):
+                call_log.append(("get", target.hex()[:8], min_seq))
+                return await super().get_record(
+                    target,
+                    expected_pk,
+                    expected_payload,
+                    expected_payload_sha256,
+                    min_seq=min_seq,
+                    expected_salt=expected_salt,
+                    now_utc=now_utc,
+                )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            t0 = datetime(2026, 6, 1, 0, 0, tzinfo=timezone.utc)
+            # TTL = 0.5h so at t0 + 1h the record has ALREADY expired before the 1h owner republish fires!
+            backend = RecordingBackend(ttl_hours=0.5)
+            clients = {"bep44": backend}
+
+            asyncio.run(
+                start_campaign(
+                    state_dir=state_dir,
+                    duration_days=0.25,
+                    sample_interval_minutes=60.0,
+                    cohort_size=2,
+                    transports_arg="bep44",
+                    environment="simulated",
+                    campaign_id="order-test-camp",
+                    master_seed_hex=seed_hex,
+                    qps=1000.0,
+                    cohort_ids=["owner_1h"],
+                    now_utc=t0,
+                    clients_override=clients,
+                )
+            )
+            call_log.clear()
+
+            # Tick at t0 + 1h: records expired at 0.5h, AND owner_1h republish is due at 1.0h.
+            res = asyncio.run(
+                tick_campaign(
+                    state_dir=state_dir,
+                    now_utc=t0 + timedelta(hours=1),
+                    master_seed_hex=seed_hex,
+                    clients_override=clients,
+                )
+            )
+            self.assertTrue(res["sampled"])
+            self.assertEqual(res["republishes_written"], 2)
+
+            ops = [op for op, _, _ in call_log]
+            first_put_idx = ops.index("put")
+            last_get_idx = len(ops) - 1 - ops[::-1].index("get")
+            self.assertLess(last_get_idx, first_put_idx, f"All GET probes must finish before PUT republishes: {ops}")
+
+            # Because Probe ran BEFORE Republish, observations at sample_index=1 must show alive=0!
+            with open(state_dir / "observations.csv", "r", encoding="utf-8") as fh:
+                obs = [r for r in csv.DictReader(fh) if int(r["sample_index"]) == 1]
+            self.assertEqual(len(obs), 2)
+            self.assertTrue(all(int(r["alive"]) == 0 for r in obs))
+
+    def test_start_campaign_fails_fast_below_initial_publish_threshold(self):
+        """start_campaign must abort before saving active state if initial BEP-44 publish rate < threshold."""
+        seed_hex = "aabbccddeeff0011" * 4
+
+        class AlwaysFailBackend(SimulatedDhtBackend):
+            async def put_presigned_record(self, target, pk, sig, v, seq, salt=None, timestamp_utc=None):
+                return False, 50.0, 8
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            t0 = datetime(2026, 6, 1, 0, 0, tzinfo=timezone.utc)
+            with self.assertRaises(RuntimeError) as ctx:
+                asyncio.run(
+                    start_campaign(
+                        state_dir=state_dir,
+                        duration_days=0.25,
+                        sample_interval_minutes=60.0,
+                        cohort_size=2,
+                        transports_arg="bep44",
+                        environment="simulated",
+                        campaign_id="fail-fast-camp",
+                        master_seed_hex=seed_hex,
+                        qps=1000.0,
+                        cohort_ids=["control_single"],
+                        min_initial_publish_rate=0.50,
+                        now_utc=t0,
+                        clients_override={"bep44": AlwaysFailBackend()},
+                    )
+                )
+            self.assertIn("fail-fast triggered", str(ctx.exception))
+            self.assertFalse((state_dir / "campaign_state.json").exists())
+            self.assertFalse((state_dir / "observations.csv").exists())
+
+    def test_live_libp2p_rejects_empty_or_loopback_peers_and_tags_provenance(self):
+        """LIVE campaigns must reject ephemeral localhost libp2p bridges and emit explicit data_source tags."""
+        with self.assertRaises(ValueError):
+            validate_campaign_transport_config("live", ["libp2p"], [])
+        with self.assertRaises(ValueError):
+            validate_campaign_transport_config("live", ["bep44", "libp2p"], [("127.0.0.1", 19100)])
+        with self.assertRaises(ValueError):
+            validate_campaign_transport_config("live", ["libp2p"], [("localhost", 19100)])
+
+        validate_campaign_transport_config("live", ["bep44", "libp2p"], [("93.184.216.34", 41001)])
+        self.assertEqual(resolve_transport_data_source("live", "bep44"), "LIVE_MAINLINE_BEP44")
+        self.assertEqual(resolve_transport_data_source("live", "libp2p"), "LIVE_LIBP2P_OVERLAY")
+
+        validate_campaign_transport_config("testbed", ["bep44", "libp2p"], [("127.0.0.1", 19100)])
+        self.assertEqual(resolve_transport_data_source("testbed", "bep44"), "TESTBED_BEP44")
+        self.assertEqual(resolve_transport_data_source("testbed", "libp2p"), "TESTBED_LIBP2P")
+
+    def test_analyze_longitudinal_campaign_filters_strictly_by_campaign_id(self):
+        """analyze_longitudinal_campaign must ignore historical rows belonging to other campaign_ids."""
+        import csv
+
+        seed_hex = "9988776655443322" * 4
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            t0 = datetime(2026, 6, 1, 0, 0, tzinfo=timezone.utc)
+            clients = {"bep44": SimulatedDhtBackend(ttl_hours=3.0)}
+
+            asyncio.run(
+                start_campaign(
+                    state_dir=state_dir,
+                    duration_days=0.25,
+                    sample_interval_minutes=60.0,
+                    cohort_size=2,
+                    transports_arg="bep44",
+                    environment="simulated",
+                    campaign_id="target-clean-camp",
+                    master_seed_hex=seed_hex,
+                    qps=1000.0,
+                    cohort_ids=["control_single"],
+                    now_utc=t0,
+                    clients_override=clients,
+                )
+            )
+            asyncio.run(
+                tick_campaign(
+                    state_dir=state_dir,
+                    now_utc=t0 + timedelta(hours=1),
+                    master_seed_hex=seed_hex,
+                    clients_override=clients,
+                )
+            )
+
+            # Inject polluted dead rows from an unrelated aborted campaign into observations.csv & republish_events.csv
+            with open(state_dir / "observations.csv", "a", newline="", encoding="utf-8") as fh:
+                writer = csv.DictWriter(fh, fieldnames=OBSERVATION_CSV_FIELDS)
+                for idx in range(5):
+                    ts = format_utc(t0 + timedelta(hours=idx + 1))
+                    writer.writerow(
+                        {
+                            "campaign_id": "stale-aborted-camp",
+                            "data_source": "LIVE_MAINLINE_BEP44",
+                            "probe_utc": ts,
+                            "scheduled_utc": ts,
+                            "elapsed_hours": f"{float(idx + 1):.4f}",
+                            "sample_index": idx + 1,
+                            "cohort_id": "control_single",
+                            "strategy": "none",
+                            "republish_interval_hours": 0.0,
+                            "rs_k": 1,
+                            "rs_n": 1,
+                            "transport": "bep44",
+                            "record_id": idx,
+                            "msg_id": f"stale-msg-{idx}",
+                            "slot_index": 0,
+                            "target_hex": "deadbeef" * 5,
+                            "alive": 0,
+                            "slots_alive": 0,
+                            "msg_recoverable": 0,
+                            "latency_ms": "0.00",
+                            "seq_observed": -1,
+                            "peer_count": 8,
+                            "nodes_responded": 0,
+                            "error": "RETENTION_EXPIRED",
+                        }
+                    )
+            with open(state_dir / "republish_events.csv", "a", newline="", encoding="utf-8") as fh:
+                writer = csv.DictWriter(fh, fieldnames=REPUBLISH_CSV_FIELDS)
+                writer.writerow(
+                    {
+                        "campaign_id": "stale-aborted-camp",
+                        "data_source": "LIVE_MAINLINE_BEP44",
+                        "event_utc": format_utc(t0 + timedelta(hours=1)),
+                        "elapsed_hours": "1.0000",
+                        "cohort_id": "control_single",
+                        "strategy": "owner",
+                        "republish_interval_hours": 1.0,
+                        "transport": "bep44",
+                        "record_id": 0,
+                        "msg_id": "stale-msg-0",
+                        "slot_index": 0,
+                        "target_hex": "deadbeef" * 5,
+                        "new_seq": 2,
+                        "success": 0,
+                        "latency_ms": "0.00",
+                        "nodes_stored": 0,
+                        "bytes_sent": 1280,
+                        "queries_sent": 8,
+                        "error": "PUT_FAILED",
+                    }
+                )
+
+            out_dir = state_dir / "filtered_results"
+            summary = finalize_campaign(
+                state_dir=state_dir,
+                output_dir=out_dir,
+                generate_plots=True,
+                now_utc=t0 + timedelta(hours=1),
+            )
+            manifest = json.loads((out_dir / "campaign_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary["campaign_id"], "target-clean-camp")
+            self.assertEqual(manifest["ignored_other_campaign_observation_rows"], 5)
+            self.assertEqual(manifest["ignored_other_campaign_republish_rows"], 1)
+            self.assertEqual(len(summary["cohorts"]), 1)
+            self.assertEqual(summary["cohorts"][0]["n_messages"], 2)
+            # All target-clean-camp items survived hour 1 (ttl=3h), proving stale dead rows were excluded!
+            self.assertAlmostEqual(summary["cohorts"][0]["availability_rate"], 1.0, places=6)
 
 
 if __name__ == "__main__":

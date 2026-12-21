@@ -191,25 +191,30 @@ class Libp2pWireCodecTest {
     @Test
     fun `signed 900B record envelope verifies authentic records and rejects tampering`() {
         val kp = Ed25519Engine.generateEphemeralKeyPair()
-        val target = Ed25519Engine.computeTarget(kp.publicKey)
+        val unsaltedTarget = Ed25519Engine.computeTarget(kp.publicKey)
         val frame = CryptoUtils.secureRandomBytes(BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES)
         val salt = "pqchat-salt".toByteArray(StandardCharsets.UTF_8)
+        val saltedTarget = Ed25519Engine.computeTarget(kp.publicKey, salt)
         val seq = 3L
         val signData = Bencode.encodeBep44SignData(frame, seq, salt)
         val sig = Ed25519Engine.sign(kp.seed, signData)
 
-        // Valid encode & decode with salt
+        // Valid encode & decode with salt bound to Target == SHA-1(pk || salt)
         val encoded = Libp2pWireCodec.encodeSignedRecordValue(frame, seq, kp.publicKey, sig, salt)
-        val verified = Libp2pWireCodec.decodeAndVerifySignedRecordValue(target, encoded)
+        val verified = Libp2pWireCodec.decodeAndVerifySignedRecordValue(saltedTarget, encoded)
         assertNotNull(verified)
         assertArrayEquals(frame, verified!!.v)
         assertEquals(seq, verified.seq)
         assertArrayEquals(salt, verified.salt)
 
+        // Regression: salted record must be REJECTED when checked against unsalted SHA-1(pk)
+        assertNull(Libp2pWireCodec.decodeAndVerifySignedRecordValue(unsaltedTarget, encoded))
+
         // Valid encode & decode without salt
         val sigNoSalt = Ed25519Engine.sign(kp.seed, Bencode.encodeBep44SignData(frame, 1L, null))
         val encodedNoSalt = Libp2pWireCodec.encodeSignedRecordValue(frame, 1L, kp.publicKey, sigNoSalt, null)
-        assertNotNull(Libp2pWireCodec.decodeAndVerifySignedRecordValue(target, encodedNoSalt))
+        assertNotNull(Libp2pWireCodec.decodeAndVerifySignedRecordValue(unsaltedTarget, encodedNoSalt))
+        assertNull(Libp2pWireCodec.decodeAndVerifySignedRecordValue(saltedTarget, encodedNoSalt))
 
         // Reject non-900B frames on encode
         assertThrows(IllegalArgumentException::class.java) {
@@ -222,20 +227,20 @@ class Libp2pWireCodecTest {
         // Tamper 1 payload byte -> verification must fail
         val tamperedPayload = encoded.copyOf()
         tamperedPayload[tamperedPayload.size - 10] = (tamperedPayload[tamperedPayload.size - 10].toInt() xor 0xFF).toByte()
-        assertNull(Libp2pWireCodec.decodeAndVerifySignedRecordValue(target, tamperedPayload))
+        assertNull(Libp2pWireCodec.decodeAndVerifySignedRecordValue(saltedTarget, tamperedPayload))
 
-        // Wrong target -> SHA-1(pk) mismatch must fail
+        // Wrong target -> SHA-1(pk [+ salt]) mismatch must fail
         val wrongTarget = CryptoUtils.sha1("wrong".toByteArray())
         assertNull(Libp2pWireCodec.decodeAndVerifySignedRecordValue(wrongTarget, encoded))
 
         // Forged signature -> Ed25519 check must fail
         val forgedSig = sig.copyOf().apply { this[0] = (this[0].toInt() xor 0x01).toByte() }
         val encodedForged = Libp2pWireCodec.encodeSignedRecordValue(frame, seq, kp.publicKey, forgedSig, salt)
-        assertNull(Libp2pWireCodec.decodeAndVerifySignedRecordValue(target, encodedForged))
+        assertNull(Libp2pWireCodec.decodeAndVerifySignedRecordValue(saltedTarget, encodedForged))
 
         // Key namespace parsing
-        val kadKey = Libp2pWireCodec.buildKadKey(target)
-        assertArrayEquals(target, Libp2pWireCodec.extractTargetFromKadKey(kadKey))
+        val kadKey = Libp2pWireCodec.buildKadKey(saltedTarget)
+        assertArrayEquals(saltedTarget, Libp2pWireCodec.extractTargetFromKadKey(kadKey))
         assertNull(Libp2pWireCodec.extractTargetFromKadKey("/other/namespace/00".toByteArray()))
     }
 
@@ -252,6 +257,14 @@ class Libp2pWireCodecTest {
         assertNotNull(decoded)
         assertArrayEquals(media, decoded!!.v)
         assertEquals(seq, decoded.seq)
+
+        // Salted PQM1 media record must verify against SHA-1(pk || salt) and reject unsalted SHA-1(pk)
+        val salt = "media-salt".toByteArray(StandardCharsets.UTF_8)
+        val saltedTarget = Ed25519Engine.computeTarget(kp.publicKey, salt)
+        val saltedSig = Ed25519Engine.sign(kp.seed, Bencode.encodeBep44SignData(media, seq, salt))
+        val encodedSalted = Libp2pWireCodec.encodeSignedMediaRecordValue(media, seq, kp.publicKey, saltedSig, salt)
+        assertNotNull(Libp2pWireCodec.decodeAndVerifySignedMediaRecordValue(saltedTarget, encodedSalted))
+        assertNull(Libp2pWireCodec.decodeAndVerifySignedMediaRecordValue(target, encodedSalted))
 
         // Tamper 1 media byte -> Ed25519 signature check must fail
         val tampered = encoded.copyOf()

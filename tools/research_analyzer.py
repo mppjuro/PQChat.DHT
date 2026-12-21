@@ -4430,13 +4430,24 @@ def generate_longitudinal_campaign_plots(
 
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    target_campaign_id = str(analysis_summary.get("campaign_id") or "").strip()
     obs_path = Path(observations_csv)
-    obs_rows = list(csv.DictReader(obs_path.open("r", encoding="utf-8"))) if obs_path.exists() else []
+    raw_obs_rows = list(csv.DictReader(obs_path.open("r", encoding="utf-8"))) if obs_path.exists() else []
+    obs_rows = (
+        [r for r in raw_obs_rows if str(r.get("campaign_id", "")) == target_campaign_id]
+        if target_campaign_id
+        else raw_obs_rows
+    )
     rep_rows: List[Dict[str, Any]] = []
     if republish_events_csv:
         rep_path = Path(republish_events_csv)
         if rep_path.exists():
-            rep_rows = list(csv.DictReader(rep_path.open("r", encoding="utf-8")))
+            raw_rep_rows = list(csv.DictReader(rep_path.open("r", encoding="utf-8")))
+            rep_rows = (
+                [r for r in raw_rep_rows if str(r.get("campaign_id", "")) == target_campaign_id]
+                if target_campaign_id
+                else raw_rep_rows
+            )
 
     generated: List[str] = []
 

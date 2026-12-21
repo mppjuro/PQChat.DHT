@@ -217,6 +217,128 @@ class TestDhtRetentionCli(unittest.TestCase):
                 self.assertEqual(row["data_source"], "SIMULATED")
                 self.assertEqual(row["network_environment"], "MOCK_CLUSTER")
 
+    def test_bencode_decoded_str_keys_resolve_protocol_and_verify_probe_response(self):
+        """Regression: bencode.bdecode() returns str dict keys; DhtProtocol and verifier must accept them."""
+        seed = os.urandom(32)
+        pk, sk = ed25519.generate_keypair(seed)
+        salt = b"pq-salt-1"
+        target_unsalted = ed25519.compute_target(pk)
+        target_salted = ed25519.compute_target(pk, salt)
+        payload = os.urandom(cli.FRAME_PAYLOAD_BYTES)
+        payload_sha = hashlib.sha256(payload).hexdigest()
+
+        sig_unsalted = ed25519.sign(sk, bencode.encode_bep44_sign_data(payload, 1))
+        raw_unsalted = bencode.bencode(
+            {"t": b"ab", "y": "r", "r": {"id": b"\x11" * 20, "v": payload, "k": pk, "seq": 1, "sig": sig_unsalted}}
+        )
+        decoded_unsalted = bencode.bdecode(raw_unsalted)
+        self.assertIn("r", decoded_unsalted)  # Confirm str keys from bdecode
+
+        # Verify DhtProtocol.datagram_received resolves future on real bencoded KRPC response.
+        async def _check_protocol():
+            proto = cli.DhtProtocol()
+            fut = asyncio.get_running_loop().create_future()
+            proto.pending_queries[b"ab"] = fut
+            proto.datagram_received(raw_unsalted, ("93.184.216.10", 6881))
+            self.assertTrue(fut.done())
+            msg, _addr = fut.result()
+            return msg
+
+        resolved = asyncio.run(_check_protocol())
+        ok, reason = cli.verify_bep44_probe_response(
+            resolved, target_unsalted, pk, expected_payload=payload, expected_payload_sha256=payload_sha, min_seq=1
+        )
+        self.assertTrue(ok)
+        self.assertEqual(reason, "OK")
+
+        # Salted BEP-44 response decoded via bencode.bdecode() (str keys)
+        sig_salted = ed25519.sign(sk, bencode.encode_bep44_sign_data(payload, 2, salt))
+        raw_salted = bencode.bencode(
+            {"t": b"cd", "y": "r", "r": {"id": b"\x22" * 20, "v": payload, "k": pk, "seq": 2, "sig": sig_salted}}
+        )
+        decoded_salted = bencode.bdecode(raw_salted)
+        ok_s, reason_s = cli.verify_bep44_probe_response(
+            decoded_salted, target_salted, pk, expected_payload_sha256=payload_sha, min_seq=2, expected_salt=salt
+        )
+        self.assertTrue(ok_s)
+        self.assertEqual(reason_s, "OK")
+
+    def test_iterative_get_lookup_follows_multi_hop_referrals_and_harvests_tokens(self):
+        """LiveDhtClient must follow compact `nodes` referrals across hops for both PUT and GET."""
+        import socket
+        import struct
+
+        seed = os.urandom(32)
+        pk, sk = ed25519.generate_keypair(seed)
+        target = ed25519.compute_target(pk)
+        payload = os.urandom(cli.FRAME_PAYLOAD_BYTES)
+        sig = ed25519.sign(sk, bencode.encode_bep44_sign_data(payload, 1))
+
+        # Construct hop-1 peer (far from target) and hop-2 peer (1 bit away from target)
+        hop1_id = bytes([target[0] ^ 0x80]) + target[1:]
+        hop2_id = target[:-1] + bytes([target[-1] ^ 0x01])
+        hop1_addr = ("93.184.216.10", 6881)
+        hop2_addr = ("93.184.216.20", 6882)
+        compact_hop2 = hop2_id + socket.inet_aton(hop2_addr[0]) + struct.pack(">H", hop2_addr[1])
+
+        stored_on_hop2 = {}
+        put_tokens_received = []
+
+        async def _fake_send_query(addr, q_type, args):
+            if q_type == b"get":
+                if addr == hop1_addr:
+                    # Hop 1 refers to closer Hop 2 via compact nodes (decoded with str keys via bdecode!)
+                    return bencode.bdecode(
+                        bencode.bencode({"t": b"01", "y": "r", "r": {"id": hop1_id, "nodes": compact_hop2}})
+                    )
+                if addr == hop2_addr:
+                    body = {"id": hop2_id, "token": b"tok-hop2"}
+                    if target in stored_on_hop2:
+                        body.update(stored_on_hop2[target])
+                    return bencode.bdecode(bencode.bencode({"t": b"02", "y": "r", "r": body}))
+            elif q_type == b"put":
+                if addr == hop2_addr and args.get(b"token") == b"tok-hop2":
+                    put_tokens_received.append(args[b"token"])
+                    stored_on_hop2[target] = {
+                        "v": args[b"v"],
+                        "k": args[b"k"],
+                        "seq": args[b"seq"],
+                        "sig": args[b"sig"],
+                    }
+                    return bencode.bdecode(bencode.bencode({"t": b"03", "y": "r", "r": {"id": hop2_id}}))
+            return None
+
+        async def _run():
+            client = cli.LiveDhtClient(timeout=1.0, k=4, alpha=2, max_hops=4)
+            client.routing_table[hop1_id] = hop1_addr
+            with patch.object(client, "send_query", side_effect=_fake_send_query):
+                put_ok, _, nodes_stored = await client.put_presigned_record(target, pk, sig, payload, seq=1)
+                self.assertTrue(put_ok)
+                self.assertEqual(nodes_stored, 1)
+                self.assertEqual(put_tokens_received, [b"tok-hop2"])
+                self.assertIn(hop2_id, client.routing_table)
+
+                # Reset routing table to only hop1 so GET must re-discover hop2 via iterative lookup
+                client.routing_table = {hop1_id: hop1_addr}
+                found, _, queried_get, responded_get, reason = await client.get_record(
+                    target, pk, expected_payload=payload, min_seq=1
+                )
+                self.assertTrue(found)
+                self.assertEqual(reason, "NONE")
+                self.assertGreaterEqual(queried_get, 2)
+                self.assertGreaterEqual(responded_get, 2)
+
+            # Verify AMBIGUOUS_TIMEOUT when zero peers respond
+            client.routing_table = {hop1_id: hop1_addr}
+            with patch.object(client, "send_query", new=AsyncMock(return_value=None)):
+                found2, _, q2, r2, reason2 = await client.get_record(target, pk, min_seq=1)
+                self.assertFalse(found2)
+                self.assertEqual(q2, 1)
+                self.assertEqual(r2, 0)
+                self.assertEqual(reason2, "AMBIGUOUS_TIMEOUT")
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

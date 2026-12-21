@@ -103,10 +103,20 @@ object Ed25519Engine {
     }
 
     /**
-     * Computes the DHT Target address: Target = SHA-1(pk) in 20 bytes.
+     * Computes the unsalted BEP-44 DHT Target address: `Target = SHA-1(pk)` in 20 bytes.
      */
-    fun computeTarget(publicKeyBytes: ByteArray): ByteArray {
+    fun computeTarget(publicKeyBytes: ByteArray): ByteArray = computeTarget(publicKeyBytes, null)
+
+    /**
+     * Computes the BEP-44 DHT Target address in 20 bytes:
+     * `SHA-1(pk || salt)` when [salt] is non-empty, or `SHA-1(pk)` otherwise.
+     */
+    fun computeTarget(publicKeyBytes: ByteArray, salt: ByteArray?): ByteArray {
         require(publicKeyBytes.size == PUBLIC_KEY_SIZE) { "Invalid public key size" }
-        return CryptoUtils.sha1(publicKeyBytes)
+        return if (salt != null && salt.isNotEmpty()) {
+            CryptoUtils.sha1(publicKeyBytes + salt)
+        } else {
+            CryptoUtils.sha1(publicKeyBytes)
+        }
     }
 }

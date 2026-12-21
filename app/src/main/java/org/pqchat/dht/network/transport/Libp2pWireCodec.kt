@@ -18,7 +18,7 @@ import java.nio.charset.StandardCharsets
  * - `/ipfs/kad/1.0.0` Kademlia DHT protobuf messages (`PUT_VALUE`, `GET_VALUE`, `FIND_NODE`, `PING`)
  * - `/libp2p/circuit/relay/0.2.0/hop` and `/libp2p/circuit/relay/0.2.0/stop` reservation & tunneling
  * - `/libp2p/autonat/1.0.0` reachability dial probes
- * - Authenticated 900-byte BEP-44 record envelope bound to `Target == SHA-1(pk)` and Ed25519 signature
+ * - Authenticated 900-byte BEP-44 record envelope bound to `Target == SHA-1(pk [+ salt])` and Ed25519 signature
  *
  * Strictly enforces [MAX_MESSAGE_BYTES] and rigid 900-byte frame bounds on every decode path.
  */
@@ -462,7 +462,7 @@ object Libp2pWireCodec {
     /**
      * Decodes a libp2p BEP-44 record envelope and strictly verifies:
      * 1. Rigid 900-byte frame size
-     * 2. Target == SHA-1(pk)
+     * 2. `Target == SHA-1(pk [+ salt])`
      * 3. Authentic Ed25519 signature over `Bencode.encodeBep44SignData(v, seq, salt)`
      */
     fun decodeAndVerifySignedRecordValue(expectedTarget: ByteArray, raw: ByteArray): DecodedSignedRecord? {
@@ -491,7 +491,7 @@ object Libp2pWireCodec {
         val v = ByteArray(vLen)
         bb.get(v)
 
-        val computedTarget = Ed25519Engine.computeTarget(pk)
+        val computedTarget = Ed25519Engine.computeTarget(pk, salt)
         if (!computedTarget.contentEquals(expectedTarget)) return null
 
         val signData = Bencode.encodeBep44SignData(v, seq, salt)
@@ -537,7 +537,7 @@ object Libp2pWireCodec {
 
     /**
      * Decodes a `PQM1` signed media record envelope carried on `/pqchat/direct/1.0.0` and verifies
-     * its length bounds, `Target == SHA-1(pk)`, and Ed25519 signature over `(salt, seq, v)`.
+     * its length bounds, `Target == SHA-1(pk [+ salt])`, and Ed25519 signature over `(salt, seq, v)`.
      */
     fun decodeAndVerifySignedMediaRecordValue(expectedTarget: ByteArray, raw: ByteArray): DecodedSignedRecord? {
         if (expectedTarget.size != 20) return null
@@ -567,7 +567,7 @@ object Libp2pWireCodec {
         val v = ByteArray(vLen)
         bb.get(v)
 
-        val computedTarget = Ed25519Engine.computeTarget(pk)
+        val computedTarget = Ed25519Engine.computeTarget(pk, salt)
         if (!computedTarget.contentEquals(expectedTarget)) return null
 
         val signData = Bencode.encodeBep44SignData(v, seq, salt)

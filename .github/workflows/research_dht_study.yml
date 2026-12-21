@@ -29,14 +29,32 @@ on:
         default: "25"
         type: string
       transports:
-        description: "Transports included in the campaign"
+        description: "Transports included ('bep44' for public Mainline live campaigns; 'libp2p' or 'both' require persistent external peers in live mode)"
         required: false
-        default: "both"
+        default: "bep44"
         type: choice
         options:
-          - "both"
           - "bep44"
           - "libp2p"
+          - "both"
+      environment:
+        description: "Execution provenance ('live' for public Mainline / persistent overlay; 'testbed' for local multi-node cluster)"
+        required: false
+        default: "live"
+        type: choice
+        options:
+          - "live"
+          - "testbed"
+      libp2p_peers:
+        description: "Comma-separated persistent external libp2p host:port peers (optional; falls back to LIBP2P_PERSISTENT_PEERS secret)"
+        required: false
+        default: ""
+        type: string
+      min_initial_publish_rate:
+        description: "Fail-fast minimum initial publish success ratio per transport (0.0 - 1.0, default: 0.50)"
+        required: false
+        default: "0.50"
+        type: string
       open_pr_to_main:
         description: "Open PR archiving finalized results into docs/measurements/"
         required: false
@@ -68,8 +86,8 @@ jobs:
           cache-gradle: "false"
           pip-requirements: "scripts/requirements-research.txt tools/requirements-e2e.txt tools/threat_sim/requirements.txt"
 
-      - name: Set up Go for Live libp2p Bridge (When Needed)
-        if: inputs.action == 'start' && (inputs.transports == 'both' || inputs.transports == 'libp2p')
+      - name: Set up Go for Local Testbed libp2p Cluster (Testbed Only)
+        if: inputs.action == 'start' && inputs.environment == 'testbed' && (inputs.transports == 'both' || inputs.transports == 'libp2p')
         uses: actions/setup-go@v7
         with:
           go-version-file: tools/libp2p_interop/go.mod
@@ -101,6 +119,10 @@ jobs:
           SAMPLE_MINUTES: ${{ inputs.sample_interval_minutes }}
           COHORT_SIZE: ${{ inputs.cohort_size }}
           TRANSPORTS: ${{ inputs.transports }}
+          ENVIRONMENT: ${{ inputs.environment }}
+          INPUT_LIBP2P_PEERS: ${{ inputs.libp2p_peers }}
+          SECRET_LIBP2P_PEERS: ${{ secrets.LIBP2P_PERSISTENT_PEERS }}
+          MIN_INITIAL_PUBLISH_RATE: ${{ inputs.min_initial_publish_rate }}
           DHT_PROBE_MASTER_SEED: ${{ secrets.DHT_PROBE_MASTER_SEED }}
         run: |
           if [ -z "$DHT_PROBE_MASTER_SEED" ]; then
@@ -109,33 +131,69 @@ jobs:
             fi
           fi
 
+          EFFECTIVE_LIBP2P_PEERS="${INPUT_LIBP2P_PEERS:-$SECRET_LIBP2P_PEERS}"
+          BOOT_PID=""
           BRIDGE_PID=""
           LIBP2P_ARGS=""
+
           if [ "$ACTION" = "start" ] && { [ "$TRANSPORTS" = "both" ] || [ "$TRANSPORTS" = "libp2p" ]; }; then
-            mkdir -p build/libp2p_live
-            (
-              cd tools/libp2p_interop
-              go build -o ../../build/libp2p_live/libp2p-interop-bin .
-            )
-            build/libp2p_live/libp2p-interop-bin --bridge-port 19100 --libp2p-port 19101 > build/libp2p_live/bridge.log 2>&1 &
-            BRIDGE_PID=$!
-            for _ in $(seq 1 40); do
-              if grep -q "READY " build/libp2p_live/bridge.log 2>/dev/null; then
-                break
+            if [ "$ENVIRONMENT" = "live" ]; then
+              # Never launch an ephemeral localhost runner bridge for LIVE longitudinal campaigns:
+              # doing so would erase all DHT state between cron ticks and falsify retention data.
+              if [ -z "$EFFECTIVE_LIBP2P_PEERS" ]; then
+                echo "::error::Live libp2p campaigns require persistent external multi-node cluster peers via input 'libp2p_peers' or secret 'LIBP2P_PERSISTENT_PEERS'. Use transports='bep44' for public Mainline live campaigns or environment='testbed' for local multi-node cluster tests."
+                exit 1
               fi
-              sleep 0.5
-            done
-            if ! grep -q "READY " build/libp2p_live/bridge.log 2>/dev/null; then
-              echo "::error::libp2p interop bridge failed to become ready"
-              cat build/libp2p_live/bridge.log || true
-              exit 1
+              LIBP2P_ARGS="--libp2p-peers $EFFECTIVE_LIBP2P_PEERS"
+            else
+              # Explicit testbed provenance: spin up a 2-peer local go-libp2p Kad-DHT cluster
+              # (tagged TESTBED_LIBP2P, never LIVE).
+              if [ -n "$EFFECTIVE_LIBP2P_PEERS" ]; then
+                LIBP2P_ARGS="--libp2p-peers $EFFECTIVE_LIBP2P_PEERS"
+              else
+                mkdir -p build/libp2p_testbed
+                (
+                  cd tools/libp2p_interop
+                  go build -o ../../build/libp2p_testbed/libp2p-interop-bin .
+                )
+                build/libp2p_testbed/libp2p-interop-bin --bridge-port 19102 --libp2p-port 19101 > build/libp2p_testbed/boot.log 2>&1 &
+                BOOT_PID=$!
+                for _ in $(seq 1 40); do
+                  if grep -q "READY " build/libp2p_testbed/boot.log 2>/dev/null; then
+                    break
+                  fi
+                  sleep 0.5
+                done
+                if ! grep -q "READY " build/libp2p_testbed/boot.log 2>/dev/null; then
+                  echo "::error::testbed libp2p bootstrap node failed to become ready"
+                  cat build/libp2p_testbed/boot.log || true
+                  exit 1
+                fi
+                BOOT_ADDR=$(grep -m1 '^READY ' build/libp2p_testbed/boot.log | sed -E 's/.*libp2p=([^ ]+).*/\1/')
+                build/libp2p_testbed/libp2p-interop-bin --bridge-port 19100 --libp2p-port 19103 --bootstrap "$BOOT_ADDR" > build/libp2p_testbed/bridge.log 2>&1 &
+                BRIDGE_PID=$!
+                for _ in $(seq 1 40); do
+                  if grep -q "READY " build/libp2p_testbed/bridge.log 2>/dev/null; then
+                    break
+                  fi
+                  sleep 0.5
+                done
+                if ! grep -q "READY " build/libp2p_testbed/bridge.log 2>/dev/null; then
+                  echo "::error::testbed libp2p bridge node failed to become ready"
+                  cat build/libp2p_testbed/bridge.log || true
+                  exit 1
+                fi
+                LIBP2P_ARGS="--libp2p-peers 127.0.0.1:19100,127.0.0.1:19102"
+              fi
             fi
-            LIBP2P_ARGS="--libp2p-peers 127.0.0.1:19100"
           fi
 
           cleanup() {
             if [ -n "$BRIDGE_PID" ]; then
               kill "$BRIDGE_PID" >/dev/null 2>&1 || true
+            fi
+            if [ -n "$BOOT_PID" ]; then
+              kill "$BOOT_PID" >/dev/null 2>&1 || true
             fi
           }
           trap cleanup EXIT
@@ -155,7 +213,8 @@ jobs:
                 --sample-interval-minutes "$SAMPLE_MINUTES" \
                 --cohort-size "$COHORT_SIZE" \
                 --transports "$TRANSPORTS" \
-                --environment live \
+                --environment "$ENVIRONMENT" \
+                --min-initial-publish-rate "$MIN_INITIAL_PUBLISH_RATE" \
                 $LIBP2P_ARGS \
                 --github-output "$GITHUB_OUTPUT"
               ;;

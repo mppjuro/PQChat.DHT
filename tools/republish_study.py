@@ -871,16 +871,36 @@ def analyze_longitudinal_campaign(
     obs_sha = hashlib.sha256(obs_bytes).hexdigest()
     rep_sha = hashlib.sha256(rep_bytes).hexdigest()
 
-    obs_rows: List[Dict[str, Any]] = list(csv.DictReader(obs_path.open("r", encoding="utf-8"))) if obs_path.exists() else []
-    rep_rows: List[Dict[str, Any]] = list(csv.DictReader(rep_path.open("r", encoding="utf-8"))) if rep_path.exists() else []
+    if obs_path.exists():
+        with obs_path.open("r", encoding="utf-8") as fh:
+            all_obs_rows: List[Dict[str, Any]] = list(csv.DictReader(fh))
+    else:
+        all_obs_rows = []
+    if rep_path.exists():
+        with rep_path.open("r", encoding="utf-8") as fh:
+            all_rep_rows: List[Dict[str, Any]] = list(csv.DictReader(fh))
+    else:
+        all_rep_rows = []
+
+    # Strictly scope analysis to the active/finalized campaign_id so previous aborted runs never mix in.
+    obs_rows: List[Dict[str, Any]] = [r for r in all_obs_rows if str(r.get("campaign_id", "")) == campaign_id]
+    rep_rows: List[Dict[str, Any]] = [r for r in all_rep_rows if str(r.get("campaign_id", "")) == campaign_id]
 
     max_elapsed = max((float(r.get("elapsed_hours", 0.0)) for r in obs_rows), default=float(state.get("duration_days", 7.0)) * 24.0)
     duration_days_actual = max(1e-6, max_elapsed / 24.0)
+
+    state_data_sources: Dict[str, str] = dict(state.get("data_sources") or {})
+    for row in obs_rows:
+        tr = str(row.get("transport", ""))
+        ds = str(row.get("data_source", "")).strip()
+        if tr and ds and tr not in state_data_sources:
+            state_data_sources[tr] = ds
 
     # Copy canonical raw CSV snapshots into output_dir if writing outside state_dir.
     manifest = {
         "campaign_id": campaign_id,
         "environment": state.get("environment", "live"),
+        "data_sources": state_data_sources,
         "start_utc": state.get("start_utc"),
         "end_utc": state.get("end_utc"),
         "completed_utc": state.get("completed_utc"),
@@ -890,9 +910,11 @@ def analyze_longitudinal_campaign(
         "observations_file": obs_path.name,
         "observations_sha256": obs_sha,
         "observation_rows": len(obs_rows),
+        "ignored_other_campaign_observation_rows": len(all_obs_rows) - len(obs_rows),
         "republish_events_file": rep_path.name,
         "republish_events_sha256": rep_sha,
         "republish_rows": len(rep_rows),
+        "ignored_other_campaign_republish_rows": len(all_rep_rows) - len(rep_rows),
     }
     (out_dir / "campaign_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
@@ -947,6 +969,7 @@ def analyze_longitudinal_campaign(
             {
                 "cohort_id": cohort_id,
                 "transport": transport,
+                "data_source": state_data_sources.get(transport, str(sample0.get("data_source", state.get("environment", "live")))),
                 "strategy": strategy,
                 "republish_interval_hours": interval_h,
                 "rs_k": rs_k,
@@ -1078,9 +1101,10 @@ def analyze_longitudinal_campaign(
         f"# Longitudinal DHT Study Report: `{campaign_id}`",
         "",
         f"- **Environment:** `{manifest['environment']}`",
+        f"- **Data Sources:** `{json.dumps(manifest['data_sources'], sort_keys=True)}`",
         f"- **Window:** `{manifest['start_utc']}` -> `{manifest['completed_utc'] or manifest['end_utc']}` (`{max_elapsed:.2f} h` observed)",
-        f"- **Observations:** `{manifest['observation_rows']}` rows (`sha256:{obs_sha[:12]}...`)",
-        f"- **Republish Events:** `{manifest['republish_rows']}` rows (`sha256:{rep_sha[:12]}...`)",
+        f"- **Observations:** `{manifest['observation_rows']}` rows (`ignored_other_campaigns={manifest['ignored_other_campaign_observation_rows']}`, `sha256:{obs_sha[:12]}...`)",
+        f"- **Republish Events:** `{manifest['republish_rows']}` rows (`ignored_other_campaigns={manifest['ignored_other_campaign_republish_rows']}`, `sha256:{rep_sha[:12]}...`)",
         "",
         "## Control Cohorts (No Republishing)",
         "",

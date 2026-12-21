@@ -36,6 +36,7 @@ try:
         LiveDhtClient,
         LiveLibp2pProbeClient,
         MockDhtCluster,
+        _is_private_or_loopback_host,
         bencode,
         derive_probe_material,
         ed25519,
@@ -51,6 +52,7 @@ except ImportError:
         LiveDhtClient,
         LiveLibp2pProbeClient,
         MockDhtCluster,
+        _is_private_or_loopback_host,
         bencode,
         derive_probe_material,
         ed25519,
@@ -82,6 +84,7 @@ FORBIDDEN_STATE_KEYS: Tuple[str, ...] = (
 #: CSV schema for periodic slot/message availability observations.
 OBSERVATION_CSV_FIELDS: List[str] = [
     "campaign_id",
+    "data_source",
     "probe_utc",
     "scheduled_utc",
     "elapsed_hours",
@@ -109,6 +112,7 @@ OBSERVATION_CSV_FIELDS: List[str] = [
 #: CSV schema for owner and BlindRepublishPool republish operations.
 REPUBLISH_CSV_FIELDS: List[str] = [
     "campaign_id",
+    "data_source",
     "event_utc",
     "elapsed_hours",
     "cohort_id",
@@ -127,6 +131,9 @@ REPUBLISH_CSV_FIELDS: List[str] = [
     "queries_sent",
     "error",
 ]
+
+#: Default minimum initial publish success rate required before activating a campaign.
+DEFAULT_MIN_INITIAL_PUBLISH_RATE: float = 0.50
 
 #: Approximate KRPC/libp2p query overhead per slot GET/PUT operation (bytes).
 ESTIMATED_GET_QUERY_BYTES: int = 384
@@ -191,12 +198,51 @@ def format_utc(dt: datetime) -> str:
 
 def resolve_transports(transports_arg: str) -> List[str]:
     """Expand ``both``, ``bep44``, or ``libp2p`` into concrete transport names."""
-    normalized = (transports_arg or "both").strip().lower()
+    normalized = (transports_arg or "bep44").strip().lower()
     if normalized == "both":
         return ["bep44", "libp2p"]
     if normalized in ("bep44", "libp2p"):
         return [normalized]
     raise ValueError(f"Unsupported transports value: {transports_arg!r}")
+
+
+def resolve_transport_data_source(environment: str, transport: str) -> str:
+    """Return an explicit data-provenance tag distinguishing live, overlay, testbed, and simulated runs."""
+    env_norm = (environment or "live").strip().lower()
+    tr_norm = (transport or "bep44").strip().lower()
+    if env_norm == "simulated":
+        return "SIMULATED"
+    if env_norm == "testbed":
+        return "TESTBED_BEP44" if tr_norm == "bep44" else "TESTBED_LIBP2P"
+    if env_norm == "live":
+        return "LIVE_MAINLINE_BEP44" if tr_norm == "bep44" else "LIVE_LIBP2P_OVERLAY"
+    raise ValueError(f"Unsupported campaign environment: {environment!r}")
+
+
+def validate_campaign_transport_config(
+    environment: str,
+    transports: Sequence[str],
+    libp2p_peers: Sequence[Tuple[str, int]],
+) -> None:
+    """
+    Validate that live multi-day libp2p campaigns never target ephemeral loopback bridges.
+
+    In ``environment == 'live'``, ``libp2p`` requires explicit non-loopback persistent overlay
+    endpoints; local ephemeral ``127.0.0.1`` bridges are restricted to ``environment == 'testbed'``.
+    """
+    env_norm = (environment or "live").strip().lower()
+    if env_norm == "live" and "libp2p" in transports:
+        if not libp2p_peers:
+            raise ValueError(
+                "Live Tier-4 libp2p campaigns require persistent external --libp2p-peers endpoints. "
+                "Use --transports bep44 for public Mainline DHT or --environment testbed for a local cluster."
+            )
+        if any(_is_private_or_loopback_host(host) for host, _ in libp2p_peers):
+            raise ValueError(
+                "Refusing to run a 'live' longitudinal libp2p campaign against loopback/private peers "
+                f"({libp2p_peers}); ephemeral runner processes reset between ticks. "
+                "Use --environment testbed for a local multi-node cluster or supply persistent public overlay peers."
+            )
 
 
 def select_cohorts(cohort_ids: Optional[Sequence[str]] = None) -> List[CohortSpec]:
@@ -648,7 +694,7 @@ async def start_campaign(
     duration_days: float = 7.0,
     sample_interval_minutes: float = 30.0,
     cohort_size: int = 20,
-    transports_arg: str = "both",
+    transports_arg: str = "bep44",
     environment: str = "live",
     campaign_id: Optional[str] = None,
     master_seed_hex: Optional[str] = None,
@@ -658,11 +704,15 @@ async def start_campaign(
     cohort_ids: Optional[Sequence[str]] = None,
     now_utc: Optional[datetime] = None,
     clients_override: Optional[Dict[str, Any]] = None,
+    min_initial_publish_rate: float = DEFAULT_MIN_INITIAL_PUBLISH_RATE,
 ) -> Dict[str, Any]:
-    """Initialize a longitudinal campaign, publish initial cohorts, and write state + CSVs."""
+    """Initialize a longitudinal campaign, publish initial cohorts, enforce fail-fast, and write state + CSVs."""
     start_dt = now_utc or datetime.now(timezone.utc)
     cid = campaign_id or f"dht-study-{start_dt.strftime('%Y%m%dT%H%M%SZ')}-{secrets.token_hex(3)}"
     transports = resolve_transports(transports_arg)
+    if clients_override is None:
+        validate_campaign_transport_config(environment, transports, libp2p_peers)
+    data_sources = {t: resolve_transport_data_source(environment, t) for t in transports}
     cohorts = select_cohorts(cohort_ids)
     master_seed = (
         bytes.fromhex(master_seed_hex)
@@ -694,7 +744,9 @@ async def start_campaign(
     try:
         for pub_slot, run_slot in zip(public_slots, runtime_slots):
             await limiter.wait()
-            client = clients[pub_slot["transport"]]
+            transport_name = pub_slot["transport"]
+            slot_source = data_sources[transport_name]
+            client = clients[transport_name]
             payload = run_slot["initial_payload"]
             salt = run_slot["salt"]
             target = run_slot["target"]
@@ -720,12 +772,13 @@ async def start_campaign(
             republish_rows.append(
                 {
                     "campaign_id": cid,
+                    "data_source": slot_source,
                     "event_utc": format_utc(start_dt),
                     "elapsed_hours": "0.0000",
                     "cohort_id": pub_slot["cohort_id"],
                     "strategy": "initial_publish",
                     "republish_interval_hours": pub_slot["republish_interval_hours"],
-                    "transport": pub_slot["transport"],
+                    "transport": transport_name,
                     "record_id": pub_slot["record_id"],
                     "msg_id": pub_slot["msg_id"],
                     "slot_index": pub_slot["slot_index"],
@@ -742,6 +795,7 @@ async def start_campaign(
             observation_rows.append(
                 {
                     "campaign_id": cid,
+                    "data_source": slot_source,
                     "probe_utc": format_utc(start_dt),
                     "scheduled_utc": format_utc(start_dt),
                     "elapsed_hours": "0.0000",
@@ -751,7 +805,7 @@ async def start_campaign(
                     "republish_interval_hours": pub_slot["republish_interval_hours"],
                     "rs_k": pub_slot["rs_k"],
                     "rs_n": pub_slot["rs_n"],
-                    "transport": pub_slot["transport"],
+                    "transport": transport_name,
                     "record_id": pub_slot["record_id"],
                     "msg_id": pub_slot["msg_id"],
                     "slot_index": pub_slot["slot_index"],
@@ -771,6 +825,27 @@ async def start_campaign(
             for client in clients.values():
                 client.close()
 
+    # Fail-fast guard: abort startup before persisting state if initial publish rate is below threshold.
+    initial_publish_summary: Dict[str, Dict[str, Any]] = {}
+    for transport_name in transports:
+        t_slots = [s for s in public_slots if s["transport"] == transport_name]
+        ok_cnt = sum(1 for s in t_slots if s["initial_publish_ok"])
+        tot_cnt = len(t_slots)
+        rate = (ok_cnt / tot_cnt) if tot_cnt else 0.0
+        initial_publish_summary[transport_name] = {
+            "data_source": data_sources[transport_name],
+            "ok": ok_cnt,
+            "total": tot_cnt,
+            "rate": round(rate, 4),
+        }
+        if min_initial_publish_rate > 0.0 and rate < float(min_initial_publish_rate):
+            raise RuntimeError(
+                f"Initial publish fail-fast triggered for transport '{transport_name}' "
+                f"({data_sources[transport_name]}): {ok_cnt}/{tot_cnt} ({rate * 100.0:.1f}%) "
+                f"< minimum required {float(min_initial_publish_rate) * 100.0:.1f}%. "
+                "Campaign was NOT activated."
+            )
+
     # Recompute initial msg_recoverable across multi-slot RS cohorts.
     msg_alive_counts: Dict[str, int] = {}
     for row in observation_rows:
@@ -785,11 +860,14 @@ async def start_campaign(
     next_sample_dt = start_dt + timedelta(minutes=float(sample_interval_minutes))
 
     state: Dict[str, Any] = {
-        "schema_version": 1,
+        "schema_version": 2,
         "active": True,
         "status": "running",
         "campaign_id": cid,
         "environment": environment,
+        "data_sources": data_sources,
+        "initial_publish_summary": initial_publish_summary,
+        "libp2p_peers": [f"{h}:{p}" for h, p in libp2p_peers],
         "start_utc": format_utc(start_dt),
         "end_utc": format_utc(end_dt),
         "duration_days": float(duration_days),
@@ -823,6 +901,8 @@ async def tick_campaign(
     """
     Evaluate campaign schedule and execute at most one probe + republish cycle if due.
 
+    Executes Phase 1 (Probe all tracked slots to measure true pre-renewal survival)
+    strictly BEFORE Phase 2 (Republish due owner and BlindRepublishPool slots).
     Exits immediately without network calls when no campaign is active or when
     ``now_utc < next_sample_utc`` unless ``force_sample=True``.
     """
@@ -843,7 +923,16 @@ async def tick_campaign(
     assert state is not None
     cid = state["campaign_id"]
     environment = state.get("environment", "live")
-    transports = state.get("transports", ["bep44", "libp2p"])
+    transports = state.get("transports", ["bep44"])
+    state_sources = state.get("data_sources") or {
+        t: resolve_transport_data_source(environment, t) for t in transports
+    }
+    effective_libp2p_peers = list(libp2p_peers) if libp2p_peers else _parse_host_port_list(
+        ",".join(state.get("libp2p_peers", []))
+    )
+    if clients_override is None:
+        validate_campaign_transport_config(environment, transports, effective_libp2p_peers)
+
     qps = float(state.get("qps", 4.0))
     start_dt = parse_utc(state["start_utc"])
     scheduled_dt = parse_utc(state["next_sample_utc"])
@@ -865,7 +954,7 @@ async def tick_campaign(
         transports=transports,
         qps=qps,
         bootstrap_nodes=bootstrap_nodes,
-        libp2p_peers=libp2p_peers,
+        libp2p_peers=effective_libp2p_peers,
     )
 
     observation_rows: List[Dict[str, Any]] = []
@@ -873,102 +962,14 @@ async def tick_campaign(
     msg_slots_alive: Dict[str, int] = {}
 
     try:
-        # Phase 1: Execute due republishes (both owner and BlindRepublishPool) before/with probing.
-        for pub_slot in state["slots"]:
-            strategy = pub_slot.get("strategy", "none")
-            if strategy not in ("owner", "blind_pool"):
-                continue
-            if not is_republish_due(pub_slot.get("next_republish_utc"), check_utc):
-                continue
-
-            await limiter.wait()
-            event_dt = datetime.now(timezone.utc) if now_utc is None else check_utc
-            elapsed_h = max(0.0, (event_dt - start_dt).total_seconds() / 3600.0)
-            client = clients[pub_slot["transport"]]
-            rt = _reconstruct_runtime_slot(pub_slot, cid, master_seed)
-            ok = False
-            latency_ms = 0.0
-            stored = 0
-            err_msg = ""
-            seq_used = int(pub_slot["current_seq"])
-
-            try:
-                if strategy == "owner":
-                    if not rt["sk"]:
-                        raise RuntimeError("Owner republish requires DHT_PROBE_MASTER_SEED")
-                    seq_used = int(pub_slot["current_seq"]) + 1
-                    new_payload = build_slot_payload(
-                        campaign_id=cid,
-                        cohort_id=pub_slot["cohort_id"],
-                        transport=pub_slot["transport"],
-                        record_id=int(pub_slot["record_id"]),
-                        slot_index=int(pub_slot["slot_index"]),
-                        seq=seq_used,
-                    )
-                    if environment == "simulated":
-                        ok, latency_ms, stored = await client.put_record(
-                            rt["target"], rt["pk"], rt["sk"], new_payload, seq_used, salt=rt["salt"], timestamp_utc=event_dt
-                        )
-                    else:
-                        ok, latency_ms, stored = await client.put_record(
-                            rt["target"], rt["pk"], rt["sk"], new_payload, seq_used, salt=rt["salt"]
-                        )
-                    if ok:
-                        pub_slot["current_seq"] = seq_used
-                        pub_slot["expected_sha256"] = hashlib.sha256(new_payload).hexdigest()
-                else:
-                    # BlindRepublishPool re-broadcasts the original presigned payload + signature.
-                    presigned_payload = rt["payload"]
-                    presigned_sig = rt["presigned_sig"]
-                    if not presigned_payload or not presigned_sig:
-                        raise RuntimeError("Missing presigned payload/signature for blind_pool slot")
-                    if environment == "simulated":
-                        ok, latency_ms, stored = await client.put_presigned_record(
-                            rt["target"], rt["pk"], presigned_sig, presigned_payload, seq_used, salt=rt["salt"], timestamp_utc=event_dt
-                        )
-                    else:
-                        ok, latency_ms, stored = await client.put_presigned_record(
-                            rt["target"], rt["pk"], presigned_sig, presigned_payload, seq_used, salt=rt["salt"]
-                        )
-            except Exception as exc:
-                err_msg = str(exc)
-
-            if ok:
-                pub_slot["last_put_utc"] = format_utc(event_dt)
-            pub_slot["next_republish_utc"] = advance_next_republish_utc(
-                pub_slot["next_republish_utc"],
-                check_utc,
-                float(pub_slot["republish_interval_hours"]),
-            )
-            republish_rows.append(
-                {
-                    "campaign_id": cid,
-                    "event_utc": format_utc(event_dt),
-                    "elapsed_hours": f"{elapsed_h:.4f}",
-                    "cohort_id": pub_slot["cohort_id"],
-                    "strategy": strategy,
-                    "republish_interval_hours": pub_slot["republish_interval_hours"],
-                    "transport": pub_slot["transport"],
-                    "record_id": pub_slot["record_id"],
-                    "msg_id": pub_slot["msg_id"],
-                    "slot_index": pub_slot["slot_index"],
-                    "target_hex": pub_slot["target_hex"],
-                    "new_seq": seq_used,
-                    "success": int(bool(ok)),
-                    "latency_ms": f"{latency_ms:.2f}",
-                    "nodes_stored": stored,
-                    "bytes_sent": ESTIMATED_PUT_WIRE_BYTES,
-                    "queries_sent": max(1, stored),
-                    "error": err_msg,
-                }
-            )
-
-        # Phase 2: Probe every tracked slot in the network with exact actual UTC timestamp.
+        # Phase 1: Probe every tracked slot BEFORE republishing to observe true pre-renewal survival.
         for pub_slot in state["slots"]:
             await limiter.wait()
             probe_dt = datetime.now(timezone.utc) if now_utc is None else check_utc
             elapsed_h = max(0.0, (probe_dt - start_dt).total_seconds() / 3600.0)
-            client = clients[pub_slot["transport"]]
+            transport_name = pub_slot["transport"]
+            slot_source = state_sources.get(transport_name, resolve_transport_data_source(environment, transport_name))
+            client = clients[transport_name]
             rt = _reconstruct_runtime_slot(pub_slot, cid, master_seed=None)
             alive = False
             latency_ms = 0.0
@@ -1004,6 +1005,7 @@ async def tick_campaign(
             observation_rows.append(
                 {
                     "campaign_id": cid,
+                    "data_source": slot_source,
                     "probe_utc": format_utc(probe_dt),
                     "scheduled_utc": format_utc(scheduled_dt),
                     "elapsed_hours": f"{elapsed_h:.4f}",
@@ -1013,7 +1015,7 @@ async def tick_campaign(
                     "republish_interval_hours": pub_slot["republish_interval_hours"],
                     "rs_k": pub_slot["rs_k"],
                     "rs_n": pub_slot["rs_n"],
-                    "transport": pub_slot["transport"],
+                    "transport": transport_name,
                     "record_id": pub_slot["record_id"],
                     "msg_id": pub_slot["msg_id"],
                     "slot_index": pub_slot["slot_index"],
@@ -1028,6 +1030,100 @@ async def tick_campaign(
                     "error": err_msg,
                 }
             )
+
+        # Phase 2: Execute due republishes (owner and BlindRepublishPool) AFTER probing.
+        if action != "finalize_due":
+            for pub_slot in state["slots"]:
+                strategy = pub_slot.get("strategy", "none")
+                if strategy not in ("owner", "blind_pool"):
+                    continue
+                if not is_republish_due(pub_slot.get("next_republish_utc"), check_utc):
+                    continue
+
+                await limiter.wait()
+                event_dt = datetime.now(timezone.utc) if now_utc is None else check_utc
+                elapsed_h = max(0.0, (event_dt - start_dt).total_seconds() / 3600.0)
+                transport_name = pub_slot["transport"]
+                slot_source = state_sources.get(transport_name, resolve_transport_data_source(environment, transport_name))
+                client = clients[transport_name]
+                rt = _reconstruct_runtime_slot(pub_slot, cid, master_seed)
+                ok = False
+                latency_ms = 0.0
+                stored = 0
+                err_msg = ""
+                seq_used = int(pub_slot["current_seq"])
+
+                try:
+                    if strategy == "owner":
+                        if not rt["sk"]:
+                            raise RuntimeError("Owner republish requires DHT_PROBE_MASTER_SEED")
+                        seq_used = int(pub_slot["current_seq"]) + 1
+                        new_payload = build_slot_payload(
+                            campaign_id=cid,
+                            cohort_id=pub_slot["cohort_id"],
+                            transport=transport_name,
+                            record_id=int(pub_slot["record_id"]),
+                            slot_index=int(pub_slot["slot_index"]),
+                            seq=seq_used,
+                        )
+                        if environment == "simulated":
+                            ok, latency_ms, stored = await client.put_record(
+                                rt["target"], rt["pk"], rt["sk"], new_payload, seq_used, salt=rt["salt"], timestamp_utc=event_dt
+                            )
+                        else:
+                            ok, latency_ms, stored = await client.put_record(
+                                rt["target"], rt["pk"], rt["sk"], new_payload, seq_used, salt=rt["salt"]
+                            )
+                        if ok:
+                            pub_slot["current_seq"] = seq_used
+                            pub_slot["expected_sha256"] = hashlib.sha256(new_payload).hexdigest()
+                    else:
+                        # BlindRepublishPool re-broadcasts the original presigned payload + signature.
+                        presigned_payload = rt["payload"]
+                        presigned_sig = rt["presigned_sig"]
+                        if not presigned_payload or not presigned_sig:
+                            raise RuntimeError("Missing presigned payload/signature for blind_pool slot")
+                        if environment == "simulated":
+                            ok, latency_ms, stored = await client.put_presigned_record(
+                                rt["target"], rt["pk"], presigned_sig, presigned_payload, seq_used, salt=rt["salt"], timestamp_utc=event_dt
+                            )
+                        else:
+                            ok, latency_ms, stored = await client.put_presigned_record(
+                                rt["target"], rt["pk"], presigned_sig, presigned_payload, seq_used, salt=rt["salt"]
+                            )
+                except Exception as exc:
+                    err_msg = str(exc)
+
+                if ok:
+                    pub_slot["last_put_utc"] = format_utc(event_dt)
+                pub_slot["next_republish_utc"] = advance_next_republish_utc(
+                    pub_slot["next_republish_utc"],
+                    check_utc,
+                    float(pub_slot["republish_interval_hours"]),
+                )
+                republish_rows.append(
+                    {
+                        "campaign_id": cid,
+                        "data_source": slot_source,
+                        "event_utc": format_utc(event_dt),
+                        "elapsed_hours": f"{elapsed_h:.4f}",
+                        "cohort_id": pub_slot["cohort_id"],
+                        "strategy": strategy,
+                        "republish_interval_hours": pub_slot["republish_interval_hours"],
+                        "transport": transport_name,
+                        "record_id": pub_slot["record_id"],
+                        "msg_id": pub_slot["msg_id"],
+                        "slot_index": pub_slot["slot_index"],
+                        "target_hex": pub_slot["target_hex"],
+                        "new_seq": seq_used,
+                        "success": int(bool(ok)),
+                        "latency_ms": f"{latency_ms:.2f}",
+                        "nodes_stored": stored,
+                        "bytes_sent": ESTIMATED_PUT_WIRE_BYTES,
+                        "queries_sent": max(1, stored),
+                        "error": err_msg,
+                    }
+                )
     finally:
         if own_clients:
             for client in clients.values():
@@ -1128,17 +1224,27 @@ def get_campaign_status(state_dir: Path, now_utc: Optional[datetime] = None) -> 
     if state is None:
         return {"active": False, "status": "none", "action_due": "noop_no_campaign"}
 
+    cid = state["campaign_id"]
     obs_path = state_dir / "observations.csv"
     rep_path = state_dir / "republish_events.csv"
-    obs_rows = max(0, sum(1 for _ in obs_path.open("r", encoding="utf-8")) - 1) if obs_path.exists() else 0
-    rep_rows = max(0, sum(1 for _ in rep_path.open("r", encoding="utf-8")) - 1) if rep_path.exists() else 0
+    obs_rows = (
+        sum(1 for row in csv.DictReader(obs_path.open("r", encoding="utf-8")) if row.get("campaign_id") == cid)
+        if obs_path.exists()
+        else 0
+    )
+    rep_rows = (
+        sum(1 for row in csv.DictReader(rep_path.open("r", encoding="utf-8")) if row.get("campaign_id") == cid)
+        if rep_path.exists()
+        else 0
+    )
     start_dt = parse_utc(state["start_utc"])
     elapsed_hours = max(0.0, (ref_now - start_dt).total_seconds() / 3600.0)
     return {
-        "campaign_id": state["campaign_id"],
+        "campaign_id": cid,
         "active": bool(state.get("active", False)),
         "status": state.get("status", "unknown"),
         "environment": state.get("environment", "unknown"),
+        "data_sources": state.get("data_sources", {}),
         "start_utc": state["start_utc"],
         "end_utc": state["end_utc"],
         "next_sample_utc": state["next_sample_utc"],
@@ -1181,12 +1287,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_start.add_argument("--duration-days", type=float, default=7.0, help="Campaign duration in days (default: 7)")
     p_start.add_argument("--sample-interval-minutes", type=float, default=30.0, help="Sampling interval in minutes (default: 30)")
     p_start.add_argument("--cohort-size", type=int, default=20, help="Records per cohort/transport")
-    p_start.add_argument("--transports", choices=["both", "bep44", "libp2p"], default="both")
+    p_start.add_argument("--transports", choices=["both", "bep44", "libp2p"], default="bep44")
     p_start.add_argument("--environment", choices=["live", "testbed", "simulated"], default="live")
     p_start.add_argument("--campaign-id", default=None)
     p_start.add_argument("--qps", type=float, default=4.0, help="Max DHT requests per second")
+    p_start.add_argument(
+        "--min-initial-publish-rate",
+        type=float,
+        default=DEFAULT_MIN_INITIAL_PUBLISH_RATE,
+        help="Minimum initial publish success fraction required to activate campaign (default: 0.50)",
+    )
     p_start.add_argument("--bootstrap-nodes", default="", help="Comma-separated BEP-44 host:port list")
-    p_start.add_argument("--libp2p-peers", default="", help="Comma-separated libp2p bridge host:port list")
+    p_start.add_argument("--libp2p-peers", default="", help="Comma-separated persistent libp2p bridge host:port list")
     p_start.add_argument("--github-output", default=None)
 
     p_tick = sub.add_parser("tick", help="Run a scheduled cron tick if due")
@@ -1227,6 +1339,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 qps=args.qps,
                 bootstrap_nodes=_parse_host_port_list(args.bootstrap_nodes),
                 libp2p_peers=_parse_host_port_list(args.libp2p_peers),
+                min_initial_publish_rate=float(args.min_initial_publish_rate),
             )
         )
         print(json.dumps({"campaign_id": state["campaign_id"], "status": state["status"], "slots": len(state["slots"])}, indent=2))

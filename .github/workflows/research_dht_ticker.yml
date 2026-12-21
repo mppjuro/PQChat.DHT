@@ -34,6 +34,7 @@ jobs:
       reason: ${{ steps.gate.outputs.reason }}
       campaign_id: ${{ steps.gate.outputs.campaign_id }}
       transports: ${{ steps.gate.outputs.transports }}
+      environment: ${{ steps.gate.outputs.environment }}
     steps:
       - name: Shallow Checkout research-campaign-state
         id: state_checkout
@@ -55,6 +56,7 @@ jobs:
               echo "reason=no_campaign_state"
               echo "campaign_id="
               echo "transports="
+              echo "environment="
             } >> "$GITHUB_OUTPUT"
             echo "No active campaign_state.json found; exiting immediately."
             exit 0
@@ -88,7 +90,8 @@ jobs:
               fh.write(f"reason={action}\n")
               fh.write(f"campaign_id={state.get('campaign_id', '')}\n")
               fh.write(f"transports={','.join(state.get('transports', []))}\n")
-          print(f"Ticker gate decision: action={action}, run_tick={run_tick}")
+              fh.write(f"environment={state.get('environment', 'live')}\n")
+          print(f"Ticker gate decision: action={action}, run_tick={run_tick}, env={state.get('environment', 'live')}")
           EOF
 
   execute-tick:
@@ -113,13 +116,6 @@ jobs:
         if: needs.preflight.outputs.reason == 'finalize_due'
         run: python3 -m pip install -r scripts/requirements-research.txt -r tools/threat_sim/requirements.txt
 
-      - name: Set up Go for libp2p Bridge (When libp2p Enabled)
-        if: contains(needs.preflight.outputs.transports, 'libp2p')
-        uses: actions/setup-go@v7
-        with:
-          go-version-file: tools/libp2p_interop/go.mod
-          cache-dependency-path: tools/libp2p_interop/go.sum
-
       - name: Attach research-campaign-state Worktree
         run: |
           git config user.name "github-actions[bot]"
@@ -132,37 +128,17 @@ jobs:
         env:
           FORCE_SAMPLE: ${{ inputs.force_sample }}
           TRANSPORTS: ${{ needs.preflight.outputs.transports }}
+          ENVIRONMENT: ${{ needs.preflight.outputs.environment }}
+          SECRET_LIBP2P_PEERS: ${{ secrets.LIBP2P_PERSISTENT_PEERS }}
           DHT_PROBE_MASTER_SEED: ${{ secrets.DHT_PROBE_MASTER_SEED }}
         run: |
-          BRIDGE_PID=""
+          # Never spin up an ephemeral localhost libp2p node during cron ticks:
+          # multi-tick libp2p campaigns must connect to a persistent multi-node cluster
+          # stored in campaign_state.json or LIBP2P_PERSISTENT_PEERS.
           LIBP2P_ARGS=""
-          if [[ "$TRANSPORTS" == *"libp2p"* ]]; then
-            mkdir -p build/libp2p_tick
-            (
-              cd tools/libp2p_interop
-              go build -o ../../build/libp2p_tick/libp2p-interop-bin .
-            )
-            build/libp2p_tick/libp2p-interop-bin --bridge-port 19100 --libp2p-port 19101 > build/libp2p_tick/bridge.log 2>&1 &
-            BRIDGE_PID=$!
-            for _ in $(seq 1 40); do
-              if grep -q "READY " build/libp2p_tick/bridge.log 2>/dev/null; then
-                break
-              fi
-              sleep 0.5
-            done
-            if ! grep -q "READY " build/libp2p_tick/bridge.log 2>/dev/null; then
-              echo "::error::libp2p interop bridge failed to become ready"
-              cat build/libp2p_tick/bridge.log || true
-              exit 1
-            fi
-            LIBP2P_ARGS="--libp2p-peers 127.0.0.1:19100"
+          if [[ "$TRANSPORTS" == *"libp2p"* ]] && [ -n "$SECRET_LIBP2P_PEERS" ]; then
+            LIBP2P_ARGS="--libp2p-peers $SECRET_LIBP2P_PEERS"
           fi
-          cleanup() {
-            if [ -n "$BRIDGE_PID" ]; then
-              kill "$BRIDGE_PID" >/dev/null 2>&1 || true
-            fi
-          }
-          trap cleanup EXIT
 
           FORCE_FLAG=""
           if [ "$FORCE_SAMPLE" = "true" ]; then

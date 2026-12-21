@@ -240,4 +240,149 @@ class HistoricalTtlSamplerTest {
         assertEquals(RepublishMode.CROWD_REPUBLISH, extraSample!!.republishMode)
         assertEquals(1.0, extraSample.replicaSurvivalRatio, 0.001)
     }
+
+    @Test
+    fun `test calibration triplet on DualStackDhtClient injects all three arms without short-circuit`() = runBlocking {
+        val savedLoopback = DhtLeafNode.isTestLoopbackMode
+        DhtLeafNode.isTestLoopbackMode = true
+        try {
+            val primary = ResearchTelemetryManagerTest.MockDhtClient()
+            val secondary = ResearchTelemetryManagerTest.MockDhtClient()
+            val dual = org.pqchat.dht.network.transport.DualStackDhtClient(primary, secondary)
+            val pool = org.pqchat.dht.traffic.BlindRepublishPool()
+            val sampler = HistoricalTtlSampler(
+                dhtClient = dual,
+                onSampleRecorded = { recordedSamples.add(it) },
+                blindRepublishPool = pool
+            )
+
+            val ok = sampler.injectCalibrationProbeTriplet()
+            assertTrue("Dual-stack triplet injection must succeed", ok)
+            assertEquals("All 6 calibration arms (3 Mainline + 3 libp2p) must be registered", 6, sampler.getTrackedCount())
+            assertEquals("Primary Mainline backend must receive all 3 arms", 3, primary.storedItems.size)
+            assertEquals("Secondary libp2p backend must receive all 3 arms", 3, secondary.storedItems.size)
+            assertEquals("Both CROWD_REPUBLISH arms must be cached in BlindRepublishPool", 2, pool.size())
+
+            val probed = sampler.executeSamplingPass(System.currentTimeMillis() + 15 * 60 * 1000L, "sess_ds_triplet")
+            assertEquals(6, probed)
+            val mainlineModes = recordedSamples.filter { it.transportBackend == "MAINLINE_BEP44" }.map { it.republishMode }.toSet()
+            val libp2pModes = recordedSamples.filter { it.transportBackend == "LIBP2P_KADEMLIA" }.map { it.republishMode }.toSet()
+            val expectedModes = setOf(RepublishMode.NO_REPUBLISH, RepublishMode.OWN_REPUBLISH, RepublishMode.CROWD_REPUBLISH)
+            assertEquals(expectedModes, mainlineModes)
+            assertEquals(expectedModes, libp2pModes)
+        } finally {
+            DhtLeafNode.isTestLoopbackMode = savedLoopback
+        }
+    }
+
+    @Test
+    fun `test calibration OWN_REPUBLISH and CROWD_REPUBLISH periodically renew after probe phase while NO_REPUBLISH decays`() = runBlocking {
+        val opLog = mutableListOf<String>()
+        val publishedSeqsByPrefix = mutableMapOf<String, MutableList<Long>>()
+        var nowMs = 1_000_000L
+
+        val spyClient = object : DhtClient by mockDhtClient {
+            override suspend fun getMutable(
+                target: ByteArray,
+                salt: ByteArray?,
+                skipLocalStore: Boolean,
+                timeoutMs: Long,
+                probeAllReplicas: Boolean,
+                minSeq: Long
+            ): DhtLeafNode.MutableItem? {
+                opLog.add("GET:${CryptoUtils.toHex(target).take(8)}")
+                return mockDhtClient.getMutable(target, salt, skipLocalStore, timeoutMs, probeAllReplicas, minSeq)
+            }
+
+            override suspend fun putMutablePreSigned(
+                target: ByteArray,
+                v: ByteArray,
+                seq: Long,
+                salt: ByteArray?,
+                pk: ByteArray,
+                sig: ByteArray,
+                skipLocalStore: Boolean
+            ): Boolean {
+                // Verify every pre-signed calibration publish has an authentic Ed25519 signature and target
+                assertTrue(
+                    "Pre-signed calibration record must match SHA-1(pk)",
+                    org.pqchat.dht.crypto.Ed25519Engine.computeTarget(pk, salt).contentEquals(target)
+                )
+                assertTrue(
+                    "Pre-signed calibration record must have valid Ed25519 signature",
+                    org.pqchat.dht.crypto.Ed25519Engine.verify(
+                        pk,
+                        org.pqchat.dht.dht.bencode.Bencode.encodeBep44SignData(v, seq, salt),
+                        sig
+                    )
+                )
+                val prefix = CryptoUtils.toHex(target).take(8)
+                opLog.add("PUT:$prefix:$seq")
+                publishedSeqsByPrefix.getOrPut(prefix) { mutableListOf() }.add(seq)
+                return mockDhtClient.putMutablePreSigned(target, v, seq, salt, pk, sig, skipLocalStore)
+            }
+        }
+
+        val pool = org.pqchat.dht.traffic.BlindRepublishPool()
+        val republishIntervalMs = 30 * 60 * 1000L
+        val sampler = HistoricalTtlSampler(
+            dhtClient = spyClient,
+            onSampleRecorded = { recordedSamples.add(it) },
+            blindRepublishPool = pool,
+            ownRepublishIntervalMs = republishIntervalMs,
+            crowdRepublishIntervalMs = republishIntervalMs,
+            clockProvider = { nowMs }
+        )
+
+        assertTrue(sampler.injectCalibrationProbeTriplet())
+        assertEquals(3, sampler.getTrackedCount())
+        assertEquals("CROWD_REPUBLISH arm must be inserted into BlindRepublishPool on injection", 1, pool.size(nowMs))
+
+        // Identify target prefix for each mode via initial sampling pass before any republish is due (t + 15m)
+        nowMs += 15 * 60 * 1000L
+        sampler.executeSamplingPass(nowMs, "sess_repub")
+        assertEquals(3, recordedSamples.size)
+        val noRepubPrefix = recordedSamples.first { it.republishMode == RepublishMode.NO_REPUBLISH }.targetPrefix
+        val ownRepubPrefix = recordedSamples.first { it.republishMode == RepublishMode.OWN_REPUBLISH }.targetPrefix
+        val crowdRepubPrefix = recordedSamples.first { it.republishMode == RepublishMode.CROWD_REPUBLISH }.targetPrefix
+
+        // Simulate DHT eviction of all 3 records right before the 30-minute renewal window
+        mockDhtClient.storedItems.clear()
+        opLog.clear()
+        recordedSamples.clear()
+
+        // Pass at t + 30m: Probe MUST run before Republish (recording alive=false), then OWN & CROWD renew!
+        nowMs = 1_000_000L + republishIntervalMs
+        sampler.executeSamplingPass(nowMs, "sess_repub")
+        assertEquals(3, recordedSamples.size)
+        assertTrue("All 3 evicted targets must be observed dead BEFORE Phase 2 republish", recordedSamples.all { !it.isAlive })
+
+        val lastGetIndex = opLog.indexOfLast { it.startsWith("GET:") }
+        val firstPutIndex = opLog.indexOfFirst { it.startsWith("PUT:") }
+        assertTrue("Expected renewal PUT operations after probes: $opLog", firstPutIndex >= 0)
+        assertTrue("All GET probes must execute strictly before PUT renewals: $opLog", lastGetIndex < firstPutIndex)
+
+        assertEquals(listOf(1L), publishedSeqsByPrefix[noRepubPrefix])
+        assertEquals(listOf(1L, 2L), publishedSeqsByPrefix[ownRepubPrefix])
+        assertEquals(listOf(1L, 1L), publishedSeqsByPrefix[crowdRepubPrefix])
+        assertEquals(1, sampler.getCalibrationRepublishCount(RepublishMode.OWN_REPUBLISH))
+        assertEquals(1, sampler.getCalibrationRepublishCount(RepublishMode.CROWD_REPUBLISH))
+        assertEquals(0, sampler.getCalibrationRepublishCount(RepublishMode.NO_REPUBLISH))
+
+        // Pass at t + 45m: OWN and CROWD recovered via renewal, while NO_REPUBLISH hits 2nd consecutive miss & expires!
+        recordedSamples.clear()
+        nowMs += 15 * 60 * 1000L
+        sampler.executeSamplingPass(nowMs, "sess_repub")
+        val byMode = recordedSamples.associateBy { it.republishMode }
+        assertTrue("OWN_REPUBLISH must be alive after renewal", byMode[RepublishMode.OWN_REPUBLISH]!!.isAlive)
+        assertTrue("CROWD_REPUBLISH must be alive after renewal", byMode[RepublishMode.CROWD_REPUBLISH]!!.isAlive)
+        assertFalse("NO_REPUBLISH must remain dead", byMode[RepublishMode.NO_REPUBLISH]!!.isAlive)
+        assertNotNull("NO_REPUBLISH must record confirmedLifespanMinutes on 2nd miss", byMode[RepublishMode.NO_REPUBLISH]!!.confirmedLifespanMinutes)
+
+        // Pass at t + 60m: OWN_REPUBLISH advances monotonically to seq = 3
+        nowMs = 1_000_000L + 2 * republishIntervalMs
+        sampler.executeSamplingPass(nowMs, "sess_repub")
+        assertEquals(listOf(1L, 2L, 3L), publishedSeqsByPrefix[ownRepubPrefix])
+        assertEquals(2, sampler.getCalibrationRepublishCount(RepublishMode.OWN_REPUBLISH))
+    }
 }

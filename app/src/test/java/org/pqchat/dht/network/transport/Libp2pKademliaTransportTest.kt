@@ -98,9 +98,13 @@ class Libp2pKademliaTransportTest {
         nodeC.addPeer(peerB)
 
         val kp = Ed25519Engine.generateEphemeralKeyPair()
-        val target = Ed25519Engine.computeTarget(kp.publicKey)
         val salt = "slot-1".toByteArray()
+        val target = Ed25519Engine.computeTarget(kp.publicKey, salt)
         val frame1 = CryptoUtils.secureRandomBytes(BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES)
+
+        // Reject unsalted target when salt is non-empty
+        val wrongUnsaltedTarget = Ed25519Engine.computeTarget(kp.publicKey)
+        assertFalse(nodeA.putMutable(wrongUnsaltedTarget, frame1, DhtClient.DEFAULT_MUTABLE_SEQ, salt, kp.seed, skipLocalStore = true))
 
         // Put from A across the cluster and read from C
         val putOk = nodeA.putMutable(target, frame1, DhtClient.DEFAULT_MUTABLE_SEQ, salt, kp.seed, skipLocalStore = true)
