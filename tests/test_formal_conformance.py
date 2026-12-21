@@ -115,14 +115,25 @@ class FormalConformanceAndWorkflowTests(unittest.TestCase):
             self.assertNotIn("--port 19101", content, f"Invalid --port flag found in {path.name}")
             if "libp2p-interop-bin" in content and "--bridge-port" in content:
                 self.assertIn("--libp2p-port 19101", content, f"Missing --libp2p-port 19101 in {path.name}")
+            if "actions/setup-go" in content:
+                self.assertIn(
+                    "go-version-file: tools/libp2p_interop/go.mod",
+                    content,
+                    f"Expected go.mod version in {path.name}",
+                )
 
         for rel in (
             ".github/actions/setup-local-dht-stack/action.yml",
             ".github/workflows/research_dht_study.yml",
-            ".github/workflows/research_dht_ticker.yml",
+            ".github/workflows/libp2p_interop.yml",
         ):
             content = (REPO_ROOT / rel).read_text(encoding="utf-8")
             self.assertIn("go-version-file: tools/libp2p_interop/go.mod", content, f"Expected go.mod version in {rel}")
+
+        # Tier-4 cron ticker must never launch an ephemeral localhost libp2p bridge across ticks
+        ticker_text = (REPO_ROOT / ".github" / "workflows" / "research_dht_ticker.yml").read_text(encoding="utf-8")
+        self.assertNotIn("libp2p-interop-bin", ticker_text)
+        self.assertNotIn("127.0.0.1:19100", ticker_text)
 
         sdk_action = (REPO_ROOT / ".github" / "actions" / "setup-android-sdk" / "action.yml").read_text(encoding="utf-8")
         self.assertNotIn("\n        yes 2>/dev/null | sdkmanager", sdk_action)
