@@ -93,6 +93,11 @@ updates:
       - "mppjuro"
     commit-message:
       prefix: "build(deps)"
+    ignore:
+      # Legacy pre-Go-modules v6.x+incompatible tags (e.g. v6.0.23+incompatible)
+      # sort above the current v0.x module line and cannot be resolved.
+      - dependency-name: "github.com/libp2p/go-libp2p"
+        versions: [">= 6.0.0"]
 
   # --- DOCKER (Testbed) ---
   - package-ecosystem: "docker"
