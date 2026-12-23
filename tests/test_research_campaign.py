@@ -419,6 +419,113 @@ class ResearchCampaignSurvivalAndEndToEndTests(unittest.TestCase):
             # All target-clean-camp items survived hour 1 (ttl=3h), proving stale dead rows were excluded!
             self.assertAlmostEqual(summary["cohorts"][0]["availability_rate"], 1.0, places=6)
 
+    def test_bounded_concurrency_preserves_order_and_tx_id_uniqueness(self):
+        """start_campaign and tick_campaign must overlap slot ops within max_concurrency while preserving order."""
+        import csv
+        from tools.dht_harness.dht_retention_cli import AsyncRateLimiter, DhtProtocol, LiveDhtClient
+
+        seed_hex = "55aa55aa55aa55aa" * 2
+        in_flight = 0
+        max_seen = 0
+        recorded_order = []
+
+        class SlowConcurrentBackend(SimulatedDhtBackend):
+            async def put_record(self, target, pk, sk, v, seq, salt=None, timestamp_utc=None):
+                nonlocal in_flight, max_seen
+                in_flight += 1
+                max_seen = max(max_seen, in_flight)
+                try:
+                    await asyncio.sleep(0.03)
+                    return await super().put_record(target, pk, sk, v, seq, salt=salt, timestamp_utc=timestamp_utc)
+                finally:
+                    in_flight -= 1
+
+            async def get_record(
+                self,
+                target,
+                expected_pk,
+                expected_payload=None,
+                expected_payload_sha256=None,
+                min_seq=1,
+                expected_salt=None,
+                now_utc=None,
+            ):
+                nonlocal in_flight, max_seen
+                in_flight += 1
+                max_seen = max(max_seen, in_flight)
+                recorded_order.append(target.hex())
+                try:
+                    await asyncio.sleep(0.03)
+                    return await super().get_record(
+                        target,
+                        expected_pk,
+                        expected_payload,
+                        expected_payload_sha256,
+                        min_seq=min_seq,
+                        expected_salt=expected_salt,
+                        now_utc=now_utc,
+                    )
+                finally:
+                    in_flight -= 1
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            t0 = datetime(2026, 6, 1, 0, 0, tzinfo=timezone.utc)
+            backend = SlowConcurrentBackend(ttl_hours=3.0)
+            state = asyncio.run(
+                start_campaign(
+                    state_dir=state_dir,
+                    duration_days=0.25,
+                    sample_interval_minutes=60.0,
+                    cohort_size=8,
+                    transports_arg="bep44",
+                    environment="simulated",
+                    campaign_id="concurrency-test-camp",
+                    master_seed_hex=seed_hex,
+                    qps=1000.0,
+                    cohort_ids=["control_single"],
+                    now_utc=t0,
+                    clients_override={"bep44": backend},
+                    max_concurrency=4,
+                )
+            )
+            self.assertGreater(max_seen, 1, "start_campaign should overlap concurrent puts")
+            self.assertLessEqual(max_seen, 4, "start_campaign must respect max_concurrency")
+            expected_ids = [s["record_id"] for s in state["slots"]]
+            self.assertEqual(expected_ids, list(range(8)))
+
+            max_seen = 0
+            asyncio.run(
+                tick_campaign(
+                    state_dir=state_dir,
+                    now_utc=t0 + timedelta(hours=1),
+                    master_seed_hex=seed_hex,
+                    clients_override={"bep44": backend},
+                    max_concurrency=4,
+                )
+            )
+            self.assertGreater(max_seen, 1, "tick_campaign should overlap concurrent probes")
+            self.assertLessEqual(max_seen, 4, "tick_campaign must respect max_concurrency")
+            with open(state_dir / "observations.csv", "r", encoding="utf-8") as fh:
+                obs = [r for r in csv.DictReader(fh) if int(r["sample_index"]) == 1]
+            self.assertEqual([int(r["record_id"]) for r in obs], expected_ids)
+
+        async def _check_limiter_and_tx():
+            limiter = AsyncRateLimiter(qps=50.0)
+            loop = asyncio.get_running_loop()
+            t_start = loop.time()
+            await asyncio.gather(*(limiter.wait() for _ in range(4)))
+            self.assertGreaterEqual(loop.time() - t_start, 0.05)
+
+            client = LiveDhtClient(bootstrap_nodes=[("127.0.0.1", 6881)])
+            client.protocol = DhtProtocol()
+            client._tx_counter = 10
+            client.protocol.pending_queries[b"\x00\x0b"] = loop.create_future()
+            client.protocol.pending_queries[b"\x00\x0c"] = loop.create_future()
+            self.assertEqual(client._next_tx(), b"\x00\x0d")
+
+        asyncio.run(_check_limiter_and_tx())
+
 
 if __name__ == "__main__":
     unittest.main()

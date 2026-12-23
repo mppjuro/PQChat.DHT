@@ -374,9 +374,14 @@ class LiveDhtClient:
             self.transport.close()
 
     def _next_tx(self) -> bytes:
-        """Return the next packed 2-byte big-endian KRPC transaction ID."""
-        self._tx_counter = (self._tx_counter + 1) & 0xFFFF
-        return struct.pack("!H", self._tx_counter)
+        """Return the next unused packed 2-byte big-endian KRPC transaction ID."""
+        pending = self.protocol.pending_queries if self.protocol is not None else {}
+        for _ in range(0x10000):
+            self._tx_counter = (self._tx_counter + 1) & 0xFFFF
+            tx_id = struct.pack("!H", self._tx_counter)
+            if tx_id not in pending:
+                return tx_id
+        raise RuntimeError("Exhausted all 65536 in-flight KRPC transaction IDs")
 
     def _add_peer(self, node_id: bytes, addr: Tuple[str, int]) -> bool:
         """Insert a validated 20-byte node into ``routing_table`` within bounded capacity."""
@@ -876,18 +881,24 @@ class AsyncRateLimiter:
         """Initialize the rate limiter with a maximum query rate in queries per second."""
         #: Minimum delay in seconds between consecutive paced operations.
         self.min_interval = (1.0 / qps) if qps > 0 else 0.0
-        #: Monotonic timestamp of the most recently permitted operation.
-        self._last_ts = 0.0
+        #: Monotonic timestamp reserved for the next permitted operation slot.
+        self._next_ts = 0.0
+        #: Lazily initialized lock guarding concurrent slot reservations.
+        self._lock: Optional[asyncio.Lock] = None
 
     async def wait(self) -> None:
-        """Sleep if needed so consecutive operations respect ``min_interval``."""
+        """Sleep if needed so concurrent operations respect ``min_interval``."""
         if self.min_interval <= 0.0:
             return
-        now = time.monotonic()
-        delta = now - self._last_ts
-        if delta < self.min_interval:
-            await asyncio.sleep(self.min_interval - delta)
-        self._last_ts = time.monotonic()
+        if self._lock is None:
+            self._lock = asyncio.Lock()
+        async with self._lock:
+            now = time.monotonic()
+            scheduled = max(self._next_ts, now)
+            self._next_ts = scheduled + self.min_interval
+        delay = scheduled - now
+        if delay > 0.0:
+            await asyncio.sleep(delay)
 
 
 class LiveLibp2pProbeClient:

@@ -135,6 +135,9 @@ REPUBLISH_CSV_FIELDS: List[str] = [
 #: Default minimum initial publish success rate required before activating a campaign.
 DEFAULT_MIN_INITIAL_PUBLISH_RATE: float = 0.50
 
+#: Default maximum concurrent slot operations during campaign start/tick phases.
+DEFAULT_MAX_CONCURRENCY: int = 32
+
 #: Approximate KRPC/libp2p query overhead per slot GET/PUT operation (bytes).
 ESTIMATED_GET_QUERY_BYTES: int = 384
 #: Approximate serialized frame + Bencode/PQL1 PUT bytes per slot write.
@@ -705,6 +708,7 @@ async def start_campaign(
     now_utc: Optional[datetime] = None,
     clients_override: Optional[Dict[str, Any]] = None,
     min_initial_publish_rate: float = DEFAULT_MIN_INITIAL_PUBLISH_RATE,
+    max_concurrency: int = DEFAULT_MAX_CONCURRENCY,
 ) -> Dict[str, Any]:
     """Initialize a longitudinal campaign, publish initial cohorts, enforce fail-fast, and write state + CSVs."""
     start_dt = now_utc or datetime.now(timezone.utc)
@@ -730,6 +734,8 @@ async def start_campaign(
     )
 
     limiter = AsyncRateLimiter(qps=qps)
+    concurrency = max(1, int(max_concurrency))
+    sem = asyncio.Semaphore(concurrency)
     own_clients = clients_override is None
     clients = clients_override or await _create_clients(
         environment=environment,
@@ -739,10 +745,16 @@ async def start_campaign(
         libp2p_peers=libp2p_peers,
     )
 
-    republish_rows: List[Dict[str, Any]] = []
-    observation_rows: List[Dict[str, Any]] = []
-    try:
-        for pub_slot, run_slot in zip(public_slots, runtime_slots):
+    total_slots = len(public_slots)
+    progress_step = 50
+    done_count = 0
+    ok_total = 0
+
+    async def _publish_one(
+        pub_slot: Dict[str, Any], run_slot: Dict[str, Any]
+    ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        nonlocal done_count, ok_total
+        async with sem:
             await limiter.wait()
             transport_name = pub_slot["transport"]
             slot_source = data_sources[transport_name]
@@ -769,57 +781,72 @@ async def start_campaign(
 
             pub_slot["initial_publish_ok"] = bool(ok)
             pub_slot["last_put_utc"] = format_utc(start_dt)
-            republish_rows.append(
-                {
-                    "campaign_id": cid,
-                    "data_source": slot_source,
-                    "event_utc": format_utc(start_dt),
-                    "elapsed_hours": "0.0000",
-                    "cohort_id": pub_slot["cohort_id"],
-                    "strategy": "initial_publish",
-                    "republish_interval_hours": pub_slot["republish_interval_hours"],
-                    "transport": transport_name,
-                    "record_id": pub_slot["record_id"],
-                    "msg_id": pub_slot["msg_id"],
-                    "slot_index": pub_slot["slot_index"],
-                    "target_hex": pub_slot["target_hex"],
-                    "new_seq": 1,
-                    "success": int(bool(ok)),
-                    "latency_ms": f"{latency_ms:.2f}",
-                    "nodes_stored": stored,
-                    "bytes_sent": ESTIMATED_PUT_WIRE_BYTES,
-                    "queries_sent": max(1, stored),
-                    "error": err_msg,
-                }
-            )
-            observation_rows.append(
-                {
-                    "campaign_id": cid,
-                    "data_source": slot_source,
-                    "probe_utc": format_utc(start_dt),
-                    "scheduled_utc": format_utc(start_dt),
-                    "elapsed_hours": "0.0000",
-                    "sample_index": 0,
-                    "cohort_id": pub_slot["cohort_id"],
-                    "strategy": pub_slot["strategy"],
-                    "republish_interval_hours": pub_slot["republish_interval_hours"],
-                    "rs_k": pub_slot["rs_k"],
-                    "rs_n": pub_slot["rs_n"],
-                    "transport": transport_name,
-                    "record_id": pub_slot["record_id"],
-                    "msg_id": pub_slot["msg_id"],
-                    "slot_index": pub_slot["slot_index"],
-                    "target_hex": pub_slot["target_hex"],
-                    "alive": int(bool(ok)),
-                    "slots_alive": int(bool(ok)),
-                    "msg_recoverable": int(bool(ok)) if pub_slot["rs_k"] == 1 else 0,
-                    "latency_ms": f"{latency_ms:.2f}",
-                    "seq_observed": 1 if ok else -1,
-                    "peer_count": stored,
-                    "nodes_responded": stored,
-                    "error": err_msg,
-                }
-            )
+            done_count += 1
+            if ok:
+                ok_total += 1
+            if environment != "simulated" and (done_count % progress_step == 0 or done_count == total_slots):
+                print(
+                    f"[start] published {done_count}/{total_slots} slots (ok={ok_total}, concurrency={concurrency})",
+                    flush=True,
+                )
+            repub_row = {
+                "campaign_id": cid,
+                "data_source": slot_source,
+                "event_utc": format_utc(start_dt),
+                "elapsed_hours": "0.0000",
+                "cohort_id": pub_slot["cohort_id"],
+                "strategy": "initial_publish",
+                "republish_interval_hours": pub_slot["republish_interval_hours"],
+                "transport": transport_name,
+                "record_id": pub_slot["record_id"],
+                "msg_id": pub_slot["msg_id"],
+                "slot_index": pub_slot["slot_index"],
+                "target_hex": pub_slot["target_hex"],
+                "new_seq": 1,
+                "success": int(bool(ok)),
+                "latency_ms": f"{latency_ms:.2f}",
+                "nodes_stored": stored,
+                "bytes_sent": ESTIMATED_PUT_WIRE_BYTES,
+                "queries_sent": max(1, stored),
+                "error": err_msg,
+            }
+            obs_row = {
+                "campaign_id": cid,
+                "data_source": slot_source,
+                "probe_utc": format_utc(start_dt),
+                "scheduled_utc": format_utc(start_dt),
+                "elapsed_hours": "0.0000",
+                "sample_index": 0,
+                "cohort_id": pub_slot["cohort_id"],
+                "strategy": pub_slot["strategy"],
+                "republish_interval_hours": pub_slot["republish_interval_hours"],
+                "rs_k": pub_slot["rs_k"],
+                "rs_n": pub_slot["rs_n"],
+                "transport": transport_name,
+                "record_id": pub_slot["record_id"],
+                "msg_id": pub_slot["msg_id"],
+                "slot_index": pub_slot["slot_index"],
+                "target_hex": pub_slot["target_hex"],
+                "alive": int(bool(ok)),
+                "slots_alive": int(bool(ok)),
+                "msg_recoverable": int(bool(ok)) if pub_slot["rs_k"] == 1 else 0,
+                "latency_ms": f"{latency_ms:.2f}",
+                "seq_observed": 1 if ok else -1,
+                "peer_count": stored,
+                "nodes_responded": stored,
+                "error": err_msg,
+            }
+            return repub_row, obs_row
+
+    republish_rows: List[Dict[str, Any]] = []
+    observation_rows: List[Dict[str, Any]] = []
+    try:
+        pairs = await asyncio.gather(
+            *(_publish_one(pub_slot, run_slot) for pub_slot, run_slot in zip(public_slots, runtime_slots))
+        )
+        for repub_row, obs_row in pairs:
+            republish_rows.append(repub_row)
+            observation_rows.append(obs_row)
     finally:
         if own_clients:
             for client in clients.values():
@@ -897,6 +924,7 @@ async def tick_campaign(
     libp2p_peers: Sequence[Tuple[str, int]] = (),
     clients_override: Optional[Dict[str, Any]] = None,
     force_sample: bool = False,
+    max_concurrency: int = DEFAULT_MAX_CONCURRENCY,
 ) -> Dict[str, Any]:
     """
     Evaluate campaign schedule and execute at most one probe + republish cycle if due.
@@ -948,6 +976,8 @@ async def tick_campaign(
         raise RuntimeError("DHT_PROBE_MASTER_SEED is required to derive owner republish keys")
 
     limiter = AsyncRateLimiter(qps=qps)
+    concurrency = max(1, int(max_concurrency))
+    sem = asyncio.Semaphore(concurrency)
     own_clients = clients_override is None
     clients = clients_override or await _create_clients(
         environment=environment,
@@ -961,9 +991,13 @@ async def tick_campaign(
     republish_rows: List[Dict[str, Any]] = []
     msg_slots_alive: Dict[str, int] = {}
 
-    try:
-        # Phase 1: Probe every tracked slot BEFORE republishing to observe true pre-renewal survival.
-        for pub_slot in state["slots"]:
+    total_probe_slots = len(state["slots"])
+    probed_count = 0
+    alive_total = 0
+
+    async def _probe_one(pub_slot: Dict[str, Any]) -> Tuple[str, bool, Dict[str, Any]]:
+        nonlocal probed_count, alive_total
+        async with sem:
             await limiter.wait()
             probe_dt = datetime.now(timezone.utc) if now_utc is None else check_utc
             elapsed_h = max(0.0, (probe_dt - start_dt).total_seconds() / 3600.0)
@@ -999,131 +1033,160 @@ async def tick_campaign(
                 err_msg = str(exc)
 
             seq_obs = int(pub_slot["current_seq"]) if alive else -1
+            probed_count += 1
             if alive:
-                msg_slots_alive[pub_slot["msg_id"]] = msg_slots_alive.get(pub_slot["msg_id"], 0) + 1
+                alive_total += 1
+            if environment != "simulated" and (probed_count % 100 == 0 or probed_count == total_probe_slots):
+                print(
+                    f"[tick] probed {probed_count}/{total_probe_slots} slots (alive={alive_total}, concurrency={concurrency})",
+                    flush=True,
+                )
 
-            observation_rows.append(
-                {
-                    "campaign_id": cid,
-                    "data_source": slot_source,
-                    "probe_utc": format_utc(probe_dt),
-                    "scheduled_utc": format_utc(scheduled_dt),
-                    "elapsed_hours": f"{elapsed_h:.4f}",
-                    "sample_index": sample_index,
-                    "cohort_id": pub_slot["cohort_id"],
-                    "strategy": pub_slot["strategy"],
-                    "republish_interval_hours": pub_slot["republish_interval_hours"],
-                    "rs_k": pub_slot["rs_k"],
-                    "rs_n": pub_slot["rs_n"],
-                    "transport": transport_name,
-                    "record_id": pub_slot["record_id"],
-                    "msg_id": pub_slot["msg_id"],
-                    "slot_index": pub_slot["slot_index"],
-                    "target_hex": pub_slot["target_hex"],
-                    "alive": int(bool(alive)),
-                    "slots_alive": 0,
-                    "msg_recoverable": 0,
-                    "latency_ms": f"{latency_ms:.2f}",
-                    "seq_observed": seq_obs,
-                    "peer_count": peer_count,
-                    "nodes_responded": nodes_resp,
-                    "error": err_msg,
-                }
-            )
+            obs_row = {
+                "campaign_id": cid,
+                "data_source": slot_source,
+                "probe_utc": format_utc(probe_dt),
+                "scheduled_utc": format_utc(scheduled_dt),
+                "elapsed_hours": f"{elapsed_h:.4f}",
+                "sample_index": sample_index,
+                "cohort_id": pub_slot["cohort_id"],
+                "strategy": pub_slot["strategy"],
+                "republish_interval_hours": pub_slot["republish_interval_hours"],
+                "rs_k": pub_slot["rs_k"],
+                "rs_n": pub_slot["rs_n"],
+                "transport": transport_name,
+                "record_id": pub_slot["record_id"],
+                "msg_id": pub_slot["msg_id"],
+                "slot_index": pub_slot["slot_index"],
+                "target_hex": pub_slot["target_hex"],
+                "alive": int(bool(alive)),
+                "slots_alive": 0,
+                "msg_recoverable": 0,
+                "latency_ms": f"{latency_ms:.2f}",
+                "seq_observed": seq_obs,
+                "peer_count": peer_count,
+                "nodes_responded": nodes_resp,
+                "error": err_msg,
+            }
+            return pub_slot["msg_id"], bool(alive), obs_row
 
-        # Phase 2: Execute due republishes (owner and BlindRepublishPool) AFTER probing.
-        if action != "finalize_due":
-            for pub_slot in state["slots"]:
-                strategy = pub_slot.get("strategy", "none")
-                if strategy not in ("owner", "blind_pool"):
-                    continue
-                if not is_republish_due(pub_slot.get("next_republish_utc"), check_utc):
-                    continue
+    due_slots = [
+        pub_slot
+        for pub_slot in state["slots"]
+        if action != "finalize_due"
+        and pub_slot.get("strategy", "none") in ("owner", "blind_pool")
+        and is_republish_due(pub_slot.get("next_republish_utc"), check_utc)
+    ]
+    total_repub_slots = len(due_slots)
+    repub_done = 0
+    repub_ok = 0
 
-                await limiter.wait()
-                event_dt = datetime.now(timezone.utc) if now_utc is None else check_utc
-                elapsed_h = max(0.0, (event_dt - start_dt).total_seconds() / 3600.0)
-                transport_name = pub_slot["transport"]
-                slot_source = state_sources.get(transport_name, resolve_transport_data_source(environment, transport_name))
-                client = clients[transport_name]
-                rt = _reconstruct_runtime_slot(pub_slot, cid, master_seed)
-                ok = False
-                latency_ms = 0.0
-                stored = 0
-                err_msg = ""
-                seq_used = int(pub_slot["current_seq"])
+    async def _republish_one(pub_slot: Dict[str, Any]) -> Dict[str, Any]:
+        nonlocal repub_done, repub_ok
+        async with sem:
+            await limiter.wait()
+            strategy = pub_slot.get("strategy", "none")
+            event_dt = datetime.now(timezone.utc) if now_utc is None else check_utc
+            elapsed_h = max(0.0, (event_dt - start_dt).total_seconds() / 3600.0)
+            transport_name = pub_slot["transport"]
+            slot_source = state_sources.get(transport_name, resolve_transport_data_source(environment, transport_name))
+            client = clients[transport_name]
+            rt = _reconstruct_runtime_slot(pub_slot, cid, master_seed)
+            ok = False
+            latency_ms = 0.0
+            stored = 0
+            err_msg = ""
+            seq_used = int(pub_slot["current_seq"])
 
-                try:
-                    if strategy == "owner":
-                        if not rt["sk"]:
-                            raise RuntimeError("Owner republish requires DHT_PROBE_MASTER_SEED")
-                        seq_used = int(pub_slot["current_seq"]) + 1
-                        new_payload = build_slot_payload(
-                            campaign_id=cid,
-                            cohort_id=pub_slot["cohort_id"],
-                            transport=transport_name,
-                            record_id=int(pub_slot["record_id"]),
-                            slot_index=int(pub_slot["slot_index"]),
-                            seq=seq_used,
+            try:
+                if strategy == "owner":
+                    if not rt["sk"]:
+                        raise RuntimeError("Owner republish requires DHT_PROBE_MASTER_SEED")
+                    seq_used = int(pub_slot["current_seq"]) + 1
+                    new_payload = build_slot_payload(
+                        campaign_id=cid,
+                        cohort_id=pub_slot["cohort_id"],
+                        transport=transport_name,
+                        record_id=int(pub_slot["record_id"]),
+                        slot_index=int(pub_slot["slot_index"]),
+                        seq=seq_used,
+                    )
+                    if environment == "simulated":
+                        ok, latency_ms, stored = await client.put_record(
+                            rt["target"], rt["pk"], rt["sk"], new_payload, seq_used, salt=rt["salt"], timestamp_utc=event_dt
                         )
-                        if environment == "simulated":
-                            ok, latency_ms, stored = await client.put_record(
-                                rt["target"], rt["pk"], rt["sk"], new_payload, seq_used, salt=rt["salt"], timestamp_utc=event_dt
-                            )
-                        else:
-                            ok, latency_ms, stored = await client.put_record(
-                                rt["target"], rt["pk"], rt["sk"], new_payload, seq_used, salt=rt["salt"]
-                            )
-                        if ok:
-                            pub_slot["current_seq"] = seq_used
-                            pub_slot["expected_sha256"] = hashlib.sha256(new_payload).hexdigest()
                     else:
-                        # BlindRepublishPool re-broadcasts the original presigned payload + signature.
-                        presigned_payload = rt["payload"]
-                        presigned_sig = rt["presigned_sig"]
-                        if not presigned_payload or not presigned_sig:
-                            raise RuntimeError("Missing presigned payload/signature for blind_pool slot")
-                        if environment == "simulated":
-                            ok, latency_ms, stored = await client.put_presigned_record(
-                                rt["target"], rt["pk"], presigned_sig, presigned_payload, seq_used, salt=rt["salt"], timestamp_utc=event_dt
-                            )
-                        else:
-                            ok, latency_ms, stored = await client.put_presigned_record(
-                                rt["target"], rt["pk"], presigned_sig, presigned_payload, seq_used, salt=rt["salt"]
-                            )
-                except Exception as exc:
-                    err_msg = str(exc)
+                        ok, latency_ms, stored = await client.put_record(
+                            rt["target"], rt["pk"], rt["sk"], new_payload, seq_used, salt=rt["salt"]
+                        )
+                    if ok:
+                        pub_slot["current_seq"] = seq_used
+                        pub_slot["expected_sha256"] = hashlib.sha256(new_payload).hexdigest()
+                else:
+                    # BlindRepublishPool re-broadcasts the original presigned payload + signature.
+                    presigned_payload = rt["payload"]
+                    presigned_sig = rt["presigned_sig"]
+                    if not presigned_payload or not presigned_sig:
+                        raise RuntimeError("Missing presigned payload/signature for blind_pool slot")
+                    if environment == "simulated":
+                        ok, latency_ms, stored = await client.put_presigned_record(
+                            rt["target"], rt["pk"], presigned_sig, presigned_payload, seq_used, salt=rt["salt"], timestamp_utc=event_dt
+                        )
+                    else:
+                        ok, latency_ms, stored = await client.put_presigned_record(
+                            rt["target"], rt["pk"], presigned_sig, presigned_payload, seq_used, salt=rt["salt"]
+                        )
+            except Exception as exc:
+                err_msg = str(exc)
 
-                if ok:
-                    pub_slot["last_put_utc"] = format_utc(event_dt)
-                pub_slot["next_republish_utc"] = advance_next_republish_utc(
-                    pub_slot["next_republish_utc"],
-                    check_utc,
-                    float(pub_slot["republish_interval_hours"]),
+            if ok:
+                pub_slot["last_put_utc"] = format_utc(event_dt)
+            pub_slot["next_republish_utc"] = advance_next_republish_utc(
+                pub_slot["next_republish_utc"],
+                check_utc,
+                float(pub_slot["republish_interval_hours"]),
+            )
+            repub_done += 1
+            if ok:
+                repub_ok += 1
+            if environment != "simulated" and (repub_done % 50 == 0 or repub_done == total_repub_slots):
+                print(
+                    f"[tick] republished {repub_done}/{total_repub_slots} slots (ok={repub_ok}, concurrency={concurrency})",
+                    flush=True,
                 )
-                republish_rows.append(
-                    {
-                        "campaign_id": cid,
-                        "data_source": slot_source,
-                        "event_utc": format_utc(event_dt),
-                        "elapsed_hours": f"{elapsed_h:.4f}",
-                        "cohort_id": pub_slot["cohort_id"],
-                        "strategy": strategy,
-                        "republish_interval_hours": pub_slot["republish_interval_hours"],
-                        "transport": transport_name,
-                        "record_id": pub_slot["record_id"],
-                        "msg_id": pub_slot["msg_id"],
-                        "slot_index": pub_slot["slot_index"],
-                        "target_hex": pub_slot["target_hex"],
-                        "new_seq": seq_used,
-                        "success": int(bool(ok)),
-                        "latency_ms": f"{latency_ms:.2f}",
-                        "nodes_stored": stored,
-                        "bytes_sent": ESTIMATED_PUT_WIRE_BYTES,
-                        "queries_sent": max(1, stored),
-                        "error": err_msg,
-                    }
-                )
+            return {
+                "campaign_id": cid,
+                "data_source": slot_source,
+                "event_utc": format_utc(event_dt),
+                "elapsed_hours": f"{elapsed_h:.4f}",
+                "cohort_id": pub_slot["cohort_id"],
+                "strategy": strategy,
+                "republish_interval_hours": pub_slot["republish_interval_hours"],
+                "transport": transport_name,
+                "record_id": pub_slot["record_id"],
+                "msg_id": pub_slot["msg_id"],
+                "slot_index": pub_slot["slot_index"],
+                "target_hex": pub_slot["target_hex"],
+                "new_seq": seq_used,
+                "success": int(bool(ok)),
+                "latency_ms": f"{latency_ms:.2f}",
+                "nodes_stored": stored,
+                "bytes_sent": ESTIMATED_PUT_WIRE_BYTES,
+                "queries_sent": max(1, stored),
+                "error": err_msg,
+            }
+
+    try:
+        # Phase 1: Probe every tracked slot BEFORE republishing to observe true pre-renewal survival.
+        probe_results = await asyncio.gather(*(_probe_one(pub_slot) for pub_slot in state["slots"]))
+        for msg_id, alive, obs_row in probe_results:
+            if alive:
+                msg_slots_alive[msg_id] = msg_slots_alive.get(msg_id, 0) + 1
+            observation_rows.append(obs_row)
+
+        # Phase 2: Execute due republishes (owner and BlindRepublishPool) strictly AFTER probing.
+        if due_slots:
+            republish_rows.extend(await asyncio.gather(*(_republish_one(pub_slot) for pub_slot in due_slots)))
     finally:
         if own_clients:
             for client in clients.values():
@@ -1292,6 +1355,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_start.add_argument("--campaign-id", default=None)
     p_start.add_argument("--qps", type=float, default=4.0, help="Max DHT requests per second")
     p_start.add_argument(
+        "--max-concurrency",
+        type=int,
+        default=DEFAULT_MAX_CONCURRENCY,
+        help=f"Max concurrent slot operations (default: {DEFAULT_MAX_CONCURRENCY})",
+    )
+    p_start.add_argument(
         "--min-initial-publish-rate",
         type=float,
         default=DEFAULT_MIN_INITIAL_PUBLISH_RATE,
@@ -1305,6 +1374,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_tick.add_argument("--state-dir", required=True)
     p_tick.add_argument("--bootstrap-nodes", default="")
     p_tick.add_argument("--libp2p-peers", default="")
+    p_tick.add_argument(
+        "--max-concurrency",
+        type=int,
+        default=DEFAULT_MAX_CONCURRENCY,
+        help=f"Max concurrent slot operations (default: {DEFAULT_MAX_CONCURRENCY})",
+    )
     p_tick.add_argument("--force", action="store_true", help="Sample even if now < next_sample_utc")
     p_tick.add_argument("--github-output", default=None)
 
@@ -1340,6 +1415,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 bootstrap_nodes=_parse_host_port_list(args.bootstrap_nodes),
                 libp2p_peers=_parse_host_port_list(args.libp2p_peers),
                 min_initial_publish_rate=float(args.min_initial_publish_rate),
+                max_concurrency=int(args.max_concurrency),
             )
         )
         print(json.dumps({"campaign_id": state["campaign_id"], "status": state["status"], "slots": len(state["slots"])}, indent=2))
@@ -1354,6 +1430,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 bootstrap_nodes=_parse_host_port_list(args.bootstrap_nodes),
                 libp2p_peers=_parse_host_port_list(args.libp2p_peers),
                 force_sample=bool(args.force),
+                max_concurrency=int(args.max_concurrency),
             )
         )
         print(json.dumps(res, indent=2))
