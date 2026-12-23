@@ -524,15 +524,48 @@ class ChatViewModel @JvmOverloads constructor(
         aliceHandshakeJob?.cancel()
         aliceHandshakeJob = null
         bobHandshakeJob.getAndSet(null)?.cancel()
+        bobPostSuccessRepublishJob?.cancel()
+        bobPostSuccessRepublishJob = null
+        handshakeRepublishScope.cancel()
+        // Delete hardware master key first so any concurrent operation fails closed immediately.
+        org.pqchat.dht.crypto.KeystoreCrypto.deleteMasterKey()
+        try {
+            app?.lifecycleCoordinator?.stop()
+        } catch (_: Throwable) {
+        }
         try {
             pollingScheduler.stop()
         } catch (_: Throwable) {
         }
         try {
-            app?.let { org.pqchat.dht.traffic.PollingWorker.cancelPeriodicWork(it) }
+            trafficGenerator.stop()
         } catch (_: Throwable) {
         }
-        org.pqchat.dht.crypto.KeystoreCrypto.deleteMasterKey()
+        try {
+            app?.let {
+                org.pqchat.dht.traffic.PollingWorker.cancelPeriodicWork(it)
+                org.pqchat.dht.traffic.PollingWorker.cancelRepublishWork(it)
+            }
+        } catch (_: Throwable) {
+        }
+        try {
+            org.pqchat.dht.traffic.PollingWorker.clearRepublishTasks()
+        } catch (_: Throwable) {
+        }
+        try {
+            repository.wipeForDuress()
+        } catch (_: Throwable) {
+        }
+        try {
+            // Wipe encrypted Room rows on disk so a subsequent process launch never sees
+            // stale ciphertext from the destroyed master key (while keeping no duress flag on disk).
+            kotlinx.coroutines.runBlocking(Dispatchers.IO) {
+                kotlinx.coroutines.withTimeoutOrNull(3000L) {
+                    database.clearAllTables()
+                }
+            }
+        } catch (_: Throwable) {
+        }
         settingsManager.setDuressActive(true)
     }
 

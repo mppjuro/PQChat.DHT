@@ -309,9 +309,21 @@ class DuressPinKeystoreTest {
             val polled = repository.pollConstantBatch(null)
             val dmsTriggered = repository.checkAndTriggerDeadManSwitch()
             repository.preWarmAllContactsNextTargets()
+            val expired = repository.expireOutdatedPendingMessages(60_000L)
+            val acks = repository.checkPendingAcks(null)
+            val purged = repository.purgeExpiredMessages()
+            val retransmitted = repository.retransmitUnconfirmedGroupControls()
+            repository.ensureSelfNotesContactExists()
+            val polledAll = repository.pollAllContactsIncoming()
+            repository.wipeForDuress()
 
             assertFalse("pollConstantBatch must short-circuit to false after duress wipe", polled)
             assertFalse("checkAndTriggerDeadManSwitch must short-circuit to false after duress wipe", dmsTriggered)
+            assertTrue("expireOutdatedPendingMessages must return empty after duress wipe", expired.isEmpty())
+            assertEquals("checkPendingAcks must return 0 after duress wipe", 0, acks)
+            assertEquals("purgeExpiredMessages must return 0 after duress wipe", 0, purged)
+            assertEquals("retransmitUnconfirmedGroupControls must return 0 after duress wipe", 0, retransmitted)
+            assertTrue("pollAllContactsIncoming must return empty after duress wipe", polledAll.isEmpty())
             assertFalse(
                 "No AEADBadTagException may be logged after duress wipe",
                 logEvents.any { (_, msg, tr) ->

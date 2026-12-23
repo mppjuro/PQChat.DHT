@@ -69,6 +69,7 @@ internal class RepublishAndPollingCoordinator(
         maxTtlMs: Long,
         currentTimeMs: Long = System.currentTimeMillis()
     ): List<Long> = withContext(Dispatchers.IO) {
+        if (org.pqchat.dht.crypto.KeystoreCrypto.isMasterKeyWiped()) return@withContext emptyList()
         val pending = ctx.messageDao.getAllPendingDeliveryMessages()
         val expiredIds = mutableListOf<Long>()
         for (msg in pending) {
@@ -121,6 +122,7 @@ internal class RepublishAndPollingCoordinator(
     }
 
     internal suspend fun collectExpiringAndPastTargets(contactId: String?): List<ByteArray> {
+        if (org.pqchat.dht.crypto.KeystoreCrypto.isMasterKeyWiped()) return emptyList()
         val targets = mutableListOf<ByteArray>()
         val contacts = if (contactId != null) {
             val c = ctx.contactDao.getContactById(contactId)
@@ -287,6 +289,7 @@ internal class RepublishAndPollingCoordinator(
      * (optionally filtered to `contactId`), updating message statuses and writing tombstones.
      */
     suspend fun checkPendingAcks(contactId: String? = null): Int = withContext(Dispatchers.IO) {
+        if (org.pqchat.dht.crypto.KeystoreCrypto.isMasterKeyWiped()) return@withContext 0
         val candidates = if (contactId != null) {
             ctx.messageDao.getAwaitingAckOrReadMessagesForContact(contactId)
         } else {
@@ -2034,6 +2037,7 @@ internal class RepublishAndPollingCoordinator(
      * falling back to decoy GETs when no contacts exist.
      */
     suspend fun pollAllContactsIncoming(): List<Boolean> = coroutineScope {
+        if (org.pqchat.dht.crypto.KeystoreCrypto.isMasterKeyWiped()) return@coroutineScope emptyList()
         checkPendingAcks(null)
         val contacts = ctx.contactDao.getAllContactsFlow().firstOrNull() ?: emptyList()
         if (contacts.isEmpty()) {
@@ -2051,6 +2055,7 @@ internal class RepublishAndPollingCoordinator(
      * Checks pending ACKs and polls incoming DHT slots concurrently for the specified `contactIds`.
      */
     suspend fun pollContactsIncoming(contactIds: List<String>): List<Boolean> = coroutineScope {
+        if (org.pqchat.dht.crypto.KeystoreCrypto.isMasterKeyWiped()) return@coroutineScope emptyList()
         contactIds.forEach { checkPendingAcks(it) }
         contactIds.map { contactId ->
             async {

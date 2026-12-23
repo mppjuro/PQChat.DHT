@@ -502,6 +502,9 @@ class AdaptivePollingManager(
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
+                    if (org.pqchat.dht.crypto.KeystoreCrypto.isMasterKeyWiped() && e is IllegalStateException) {
+                        break
+                    }
                     org.pqchat.dht.debug.SecureLog.e("AdaptivePollingManager", "Adaptive poll cycle failed", e)
                 } finally {
                     lastPollFinishedTimestamp = System.currentTimeMillis()
@@ -525,6 +528,9 @@ class AdaptivePollingManager(
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: Exception) {
+                            if (org.pqchat.dht.crypto.KeystoreCrypto.isMasterKeyWiped() && e is IllegalStateException) {
+                                return@launch
+                            }
                             org.pqchat.dht.debug.SecureLog.w("AdaptivePollingManager", "Idle pre-warming failed", e)
                         }
                     }

@@ -835,6 +835,30 @@ internal class ChatRepositoryContext(
         repositoryScope.cancel()
     }
 
+    /**
+     * Permanently zeroes in-memory cryptographic queues, traffic pools, caches, and cancels
+     * background repository coroutines during a Duress PIN wipe.
+     */
+    fun wipeForDuress() {
+        canaryQueue.forEach { it.zeroSensitiveMemory() }
+        canaryQueue.clear()
+        pendingPreWarmQueue.forEach { it.fill(0) }
+        pendingPreWarmQueue.clear()
+        pendingGroupControls.clear()
+        targetLastSeenSeq.clear()
+        readIncomingSeqsByContact.clear()
+        lastPublishedReadBitmapByContact.clear()
+        lastResyncFallbackProbeMs.clear()
+        imageDownloadProgressFlow.value = emptyMap()
+        verifiedRevocationAlertsFlow.value = emptyMap()
+        rekeyInProgressContactsFlow.value = emptySet()
+        pendingAckQueue.clear()
+        outboundPoissonQueue.clear()
+        blindRepublishPool.clear()
+        decoyTargetPool.clear()
+        close()
+    }
+
     /** Cached outbound Type `0x03` rekey offer frame retained for retransmission while awaiting a response. */
     internal data class PendingRekeyOfferFrame(
         /** 20-byte DHT target address where the rekey offer frame was published. */

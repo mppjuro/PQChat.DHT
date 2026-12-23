@@ -1365,6 +1365,7 @@ internal class GroupChatRepository(
         policy: RepublishPolicy = RepublishPolicy(),
         currentTimeMs: Long = System.currentTimeMillis()
     ): Int = withContext(Dispatchers.IO) {
+        if (org.pqchat.dht.crypto.KeystoreCrypto.isMasterKeyWiped()) return@withContext 0
         var retransmittedCount = 0
         val deferredContactIds = (ctx.deferredGroupControls.keys + ctx.pendingRekeyOfferFrames.keys).toSet()
         for (contactId in deferredContactIds) {

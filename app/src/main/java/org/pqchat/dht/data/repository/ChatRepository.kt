@@ -139,6 +139,7 @@ class ChatRepository(
         ctx.pollingCoordinator = pollingCoordinator
 
         ctx.repositoryScope.launch {
+            if (org.pqchat.dht.crypto.KeystoreCrypto.isMasterKeyWiped()) return@launch
             loadPendingTransfersProgress()
             ctx.outboxPublisher.pushDue()
         }
@@ -831,6 +832,14 @@ class ChatRepository(
     suspend fun pollAllContactsIncoming(): List<Boolean> = pollingCoordinator.pollAllContactsIncoming()
     /** Checks pending ACKs and polls incoming DHT slots concurrently for `contactIds`. */
     suspend fun pollContactsIncoming(contactIds: List<String>): List<Boolean> = pollingCoordinator.pollContactsIncoming(contactIds)
+
+    /**
+     * Zeroes in-memory sensitive buffers/queues, clears traffic pools, and cancels background
+     * repository coroutines during a Duress PIN wipe.
+     */
+    fun wipeForDuress() {
+        ctx.wipeForDuress()
+    }
 
     /** Releases in-memory sensitive buffers and cancels the repository coroutine scope. */
     override fun close() {

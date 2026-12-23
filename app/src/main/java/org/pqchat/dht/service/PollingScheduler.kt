@@ -480,6 +480,16 @@ class PollingScheduler(
         currentTimeMs: Long = System.currentTimeMillis(),
         policy: RepublishPolicy = settingsManager.getRepublishPolicy()
     ): WorkScheduleDecision = withContext(Dispatchers.IO) {
+        if (org.pqchat.dht.crypto.KeystoreCrypto.isMasterKeyWiped()) {
+            context?.let { PollingWorker.cancelRepublishWork(it) }
+            return@withContext WorkScheduleDecision(
+                shouldSchedule = false,
+                intervalMinutes = 0L,
+                tier = null,
+                activeTaskCount = 0,
+                expiredTaskIds = emptyList()
+            )
+        }
         val decision = evaluateRepublishSchedule(currentTimeMs, policy)
 
         // Mark expired messages in DB and unregister

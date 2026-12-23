@@ -48,6 +48,7 @@ internal class HandshakeRepository(
      * ratchet seed, or normalizes existing self-note message statuses if already initialized.
      */
     suspend fun ensureSelfNotesContactExists() = withContext(Dispatchers.IO) {
+        if (org.pqchat.dht.crypto.KeystoreCrypto.isMasterKeyWiped()) return@withContext
         val existing = try {
             ctx.contactDao.getContactById(ChatRepository.SELF_CONTACT_ID)
         } catch (_: Throwable) {

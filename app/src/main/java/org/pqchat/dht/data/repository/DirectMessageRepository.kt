@@ -1417,10 +1417,12 @@ internal class DirectMessageRepository(
      * ACK checks when `skipAckCheck` is `true`), then drains deferred post-unlock group actions.
      */
     suspend fun pollContactIncoming(contactId: String, skipAckCheck: Boolean = false): Boolean = withContext(Dispatchers.IO) {
+        if (org.pqchat.dht.crypto.KeystoreCrypto.isMasterKeyWiped()) return@withContext false
         withTimeoutOrNull(if (ctx.isFastLocalTestbedMode) 15_000L else 40_000L) {
             val result = ctx.getContactMutex(contactId).withLock {
                 pollContactIncomingInternal(contactId, skipAckCheck = skipAckCheck)
             }
+            if (org.pqchat.dht.crypto.KeystoreCrypto.isMasterKeyWiped()) return@withTimeoutOrNull false
             ctx.groupChatRepo.drainPostUnlockGroupActions(contactId)
             result
         } ?: false
@@ -1829,6 +1831,7 @@ internal class DirectMessageRepository(
     }
 
     internal suspend fun pollContactIncomingInternal(contactId: String, skipAckCheck: Boolean = false): Boolean {
+        if (org.pqchat.dht.crypto.KeystoreCrypto.isMasterKeyWiped()) return false
         var contact = ctx.contactDao.getContactById(contactId) ?: return false
         val isSelf = contactId == ChatRepository.SELF_CONTACT_ID
         var anyProcessed = false
@@ -2036,11 +2039,13 @@ internal class DirectMessageRepository(
     }
 
     internal suspend fun checkLookaheadWindowInternal(contactId: String) {
+        if (org.pqchat.dht.crypto.KeystoreCrypto.isMasterKeyWiped()) return
         val isSelf = contactId == ChatRepository.SELF_CONTACT_ID
         var currentContact = ctx.contactDao.getContactById(contactId) ?: return
         var hasMore = true
 
         while (hasMore) {
+            if (org.pqchat.dht.crypto.KeystoreCrypto.isMasterKeyWiped()) return
             hasMore = false
             val lookaheadSlots = RatchetChain.computeLookaheadSlots(
                 startChainKey = currentContact.chainKeyIn,
@@ -2053,6 +2058,7 @@ internal class DirectMessageRepository(
                 val slotHex = CryptoUtils.toHex(slot.target)
                 val minExpectedSeq = ctx.targetLastSeenSeq[slotHex] ?: -1L
                 val item = ctx.getCodedRecord(slot.target, slot.edPrivateKeySeed, skipLocalStore = isSelf, minSeq = minExpectedSeq) ?: continue
+                if (org.pqchat.dht.crypto.KeystoreCrypto.isMasterKeyWiped()) return
 
                 if (slot.counter > currentContact.counterIn) {
                     val bitmap = SlidingWindowBitmap(currentContact.receivedBitmapBase, 1024, currentContact.receivedBitmap)
@@ -2956,6 +2962,7 @@ internal class DirectMessageRepository(
      * ephemeral TTL has expired by `now`, returning the number of purged messages.
      */
     suspend fun purgeExpiredMessages(now: Long = System.currentTimeMillis()): Int = withContext(Dispatchers.IO) {
+        if (org.pqchat.dht.crypto.KeystoreCrypto.isMasterKeyWiped()) return@withContext 0
         ctx.messageDao.getExpiredMessages(now).count { purgeStoredExpiredMessage(it) }
     }
 
