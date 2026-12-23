@@ -263,7 +263,6 @@ jobs:
             --live-phase core \
             --nodes 2 \
             --no-fast-mode \
-            --no-manual-sync \
             --verify-cover-ack \
             --skip-debloat \
             --emulator-logs-dir /tmp \
