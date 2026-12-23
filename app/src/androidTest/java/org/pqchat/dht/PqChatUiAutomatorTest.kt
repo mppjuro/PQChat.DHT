@@ -1600,6 +1600,10 @@ class PqChatUiAutomatorTest {
                 composeTestRule.activity.viewModel.setDuressPin(null)
                 composeTestRule.activity.viewModel.setBiometricLockEnabled(false)
                 composeTestRule.activity.viewModel.setAnonymousStatsEnabled(false)
+                val app = context.applicationContext as PQChatApplication
+                app.trafficGenerator.start()
+                app.pollingScheduler.start()
+                app.lifecycleCoordinator.start()
             }
             composeTestRule.waitForIdle()
         }
@@ -1994,6 +1998,10 @@ class PqChatUiAutomatorTest {
                 composeTestRule.activity.viewModel.setDuressPin(null)
                 composeTestRule.activity.viewModel.setBiometricLockEnabled(false)
                 composeTestRule.activity.viewModel.setAnonymousStatsEnabled(false)
+                val app = context.applicationContext as PQChatApplication
+                app.trafficGenerator.start()
+                app.pollingScheduler.start()
+                app.lifecycleCoordinator.start()
             }
             composeTestRule.waitForIdle()
             navigateToRootContactList()

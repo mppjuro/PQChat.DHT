@@ -67,7 +67,7 @@ class AdaptivePollingManager(
      * Otherwise, sends a synthetic decoy dummy packet.
      */
     suspend fun executeCoverTrafficTick(dhtClient: org.pqchat.dht.dht.leaf.DhtClient? = null) {
-        if (isFastMode) return
+        if (isFastMode || org.pqchat.dht.crypto.KeystoreCrypto.isMasterKeyWiped()) return
         val tg = trafficGenerator
         if (tg != null) {
             tg.processCoverTrafficTick()
@@ -180,6 +180,10 @@ class AdaptivePollingManager(
 
     /** Signal the polling loop to fire a poll immediately (resets the countdown). */
     fun triggerImmediatePoll() {
+        if (org.pqchat.dht.crypto.KeystoreCrypto.isMasterKeyWiped()) {
+            pause()
+            return
+        }
         val job = pollingJob
         if (job != null && job.isActive) {
             forceImmediatePoll = true
@@ -435,6 +439,10 @@ class AdaptivePollingManager(
      */
     @Synchronized
     fun transitionTo(newState: PollingState) {
+        if (org.pqchat.dht.crypto.KeystoreCrypto.isMasterKeyWiped()) {
+            pause()
+            return
+        }
         val stateChanged = _currentState.value != newState
         _currentState.value = newState
 
@@ -477,6 +485,10 @@ class AdaptivePollingManager(
     }
 
     private fun restartPollingLoop() {
+        if (org.pqchat.dht.crypto.KeystoreCrypto.isMasterKeyWiped()) {
+            pause()
+            return
+        }
         val oldJob = pollingJob
         oldJob?.cancel()
         val state = _currentState.value
@@ -577,6 +589,7 @@ class AdaptivePollingManager(
     }
 
     private fun ensureKeepaliveLoopRunning() {
+        if (org.pqchat.dht.crypto.KeystoreCrypto.isMasterKeyWiped()) return
         if (keepaliveJob?.isActive == true) return
         keepaliveJob = scope.launch {
             while (isActive && _currentState.value != PollingState.DOZE_SLEEP) {
@@ -600,8 +613,8 @@ class AdaptivePollingManager(
         keepaliveJob = null
     }
 
-    /** Stops the polling loop, cancels NAT keepalives, and shuts down the internal scope. */
-    fun stop() {
+    /** Pauses polling, idle pre-warming, and NAT keepalives without destroying the internal scope. */
+    fun pause() {
         stopKeepaliveLoop()
         val preWarm = idlePreWarmJob
         idlePreWarmJob = null
@@ -609,7 +622,15 @@ class AdaptivePollingManager(
         val job = pollingJob
         pollingJob = null
         job?.cancel()
+        forceImmediatePoll = false
         _isSyncing.value = false
+        _nextPollInMs.value = -1L
+        scope.coroutineContext.cancelChildren()
+    }
+
+    /** Stops the polling loop, cancels NAT keepalives, and shuts down the internal scope. */
+    fun stop() {
+        pause()
         scope.cancel()
     }
 }

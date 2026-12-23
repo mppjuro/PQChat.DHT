@@ -340,6 +340,74 @@ class DuressPinKeystoreTest {
     }
 
     @Test
+    fun testPausedSingletonsInertWhileWipedAndRestartableForTests() = runBlocking {
+        val fakeDht = FakeDht()
+        val repository = ChatRepository(
+            contactDao = BaseFakeContactDao(),
+            messageDao = BaseFakeMessageDao(),
+            chunkDao = BaseFakeChunkDao(),
+            pendingRekeyOfferDao = null,
+            dhtLeafNode = fakeDht,
+            settingsManager = settingsManager
+        )
+        val pollingScheduler = org.pqchat.dht.service.PollingScheduler(
+            context = null,
+            repository = repository,
+            dhtLeafNode = fakeDht,
+            settingsManager = settingsManager
+        )
+        val trafficGenerator = org.pqchat.dht.traffic.PoissonTrafficGenerator(
+            dhtLeafNode = fakeDht
+        )
+        try {
+            pollingScheduler.pollingManager.isFastMode = true
+            trafficGenerator.isFastMode = true
+            pollingScheduler.start()
+            trafficGenerator.start()
+
+            KeystoreCrypto.deleteMasterKey()
+            pollingScheduler.pause()
+            trafficGenerator.pause()
+            repository.wipeForDuress()
+
+            // Calls while master key is wiped must remain fail-closed no-ops
+            pollingScheduler.start()
+            pollingScheduler.onAppForegrounded()
+            pollingScheduler.onChatOpened("peer-1")
+            trafficGenerator.start()
+            trafficGenerator.triggerImmediateTick()
+            val coverEvent = trafficGenerator.processCoverTrafficTick()
+            assertEquals("Cover tick must emit 0 bytes while wiped", 0, coverEvent.payloadSize)
+            assertFalse("Cover tick must fail closed while wiped", coverEvent.success)
+
+            // Restore test key (allowed only in test environments) and verify paused singletons restart cleanly
+            KeystoreCrypto.setTestSecretKey(testMasterKey)
+            trafficGenerator.start()
+            pollingScheduler.start()
+            pollingScheduler.onChatOpened("peer-1")
+            assertEquals(
+                org.pqchat.dht.traffic.AdaptivePollingManager.PollingState.FOREGROUND_CHAT,
+                pollingScheduler.pollingManager.currentState.value
+            )
+            pollingScheduler.onAppMinimized()
+            assertEquals(
+                org.pqchat.dht.traffic.AdaptivePollingManager.PollingState.BACKGROUND_IDLE,
+                pollingScheduler.pollingManager.currentState.value
+            )
+            pollingScheduler.onDeviceScreenOff()
+            assertEquals(
+                org.pqchat.dht.traffic.AdaptivePollingManager.PollingState.DOZE_SLEEP,
+                pollingScheduler.pollingManager.currentState.value
+            )
+        } finally {
+            trafficGenerator.stop()
+            pollingScheduler.stop()
+            repository.close()
+            fakeDht.close()
+        }
+    }
+
+    @Test
     fun testMessageDaoRebindsAllEncryptedColumnsOnSeqNumChange() = runBlocking {
         val fakeDao = BaseFakeMessageDao()
         val initialMsg = MessageEntity(

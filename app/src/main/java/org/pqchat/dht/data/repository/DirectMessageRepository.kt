@@ -1429,7 +1429,7 @@ internal class DirectMessageRepository(
     }
 
     internal suspend fun pollPendingSkippedKeys(contactId: String): Boolean {
-        if (ctx.skippedKeyDao == null) return false
+        if (org.pqchat.dht.crypto.KeystoreCrypto.isMasterKeyWiped() || ctx.skippedKeyDao == null) return false
         ctx.skippedKeyDao.deleteExpiredKeys()
         val skipped = ctx.skippedKeyDao.getSkippedKeysForContact(contactId)
         if (skipped.isEmpty()) return false
@@ -1438,7 +1438,9 @@ internal class DirectMessageRepository(
         var anyProcessed = false
 
         for (sk in skipped) {
+            if (org.pqchat.dht.crypto.KeystoreCrypto.isMasterKeyWiped()) return anyProcessed
             val item = ctx.getCodedRecord(sk.target, sk.rawEdPrivateKeySeed, skipLocalStore = isSelf) ?: continue
+            if (org.pqchat.dht.crypto.KeystoreCrypto.isMasterKeyWiped()) return anyProcessed
             try {
                 val contact = ctx.contactDao.getContactById(contactId) ?: continue
                 val frameMsg = BinaryFrameCodec.unpackAeadFrame(

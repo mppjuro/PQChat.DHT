@@ -109,7 +109,7 @@ class PollingScheduler(
         }
         schedulerScope.launch {
             settingsManager.isForegroundServiceEnabled.collect { enabled ->
-                if (enabled && isStarted.get()) {
+                if (enabled && isStarted.get() && !org.pqchat.dht.crypto.KeystoreCrypto.isMasterKeyWiped()) {
                     startForegroundService()
                 } else if (!enabled) {
                     stopForegroundService()
@@ -150,7 +150,7 @@ class PollingScheduler(
         // Keep Doze alarm synchronized with state transitions
         schedulerScope.launch {
             pollingManager.currentState.collect { state ->
-                if (!isStarted.get()) return@collect
+                if (!isStarted.get() || org.pqchat.dht.crypto.KeystoreCrypto.isMasterKeyWiped()) return@collect
                 when (state) {
                     AdaptivePollingManager.PollingState.FOREGROUND_CHAT,
                     AdaptivePollingManager.PollingState.APP_ACTIVE_OTHER -> {
@@ -171,6 +171,7 @@ class PollingScheduler(
      * activates the adaptive polling loop, and starts [ChatHeadService] if enabled.
      */
     fun start() {
+        if (org.pqchat.dht.crypto.KeystoreCrypto.isMasterKeyWiped()) return
         if (!isStarted.compareAndSet(false, true)) return
 
         // Check network environment and set adaptive K (16 on LTE/CGNAT, 8 on Wi-Fi)
@@ -223,28 +224,33 @@ class PollingScheduler(
      * @param contactId Identifier of the active chat contact or group.
      */
     fun onChatOpened(contactId: String) {
+        if (org.pqchat.dht.crypto.KeystoreCrypto.isMasterKeyWiped()) return
         pollingManager.onChatOpened(contactId)
     }
 
     /** Notifies the polling manager that the active conversation screen was closed. */
     fun onChatClosed() {
+        if (org.pqchat.dht.crypto.KeystoreCrypto.isMasterKeyWiped()) return
         pollingManager.onChatClosed()
     }
 
     /** Transitions polling to foreground mode and cancels any pending Doze alarm. */
     fun onAppForegrounded() {
+        if (org.pqchat.dht.crypto.KeystoreCrypto.isMasterKeyWiped()) return
         pollingManager.onAppForegrounded()
         cancelDozeAlarm()
     }
 
     /** Transitions polling to background idle mode and schedules the next Doze alarm. */
     fun onAppMinimized() {
+        if (org.pqchat.dht.crypto.KeystoreCrypto.isMasterKeyWiped()) return
         pollingManager.onAppMinimized()
         scheduleNextDozeAlarm()
     }
 
     /** Transitions polling to Doze sleep mode when the screen turns off and schedules an alarm. */
     fun onDeviceScreenOff() {
+        if (org.pqchat.dht.crypto.KeystoreCrypto.isMasterKeyWiped()) return
         pollingManager.onDeviceScreenOff()
         scheduleNextDozeAlarm()
     }
@@ -255,6 +261,7 @@ class PollingScheduler(
      * @param isAppForegrounded Optional override indicating whether the app is currently in the foreground.
      */
     fun onDeviceScreenOn(isAppForegrounded: Boolean? = null) {
+        if (org.pqchat.dht.crypto.KeystoreCrypto.isMasterKeyWiped()) return
         if (isAppForegrounded != null) {
             pollingManager.updateInputs(
                 isScreenInteractive = true,
@@ -267,6 +274,7 @@ class PollingScheduler(
 
     /** Triggers an immediate DHT poll cycle outside the regular timer cadence. */
     fun triggerImmediatePoll() {
+        if (org.pqchat.dht.crypto.KeystoreCrypto.isMasterKeyWiped()) return
         pollingManager.triggerImmediatePoll()
     }
 
@@ -277,7 +285,7 @@ class PollingScheduler(
     var notificationNotifier: ((contactId: String, name: String, preview: String) -> Unit)? = null
 
     internal fun handleIncomingMessageDelivered(contactId: String, textContent: String, isImage: Boolean) {
-        if (contactId == ChatRepository.SELF_CONTACT_ID) return
+        if (org.pqchat.dht.crypto.KeystoreCrypto.isMasterKeyWiped() || contactId == ChatRepository.SELF_CONTACT_ID) return
 
         val state = pollingManager.currentState.value
         val activeChat = pollingManager.activeChatContactId
@@ -311,6 +319,7 @@ class PollingScheduler(
      * using the configured `intervalDozeSleep` duration.
      */
     fun scheduleNextDozeAlarm() {
+        if (org.pqchat.dht.crypto.KeystoreCrypto.isMasterKeyWiped()) return
         val ctx = context ?: return
         val alarmManager = ctx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
         val intent = Intent(ctx, DhtAlarmReceiver::class.java).apply {
@@ -362,6 +371,7 @@ class PollingScheduler(
 
     /** Starts [ChatHeadService] as a foreground service if an Android [Context] is available. */
     fun startForegroundService() {
+        if (org.pqchat.dht.crypto.KeystoreCrypto.isMasterKeyWiped()) return
         val ctx = context ?: return
         val intent = Intent(ctx, ChatHeadService::class.java)
         try {
@@ -400,13 +410,22 @@ class PollingScheduler(
         }
     }
 
-    /** Stops polling, cancels scheduled Doze alarms and republish work, and shuts down the scheduler scope. */
-    fun stop() {
+    /**
+     * Pauses polling, cancels scheduled Doze alarms and republish work, and stops the foreground
+     * service without destroying the scheduler coroutine scope.
+     */
+    fun pause() {
         isStarted.set(false)
-        pollingManager.stop()
+        pollingManager.pause()
         cancelDozeAlarm()
         context?.let { PollingWorker.cancelRepublishWork(it) }
         stopForegroundService()
+    }
+
+    /** Stops polling, cancels scheduled Doze alarms and republish work, and shuts down the scheduler scope. */
+    fun stop() {
+        pause()
+        pollingManager.stop()
         schedulerScope.cancel()
     }
 

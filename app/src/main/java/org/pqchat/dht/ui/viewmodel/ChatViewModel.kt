@@ -18,6 +18,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelChildren
 import org.pqchat.dht.crypto.CryptoUtils
 import org.pqchat.dht.crypto.SqiSignBenchmarkResult
 import org.pqchat.dht.crypto.SqiSignEngine
@@ -526,7 +527,7 @@ class ChatViewModel @JvmOverloads constructor(
         bobHandshakeJob.getAndSet(null)?.cancel()
         bobPostSuccessRepublishJob?.cancel()
         bobPostSuccessRepublishJob = null
-        handshakeRepublishScope.cancel()
+        handshakeRepublishScope.coroutineContext.cancelChildren()
         // Delete hardware master key first so any concurrent operation fails closed immediately.
         org.pqchat.dht.crypto.KeystoreCrypto.deleteMasterKey()
         try {
@@ -534,11 +535,11 @@ class ChatViewModel @JvmOverloads constructor(
         } catch (_: Throwable) {
         }
         try {
-            pollingScheduler.stop()
+            pollingScheduler.pause()
         } catch (_: Throwable) {
         }
         try {
-            trafficGenerator.stop()
+            trafficGenerator.pause()
         } catch (_: Throwable) {
         }
         try {

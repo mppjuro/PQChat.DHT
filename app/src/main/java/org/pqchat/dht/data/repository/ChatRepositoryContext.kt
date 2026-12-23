@@ -6,6 +6,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -822,8 +823,7 @@ internal class ChatRepositoryContext(
         )
     }
 
-    /** Zeroes sensitive in-memory key caches, clears deferred queues, and cancels `repositoryScope`. */
-    fun close() {
+    private fun clearSensitiveCaches() {
         pendingRekeyOfferFrames.values.forEach { it.edSeed.fill(0) }
         pendingRekeyOfferFrames.clear()
         deferredGroupControls.clear()
@@ -832,12 +832,18 @@ internal class ChatRepositoryContext(
         pendingPostUnlockGroupLeaveRotations.clear()
         broadcastedGroupSenderKeyEpochs.clear()
         groupMemberLastRekeyEpoch.clear()
+    }
+
+    /** Zeroes sensitive in-memory key caches, clears deferred queues, and cancels `repositoryScope`. */
+    fun close() {
+        clearSensitiveCaches()
         repositoryScope.cancel()
     }
 
     /**
-     * Permanently zeroes in-memory cryptographic queues, traffic pools, caches, and cancels
-     * background repository coroutines during a Duress PIN wipe.
+     * Zeroes in-memory cryptographic queues, traffic pools, caches, and cancels in-flight
+     * background repository coroutines during a Duress PIN wipe without destroying the scope
+     * itself (in production, `KeystoreCrypto.isMasterKeyWiped()` keeps all operations fail-closed).
      */
     fun wipeForDuress() {
         canaryQueue.forEach { it.zeroSensitiveMemory() }
@@ -856,7 +862,8 @@ internal class ChatRepositoryContext(
         outboundPoissonQueue.clear()
         blindRepublishPool.clear()
         decoyTargetPool.clear()
-        close()
+        clearSensitiveCaches()
+        repositoryScope.coroutineContext.cancelChildren()
     }
 
     /** Cached outbound Type `0x03` rekey offer frame retained for retransmission while awaiting a response. */

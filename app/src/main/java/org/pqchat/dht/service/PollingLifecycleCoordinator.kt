@@ -55,6 +55,7 @@ class PollingLifecycleCoordinator(
      */
     @Synchronized
     fun start() {
+        if (org.pqchat.dht.crypto.KeystoreCrypto.isMasterKeyWiped()) return
         if (isRegistered) return
         isRegistered = true
 
@@ -130,6 +131,7 @@ class PollingLifecycleCoordinator(
      * @param owner The lifecycle owner transitioning to `STARTED`.
      */
     override fun onStart(owner: LifecycleOwner) {
+        if (org.pqchat.dht.crypto.KeystoreCrypto.isMasterKeyWiped()) return
         SecureLog.d(TAG, "Process entered foreground (onStart)")
         val isScreenOn = isScreenInteractive(context)
         pollingScheduler.pollingManager.updateInputs(
@@ -145,6 +147,7 @@ class PollingLifecycleCoordinator(
      * @param owner The lifecycle owner transitioning out of `STARTED`.
      */
     override fun onStop(owner: LifecycleOwner) {
+        if (org.pqchat.dht.crypto.KeystoreCrypto.isMasterKeyWiped()) return
         SecureLog.d(TAG, "Process entered background (onStop)")
         val isScreenOn = isScreenInteractive(context)
         pollingScheduler.pollingManager.updateInputs(

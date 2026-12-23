@@ -112,6 +112,7 @@ class PoissonTrafficGenerator(
 
     @Volatile
     private var isRunning = false
+    private var loopJob: Job? = null
 
     private val rescheduleSignal = Channel<Unit>(Channel.CONFLATED)
 
@@ -135,7 +136,9 @@ class PoissonTrafficGenerator(
      * 4. Priority 4 (Fallback): Synthetic CSPRNG dummy decoy packet (COVER_DUMMY_SENT).
      */
     suspend fun processCoverTrafficTick(delayMs: Long = 0L): CoverEvent {
-        if (dhtLeafNode.torTransportMode == org.pqchat.dht.dht.leaf.TorTransportMode.BLOCKED_ERROR) {
+        if (org.pqchat.dht.crypto.KeystoreCrypto.isMasterKeyWiped() ||
+            dhtLeafNode.torTransportMode == org.pqchat.dht.dht.leaf.TorTransportMode.BLOCKED_ERROR
+        ) {
             return CoverEvent(clock(), "", delayMs / 1000.0, payloadSize = 0, success = false)
         }
 
@@ -494,10 +497,11 @@ class PoissonTrafficGenerator(
 
     /** Starts the background Poisson tick loop if not already running. */
     fun start() {
+        if (org.pqchat.dht.crypto.KeystoreCrypto.isMasterKeyWiped()) return
         if (isRunning) return
         isRunning = true
 
-        scope.launch {
+        loopJob = scope.launch {
             while (isRunning) {
                 val delayMs = computeNextIntervalMs()
                 val sleepStartMs = clock()
@@ -534,9 +538,18 @@ class PoissonTrafficGenerator(
         }
     }
 
+    /** Pauses the Poisson tick loop and cancels in-flight ticks without destroying the internal coroutine scope. */
+    fun pause() {
+        isRunning = false
+        loopJob?.cancel()
+        loopJob = null
+        scope.coroutineContext.cancelChildren()
+        rescheduleSignal.tryReceive()
+    }
+
     /** Stops the Poisson tick loop and cancels the internal coroutine scope. */
     fun stop() {
-        isRunning = false
+        pause()
         scope.cancel()
     }
 
@@ -549,7 +562,7 @@ class PoissonTrafficGenerator(
      * Immediately triggers processing of a pending cover traffic tick (e.g. when Tor connection is established).
      */
     fun triggerImmediateTick() {
-        if (!isRunning) return
+        if (!isRunning || org.pqchat.dht.crypto.KeystoreCrypto.isMasterKeyWiped()) return
         scope.launch {
             try {
                 processCoverTrafficTick(0L)
