@@ -73,22 +73,24 @@ class ReedSolomonDeliveryLatencyTest {
 
     @Test
     @Tag("real-dht")
-    @Timeout(value = 8, unit = TimeUnit.MINUTES)
+    @Timeout(value = 10, unit = TimeUnit.MINUTES)
     fun pacedDeliveryAcrossProfilesOnPublicDht() = runBlocking {
         val sender = DhtLeafNode(port = 0)
         val receiver = DhtLeafNode(port = 0)
         try {
             sender.start()
             receiver.start()
-            val ready = withTimeoutOrNull(35_000) {
-                while (minOf(sender.getActivePeerCount(), receiver.getActivePeerCount()) == 0) delay(500)
-                true
+            withTimeoutOrNull(35_000) {
+                while (minOf(sender.getActivePeerCount(), receiver.getActivePeerCount()) < 8) delay(500)
             }
-            assertEquals(true, ready, "Could not bootstrap two peers on the public DHT")
+            val senderPeers = sender.getActivePeerCount()
+            val receiverPeers = receiver.getActivePeerCount()
+            println("RS_LATENCY | Bootstrap | senderPeers=$senderPeers receiverPeers=$receiverPeers")
+            assertTrue(minOf(senderPeers, receiverPeers) > 0, "Could not bootstrap two peers on the public DHT")
             var deliveries = 0
             profiles.forEachIndexed { index, coding ->
                 if (index > 0) delay(PUBLIC_TRIAL_GAP_MS)
-                val latency = withTimeoutOrNull(80_000) {
+                val latency = withTimeoutOrNull(120_000) {
                     deliver(sender, receiver, coding, getTimeoutMs = 25_000)
                 }
                 report(coding, "Public DHT", listOf(latency))
