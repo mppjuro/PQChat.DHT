@@ -586,11 +586,11 @@ class DhtLeafNodePutLookupTest {
         )
         assertTrue(
             "Live GET hop wait must allow high-RTT peers to answer before cancellation",
-            org.pqchat.dht.dht.leaf.Bep44MutableStorage.LIVE_GET_HOP_MAX_WAIT_MS >= 1500L
+            org.pqchat.dht.dht.leaf.Bep44MutableStorage.LIVE_GET_HOP_MAX_WAIT_MS >= 2200L
         )
         assertTrue(
             "Live PUT token hop wait must allow distant closest-K peers to return write tokens",
-            org.pqchat.dht.dht.leaf.Bep44MutableStorage.LIVE_PUT_TOKEN_HOP_MAX_WAIT_MS >= 1500L
+            org.pqchat.dht.dht.leaf.Bep44MutableStorage.LIVE_PUT_TOKEN_HOP_MAX_WAIT_MS >= 2200L
         )
         assertTrue(
             "Live PUT token query timeout must cover hop wait window",

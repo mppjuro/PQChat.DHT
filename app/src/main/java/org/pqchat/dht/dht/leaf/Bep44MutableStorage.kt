@@ -1423,9 +1423,9 @@ class Bep44MutableStorage(
         internal const val PUT_PEER_PENALTY_TTL_MS = 5 * 60_000L
         private const val MAX_PENALIZED_PUT_PEERS = 512
         internal const val LIVE_HOP_CONCURRENCY = 16
-        internal const val LIVE_GET_HOP_MAX_WAIT_MS = 1650L
-        internal const val LIVE_PUT_TOKEN_QUERY_TIMEOUT_MS = 2000L
-        internal const val LIVE_PUT_TOKEN_HOP_MAX_WAIT_MS = 1600L
+        internal const val LIVE_GET_HOP_MAX_WAIT_MS = 2400L
+        internal const val LIVE_PUT_TOKEN_QUERY_TIMEOUT_MS = 2600L
+        internal const val LIVE_PUT_TOKEN_HOP_MAX_WAIT_MS = 2400L
     }
 
     /**
