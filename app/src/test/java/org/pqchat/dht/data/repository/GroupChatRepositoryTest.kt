@@ -1,5 +1,6 @@
 package org.pqchat.dht.data.repository
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
@@ -1968,5 +1969,118 @@ class GroupChatRepositoryTest {
         assertEquals(3, aliceMessageDao.messages.size)
         assertEquals(3, bobMessageDao.messages.size)
         assertEquals(3, charlieMessageDao.messages.size)
+    }
+
+    @Test
+    fun testEarlyGroupControlReplayedBeforeOutboundRekeyAndCancellationRequeues() = runBlocking {
+        val dhtNode = FakeDht()
+        val charlieContactDao = FakeContactDao()
+        val charlieMessageDao = FakeMessageDao()
+        val charlieChunkDao = FakeChunkDao()
+        val baseGroupDao = FakeGroupDao()
+        val charlieGroupMemberDao = FakeGroupMemberDao()
+
+        var getGroupByIdCalls = 0
+        var throwCancellationOnReplayLookup = true
+        val cancellableGroupDao = object : GroupDao by baseGroupDao {
+            override suspend fun getGroupById(groupId: String): GroupEntity? {
+                getGroupByIdCalls += 1
+                if (throwCancellationOnReplayLookup && getGroupByIdCalls == 3) {
+                    throw CancellationException("Simulated poll timeout during early replay")
+                }
+                return baseGroupDao.getGroupById(groupId)
+            }
+        }
+
+        val charlieRepo = ChatRepository(
+            contactDao = charlieContactDao,
+            messageDao = charlieMessageDao,
+            chunkDao = charlieChunkDao,
+            pendingRekeyOfferDao = null,
+            skippedKeyDao = null,
+            dhtLeafNode = dhtNode,
+            pendingAckQueue = PendingAckQueue(),
+            groupDao = cancellableGroupDao,
+            groupMemberDao = charlieGroupMemberDao
+        )
+
+        val groupId = UUID.randomUUID().toString()
+        val groupIdBytes = RatchetChain.uuidStringToBytes(groupId)
+        val aliceMemberId = UUID.randomUUID().toString()
+        val aliceMemberIdBytes = RatchetChain.uuidStringToBytes(aliceMemberId)
+        val charlieMemberId = UUID.randomUUID().toString()
+        val charlieMemberIdBytes = RatchetChain.uuidStringToBytes(charlieMemberId)
+        val groupSeed = CryptoUtils.secureRandomBytes(64)
+        val rekeyEpoch2Key = CryptoUtils.secureRandomBytes(64)
+
+        charlieContactDao.insertOrUpdate(
+            ContactEntity(
+                id = "alice-contact-id",
+                name = "Alice",
+                chainKeyOut = CryptoUtils.secureRandomBytes(64),
+                counterOut = 0,
+                chainKeyIn = CryptoUtils.secureRandomBytes(64),
+                counterIn = 0,
+                isVerified = true
+            )
+        )
+
+        val earlyRekey = BinaryFrameCodec.DecodedPayload.GroupControl(
+            controlSubType = BinaryFrameCodec.GROUP_SUBTYPE_REKEY,
+            groupId = groupIdBytes,
+            groupEpoch = 2L,
+            senderMemberId = aliceMemberIdBytes,
+            senderGroupChainKey = rekeyEpoch2Key,
+            currentCounter = 0L,
+            groupName = "Early Rekey Group"
+        )
+        val invite = BinaryFrameCodec.DecodedPayload.GroupControl(
+            controlSubType = BinaryFrameCodec.GROUP_SUBTYPE_INVITE,
+            groupId = groupIdBytes,
+            groupEpoch = 1L,
+            senderMemberId = aliceMemberIdBytes,
+            senderGroupChainKey = groupSeed,
+            currentCounter = 0L,
+            groupName = "Early Rekey Group",
+            members = listOf(
+                BinaryFrameCodec.DecodedPayload.GroupMemberSummary(aliceMemberIdBytes, "Alice"),
+                BinaryFrameCodec.DecodedPayload.GroupMemberSummary(charlieMemberIdBytes, "Charlie")
+            )
+        )
+
+        // Buffer Epoch 2 REKEY before INVITE arrives
+        charlieRepo.processIncomingGroupControl("alice-contact-id", earlyRekey)
+        assertNull(baseGroupDao.getGroupById(groupId))
+
+        // First INVITE cancels during early replay: CancellationException must propagate
+        // and outbound REKEY reply must not have executed yet.
+        var caughtCancellation: CancellationException? = null
+        try {
+            charlieRepo.processIncomingGroupControl("alice-contact-id", invite)
+        } catch (e: CancellationException) {
+            caughtCancellation = e
+        }
+        assertNotNull("CancellationException during early replay must propagate", caughtCancellation)
+        assertEquals(
+            "Early replay must execute before sending outbound REKEY reply",
+            0,
+            charlieContactDao.getContactById("alice-contact-id")!!.counterOut
+        )
+
+        // Re-deliver INVITE after cancellation clears: queued early REKEY must still be present and applied.
+        throwCancellationOnReplayLookup = false
+        charlieRepo.processIncomingGroupControl("alice-contact-id", invite)
+        val aliceMember = charlieGroupMemberDao.getMember(groupId, aliceMemberId)
+        assertNotNull(aliceMember)
+        assertArrayEquals(
+            "Buffered Epoch 2 REKEY key must be preserved across cancellation and replayed",
+            rekeyEpoch2Key,
+            aliceMember!!.rawChainKeyIn
+        )
+        assertEquals(
+            "Outbound REKEY reply should be sent after early replay completes",
+            1,
+            charlieContactDao.getContactById("alice-contact-id")!!.counterOut
+        )
     }
 }

@@ -1929,6 +1929,27 @@ internal class GroupChatRepository(
                     ctx.pendingEarlyGroupControls.remove(groupId)
                 }
 
+                if (!earlyControls.isNullOrEmpty()) {
+                    ctx.logI("GroupKeySync", "Replaying ${earlyControls.size} early group controls for newly created group=$groupId")
+                    for ((idx, early) in earlyControls.withIndex()) {
+                        try {
+                            processIncomingGroupControl(
+                                contactId = contactId,
+                                control = early,
+                                deferCrossContactActions = deferCrossContactActions
+                            )
+                        } catch (e: CancellationException) {
+                            val remaining = earlyControls.subList(idx, earlyControls.size)
+                            ctx.pendingEarlyGroupControls
+                                .computeIfAbsent(groupId) { CopyOnWriteArrayList() }
+                                .addAll(0, remaining)
+                            throw e
+                        } catch (e: Exception) {
+                            ctx.logW("GroupKeySync", "Failed to replay early group control: ${e.message}")
+                        }
+                    }
+                }
+
                 rekeyResponseKeys?.let { (myMemberIdBytes, myChainKeyOut) ->
                     val rekeySent = sendGroupControlRekeyOrInviteInternal(
                         contactId = contactId,
@@ -1942,21 +1963,6 @@ internal class GroupChatRepository(
                     )
                     if (rekeySent) {
                         ctx.broadcastedGroupSenderKeyEpochs["${groupId}_${contactId}"] = control.groupEpoch
-                    }
-                }
-
-                if (!earlyControls.isNullOrEmpty()) {
-                    ctx.logI("GroupKeySync", "Replaying ${earlyControls.size} early group controls for newly created group=$groupId")
-                    for (early in earlyControls) {
-                        try {
-                            processIncomingGroupControl(
-                                contactId = contactId,
-                                control = early,
-                                deferCrossContactActions = deferCrossContactActions
-                            )
-                        } catch (e: Exception) {
-                            ctx.logW("GroupKeySync", "Failed to replay early group control: ${e.message}")
-                        }
                     }
                 }
             }
