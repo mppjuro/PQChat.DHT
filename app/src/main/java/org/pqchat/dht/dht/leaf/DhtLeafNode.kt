@@ -73,7 +73,7 @@ open class DhtLeafNode(
         const val FAST_GET_TIMEOUT_MS = 600L
 
         /** Minimum per-query timeout in milliseconds on the live public DHT. */
-        const val LIVE_GET_TIMEOUT_MS = 2600L
+        const val LIVE_GET_TIMEOUT_MS = 2000L
 
         /** Timeout in milliseconds for initial bootstrap router `find_node` queries. */
         const val BOOTSTRAP_TIMEOUT_MS = 2500L
