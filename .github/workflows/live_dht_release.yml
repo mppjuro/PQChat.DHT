@@ -447,6 +447,7 @@ jobs:
           cat build/live-dht-release-report.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload Phase 4 Report & Checksums
+        if: always()
         uses: actions/upload-artifact@v7
         with:
           name: phase-4-release-bundle
@@ -454,6 +455,7 @@ jobs:
             build/live-phase-4/
             build/live-dht-release-report.md
             build/SHA256SUMS.txt
+          if-no-files-found: ignore
 
   publish-release:
     name: "Phase 5: Publish Tag & Signed GitHub Release"
