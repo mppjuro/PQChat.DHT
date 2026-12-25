@@ -22,6 +22,7 @@ from tools.dht_harness.research_campaign import (
     advance_next_republish_utc,
     append_csv_rows,
     assert_no_private_seeds_in_campaign_state,
+    check_runner_dht_health,
     compute_next_sample_utc,
     evaluate_session_step,
     evaluate_ticker_action,
@@ -176,6 +177,50 @@ class ResearchCampaignSchedulerTests(unittest.TestCase):
             self.assertEqual(rows[1]["sample_index"], "2")
             self.assertEqual(rows[2]["campaign_id"], "new-camp")
             self.assertEqual(rows[2]["data_source"], "LIVE_MAINLINE_BEP44")
+
+    def test_check_runner_dht_health_classifies_group_a_and_b(self):
+        class FakeLookupClient:
+            def __init__(self, peers: int, responses):
+                self._peers = peers
+                self._responses = iter(responses)
+
+            async def bootstrap(self) -> int:
+                return self._peers
+
+            async def iterative_get_lookup(self, **_kwargs):
+                val = next(self._responses)
+                if isinstance(val, Exception):
+                    raise val
+                return {"responded": val}
+
+        healthy = asyncio.run(
+            check_runner_dht_health(
+                probes=5,
+                min_median_responded=12,
+                client_override=FakeLookupClient(120, [16, 17, 19, 15, 18]),
+            )
+        )
+        self.assertTrue(healthy["healthy"])
+        self.assertEqual(healthy["median_responded"], 17.0)
+
+        degraded = asyncio.run(
+            check_runner_dht_health(
+                probes=5,
+                min_median_responded=12,
+                client_override=FakeLookupClient(110, [4, 6, 5, 7, RuntimeError("timeout")]),
+            )
+        )
+        self.assertFalse(degraded["healthy"])
+        self.assertEqual(degraded["median_responded"], 5.0)
+
+        no_bootstrap = asyncio.run(
+            check_runner_dht_health(
+                probes=3,
+                min_median_responded=12,
+                client_override=FakeLookupClient(0, [20, 20, 20]),
+            )
+        )
+        self.assertFalse(no_bootstrap["healthy"])
 
 
 class ResearchCampaignSurvivalAndEndToEndTests(unittest.TestCase):

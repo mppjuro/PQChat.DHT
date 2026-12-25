@@ -23,6 +23,11 @@ on:
         required: false
         default: "300"
         type: string
+      health_retry:
+        description: "Internal consecutive UDP-degraded runner handoff counter (0-4)"
+        required: false
+        default: "0"
+        type: string
       open_pr_on_complete:
         description: "Open PR to main when the campaign reaches end_utc and auto-finalizes"
         required: false
@@ -148,6 +153,7 @@ jobs:
           FORCE_SAMPLE_INPUT: ${{ inputs.force_sample }}
           SESSION_MODE_INPUT: ${{ inputs.session_mode }}
           SESSION_MINUTES_INPUT: ${{ inputs.session_minutes }}
+          HEALTH_RETRY_INPUT: ${{ inputs.health_retry }}
           TRANSPORTS: ${{ needs.preflight.outputs.transports }}
           ENVIRONMENT: ${{ needs.preflight.outputs.environment }}
           SECRET_LIBP2P_PEERS: ${{ secrets.LIBP2P_PERSISTENT_PEERS }}
@@ -178,6 +184,13 @@ jobs:
             SESSION_MINUTES=300
           fi
 
+          HEALTH_RETRY="${HEALTH_RETRY_INPUT:-0}"
+          if ! [[ "$HEALTH_RETRY" =~ ^[0-9]+$ ]]; then
+            HEALTH_RETRY=0
+          fi
+          MAX_HEALTH_RETRIES=4
+          NEXT_HEALTH_RETRY=0
+
           START_EPOCH="$(date -u +%s)"
           DEADLINE_EPOCH=$((START_EPOCH + SESSION_MINUTES * 60))
           INITIAL_CID=""
@@ -189,7 +202,8 @@ jobs:
           sync_state() {
             (
               cd .state_worktree
-              git fetch -q --depth=1 origin refs/heads/research-campaign-state:refs/remotes/origin/research-campaign-state
+              # Force-update shallow tracking ref so concurrent commits (abort/finalize_now) never fail non-FF.
+              git fetch -q --depth=1 origin +refs/heads/research-campaign-state:refs/remotes/origin/research-campaign-state
               git reset --hard -q origin/research-campaign-state
               git clean -fdq
             )
@@ -199,7 +213,43 @@ jobs:
             git ls-remote origin refs/heads/research-campaign-state 2>/dev/null | awk '{print $1}' | head -n1 || true
           }
 
-          echo "[session] Starting (session_mode=$SESSION_MODE, session_minutes=$SESSION_MINUTES, deadline_epoch=$DEADLINE_EPOCH)"
+          verify_live_bep44_runner_health() {
+            if [ "$ENVIRONMENT" != "live" ] || [[ "$TRANSPORTS" != *"bep44"* ]]; then
+              return 0
+            fi
+            HEALTH_JSON="$(python3 tools/dht_harness/research_campaign.py check-runner-health --probes 5 --min-median-responded 12)"
+            echo "[session $(date -u +%H:%M:%SZ)] runner_health=$HEALTH_JSON (retry=$HEALTH_RETRY/$MAX_HEALTH_RETRIES)"
+            HEALTHY="$(python3 -c 'import json,sys; print(str(json.loads(sys.argv[1]).get("healthy", False)).lower())' "$HEALTH_JSON")"
+            if [ "$HEALTHY" = "true" ]; then
+              NEXT_HEALTH_RETRY=0
+              return 0
+            fi
+            if [ "$SESSION_MODE" = "true" ] && [ "$HEALTH_RETRY" -lt "$MAX_HEALTH_RETRIES" ]; then
+              NEXT_HEALTH_RETRY=$((HEALTH_RETRY + 1))
+              CHAIN_NEXT="true"
+              echo "[session $(date -u +%H:%M:%SZ)] Runner VM has degraded Mainline UDP egress; handing off immediately to a fresh runner (retry $NEXT_HEALTH_RETRY/$MAX_HEALTH_RETRIES)."
+              return 2
+            fi
+            echo "[session $(date -u +%H:%M:%SZ)] Proceeding despite degraded runner health after $HEALTH_RETRY retries."
+            NEXT_HEALTH_RETRY=0
+            return 0
+          }
+
+          echo "[session] Starting (session_mode=$SESSION_MODE, session_minutes=$SESSION_MINUTES, health_retry=$HEALTH_RETRY, deadline_epoch=$DEADLINE_EPOCH)"
+
+          # Fail over quickly before sleeping if this runner VM already exhibits degraded Mainline UDP egress.
+          sync_state
+          if ! verify_live_bep44_runner_health; then
+            {
+              echo "campaign_id="
+              echo "finalized=false"
+              echo "chain_next=${CHAIN_NEXT}"
+              echo "next_health_retry=${NEXT_HEALTH_RETRY}"
+              echo "ticks_run=0"
+            } >> "$GITHUB_OUTPUT"
+            echo "[session $(date -u +%H:%M:%SZ)] Early handoff before session sleep (next_health_retry=$NEXT_HEALTH_RETRY)"
+            exit 0
+          fi
 
           while true; do
             sync_state
@@ -296,6 +346,13 @@ jobs:
               continue
             fi
 
+            # Guard against mid-session runner UDP degradation before recording real slot probes.
+            if [ "$TICKS_RUN" -gt 0 ]; then
+              if ! verify_live_bep44_runner_health; then
+                break
+              fi
+            fi
+
             if [ "$RECHECK_TICKER_ACTION" = "finalize_due" ] && [ "$PLOTTING_DEPS_INSTALLED" = "false" ]; then
               echo "[session $(date -u +%H:%M:%SZ)] Installing plotting dependencies for automatic finalization."
               python3 -m pip install -r scripts/requirements-research.txt -r tools/threat_sim/requirements.txt
@@ -314,6 +371,8 @@ jobs:
               --github-output "$TICK_OUT"
             FORCE_FIRST="false"
             TICKS_RUN=$((TICKS_RUN + 1))
+            HEALTH_RETRY=0
+            NEXT_HEALTH_RETRY=0
 
             TICK_FINALIZED="$(grep '^finalized=' "$TICK_OUT" | tail -n1 | cut -d= -f2 || echo "false")"
             rm -f "$TICK_OUT"
@@ -330,6 +389,7 @@ jobs:
               sync_state
               STILL_ACTIVE="$(python3 -c 'import json; s=json.load(open(".state_worktree/campaign_state.json")); print(str(s.get("active", False)).lower(), s.get("campaign_id", ""))')"
               if [ "$STILL_ACTIVE" != "true $INITIAL_CID" ]; then
+                echo "[session $(date -u +%H:%M:%SZ)] Campaign aborted, finalized, or replaced mid-tick; exiting cleanly."
                 CHAIN_NEXT="false"
                 FINALIZED="false"
                 break
@@ -361,9 +421,10 @@ jobs:
             echo "campaign_id=${INITIAL_CID}"
             echo "finalized=${FINALIZED}"
             echo "chain_next=${CHAIN_NEXT}"
+            echo "next_health_retry=${NEXT_HEALTH_RETRY}"
             echo "ticks_run=${TICKS_RUN}"
           } >> "$GITHUB_OUTPUT"
-          echo "[session $(date -u +%H:%M:%SZ)] Complete (campaign_id=$INITIAL_CID, ticks_run=$TICKS_RUN, finalized=$FINALIZED, chain_next=$CHAIN_NEXT)"
+          echo "[session $(date -u +%H:%M:%SZ)] Complete (campaign_id=$INITIAL_CID, ticks_run=$TICKS_RUN, finalized=$FINALIZED, chain_next=$CHAIN_NEXT, next_health_retry=$NEXT_HEALTH_RETRY)"
 
       - name: Upload Finalized 90-Day Research Campaign Artifacts
         if: steps.tick_exec.outputs.finalized == 'true'
@@ -407,12 +468,13 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           EXPECTED_CID: ${{ steps.tick_exec.outputs.campaign_id }}
           SESSION_MINUTES_INPUT: ${{ inputs.session_minutes }}
+          NEXT_HEALTH_RETRY_INPUT: ${{ steps.tick_exec.outputs.next_health_retry }}
           OPEN_PR_INPUT: ${{ inputs.open_pr_on_complete }}
         run: |
           set -euo pipefail
           (
             cd .state_worktree
-            git fetch -q --depth=1 origin refs/heads/research-campaign-state:refs/remotes/origin/research-campaign-state
+            git fetch -q --depth=1 origin +refs/heads/research-campaign-state:refs/remotes/origin/research-campaign-state
             git reset --hard -q origin/research-campaign-state
           )
           LIVE_OK="$(python3 -c '
@@ -436,14 +498,19 @@ jobs:
           if ! [[ "$SESSION_MINUTES" =~ ^[0-9]+$ ]] || [ "$SESSION_MINUTES" -lt 15 ] || [ "$SESSION_MINUTES" -gt 325 ]; then
             SESSION_MINUTES=300
           fi
+          NEXT_HEALTH_RETRY="${NEXT_HEALTH_RETRY_INPUT:-0}"
+          if ! [[ "$NEXT_HEALTH_RETRY" =~ ^[0-9]+$ ]]; then
+            NEXT_HEALTH_RETRY=0
+          fi
           OPEN_PR="true"
           if [ "${OPEN_PR_INPUT:-}" = "false" ]; then
             OPEN_PR="false"
           fi
-          echo "[session] Dispatching next bounded ticker session (session_minutes=$SESSION_MINUTES, open_pr_on_complete=$OPEN_PR)"
+          echo "[session] Dispatching next bounded ticker session (session_minutes=$SESSION_MINUTES, health_retry=$NEXT_HEALTH_RETRY, open_pr_on_complete=$OPEN_PR)"
           gh workflow run research_dht_ticker.yml \
             -R "$GITHUB_REPOSITORY" \
             --ref main \
             -f session_mode=true \
             -f session_minutes="$SESSION_MINUTES" \
+            -f health_retry="$NEXT_HEALTH_RETRY" \
             -f open_pr_on_complete="$OPEN_PR"

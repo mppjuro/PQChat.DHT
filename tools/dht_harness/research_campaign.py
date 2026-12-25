@@ -22,6 +22,7 @@ import json
 import math
 import os
 import secrets
+import statistics
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -144,6 +145,13 @@ DEFAULT_SESSION_MINUTES: float = 300.0
 
 #: Worst-case time reserved for one tick, finalization, and git push before session handoff (seconds).
 DEFAULT_TICK_BUDGET_SECONDS: int = 1200
+
+#: Number of random nonexistent BEP-44 GET probes used to classify runner UDP health.
+DEFAULT_HEALTH_PROBE_COUNT: int = 5
+
+#: Minimum median responding peers across random BEP-44 probes for a healthy runner VM.
+#: Empirically separates healthy Group A runners (median 17-19) from UDP-degraded Group B VMs (median 4-7).
+DEFAULT_MIN_HEALTH_MEDIAN_RESPONDED: int = 12
 
 #: Approximate KRPC/libp2p query overhead per slot GET/PUT operation (bytes).
 ESTIMATED_GET_QUERY_BYTES: int = 384
@@ -431,6 +439,67 @@ def evaluate_session_step(
         "campaign_id": cid,
         "ticker_action": ticker_action,
         "reason": "await_next_sample",
+    }
+
+
+async def check_runner_dht_health(
+    probes: int = DEFAULT_HEALTH_PROBE_COUNT,
+    min_median_responded: int = DEFAULT_MIN_HEALTH_MEDIAN_RESPONDED,
+    bootstrap_nodes: Sequence[Tuple[str, int]] = (),
+    client_override: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """
+    Probe independent random nonexistent BEP-44 targets to detect UDP-degraded runner VMs.
+
+    Using random targets avoids any survivorship or cherry-picking bias toward campaign slots.
+    A healthy public Mainline runner typically sees a median of 17-19 responding peers per
+    miss lookup, whereas degraded GitHub-hosted VMs collapse to 4-7 responding peers.
+    """
+    probe_count = max(1, int(probes))
+    threshold = max(0, int(min_median_responded))
+    own_client = client_override is None
+    if own_client:
+        nodes = list(bootstrap_nodes) if bootstrap_nodes else list(DEFAULT_BOOTSTRAP_NODES)
+        client = LiveDhtClient(bootstrap_nodes=nodes, timeout=8.0)
+        await client.start()
+        bootstrap_peers = await client.bootstrap()
+    else:
+        client = client_override
+        bootstrap_peers = await client.bootstrap()
+
+    try:
+        results = await asyncio.gather(
+            *(
+                client.iterative_get_lookup(
+                    target=os.urandom(20),
+                    k=8,
+                    alpha=6,
+                    max_hops=6,
+                    collect_tokens=False,
+                )
+                for _ in range(probe_count)
+            ),
+            return_exceptions=True,
+        )
+    finally:
+        if own_client:
+            client.close()
+
+    responded_counts: List[int] = []
+    for res in results:
+        if isinstance(res, dict):
+            responded_counts.append(int(res.get("responded", 0)))
+        else:
+            responded_counts.append(0)
+
+    median_responded = float(statistics.median(responded_counts)) if responded_counts else 0.0
+    healthy = bool(bootstrap_peers > 0 and median_responded >= threshold)
+    return {
+        "healthy": healthy,
+        "bootstrap_peers": int(bootstrap_peers),
+        "responded_counts": responded_counts,
+        "median_responded": round(median_responded, 2),
+        "min_median_responded": threshold,
     }
 
 
@@ -1562,6 +1631,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_step.add_argument("--force", action="store_true")
     p_step.add_argument("--tick-budget-seconds", type=int, default=DEFAULT_TICK_BUDGET_SECONDS)
 
+    p_health = sub.add_parser("check-runner-health", help="Probe random nonexistent BEP-44 targets to verify runner UDP health")
+    p_health.add_argument("--probes", type=int, default=DEFAULT_HEALTH_PROBE_COUNT)
+    p_health.add_argument("--min-median-responded", type=int, default=DEFAULT_MIN_HEALTH_MEDIAN_RESPONDED)
+    p_health.add_argument("--bootstrap-nodes", default="")
+
     args = parser.parse_args(argv)
     state_dir = Path(args.state_dir)
 
@@ -1664,6 +1738,17 @@ def main(argv: Optional[List[str]] = None) -> int:
             tick_budget_seconds=int(args.tick_budget_seconds),
         )
         print(json.dumps(decision))
+        return 0
+
+    if args.command == "check-runner-health":
+        health = asyncio.run(
+            check_runner_dht_health(
+                probes=int(args.probes),
+                min_median_responded=int(args.min_median_responded),
+                bootstrap_nodes=_parse_host_port_list(args.bootstrap_nodes),
+            )
+        )
+        print(json.dumps(health))
         return 0
 
     return 1
