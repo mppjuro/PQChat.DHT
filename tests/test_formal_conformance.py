@@ -98,7 +98,11 @@ class FormalConformanceAndWorkflowTests(unittest.TestCase):
             (REPO_ROOT / ".github" / "workflows" / "research_dht_ticker.yml").read_text(encoding="utf-8")
         )
         self.assertEqual(study_wf["concurrency"]["group"], "research-dht-campaign-state")
-        self.assertEqual(ticker_wf["concurrency"]["group"], "research-dht-campaign-state")
+        # Isolated from campaign control so status/abort/finalize_now never block behind a 5h ticker session.
+        self.assertEqual(ticker_wf["concurrency"]["group"], "research-dht-ticker-session")
+        self.assertEqual(ticker_wf["concurrency"]["cancel-in-progress"], False)
+        self.assertEqual(study_wf["permissions"]["actions"], "write")
+        self.assertEqual(ticker_wf["permissions"]["actions"], "write")
         on_study = study_wf.get("on", study_wf.get(True, {}))
         self.assertEqual(on_study["workflow_dispatch"]["inputs"]["duration_days"]["default"], "7")
         self.assertEqual(on_study["workflow_dispatch"]["inputs"]["sample_interval_minutes"]["default"], "30")
