@@ -62,6 +62,7 @@ on:
         type: boolean
 
 permissions:
+  actions: write
   contents: write
   pull-requests: write
 
@@ -247,6 +248,18 @@ jobs:
               git push origin HEAD:research-campaign-state
             fi
           )
+
+      - name: Start Chained 30-Min Ticker Session
+        if: inputs.action == 'start'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OPEN_PR: ${{ inputs.open_pr_to_main && 'true' || 'false' }}
+        run: |
+          gh workflow run research_dht_ticker.yml \
+            -R "$GITHUB_REPOSITORY" \
+            --ref main \
+            -f session_mode=true \
+            -f open_pr_on_complete="$OPEN_PR"
 
       - name: Upload Finalized Thesis Campaign Bundle
         if: inputs.action == 'finalize_now'

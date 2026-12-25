@@ -20,8 +20,10 @@ from tools.dht_harness.research_campaign import (
     REPUBLISH_CSV_FIELDS,
     SimulatedDhtBackend,
     advance_next_republish_utc,
+    append_csv_rows,
     assert_no_private_seeds_in_campaign_state,
     compute_next_sample_utc,
+    evaluate_session_step,
     evaluate_ticker_action,
     finalize_campaign,
     format_utc,
@@ -86,6 +88,94 @@ class ResearchCampaignSchedulerTests(unittest.TestCase):
         for bad_key in ("seed_hex", "sk_hex", "private_key", "master_seed"):
             with self.assertRaises(ValueError):
                 assert_no_private_seeds_in_campaign_state({"slots": [{bad_key: "deadbeef"}]})
+
+    def test_evaluate_session_step_transitions(self):
+        t0 = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+        deadline = t0 + timedelta(minutes=300)
+        state = {
+            "active": True,
+            "campaign_id": "camp-a",
+            "start_utc": "2026-06-01T12:00:00Z",
+            "next_sample_utc": "2026-06-01T12:30:00Z",
+            "end_utc": "2026-06-08T12:00:00Z",
+        }
+        self.assertEqual(evaluate_session_step(None, t0, deadline)["action"], "exit")
+        self.assertEqual(evaluate_session_step({"active": False, "campaign_id": "camp-a"}, t0, deadline)["action"], "exit")
+        self.assertEqual(
+            evaluate_session_step(state, t0, deadline, initial_campaign_id="camp-other")["action"],
+            "exit",
+        )
+
+        # Sleep precisely until next_sample_utc when session has plenty of time left.
+        step_sleep = evaluate_session_step(state, t0 + timedelta(minutes=5), deadline)
+        self.assertEqual(step_sleep["action"], "sleep")
+        self.assertEqual(step_sleep["wait_seconds"], 1500)
+        self.assertFalse(step_sleep["chain_next"])
+
+        # Due sample executes immediately when session budget fits.
+        step_tick = evaluate_session_step(state, t0 + timedelta(minutes=30), deadline)
+        self.assertEqual(step_tick["action"], "tick")
+        self.assertEqual(step_tick["ticker_action"], "sample_due")
+
+        # Near session deadline, hand off cleanly to the next chained runner.
+        near_deadline = t0 + timedelta(minutes=35)
+        step_handoff = evaluate_session_step(state, t0 + timedelta(minutes=5), near_deadline, tick_budget_seconds=1200)
+        self.assertEqual(step_handoff["action"], "handoff")
+        self.assertTrue(step_handoff["chain_next"])
+
+        # Insufficient budget for a due tick also triggers handoff unless forced.
+        step_due_handoff = evaluate_session_step(state, t0 + timedelta(minutes=30), t0 + timedelta(minutes=40), tick_budget_seconds=1200)
+        self.assertEqual(step_due_handoff["action"], "handoff")
+        self.assertTrue(step_due_handoff["chain_next"])
+
+        # Single-shot mode exits cleanly when not due and runs when forced.
+        self.assertEqual(evaluate_session_step(state, t0, deadline, session_mode=False)["action"], "exit")
+        self.assertEqual(evaluate_session_step(state, t0, deadline, session_mode=False, force_sample=True)["action"], "tick")
+
+    def test_append_csv_rows_migrates_legacy_header_and_heals_shifted_rows(self):
+        import csv
+
+        with tempfile.TemporaryDirectory() as tmp:
+            obs_path = Path(tmp) / "observations.csv"
+            legacy_fields = [c for c in OBSERVATION_CSV_FIELDS if c != "data_source"]
+            legacy_row = {c: "0" for c in legacy_fields}
+            legacy_row.update({"campaign_id": "legacy-camp", "probe_utc": "2026-12-20T00:00:00Z", "sample_index": "0"})
+            shifted_row = {c: "1" for c in OBSERVATION_CSV_FIELDS}
+            shifted_row.update({
+                "campaign_id": "shifted-camp",
+                "data_source": "LIVE_MAINLINE_BEP44",
+                "probe_utc": "2026-12-24T18:14:18Z",
+                "sample_index": "2",
+            })
+            with obs_path.open("w", encoding="utf-8", newline="") as fh:
+                w = csv.writer(fh)
+                w.writerow(legacy_fields)
+                w.writerow([legacy_row[c] for c in legacy_fields])
+                w.writerow([shifted_row[c] for c in OBSERVATION_CSV_FIELDS])
+
+            new_row = {c: "2" for c in OBSERVATION_CSV_FIELDS}
+            new_row.update({
+                "campaign_id": "new-camp",
+                "data_source": "LIVE_MAINLINE_BEP44",
+                "probe_utc": "2026-12-25T15:00:00Z",
+                "sample_index": "0",
+            })
+            append_csv_rows(obs_path, OBSERVATION_CSV_FIELDS, [new_row])
+
+            with obs_path.open("r", encoding="utf-8", newline="") as fh:
+                reader = csv.DictReader(fh)
+                self.assertEqual(reader.fieldnames, OBSERVATION_CSV_FIELDS)
+                rows = list(reader)
+
+            self.assertEqual(len(rows), 3)
+            self.assertEqual(rows[0]["campaign_id"], "legacy-camp")
+            self.assertEqual(rows[0]["data_source"], "")
+            self.assertEqual(rows[0]["probe_utc"], "2026-12-20T00:00:00Z")
+            self.assertEqual(rows[1]["campaign_id"], "shifted-camp")
+            self.assertEqual(rows[1]["data_source"], "LIVE_MAINLINE_BEP44")
+            self.assertEqual(rows[1]["sample_index"], "2")
+            self.assertEqual(rows[2]["campaign_id"], "new-camp")
+            self.assertEqual(rows[2]["data_source"], "LIVE_MAINLINE_BEP44")
 
 
 class ResearchCampaignSurvivalAndEndToEndTests(unittest.TestCase):

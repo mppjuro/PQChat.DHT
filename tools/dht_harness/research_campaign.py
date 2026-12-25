@@ -19,6 +19,7 @@ import csv
 import dataclasses
 import hashlib
 import json
+import math
 import os
 import secrets
 import sys
@@ -137,6 +138,12 @@ DEFAULT_MIN_INITIAL_PUBLISH_RATE: float = 0.50
 
 #: Default maximum concurrent slot operations during campaign start/tick phases.
 DEFAULT_MAX_CONCURRENCY: int = 32
+
+#: Default bounded session duration for self-chaining Tier 4 ticker runs (minutes).
+DEFAULT_SESSION_MINUTES: float = 300.0
+
+#: Worst-case time reserved for one tick, finalization, and git push before session handoff (seconds).
+DEFAULT_TICK_BUDGET_SECONDS: int = 1200
 
 #: Approximate KRPC/libp2p query overhead per slot GET/PUT operation (bytes).
 ESTIMATED_GET_QUERY_BYTES: int = 384
@@ -314,6 +321,117 @@ def evaluate_ticker_action(state: Optional[Dict[str, Any]], now_utc: datetime) -
     if now_utc >= next_sample_utc:
         return "sample_due"
     return "noop_not_due"
+
+
+def evaluate_session_step(
+    state: Optional[Dict[str, Any]],
+    now_utc: datetime,
+    session_deadline_utc: datetime,
+    initial_campaign_id: str = "",
+    session_mode: bool = True,
+    force_sample: bool = False,
+    tick_budget_seconds: int = DEFAULT_TICK_BUDGET_SECONDS,
+) -> Dict[str, Any]:
+    """
+    Decide the next action for a bounded Tier 4 ticker runner session.
+
+    Returns a dictionary containing ``action`` (one of ``exit``, ``handoff``,
+    ``sleep``, or ``tick``), ``wait_seconds``, ``chain_next``, ``campaign_id``,
+    ``ticker_action``, and ``reason``.
+    """
+    if not state:
+        return {
+            "action": "exit",
+            "wait_seconds": 0,
+            "chain_next": False,
+            "campaign_id": "",
+            "ticker_action": "noop_no_campaign",
+            "reason": "no_campaign_state",
+        }
+    if not bool(state.get("active", False)):
+        return {
+            "action": "exit",
+            "wait_seconds": 0,
+            "chain_next": False,
+            "campaign_id": str(state.get("campaign_id", "")),
+            "ticker_action": "noop_inactive",
+            "reason": "campaign_inactive",
+        }
+
+    cid = str(state.get("campaign_id", ""))
+    if initial_campaign_id and cid != initial_campaign_id:
+        return {
+            "action": "exit",
+            "wait_seconds": 0,
+            "chain_next": False,
+            "campaign_id": cid,
+            "ticker_action": "noop_replaced",
+            "reason": "campaign_replaced",
+        }
+
+    ticker_action = evaluate_ticker_action(state, now_utc)
+    if not session_mode:
+        if ticker_action in ("sample_due", "finalize_due") or force_sample:
+            return {
+                "action": "tick",
+                "wait_seconds": 0,
+                "chain_next": False,
+                "campaign_id": cid,
+                "ticker_action": ticker_action,
+                "reason": "single_shot_due" if not force_sample else "single_shot_forced",
+            }
+        return {
+            "action": "exit",
+            "wait_seconds": 0,
+            "chain_next": False,
+            "campaign_id": cid,
+            "ticker_action": ticker_action,
+            "reason": "single_shot_not_due",
+        }
+
+    remaining_session = (session_deadline_utc - now_utc).total_seconds()
+    budget = max(60, int(tick_budget_seconds))
+
+    if ticker_action in ("sample_due", "finalize_due") or force_sample:
+        if not force_sample and remaining_session < budget:
+            return {
+                "action": "handoff",
+                "wait_seconds": 0,
+                "chain_next": True,
+                "campaign_id": cid,
+                "ticker_action": ticker_action,
+                "reason": "insufficient_session_time_for_tick",
+            }
+        return {
+            "action": "tick",
+            "wait_seconds": 0,
+            "chain_next": False,
+            "campaign_id": cid,
+            "ticker_action": ticker_action,
+            "reason": "tick_forced" if force_sample else ticker_action,
+        }
+
+    next_sample_dt = parse_utc(state["next_sample_utc"])
+    end_dt = parse_utc(state["end_utc"])
+    wake_dt = min(next_sample_dt, end_dt)
+    wait_seconds = max(0, int(math.ceil((wake_dt - now_utc).total_seconds())))
+    if wait_seconds + budget > remaining_session:
+        return {
+            "action": "handoff",
+            "wait_seconds": 0,
+            "chain_next": True,
+            "campaign_id": cid,
+            "ticker_action": ticker_action,
+            "reason": "next_tick_exceeds_session_window",
+        }
+    return {
+        "action": "sleep",
+        "wait_seconds": wait_seconds,
+        "chain_next": False,
+        "campaign_id": cid,
+        "ticker_action": ticker_action,
+        "reason": "await_next_sample",
+    }
 
 
 def is_republish_due(next_republish_utc: Optional[str], now_utc: datetime) -> bool:
@@ -580,16 +698,54 @@ def _default_cohort_records(
 
 
 def append_csv_rows(csv_path: Path, fieldnames: List[str], rows: List[Dict[str, Any]]) -> None:
-    """Append dictionaries to a CSV file, writing the header if new or empty."""
+    """
+    Append dictionaries to a CSV file, writing the header if new or empty.
+
+    If an existing CSV uses an older header schema (for example, lacking ``data_source``),
+    the file is atomically migrated to ``fieldnames`` before appending. Existing rows whose
+    column count already matches ``len(fieldnames)`` are re-mapped directly so previously
+    shifted rows self-heal without losing data.
+    """
     if not rows:
         return
     csv_path.parent.mkdir(parents=True, exist_ok=True)
     file_exists = csv_path.exists() and csv_path.stat().st_size > 0
-    with csv_path.open("a", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=fieldnames)
-        if not file_exists:
+    if not file_exists:
+        with csv_path.open("a", encoding="utf-8", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=fieldnames)
             writer.writeheader()
+            writer.writerows(rows)
+        return
+
+    with csv_path.open("r", encoding="utf-8", newline="") as handle:
+        reader = csv.reader(handle)
+        existing_header = next(reader, None)
+        if existing_header == fieldnames:
+            handle.close()
+            with csv_path.open("a", encoding="utf-8", newline="") as out_handle:
+                writer = csv.DictWriter(out_handle, fieldnames=fieldnames)
+                writer.writerows(rows)
+            return
+        existing_rows = list(reader)
+
+    tmp_path = csv_path.with_suffix(csv_path.suffix + ".tmp")
+    with tmp_path.open("w", encoding="utf-8", newline="") as out_handle:
+        writer = csv.DictWriter(out_handle, fieldnames=fieldnames)
+        writer.writeheader()
+        old_header = existing_header or []
+        for raw_row in existing_rows:
+            if not raw_row:
+                continue
+            if len(raw_row) == len(fieldnames):
+                mapped = dict(zip(fieldnames, raw_row))
+            else:
+                mapped = {col: "" for col in fieldnames}
+                for col, val in zip(old_header, raw_row):
+                    if col in mapped:
+                        mapped[col] = val
+            writer.writerow(mapped)
         writer.writerows(rows)
+    tmp_path.replace(csv_path)
 
 
 def save_campaign_state(state_path: Path, state: Dict[str, Any]) -> None:
@@ -1398,6 +1554,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_abort.add_argument("--reason", default="manual_abort")
     p_abort.add_argument("--github-output", default=None)
 
+    p_step = sub.add_parser("session-step", help="Evaluate the next action in a bounded ticker session")
+    p_step.add_argument("--state-dir", required=True)
+    p_step.add_argument("--session-deadline-epoch", type=int, required=True)
+    p_step.add_argument("--initial-campaign-id", default="")
+    p_step.add_argument("--single-shot", action="store_true")
+    p_step.add_argument("--force", action="store_true")
+    p_step.add_argument("--tick-budget-seconds", type=int, default=DEFAULT_TICK_BUDGET_SECONDS)
+
     args = parser.parse_args(argv)
     state_dir = Path(args.state_dir)
 
@@ -1484,6 +1648,22 @@ def main(argv: Optional[List[str]] = None) -> int:
                 Path(args.github_output),
                 {"campaign_id": state["campaign_id"], "active": "false", "status": state["status"]},
             )
+        return 0
+
+    if args.command == "session-step":
+        state = load_campaign_state(state_dir / "campaign_state.json")
+        now_dt = datetime.now(timezone.utc)
+        deadline_dt = datetime.fromtimestamp(int(args.session_deadline_epoch), tz=timezone.utc)
+        decision = evaluate_session_step(
+            state=state,
+            now_utc=now_dt,
+            session_deadline_utc=deadline_dt,
+            initial_campaign_id=str(args.initial_campaign_id),
+            session_mode=not bool(args.single_shot),
+            force_sample=bool(args.force),
+            tick_budget_seconds=int(args.tick_budget_seconds),
+        )
+        print(json.dumps(decision))
         return 0
 
     return 1

@@ -2,6 +2,9 @@ name: "Tier 4: Research DHT Campaign Cron Ticker"
 
 on:
   schedule:
+    # Fallback watchdog in case a chained session exits unexpectedly; primary
+    # 30-minute cadence is maintained by the bounded self-chaining session loop
+    # because GitHub Actions throttles hosted cron schedules by 4-9+ hours.
     - cron: "*/15 * * * *"
   workflow_dispatch:
     inputs:
@@ -10,6 +13,16 @@ on:
         required: false
         default: false
         type: boolean
+      session_mode:
+        description: "Stay active in a bounded session loop and self-chain to honor exact sampling intervals"
+        required: false
+        default: true
+        type: boolean
+      session_minutes:
+        description: "Max session duration in minutes before chaining the next runner (15-325, default: 300)"
+        required: false
+        default: "300"
+        type: string
       open_pr_on_complete:
         description: "Open PR to main when the campaign reaches end_utc and auto-finalizes"
         required: false
@@ -17,11 +30,14 @@ on:
         type: boolean
 
 permissions:
+  actions: write
   contents: write
   pull-requests: write
 
 concurrency:
-  group: research-dht-campaign-state
+  # Isolated from research-dht-campaign-state so status/abort/finalize_now never
+  # block behind an active 5-hour sampling session.
+  group: research-dht-ticker-session
   cancel-in-progress: false
 
 jobs:
@@ -48,6 +64,7 @@ jobs:
         id: gate
         env:
           FORCE_SAMPLE: ${{ inputs.force_sample }}
+          SESSION_MODE_INPUT: ${{ inputs.session_mode }}
           CHECKOUT_OUTCOME: ${{ steps.state_checkout.outcome }}
         run: |
           if [ "$CHECKOUT_OUTCOME" != "success" ] || [ ! -f campaign_state.json ]; then
@@ -74,6 +91,7 @@ jobs:
                   s = s[:-1] + "+00:00"
               return datetime.fromisoformat(s).astimezone(timezone.utc)
 
+          session_mode = os.environ.get("SESSION_MODE_INPUT", "") != "false"
           now = datetime.now(timezone.utc)
           if not bool(state.get("active", False)):
               action = "noop_inactive"
@@ -81,25 +99,30 @@ jobs:
               action = "finalize_due"
           elif now >= parse_utc(state["next_sample_utc"]) or os.environ.get("FORCE_SAMPLE") == "true":
               action = "sample_due"
+          elif session_mode:
+              action = "session_wait"
           else:
               action = "noop_not_due"
 
-          run_tick = action in ("sample_due", "finalize_due")
+          run_tick = action in ("sample_due", "finalize_due", "session_wait")
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
               fh.write(f"run_tick={'true' if run_tick else 'false'}\n")
               fh.write(f"reason={action}\n")
               fh.write(f"campaign_id={state.get('campaign_id', '')}\n")
               fh.write(f"transports={','.join(state.get('transports', []))}\n")
               fh.write(f"environment={state.get('environment', 'live')}\n")
-          print(f"Ticker gate decision: action={action}, run_tick={run_tick}, env={state.get('environment', 'live')}")
+          print(
+              f"Ticker gate decision: action={action}, run_tick={run_tick}, "
+              f"session_mode={session_mode}, env={state.get('environment', 'live')}"
+          )
           EOF
 
   execute-tick:
-    name: "Run Due DHT Sample & Republish Cycle"
+    name: "Run DHT Sample & Republish Session"
     runs-on: ubuntu-latest
     needs: [preflight]
     if: needs.preflight.outputs.run_tick == 'true'
-    timeout-minutes: 30
+    timeout-minutes: 345
     steps:
       - name: Checkout repository tools
         uses: actions/checkout@v7
@@ -112,10 +135,6 @@ jobs:
           cache-gradle: "false"
           pip-requirements: "scripts/requirements-ci.txt tools/requirements-e2e.txt"
 
-      - name: Install Research Plotting Dependencies (When Finalizing)
-        if: needs.preflight.outputs.reason == 'finalize_due'
-        run: python3 -m pip install -r scripts/requirements-research.txt -r tools/threat_sim/requirements.txt
-
       - name: Attach research-campaign-state Worktree
         run: |
           git config user.name "github-actions[bot]"
@@ -123,16 +142,20 @@ jobs:
           git fetch origin research-campaign-state:refs/remotes/origin/research-campaign-state --depth=1
           git worktree add .state_worktree -b research-campaign-state origin/research-campaign-state
 
-      - name: Execute Jitter-Corrected Probe & Republish Cycle
+      - name: Execute Bounded Self-Chaining Probe & Republish Session
         id: tick_exec
         env:
-          FORCE_SAMPLE: ${{ inputs.force_sample }}
+          FORCE_SAMPLE_INPUT: ${{ inputs.force_sample }}
+          SESSION_MODE_INPUT: ${{ inputs.session_mode }}
+          SESSION_MINUTES_INPUT: ${{ inputs.session_minutes }}
           TRANSPORTS: ${{ needs.preflight.outputs.transports }}
           ENVIRONMENT: ${{ needs.preflight.outputs.environment }}
           SECRET_LIBP2P_PEERS: ${{ secrets.LIBP2P_PERSISTENT_PEERS }}
           DHT_PROBE_MASTER_SEED: ${{ secrets.DHT_PROBE_MASTER_SEED }}
         run: |
-          # Never spin up an ephemeral localhost libp2p node during cron ticks:
+          set -euo pipefail
+
+          # Never spin up an ephemeral localhost libp2p node during ticker runs:
           # multi-tick libp2p campaigns must connect to a persistent multi-node cluster
           # stored in campaign_state.json or LIBP2P_PERSISTENT_PEERS.
           LIBP2P_ARGS=""
@@ -140,50 +163,225 @@ jobs:
             LIBP2P_ARGS="--libp2p-peers $SECRET_LIBP2P_PEERS"
           fi
 
-          FORCE_FLAG=""
-          if [ "$FORCE_SAMPLE" = "true" ]; then
-            FORCE_FLAG="--force"
+          SESSION_MODE="true"
+          if [ "${SESSION_MODE_INPUT:-}" = "false" ]; then
+            SESSION_MODE="false"
           fi
-          python3 tools/dht_harness/research_campaign.py tick \
-            --state-dir .state_worktree \
-            $LIBP2P_ARGS \
-            $FORCE_FLAG \
-            --github-output "$GITHUB_OUTPUT"
+          FORCE_FIRST="false"
+          if [ "${FORCE_SAMPLE_INPUT:-}" = "true" ]; then
+            FORCE_FIRST="true"
+          fi
 
-      - name: Run Automatic Finalization (Kaplan-Meier, LaTeX & Thesis Figures)
-        if: steps.tick_exec.outputs.finalized == 'true'
-        run: |
-          python3 tools/dht_harness/research_campaign.py finalize \
-            --state-dir .state_worktree
+          SESSION_MINUTES="${SESSION_MINUTES_INPUT:-300}"
+          if ! [[ "$SESSION_MINUTES" =~ ^[0-9]+$ ]] || [ "$SESSION_MINUTES" -lt 15 ] || [ "$SESSION_MINUTES" -gt 325 ]; then
+            echo "[session] Invalid session_minutes='$SESSION_MINUTES'; defaulting to 300."
+            SESSION_MINUTES=300
+          fi
 
-      - name: Commit & Push State Update to research-campaign-state
-        run: |
-          (
-            cd .state_worktree
-            git add -A
-            if ! git diff --cached --quiet; then
-              git commit -m "chore(research): tick sample (${{ needs.preflight.outputs.campaign_id }})"
-              git push origin HEAD:research-campaign-state
+          START_EPOCH="$(date -u +%s)"
+          DEADLINE_EPOCH=$((START_EPOCH + SESSION_MINUTES * 60))
+          INITIAL_CID=""
+          FINALIZED="false"
+          CHAIN_NEXT="false"
+          PLOTTING_DEPS_INSTALLED="false"
+          TICKS_RUN=0
+
+          sync_state() {
+            (
+              cd .state_worktree
+              git fetch -q --depth=1 origin refs/heads/research-campaign-state:refs/remotes/origin/research-campaign-state
+              git reset --hard -q origin/research-campaign-state
+              git clean -fdq
+            )
+          }
+
+          remote_state_sha() {
+            git ls-remote origin refs/heads/research-campaign-state 2>/dev/null | awk '{print $1}' | head -n1 || true
+          }
+
+          echo "[session] Starting (session_mode=$SESSION_MODE, session_minutes=$SESSION_MINUTES, deadline_epoch=$DEADLINE_EPOCH)"
+
+          while true; do
+            sync_state
+            STEP_ARGS=(
+              session-step
+              --state-dir .state_worktree
+              --session-deadline-epoch "$DEADLINE_EPOCH"
+              --initial-campaign-id "$INITIAL_CID"
+            )
+            if [ "$SESSION_MODE" = "false" ]; then
+              STEP_ARGS+=(--single-shot)
             fi
-          )
+            if [ "$FORCE_FIRST" = "true" ]; then
+              STEP_ARGS+=(--force)
+            fi
+
+            DECISION_JSON="$(python3 tools/dht_harness/research_campaign.py "${STEP_ARGS[@]}")"
+            read -r ACTION WAIT_SECONDS DEC_CHAIN DEC_CID DEC_TICKER_ACTION DEC_REASON < <(
+              python3 -c '
+          import json, sys
+          d = json.loads(sys.argv[1])
+          print(d["action"], d["wait_seconds"], str(d["chain_next"]).lower(), d["campaign_id"] or "-", d["ticker_action"], d["reason"])
+          ' "$DECISION_JSON"
+            )
+
+            if [ -z "$INITIAL_CID" ] && [ "$DEC_CID" != "-" ]; then
+              INITIAL_CID="$DEC_CID"
+            fi
+            echo "[session $(date -u +%H:%M:%SZ)] action=$ACTION ticker=$DEC_TICKER_ACTION wait=${WAIT_SECONDS}s chain=$DEC_CHAIN cid=$DEC_CID reason=$DEC_REASON ticks_run=$TICKS_RUN"
+
+            if [ "$ACTION" = "exit" ]; then
+              CHAIN_NEXT="false"
+              break
+            fi
+
+            if [ "$ACTION" = "handoff" ]; then
+              CHAIN_NEXT="true"
+              break
+            fi
+
+            if [ "$ACTION" = "sleep" ]; then
+              SLEEP_REF_SHA="$(remote_state_sha)"
+              REMAINING="$WAIT_SECONDS"
+              while [ "$REMAINING" -gt 0 ]; do
+                CHUNK=60
+                if [ "$REMAINING" -lt "$CHUNK" ]; then
+                  CHUNK="$REMAINING"
+                fi
+                sleep "$CHUNK"
+                REMAINING=$((REMAINING - CHUNK))
+                CUR_SHA="$(remote_state_sha)"
+                if [ -n "$CUR_SHA" ] && [ -n "$SLEEP_REF_SHA" ] && [ "$CUR_SHA" != "$SLEEP_REF_SHA" ]; then
+                  echo "[session $(date -u +%H:%M:%SZ)] Detected research-campaign-state update during sleep; re-evaluating."
+                  break
+                fi
+              done
+              continue
+            fi
+
+            # Re-verify remote state right before executing probes so an abort/finalize_now
+            # or replacement campaign takes effect immediately.
+            PRE_TICK_SHA="$(remote_state_sha)"
+            sync_state
+            RECHECK_ARGS=(
+              session-step
+              --state-dir .state_worktree
+              --session-deadline-epoch "$DEADLINE_EPOCH"
+              --initial-campaign-id "$INITIAL_CID"
+            )
+            if [ "$SESSION_MODE" = "false" ]; then
+              RECHECK_ARGS+=(--single-shot)
+            fi
+            if [ "$FORCE_FIRST" = "true" ]; then
+              RECHECK_ARGS+=(--force)
+            fi
+            RECHECK_JSON="$(python3 tools/dht_harness/research_campaign.py "${RECHECK_ARGS[@]}")"
+            read -r RECHECK_ACTION _ RECHECK_CHAIN _ RECHECK_TICKER_ACTION RECHECK_REASON < <(
+              python3 -c '
+          import json, sys
+          d = json.loads(sys.argv[1])
+          print(d["action"], d["wait_seconds"], str(d["chain_next"]).lower(), d["campaign_id"] or "-", d["ticker_action"], d["reason"])
+          ' "$RECHECK_JSON"
+            )
+            if [ "$RECHECK_ACTION" != "tick" ]; then
+              echo "[session $(date -u +%H:%M:%SZ)] Pre-tick recheck changed decision to $RECHECK_ACTION ($RECHECK_REASON)."
+              if [ "$RECHECK_ACTION" = "exit" ]; then
+                CHAIN_NEXT="false"
+                break
+              fi
+              if [ "$RECHECK_ACTION" = "handoff" ]; then
+                CHAIN_NEXT="true"
+                break
+              fi
+              continue
+            fi
+
+            if [ "$RECHECK_TICKER_ACTION" = "finalize_due" ] && [ "$PLOTTING_DEPS_INSTALLED" = "false" ]; then
+              echo "[session $(date -u +%H:%M:%SZ)] Installing plotting dependencies for automatic finalization."
+              python3 -m pip install -r scripts/requirements-research.txt -r tools/threat_sim/requirements.txt
+              PLOTTING_DEPS_INSTALLED="true"
+            fi
+
+            FORCE_FLAG=""
+            if [ "$FORCE_FIRST" = "true" ]; then
+              FORCE_FLAG="--force"
+            fi
+            TICK_OUT="$(mktemp)"
+            python3 tools/dht_harness/research_campaign.py tick \
+              --state-dir .state_worktree \
+              $LIBP2P_ARGS \
+              $FORCE_FLAG \
+              --github-output "$TICK_OUT"
+            FORCE_FIRST="false"
+            TICKS_RUN=$((TICKS_RUN + 1))
+
+            TICK_FINALIZED="$(grep '^finalized=' "$TICK_OUT" | tail -n1 | cut -d= -f2 || echo "false")"
+            rm -f "$TICK_OUT"
+
+            if [ "$TICK_FINALIZED" = "true" ]; then
+              python3 tools/dht_harness/research_campaign.py finalize \
+                --state-dir .state_worktree
+              FINALIZED="true"
+            fi
+
+            POST_TICK_SHA="$(remote_state_sha)"
+            if [ -n "$PRE_TICK_SHA" ] && [ -n "$POST_TICK_SHA" ] && [ "$POST_TICK_SHA" != "$PRE_TICK_SHA" ]; then
+              echo "[session $(date -u +%H:%M:%SZ)] Remote state changed mid-tick ($PRE_TICK_SHA -> $POST_TICK_SHA); skipping overwrite to avoid clobbering concurrent abort/finalize."
+              sync_state
+              STILL_ACTIVE="$(python3 -c 'import json; s=json.load(open(".state_worktree/campaign_state.json")); print(str(s.get("active", False)).lower(), s.get("campaign_id", ""))')"
+              if [ "$STILL_ACTIVE" != "true $INITIAL_CID" ]; then
+                CHAIN_NEXT="false"
+                FINALIZED="false"
+                break
+              fi
+              continue
+            fi
+
+            (
+              cd .state_worktree
+              git add -A
+              if ! git diff --cached --quiet; then
+                git commit -m "chore(research): tick sample (${INITIAL_CID})"
+                git push origin HEAD:research-campaign-state
+              fi
+            )
+
+            if [ "$FINALIZED" = "true" ]; then
+              CHAIN_NEXT="false"
+              break
+            fi
+
+            if [ "$SESSION_MODE" = "false" ]; then
+              CHAIN_NEXT="false"
+              break
+            fi
+          done
+
+          {
+            echo "campaign_id=${INITIAL_CID}"
+            echo "finalized=${FINALIZED}"
+            echo "chain_next=${CHAIN_NEXT}"
+            echo "ticks_run=${TICKS_RUN}"
+          } >> "$GITHUB_OUTPUT"
+          echo "[session $(date -u +%H:%M:%SZ)] Complete (campaign_id=$INITIAL_CID, ticks_run=$TICKS_RUN, finalized=$FINALIZED, chain_next=$CHAIN_NEXT)"
 
       - name: Upload Finalized 90-Day Research Campaign Artifacts
         if: steps.tick_exec.outputs.finalized == 'true'
         uses: actions/upload-artifact@v7
         with:
-          name: research-campaign-final-${{ needs.preflight.outputs.campaign_id }}
+          name: research-campaign-final-${{ steps.tick_exec.outputs.campaign_id }}
           retention-days: 90
           path: |
             .state_worktree/campaign_state.json
             .state_worktree/observations.csv
             .state_worktree/republish_events.csv
-            .state_worktree/results/${{ needs.preflight.outputs.campaign_id }}/
+            .state_worktree/results/${{ steps.tick_exec.outputs.campaign_id }}/
 
       - name: Open PR Archiving Finalized Results to docs/measurements/
         if: steps.tick_exec.outputs.finalized == 'true' && inputs.open_pr_on_complete != false
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          CID: ${{ needs.preflight.outputs.campaign_id }}
+          CID: ${{ steps.tick_exec.outputs.campaign_id }}
         run: |
           PR_BRANCH="research/results-${CID}"
           git checkout -b "$PR_BRANCH"
@@ -202,3 +400,50 @@ jobs:
               --title "docs(research): archive DHT campaign results ${CID}" \
               --body "Automated completion archival of Tier-4 longitudinal DHT study \`${CID}\`."
           fi
+
+      - name: Chain Next Bounded Ticker Session
+        if: steps.tick_exec.outputs.chain_next == 'true' && steps.tick_exec.outputs.finalized != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EXPECTED_CID: ${{ steps.tick_exec.outputs.campaign_id }}
+          SESSION_MINUTES_INPUT: ${{ inputs.session_minutes }}
+          OPEN_PR_INPUT: ${{ inputs.open_pr_on_complete }}
+        run: |
+          set -euo pipefail
+          (
+            cd .state_worktree
+            git fetch -q --depth=1 origin refs/heads/research-campaign-state:refs/remotes/origin/research-campaign-state
+            git reset --hard -q origin/research-campaign-state
+          )
+          LIVE_OK="$(python3 -c '
+          import json, sys
+          s = json.load(open(".state_worktree/campaign_state.json", encoding="utf-8"))
+          ok = bool(s.get("active", False)) and (not sys.argv[1] or s.get("campaign_id", "") == sys.argv[1])
+          print("true" if ok else "false")
+          ' "$EXPECTED_CID")"
+          if [ "$LIVE_OK" != "true" ]; then
+            echo "[session] Campaign no longer active or replaced; not chaining successor."
+            exit 0
+          fi
+
+          QUEUED="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/research_dht_ticker.yml/runs?per_page=20" --jq "[.workflow_runs[] | select(.id != ${GITHUB_RUN_ID} and (.status == \"queued\" or .status == \"pending\" or .status == \"waiting\"))] | length" 2>/dev/null || echo "0")"
+          if [ "$QUEUED" -gt 0 ]; then
+            echo "[session] Successor run already queued/pending ($QUEUED); skipping duplicate dispatch."
+            exit 0
+          fi
+
+          SESSION_MINUTES="${SESSION_MINUTES_INPUT:-300}"
+          if ! [[ "$SESSION_MINUTES" =~ ^[0-9]+$ ]] || [ "$SESSION_MINUTES" -lt 15 ] || [ "$SESSION_MINUTES" -gt 325 ]; then
+            SESSION_MINUTES=300
+          fi
+          OPEN_PR="true"
+          if [ "${OPEN_PR_INPUT:-}" = "false" ]; then
+            OPEN_PR="false"
+          fi
+          echo "[session] Dispatching next bounded ticker session (session_minutes=$SESSION_MINUTES, open_pr_on_complete=$OPEN_PR)"
+          gh workflow run research_dht_ticker.yml \
+            -R "$GITHUB_REPOSITORY" \
+            --ref main \
+            -f session_mode=true \
+            -f session_minutes="$SESSION_MINUTES" \
+            -f open_pr_on_complete="$OPEN_PR"
