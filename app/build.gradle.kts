@@ -446,7 +446,7 @@ dependencies {
     implementation("androidx.work:work-runtime-ktx:2.12.0")
 
     // QR Code Engine (Generation & ZXing Core)
-    implementation("com.google.zxing:core:3.5.4")
+    implementation("com.google.zxing:core:3.6.0")
 
     // Biometric Authentication (Optional App Lock)
     implementation("androidx.biometric:biometric:1.4.0")
