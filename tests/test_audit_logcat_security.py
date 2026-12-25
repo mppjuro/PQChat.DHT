@@ -106,6 +106,11 @@ class AuditLogcatSecurityTest(unittest.TestCase):
                 "android.os.strictmode.SqliteObjectLeakedViolation: Finalizing a Cursor that has not been deactivated or closed. "
                 "database = /data/user/0/com.android.providers.contacts/databases/contacts2.db, table = raw_contacts\n"
                 "12-20 20:45:09.680  1658  1756 D StrictMode: StrictMode policy violation: "
+                "android.os.strictmode.LeakedClosableViolation: A resource was acquired at attached stack trace but never released.\n"
+                "12-25 23:27:20.231  2043  2070 D StrictMode: StrictMode policy violation: "
+                "android.os.strictmode.SqliteObjectLeakedViolation: Finalizing a Cursor that has not been deactivated or closed. "
+                "database = /data/user_de/0/com.android.providers.contacts/databases/contacts2.db, table = raw_contacts\n"
+                "12-25 23:27:20.234  2043  2070 D StrictMode: StrictMode policy violation: "
                 "android.os.strictmode.LeakedClosableViolation: A resource was acquired at attached stack trace but never released.\n",
                 encoding="utf-8",
             )
@@ -122,11 +127,14 @@ class AuditLogcatSecurityTest(unittest.TestCase):
                 "12-20 20:45:09.682  5966  5980 D StrictMode: StrictMode policy violation: "
                 "android.os.strictmode.LeakedClosableViolation: A resource was acquired at attached stack trace but never released.\n"
                 "12-20 20:45:09.690  1658  1756 D StrictMode: StrictMode policy violation: "
-                "android.os.strictmode.DiskReadViolation: org.pqchat.dht database = /data/user/0/com.android.providers.contacts/databases/contacts2.db\n",
+                "android.os.strictmode.DiskReadViolation: org.pqchat.dht database = /data/user/0/com.android.providers.contacts/databases/contacts2.db\n"
+                "12-25 23:27:20.231  2043  2070 D StrictMode: StrictMode policy violation: "
+                "android.os.strictmode.SqliteObjectLeakedViolation: Finalizing a Cursor that has not been deactivated or closed. "
+                "database = /data/user_de/0/com.android.providers.contacts.spoof/databases/contacts2.db, table = raw_contacts\n",
                 encoding="utf-8",
             )
             findings = auditor.audit_files([log_file])
-            self.assertEqual([f.line_number for f in findings], [2, 3])
+            self.assertEqual([f.line_number for f in findings], [2, 3, 4])
             self.assertTrue(all(f.category == "STRICT_MODE_VIOLATION" for f in findings))
 
 

@@ -72,7 +72,7 @@ THREADTIME_HEADER_RE = re.compile(
 )
 #: Narrow exemption for Android's built-in Contacts provider SQLite cursor leak during finalization.
 SYSTEM_CONTACTS_STRICTMODE_RE = re.compile(
-    r"android\.os\.strictmode\.SqliteObjectLeakedViolation:.*database\s*=\s*/data/user/\d+/com\.android\.providers\.contacts/"
+    r"android\.os\.strictmode\.SqliteObjectLeakedViolation:.*database\s*=\s*/data/user(?:_de)?/\d+/com\.android\.providers\.contacts/"
 )
 #: Companion CloseGuard line emitted immediately after SqliteObjectLeakedViolation on the same FinalizerDaemon thread.
 SYSTEM_CONTACTS_CLOSEGUARD_RE = re.compile(
