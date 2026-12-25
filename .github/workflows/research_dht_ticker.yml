@@ -217,9 +217,16 @@ jobs:
             if [ "$ENVIRONMENT" != "live" ] || [[ "$TRANSPORTS" != *"bep44"* ]]; then
               return 0
             fi
-            HEALTH_JSON="$(python3 tools/dht_harness/research_campaign.py check-runner-health --probes 5 --min-median-responded 12)"
+            if ! HEALTH_JSON="$(python3 tools/dht_harness/research_campaign.py check-runner-health --probes 5 --min-median-responded 12)"; then
+              echo "::error::check-runner-health command failed"
+              return 1
+            fi
+            if [ -z "$HEALTH_JSON" ]; then
+              echo "::error::check-runner-health returned empty output"
+              return 1
+            fi
             echo "[session $(date -u +%H:%M:%SZ)] runner_health=$HEALTH_JSON (retry=$HEALTH_RETRY/$MAX_HEALTH_RETRIES)"
-            HEALTHY="$(python3 -c 'import json,sys; print(str(json.loads(sys.argv[1]).get("healthy", False)).lower())' "$HEALTH_JSON")"
+            HEALTHY="$(python3 -c 'import json,sys; print(str(json.loads(sys.argv[1]).get("healthy", False)).lower())' "$HEALTH_JSON")" || return 1
             if [ "$HEALTHY" = "true" ]; then
               NEXT_HEALTH_RETRY=0
               return 0
@@ -239,7 +246,12 @@ jobs:
 
           # Fail over quickly before sleeping if this runner VM already exhibits degraded Mainline UDP egress.
           sync_state
-          if ! verify_live_bep44_runner_health; then
+          HEALTH_RC=0
+          verify_live_bep44_runner_health || HEALTH_RC=$?
+          if [ "$HEALTH_RC" -eq 1 ]; then
+            exit 1
+          fi
+          if [ "$HEALTH_RC" -eq 2 ]; then
             {
               echo "campaign_id="
               echo "finalized=false"
@@ -348,7 +360,12 @@ jobs:
 
             # Guard against mid-session runner UDP degradation before recording real slot probes.
             if [ "$TICKS_RUN" -gt 0 ]; then
-              if ! verify_live_bep44_runner_health; then
+              HEALTH_RC=0
+              verify_live_bep44_runner_health || HEALTH_RC=$?
+              if [ "$HEALTH_RC" -eq 1 ]; then
+                exit 1
+              fi
+              if [ "$HEALTH_RC" -eq 2 ]; then
                 break
               fi
             fi

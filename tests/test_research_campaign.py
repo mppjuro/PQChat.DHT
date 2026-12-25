@@ -222,6 +222,20 @@ class ResearchCampaignSchedulerTests(unittest.TestCase):
         )
         self.assertFalse(no_bootstrap["healthy"])
 
+        # Regression: CLI invocation must succeed without --state-dir.
+        import io
+        from contextlib import redirect_stdout
+        from unittest.mock import patch
+        from tools.dht_harness import research_campaign as rc
+
+        buf = io.StringIO()
+        async def _fake_health(**_kwargs):
+            return {"healthy": True, "bootstrap_peers": 100, "responded_counts": [18], "median_responded": 18.0, "min_median_responded": 12}
+        with patch.object(rc, "check_runner_dht_health", side_effect=_fake_health), redirect_stdout(buf):
+            code = rc.main(["check-runner-health", "--probes", "1", "--min-median-responded", "12"])
+        self.assertEqual(code, 0)
+        self.assertTrue(json.loads(buf.getvalue())["healthy"])
+
 
 class ResearchCampaignSurvivalAndEndToEndTests(unittest.TestCase):
     """End-to-end tests across simulated multi-tick campaigns and interval-censored KM survival."""

@@ -1637,6 +1637,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_health.add_argument("--bootstrap-nodes", default="")
 
     args = parser.parse_args(argv)
+
+    if args.command == "check-runner-health":
+        health = asyncio.run(
+            check_runner_dht_health(
+                probes=int(args.probes),
+                min_median_responded=int(args.min_median_responded),
+                bootstrap_nodes=_parse_host_port_list(args.bootstrap_nodes),
+            )
+        )
+        print(json.dumps(health))
+        return 0
+
     state_dir = Path(args.state_dir)
 
     if args.command == "start":
@@ -1738,17 +1750,6 @@ def main(argv: Optional[List[str]] = None) -> int:
             tick_budget_seconds=int(args.tick_budget_seconds),
         )
         print(json.dumps(decision))
-        return 0
-
-    if args.command == "check-runner-health":
-        health = asyncio.run(
-            check_runner_dht_health(
-                probes=int(args.probes),
-                min_median_responded=int(args.min_median_responded),
-                bootstrap_nodes=_parse_host_port_list(args.bootstrap_nodes),
-            )
-        )
-        print(json.dumps(health))
         return 0
 
     return 1
