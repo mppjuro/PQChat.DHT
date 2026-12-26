@@ -1,5 +1,6 @@
 {
-  "active": true,
+  "abort_reason": "workflow_dispatch_abort",
+  "active": false,
   "campaign_id": "dht-study-20261225T220625Z-02025f",
   "cohort_size": 25,
   "cohorts": [
@@ -124,6 +125,7 @@
       "strategy": "blind_pool"
     }
   ],
+  "completed_utc": "2026-12-26T02:56:07Z",
   "data_sources": {
     "bep44": "LIVE_MAINLINE_BEP44"
   },
@@ -12324,7 +12326,7 @@
     }
   ],
   "start_utc": "2026-12-25T22:06:25Z",
-  "status": "running",
+  "status": "aborted",
   "transports": [
     "bep44"
   ]
