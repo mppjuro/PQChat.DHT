@@ -125,7 +125,7 @@ internal class HandshakeRepository(
         val (pendingOffer, offerFrame) = RekeyCoordinator.createRekeyOffer(
             epoch = newEpoch,
             seqNum = contact.counterOut and 0xFFFF,
-            ackNum = contact.counterIn and 0xFFFF,
+            ackNum = contact.receivedBitmapBase and 0xFFFF,
             msgKey = slot.msgKey,
             target = nextTarget,
             direction = contact.outboundDirection
@@ -146,7 +146,7 @@ internal class HandshakeRepository(
             epoch = newEpoch,
             slot = slot,
             seqNum = contact.counterOut,
-            ackNum = contact.counterIn,
+            ackNum = contact.receivedBitmapBase,
             mlKemPublicKeySize = pendingOffer.pkNew.size,
             frame = offerFrame
         )
@@ -271,7 +271,7 @@ internal class HandshakeRepository(
         val (ssRekey, respFrame) = RekeyCoordinator.processOfferAndCreateResponse(
             offer = offerPayload,
             reverseSeqNum = currentContact.counterOut and 0xFFFF,
-            reverseAckNum = frameMsg.seqNum and 0xFFFF,
+            reverseAckNum = bitmap.windowBase and 0xFFFF,
             reverseMsgKey = outSlot.msgKey,
             reverseTarget = outSlot.target,
             direction = currentContact.outboundDirection
@@ -290,7 +290,7 @@ internal class HandshakeRepository(
                         epoch = offerPayload.rekeyEpoch,
                         slot = outSlot,
                         seqNum = currentContact.counterOut,
-                        ackNum = frameMsg.seqNum,
+                        ackNum = bitmap.windowBase,
                         frame = respFrame
                     )
 
@@ -341,7 +341,7 @@ internal class HandshakeRepository(
                             epoch = offerPayload.rekeyEpoch,
                             slot = outSlot,
                             seqNum = currentContact.counterOut,
-                            ackNum = frameMsg.seqNum,
+                            ackNum = bitmap.windowBase,
                             frame = respFrame
                         )
 
@@ -525,7 +525,7 @@ internal class HandshakeRepository(
                 val now = System.currentTimeMillis()
                 plaintext = BinaryFrameCodec.encodeRatchetResync(
                     seqNum = contact.counterOut and 0xFFFF,
-                    ackNum = contact.counterIn and 0xFFFF,
+                    ackNum = contact.receivedBitmapBase and 0xFFFF,
                     timestampUTC = now,
                     resyncEpoch = contact.rekeyEpoch,
                     senderCounterOut = contact.counterOut,
@@ -732,7 +732,7 @@ internal class HandshakeRepository(
                     val (ssRekey, respFrame) = RekeyCoordinator.processOfferAndCreateResponse(
                         offer = syntheticOffer,
                         reverseSeqNum = latestContact.counterOut and 0xFFFF,
-                        reverseAckNum = targetCounter and 0xFFFF,
+                        reverseAckNum = bitmap.windowBase and 0xFFFF,
                         reverseMsgKey = outSlot.msgKey,
                         reverseTarget = outSlot.target,
                         direction = latestContact.outboundDirection

@@ -269,7 +269,7 @@ internal class MediaTransferRepository(
                     isOutgoing = true,
                     seqEpoch = contact.counterOut / 65536,
                     seqNum = contact.counterOut,
-                    ackNum = contact.counterIn,
+                    ackNum = contact.receivedBitmapBase,
                     timestamp = now,
                     voiceBytes = voiceBytes,
                     voiceDurationMs = durationMs,
@@ -308,7 +308,7 @@ internal class MediaTransferRepository(
                     isOutgoing = true,
                     seqEpoch = seqEpoch,
                     seqNum = initialCounter,
-                    ackNum = contact.counterIn,
+                    ackNum = contact.receivedBitmapBase,
                     timestamp = System.currentTimeMillis(),
                     voiceBytes = voiceBytes,
                     voiceDurationMs = durationMs,
@@ -346,7 +346,7 @@ internal class MediaTransferRepository(
                 val slot = RatchetChain.deriveSlot(currentChainKey, currentCounter)
                 val plaintext = BinaryFrameCodec.encodeVoiceNote(
                     seqNum = currentCounter and 0xFFFF,
-                    ackNum = contact.counterIn and 0xFFFF,
+                    ackNum = contact.receivedBitmapBase and 0xFFFF,
                     timestampUTC = System.currentTimeMillis(),
                     voiceClipId = voiceClipId,
                     segmentIndex = segIdx,
@@ -501,7 +501,7 @@ internal class MediaTransferRepository(
                             isOutgoing = true,
                             seqEpoch = fullSeq / 65536,
                             seqNum = fullSeq,
-                            ackNum = contact.counterIn,
+                            ackNum = contact.receivedBitmapBase,
                             timestamp = System.currentTimeMillis(),
                             textContent = "[Image: ${rawBytes.size / 1024} KB]",
                             imageBytes = rawBytes,
@@ -521,7 +521,7 @@ internal class MediaTransferRepository(
                             isOutgoing = true,
                             seqEpoch = contact.counterOut / 65536,
                             seqNum = contact.counterOut,
-                            ackNum = contact.counterIn,
+                            ackNum = contact.receivedBitmapBase,
                             timestamp = System.currentTimeMillis(),
                             textContent = "[Image: ${rawBytes.size / 1024} KB]",
                             imageBytes = rawBytes,
@@ -543,7 +543,7 @@ internal class MediaTransferRepository(
                             isOutgoing = true,
                             seqEpoch = updatedContact.counterOut / 65536,
                             seqNum = updatedContact.counterOut,
-                            ackNum = updatedContact.counterIn,
+                            ackNum = updatedContact.receivedBitmapBase,
                             timestamp = System.currentTimeMillis(),
                             textContent = "[Image: ${rawBytes.size / 1024} KB]",
                             imageBytes = rawBytes,
@@ -585,7 +585,7 @@ internal class MediaTransferRepository(
                     rawBytes = rawBytes,
                     mediaKind = MEDIA_KIND_IMAGE,
                     seqNum = contact.counterOut and 0xFFFF,
-                    ackNum = contact.counterIn and 0xFFFF,
+                    ackNum = contact.receivedBitmapBase and 0xFFFF,
                     timestampUTC = now,
                     target = slot.target,
                     direction = contact.outboundDirection
@@ -606,7 +606,7 @@ internal class MediaTransferRepository(
                                 currentEdSeed = slot.edPrivateKeySeed,
                                 currentMsgKey = slot.msgKey,
                                 seqNum = contact.counterOut and 0xFFFF,
-                                ackNum = contact.counterIn and 0xFFFF,
+                                ackNum = contact.receivedBitmapBase and 0xFFFF,
                                 direction = contact.outboundDirection
                             )
                             fallbackChunks = chunks
@@ -649,7 +649,7 @@ internal class MediaTransferRepository(
                                 isOutgoing = true,
                                 seqEpoch = contact.counterOut / 65536,
                                 seqNum = contact.counterOut,
-                                ackNum = contact.counterIn,
+                                ackNum = contact.receivedBitmapBase,
                                 timestamp = now,
                                 textContent = textLabel,
                                 imageBytes = rawBytes,
@@ -660,7 +660,7 @@ internal class MediaTransferRepository(
                                 slotEdSeed = slot.edPrivateKeySeed.copyOf()
                             )
                         )
-                        ctx.pendingAckQueue.removeForContact(contactId, contact.counterIn)
+                        ctx.clearPiggybackedAcks(contactId, contact.receivedBitmapBase)
                         if (sendRes.usedFragmentedDhtFallback && fallbackChunks.isNotEmpty()) {
                             for (c in fallbackChunks) {
                                 ctx.decoyTargetPool.registerPopulatedTarget(c.target)
@@ -697,7 +697,7 @@ internal class MediaTransferRepository(
                             isOutgoing = true,
                             seqEpoch = contact.counterOut / 65536,
                             seqNum = contact.counterOut,
-                            ackNum = contact.counterIn,
+                            ackNum = contact.receivedBitmapBase,
                             timestamp = now,
                             textContent = textLabel,
                             imageBytes = rawBytes,
@@ -725,7 +725,7 @@ internal class MediaTransferRepository(
                 currentEdSeed = slot.edPrivateKeySeed,
                 currentMsgKey = slot.msgKey,
                 seqNum = contact.counterOut and 0xFFFF,
-                ackNum = contact.counterIn and 0xFFFF,
+                ackNum = contact.receivedBitmapBase and 0xFFFF,
                 direction = contact.outboundDirection
             )
 
@@ -738,7 +738,7 @@ internal class MediaTransferRepository(
                         isOutgoing = true,
                         seqEpoch = contact.counterOut / 65536,
                         seqNum = contact.counterOut,
-                        ackNum = contact.counterIn,
+                        ackNum = contact.receivedBitmapBase,
                         timestamp = System.currentTimeMillis(),
                         textContent = "[Image: ${rawBytes.size / 1024} KB (${chunks.size} chunks)]",
                         imageBytes = rawBytes,
@@ -750,7 +750,7 @@ internal class MediaTransferRepository(
                     )
                 )
 
-                ctx.pendingAckQueue.removeForContact(contactId, contact.counterIn)
+                ctx.clearPiggybackedAcks(contactId, contact.receivedBitmapBase)
                 ctx.contactDao.updateOutgoingState(
                     id = contactId,
                     counterOut = contact.counterOut + 1,
@@ -812,7 +812,7 @@ internal class MediaTransferRepository(
                     isOutgoing = true,
                     seqEpoch = contact.counterOut / 65536,
                     seqNum = contact.counterOut,
-                    ackNum = contact.counterIn,
+                    ackNum = contact.receivedBitmapBase,
                     timestamp = System.currentTimeMillis(),
                     textContent = "[Image: ${rawBytes.size / 1024} KB (${chunks.size} chunks)]",
                     imageBytes = rawBytes,
@@ -824,7 +824,7 @@ internal class MediaTransferRepository(
                 )
             )
 
-            ctx.pendingAckQueue.removeForContact(contactId, contact.counterIn)
+            ctx.clearPiggybackedAcks(contactId, contact.receivedBitmapBase)
 
             if (ctx.delayedPutMaxMs > 0L && !isSelf) {
                 val delayMs = (CryptoUtils.secureRandom.nextDouble() * ctx.delayedPutMaxMs).toLong().coerceAtLeast(0L)
@@ -970,7 +970,7 @@ internal class MediaTransferRepository(
                 rawBytes = rawBytes,
                 mediaKind = MEDIA_KIND_IMAGE,
                 seqNum = seq and 0xFFFF,
-                ackNum = contact.counterIn and 0xFFFF,
+                ackNum = contact.receivedBitmapBase and 0xFFFF,
                 timestampUTC = existing?.timestamp ?: now,
                 target = slot.target,
                 direction = contact.outboundDirection
@@ -993,7 +993,7 @@ internal class MediaTransferRepository(
                                 isOutgoing = true,
                                 seqEpoch = seq / 65536,
                                 seqNum = seq,
-                                ackNum = contact.counterIn,
+                                ackNum = contact.receivedBitmapBase,
                                 timestamp = existing?.timestamp ?: now,
                                 textContent = "[Image: ${rawBytes.size / 1024} KB]",
                                 imageBytes = rawBytes,
@@ -1006,7 +1006,7 @@ internal class MediaTransferRepository(
                         )
                         ctx.contactDao.updateOutgoingState(contactId, seq + 1, slot.nextChainKey.copyOf())
                     }
-                    ctx.pendingAckQueue.removeForContact(contactId, contact.counterIn)
+                    ctx.clearPiggybackedAcks(contactId, contact.receivedBitmapBase)
                     return DirectMediaOutcome.SENT
                 }
                 if (directRes.primaryFailureReason == TransportFailureReason.TOR_BLOCKED) {
@@ -1055,7 +1055,7 @@ internal class MediaTransferRepository(
                     isOutgoing = true,
                     seqEpoch = seq / 65536,
                     seqNum = seq,
-                    ackNum = contact.counterIn,
+                    ackNum = contact.receivedBitmapBase,
                     timestamp = existing?.timestamp ?: now,
                     textContent = "[Image: ${bytes.size} B]",
                     imageBytes = bytes,
@@ -1161,7 +1161,7 @@ internal class MediaTransferRepository(
                 rawBytes = rawBytes,
                 mediaKind = MEDIA_KIND_IMAGE,
                 seqNum = currentContact.counterOut and 0xFFFF,
-                ackNum = currentContact.counterIn and 0xFFFF,
+                ackNum = currentContact.receivedBitmapBase and 0xFFFF,
                 timestampUTC = msg.timestamp,
                 target = slot.target,
                 direction = currentContact.outboundDirection
@@ -1181,7 +1181,7 @@ internal class MediaTransferRepository(
                             currentEdSeed = slot.edPrivateKeySeed,
                             currentMsgKey = slot.msgKey,
                             seqNum = currentContact.counterOut and 0xFFFF,
-                            ackNum = currentContact.counterIn and 0xFFFF,
+                            ackNum = currentContact.receivedBitmapBase and 0xFFFF,
                             direction = currentContact.outboundDirection
                         )
                         fallbackChunks = chunks
@@ -1202,7 +1202,7 @@ internal class MediaTransferRepository(
                     }
                 )
                 if (sendRes.success) {
-                    ctx.pendingAckQueue.removeForContact(contactId, currentContact.counterIn)
+                    ctx.clearPiggybackedAcks(contactId, currentContact.receivedBitmapBase)
                     ctx.messageDao.updateMessageStatusAndSeq(msg.id, "PENDING_DELIVERY", currentContact.counterOut)
                     if (sendRes.usedFragmentedDhtFallback && fallbackChunks.isNotEmpty()) {
                         val firstChunk = fallbackChunks[0]
@@ -1240,12 +1240,12 @@ internal class MediaTransferRepository(
             currentEdSeed = slot.edPrivateKeySeed,
             currentMsgKey = slot.msgKey,
             seqNum = currentContact.counterOut and 0xFFFF,
-            ackNum = currentContact.counterIn and 0xFFFF,
+            ackNum = currentContact.receivedBitmapBase and 0xFFFF,
             direction = currentContact.outboundDirection
         )
         if (ctx.isStrictPoissonShaping()) {
             ctx.messageDao.updateMessageStatusAndSeq(msg.id, "QUEUED_POISSON", currentContact.counterOut)
-            ctx.pendingAckQueue.removeForContact(contactId, currentContact.counterIn)
+            ctx.clearPiggybackedAcks(contactId, currentContact.receivedBitmapBase)
             ctx.contactDao.updateOutgoingState(
                 id = contactId,
                 counterOut = currentContact.counterOut + 1,
@@ -1368,7 +1368,7 @@ internal class MediaTransferRepository(
             }
         }
         return if (allSuccess) {
-            ctx.pendingAckQueue.removeForContact(contactId, currentContact.counterIn)
+            ctx.clearPiggybackedAcks(contactId, currentContact.receivedBitmapBase)
             val newStatus = if (isSelf) "SENT_DHT" else "PENDING_DELIVERY"
             ctx.messageDao.updateMessageStatusAndSeq(msg.id, newStatus, currentContact.counterOut)
             if (!isSelf && chunks.isNotEmpty()) {

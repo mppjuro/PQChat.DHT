@@ -228,7 +228,9 @@ class PoissonTrafficGenerator(
                         messageId = pendingAck.messageId,
                         seqNum = pendingAck.seqNum,
                         readBaseSeq = if (receiptsEnabled) pendingAck.readBaseSeq else null,
-                        readSeqBitmap = if (receiptsEnabled) pendingAck.readSeqBitmap else 0L
+                        readSeqBitmap = if (receiptsEnabled) pendingAck.readSeqBitmap else 0L,
+                        selectiveAckBaseSeq = pendingAck.selectiveAckBaseSeq,
+                        selectiveAckBitmap = pendingAck.selectiveAckBitmap
                     )
                 } finally {
                     pendingAck.zeroSensitiveMemory()

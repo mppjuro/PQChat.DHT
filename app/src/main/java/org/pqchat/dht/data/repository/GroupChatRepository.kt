@@ -556,7 +556,7 @@ internal class GroupChatRepository(
 
         val plaintext = BinaryFrameCodec.encodeGroupControl(
             seqNum = contact.counterOut and 0xFFFF,
-            ackNum = contact.counterIn and 0xFFFF,
+            ackNum = contact.receivedBitmapBase and 0xFFFF,
             timestampUTC = System.currentTimeMillis(),
             controlSubType = BinaryFrameCodec.GROUP_SUBTYPE_INVITE,
             groupId = groupIdBytes,
@@ -729,7 +729,7 @@ internal class GroupChatRepository(
                 )
                 val plaintext = BinaryFrameCodec.encodeSealedGroupInvite(
                     seqNum = contact.counterOut and 0xFFFF,
-                    ackNum = contact.counterIn and 0xFFFF,
+                    ackNum = contact.receivedBitmapBase and 0xFFFF,
                     timestampUTC = System.currentTimeMillis(),
                     groupId = groupIdBytes,
                     groupEpoch = group.groupEpoch,
@@ -955,7 +955,7 @@ internal class GroupChatRepository(
         val plaintext = when (controlSubType) {
             BinaryFrameCodec.GROUP_SUBTYPE_REKEY -> BinaryFrameCodec.encodeGroupRekey(
                 seqNum = contact.counterOut and 0xFFFF,
-                ackNum = contact.counterIn and 0xFFFF,
+                ackNum = contact.receivedBitmapBase and 0xFFFF,
                 timestampUTC = System.currentTimeMillis(),
                 groupId = groupIdBytes,
                 groupEpoch = groupEpoch,
@@ -968,7 +968,7 @@ internal class GroupChatRepository(
 
             BinaryFrameCodec.GROUP_SUBTYPE_LEAVE -> BinaryFrameCodec.encodeGroupLeave(
                 seqNum = contact.counterOut and 0xFFFF,
-                ackNum = contact.counterIn and 0xFFFF,
+                ackNum = contact.receivedBitmapBase and 0xFFFF,
                 timestampUTC = System.currentTimeMillis(),
                 groupId = groupIdBytes,
                 groupEpoch = groupEpoch,
@@ -979,7 +979,7 @@ internal class GroupChatRepository(
 
             else -> BinaryFrameCodec.encodeGroupControl(
                 seqNum = contact.counterOut and 0xFFFF,
-                ackNum = contact.counterIn and 0xFFFF,
+                ackNum = contact.receivedBitmapBase and 0xFFFF,
                 timestampUTC = System.currentTimeMillis(),
                 controlSubType = controlSubType,
                 groupId = groupIdBytes,
@@ -1152,7 +1152,7 @@ internal class GroupChatRepository(
 
         val plaintext = BinaryFrameCodec.encodeGroupKeysBundle(
             seqNum = contact.counterOut and 0xFFFF,
-            ackNum = contact.counterIn and 0xFFFF,
+            ackNum = contact.receivedBitmapBase and 0xFFFF,
             timestampUTC = System.currentTimeMillis(),
             groupId = groupIdBytes,
             groupEpoch = groupEpoch,

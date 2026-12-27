@@ -1,10 +1,16 @@
 package org.pqchat.dht.data.repository
 
 import androidx.room.withTransaction
+import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
@@ -13,16 +19,13 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
 import org.pqchat.dht.crypto.BinaryFrameCodec
 import org.pqchat.dht.crypto.CryptoUtils
 import org.pqchat.dht.crypto.SqiSignEngine
 import org.pqchat.dht.data.db.AppDatabase
 import org.pqchat.dht.data.db.ContactEntity
-import org.pqchat.dht.data.db.DirectSignatureKey
 import org.pqchat.dht.data.db.DhtOutboxRecord
+import org.pqchat.dht.data.db.DirectSignatureKey
 import org.pqchat.dht.data.db.EncryptedBlob
 import org.pqchat.dht.data.db.EncryptedLong
 import org.pqchat.dht.data.db.EncryptedText
@@ -51,9 +54,6 @@ import org.pqchat.dht.traffic.PacketClass
 import org.pqchat.dht.traffic.PendingAck
 import org.pqchat.dht.traffic.PollingWorker
 import org.pqchat.dht.traffic.putScheduledFrame
-import java.util.Locale
-import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Handles 1-on-1 message encryption, outbox queuing/draining, resends, read receipts,
@@ -63,8 +63,7 @@ internal class DirectMessageRepository(
     private val ctx: ChatRepositoryContext
 ) {
     /** Returns a cold `Flow` of all messages for `contactId`, emitting an empty list on error. */
-    fun getMessagesFlow(contactId: String): Flow<List<MessageEntity>> =
-        ctx.messageDao.getMessagesForContactFlow(contactId).catch { emit(emptyList()) }
+    fun getMessagesFlow(contactId: String): Flow<List<MessageEntity>> = ctx.messageDao.getMessagesForContactFlow(contactId).catch { emit(emptyList()) }
 
     /**
      * Encrypts and queues Type `0x0B` safety-canary alert frames for all trusted emergency contacts
@@ -100,7 +99,7 @@ internal class DirectMessageRepository(
 
                 val plaintext = BinaryFrameCodec.encodeSafetyCanary(
                     seqNum = contact.counterOut and 0xFFFF,
-                    ackNum = contact.counterIn and 0xFFFF,
+                    ackNum = contact.receivedBitmapBase and 0xFFFF,
                     timestampUTC = now,
                     triggerReason = triggerReason,
                     canaryId = canaryIdBytes,
@@ -188,7 +187,7 @@ internal class DirectMessageRepository(
             val revokedEpoch = maxOf(1L, contact.rekeyEpoch + 1L)
             val plaintext = BinaryFrameCodec.encodeKeyRevocation(
                 seqNum = contact.counterOut and 0xFFFF,
-                ackNum = contact.counterIn and 0xFFFF,
+                ackNum = contact.receivedBitmapBase and 0xFFFF,
                 timestampUTC = now,
                 flags = flags,
                 reasonCode = reasonCode,
@@ -280,105 +279,103 @@ internal class DirectMessageRepository(
         senderName: String? = null,
         signerIdentifier: String? = null,
         deferredGroupRotations: MutableList<String>? = null
-    ): Boolean {
-        return when (val verification = ctx.keyRevocationManager.verifyKeyRevocationFrame(payload, contactId, groupId, signerIdentifier)) {
-            is KeyRevocationManager.FrameRevocationVerification.Rejected -> {
-                ctx.researchTelemetry?.recordAdversarialEvent(
-                    anomalyType = "FORGED_KEY_REVOCATION",
-                    target = CryptoUtils.sha256(payload.revokedIdentifier.toByteArray(Charsets.UTF_8)).copyOf(20),
-                    details = "Rejected 0x0F key revocation for ${payload.revokedIdentifier}: ${verification.reason}",
-                    mitigated = true
-                )
-                false
+    ): Boolean = when (val verification = ctx.keyRevocationManager.verifyKeyRevocationFrame(payload, contactId, groupId, signerIdentifier)) {
+        is KeyRevocationManager.FrameRevocationVerification.Rejected -> {
+            ctx.researchTelemetry?.recordAdversarialEvent(
+                anomalyType = "FORGED_KEY_REVOCATION",
+                target = CryptoUtils.sha256(payload.revokedIdentifier.toByteArray(Charsets.UTF_8)).copyOf(20),
+                details = "Rejected 0x0F key revocation for ${payload.revokedIdentifier}: ${verification.reason}",
+                mitigated = true
+            )
+            false
+        }
+
+        is KeyRevocationManager.FrameRevocationVerification.Verified -> {
+            val alert = verification.alert
+            ctx.recordVerifiedRevocation(alert)
+            if (groupId == null && contactId != alert.revokedIdentifier) {
+                ctx.recordVerifiedRevocation(alert.copy(revokedIdentifier = contactId, associatedContactId = contactId))
             }
 
-            is KeyRevocationManager.FrameRevocationVerification.Verified -> {
-                val alert = verification.alert
-                ctx.recordVerifiedRevocation(alert)
-                if (groupId == null && contactId != alert.revokedIdentifier) {
-                    ctx.recordVerifiedRevocation(alert.copy(revokedIdentifier = contactId, associatedContactId = contactId))
+            val allGroups = ctx.groupDao?.getAllActiveGroups() ?: emptyList()
+            for (g in allGroups) {
+                val members = ctx.groupMemberDao?.getMembersForGroup(g.groupId) ?: emptyList()
+                val matchingMembers = members.filter { m ->
+                    m.memberId != g.myMemberId && (
+                        m.memberId == alert.revokedIdentifier ||
+                            m.contactId == alert.revokedIdentifier ||
+                            (groupId == null && m.contactId == contactId)
+                        )
                 }
-
-                val allGroups = ctx.groupDao?.getAllActiveGroups() ?: emptyList()
-                for (g in allGroups) {
-                    val members = ctx.groupMemberDao?.getMembersForGroup(g.groupId) ?: emptyList()
-                    val matchingMembers = members.filter { m ->
-                        m.memberId != g.myMemberId && (
-                            m.memberId == alert.revokedIdentifier ||
-                                m.contactId == alert.revokedIdentifier ||
-                                (groupId == null && m.contactId == contactId)
+                if (matchingMembers.isNotEmpty()) {
+                    for (m in matchingMembers) {
+                        ctx.groupMemberDao?.markMemberInactive(g.groupId, m.memberId)
+                        ctx.recordVerifiedRevocation(
+                            alert.copy(
+                                revokedIdentifier = m.memberId,
+                                associatedContactId = m.contactId,
+                                groupId = g.groupId
                             )
-                    }
-                    if (matchingMembers.isNotEmpty()) {
-                        for (m in matchingMembers) {
-                            ctx.groupMemberDao?.markMemberInactive(g.groupId, m.memberId)
+                        )
+                        m.contactId?.let { cId ->
                             ctx.recordVerifiedRevocation(
                                 alert.copy(
-                                    revokedIdentifier = m.memberId,
-                                    associatedContactId = m.contactId,
+                                    revokedIdentifier = cId,
+                                    associatedContactId = cId,
                                     groupId = g.groupId
                                 )
                             )
-                            m.contactId?.let { cId ->
-                                ctx.recordVerifiedRevocation(
-                                    alert.copy(
-                                        revokedIdentifier = cId,
-                                        associatedContactId = cId,
-                                        groupId = g.groupId
-                                    )
-                                )
-                            }
-                        }
-                        if (deferredGroupRotations != null) {
-                            deferredGroupRotations.add(g.groupId)
-                        } else {
-                            try {
-                                ctx.groupChatRepo.rotateGroupSenderKey(g.groupId)
-                            } catch (e: CancellationException) {
-                                throw e
-                            } catch (_: Exception) {}
                         }
                     }
-                }
-
-                val targetChatId = groupId ?: contactId
-                val reasonLabel = when (payload.reasonCode) {
-                    BinaryFrameCodec.REVOCATION_REASON_DEVICE_COMPROMISED -> "Device Compromised"
-                    BinaryFrameCodec.REVOCATION_REASON_KEY_LOST -> "Private Key Lost"
-                    BinaryFrameCodec.REVOCATION_REASON_DURESS_COMPROMISE -> "Duress Compromise"
-                    BinaryFrameCodec.REVOCATION_REASON_GROUP_MEMBER_REJECTED -> "Group Member Rejected"
-                    else -> "Key Revoked"
-                }
-                val alertText = buildString {
-                    append("[VERIFIED KEY REVOCATION] ")
-                    append("Identity '${alert.revokedIdentifier}' revoked at epoch ${alert.revokedEpoch} ($reasonLabel). ")
-                    append("Verified by Offline Master Key ${alert.offlineMasterPublicKeyHex.take(16)}... ")
-                    if (alert.note.isNotBlank()) {
-                        append("Note: ${alert.note}. ")
+                    if (deferredGroupRotations != null) {
+                        deferredGroupRotations.add(g.groupId)
+                    } else {
+                        try {
+                            ctx.groupChatRepo.rotateGroupSenderKey(g.groupId)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {}
                     }
-                    append("Communication blocked — new QR handshake (ML-KEM/Ed25519) required.")
                 }
-
-                val seqEpoch = seqNum / 65536
-                if (!ctx.messageDao.existsMessageWithEpoch(targetChatId, seqEpoch, seqNum, false)) {
-                    ctx.messageDao.insertMessage(
-                        MessageEntity(
-                            contactId = targetChatId,
-                            isOutgoing = false,
-                            seqEpoch = seqEpoch,
-                            seqNum = seqNum,
-                            ackNum = ackNum,
-                            timestamp = timestampUtc,
-                            textContent = alertText,
-                            status = "DELIVERED",
-                            senderMemberId = senderMemberId,
-                            senderName = senderName
-                        )
-                    )
-                }
-                ctx.onIncomingMessageDelivered?.invoke(targetChatId, alertText, false)
-                true
             }
+
+            val targetChatId = groupId ?: contactId
+            val reasonLabel = when (payload.reasonCode) {
+                BinaryFrameCodec.REVOCATION_REASON_DEVICE_COMPROMISED -> "Device Compromised"
+                BinaryFrameCodec.REVOCATION_REASON_KEY_LOST -> "Private Key Lost"
+                BinaryFrameCodec.REVOCATION_REASON_DURESS_COMPROMISE -> "Duress Compromise"
+                BinaryFrameCodec.REVOCATION_REASON_GROUP_MEMBER_REJECTED -> "Group Member Rejected"
+                else -> "Key Revoked"
+            }
+            val alertText = buildString {
+                append("[VERIFIED KEY REVOCATION] ")
+                append("Identity '${alert.revokedIdentifier}' revoked at epoch ${alert.revokedEpoch} ($reasonLabel). ")
+                append("Verified by Offline Master Key ${alert.offlineMasterPublicKeyHex.take(16)}... ")
+                if (alert.note.isNotBlank()) {
+                    append("Note: ${alert.note}. ")
+                }
+                append("Communication blocked — new QR handshake (ML-KEM/Ed25519) required.")
+            }
+
+            val seqEpoch = seqNum / 65536
+            if (!ctx.messageDao.existsMessageWithEpoch(targetChatId, seqEpoch, seqNum, false)) {
+                ctx.messageDao.insertMessage(
+                    MessageEntity(
+                        contactId = targetChatId,
+                        isOutgoing = false,
+                        seqEpoch = seqEpoch,
+                        seqNum = seqNum,
+                        ackNum = ackNum,
+                        timestamp = timestampUtc,
+                        textContent = alertText,
+                        status = "DELIVERED",
+                        senderMemberId = senderMemberId,
+                        senderName = senderName
+                    )
+                )
+            }
+            ctx.onIncomingMessageDelivered?.invoke(targetChatId, alertText, false)
+            true
         }
     }
 
@@ -397,7 +394,9 @@ internal class DirectMessageRepository(
         val signed = ctx.database != null && contactId != ChatRepository.SELF_CONTACT_ID &&
             ctx.settingsManager?.signDirectSketch?.value == true
         val budget = VectorSketchCodec.textFrameBinaryBudget(
-            hasReply = replyToSeqNum != null, hasTtl = ephemeralTtlSeconds > 0, signed = signed
+            hasReply = replyToSeqNum != null,
+            hasTtl = ephemeralTtlSeconds > 0,
+            signed = signed
         )
         val encoded = VectorSketchCodec.simplifyAndEncodeToBudget(sketch, budget)
         return sendTextMessage(
@@ -468,15 +467,19 @@ internal class DirectMessageRepository(
                 return@withLock true
             }
 
-            val signed = ctx.database != null && (signatureRequested ?: (
-                ctx.settingsManager?.signDirectText?.value == true && !VectorSketchCodec.isVectorSketchWireText(text)
-            ))
+            val signed = ctx.database != null && (
+                signatureRequested ?: (
+                    ctx.settingsManager?.signDirectText?.value == true && !VectorSketchCodec.isVectorSketchWireText(text)
+                    )
+                )
             if (signed && text.toByteArray(Charsets.UTF_8).size > BinaryFrameCodec.maxTextBytes(
                     hasReply = replyToSeqNum != null,
                     hasTtl = ephemeralTtlSeconds > 0,
                     signed = true
                 )
-            ) return@withLock false
+            ) {
+                return@withLock false
+            }
 
             var contact = ctx.contactDao.getContactById(contactId) ?: return@withLock false
             // 1. Drain existing outbox if any messages are queued
@@ -493,7 +496,7 @@ internal class DirectMessageRepository(
                             isOutgoing = true,
                             seqEpoch = fullSeq / 65536,
                             seqNum = fullSeq,
-                            ackNum = contact.counterIn,
+                            ackNum = contact.receivedBitmapBase,
                             timestamp = System.currentTimeMillis(),
                             textContent = text,
                             status = "QUEUED",
@@ -516,7 +519,7 @@ internal class DirectMessageRepository(
                         isOutgoing = true,
                         seqEpoch = contact.counterOut / 65536,
                         seqNum = contact.counterOut,
-                        ackNum = contact.counterIn,
+                        ackNum = contact.receivedBitmapBase,
                         timestamp = System.currentTimeMillis(),
                         textContent = text,
                         status = "QUEUED",
@@ -540,7 +543,7 @@ internal class DirectMessageRepository(
                         isOutgoing = true,
                         seqEpoch = updatedContact.counterOut / 65536,
                         seqNum = updatedContact.counterOut,
-                        ackNum = updatedContact.counterIn,
+                        ackNum = updatedContact.receivedBitmapBase,
                         timestamp = System.currentTimeMillis(),
                         textContent = text,
                         status = "QUEUED",
@@ -560,7 +563,13 @@ internal class DirectMessageRepository(
             if (ctx.database != null) {
                 try {
                     val frame = encodeTextFrame(
-                        contact, slot, text, ephemeralTtlSeconds, replyToSeqEpoch, replyToSeqNum, signed
+                        contact,
+                        slot,
+                        text,
+                        ephemeralTtlSeconds,
+                        replyToSeqEpoch,
+                        replyToSeqNum,
+                        signed
                     )
                     ctx.durableDirectDelivery.reserveText(
                         contact, slot, frame, text, expiresAt, ephemeralTtlSeconds, replyToSeqEpoch, replyToSeqNum,
@@ -593,14 +602,20 @@ internal class DirectMessageRepository(
             }
 
             val frame = encodeTextFrame(
-                contact, slot, text, ephemeralTtlSeconds, replyToSeqEpoch, replyToSeqNum, signed = false
+                contact,
+                slot,
+                text,
+                ephemeralTtlSeconds,
+                replyToSeqEpoch,
+                replyToSeqNum,
+                signed = false
             )
             MessageDebugLogger.logOutgoingTextMessage(
                 contactId = contactId,
                 textLength = text.toByteArray(Charsets.UTF_8).size,
                 slot = slot,
                 seqNum = contact.counterOut,
-                ackNum = contact.counterIn,
+                ackNum = contact.receivedBitmapBase,
                 frame = frame
             )
 
@@ -613,7 +628,7 @@ internal class DirectMessageRepository(
                         isOutgoing = true,
                         seqEpoch = contact.counterOut / 65536,
                         seqNum = contact.counterOut,
-                        ackNum = contact.counterIn,
+                        ackNum = contact.receivedBitmapBase,
                         timestamp = System.currentTimeMillis(),
                         textContent = text,
                         status = "QUEUED_POISSON",
@@ -628,7 +643,7 @@ internal class DirectMessageRepository(
                     )
                 )
 
-                ctx.pendingAckQueue.removeForContact(contactId, contact.counterIn)
+                ctx.clearPiggybackedAcks(contactId, contact.receivedBitmapBase)
 
                 ctx.contactDao.updateOutgoingState(
                     id = contactId,
@@ -684,7 +699,7 @@ internal class DirectMessageRepository(
                     isOutgoing = true,
                     seqEpoch = contact.counterOut / 65536,
                     seqNum = contact.counterOut,
-                    ackNum = contact.counterIn,
+                    ackNum = contact.receivedBitmapBase,
                     timestamp = System.currentTimeMillis(),
                     textContent = text,
                     status = "SENDING",
@@ -699,7 +714,7 @@ internal class DirectMessageRepository(
                 )
             )
 
-            ctx.pendingAckQueue.removeForContact(contactId, contact.counterIn)
+            ctx.clearPiggybackedAcks(contactId, contact.receivedBitmapBase)
 
             if (ctx.delayedPutMaxMs > 0L && !isSelf) {
                 val delayMs = (CryptoUtils.secureRandom.nextDouble() * ctx.delayedPutMaxMs).toLong().coerceAtLeast(0L)
@@ -724,7 +739,15 @@ internal class DirectMessageRepository(
             val maxPutAttempts = if (ctx.isFastTestMode || isLiveDht) 3 else 1
             withContext(NonCancellable) {
                 for (attempt in 1..maxPutAttempts) {
-                    success = withTimeoutOrNull(if (ctx.isFastTestMode && !DhtLeafNode.isLocalTestbedActive()) 25_000L else if (ctx.isFastTestMode) 20_000L else 25_000L) {
+                    success = withTimeoutOrNull(
+                        if (ctx.isFastTestMode && !DhtLeafNode.isLocalTestbedActive()) {
+                            25_000L
+                        } else if (ctx.isFastTestMode) {
+                            20_000L
+                        } else {
+                            25_000L
+                        }
+                    ) {
                         ctx.putCodedRecord(
                             target = slot.target,
                             frame = frame,
@@ -856,7 +879,7 @@ internal class DirectMessageRepository(
         val contact = ctx.contactDao.getContactById(contactId) ?: return false
         val plaintext = BinaryFrameCodec.encodeReaction(
             seqNum = contact.counterOut and 0xFFFF,
-            ackNum = contact.counterIn and 0xFFFF,
+            ackNum = contact.receivedBitmapBase and 0xFFFF,
             timestampUTC = System.currentTimeMillis(),
             targetSeqEpoch = targetMessage.seqNum ushr 16,
             targetSeqNum = targetMessage.seqNum,
@@ -996,7 +1019,7 @@ internal class DirectMessageRepository(
 
             val plaintext = BinaryFrameCodec.encodeLocationPin(
                 seqNum = contact.counterOut and 0xFFFF,
-                ackNum = contact.counterIn and 0xFFFF,
+                ackNum = contact.receivedBitmapBase and 0xFFFF,
                 timestampUTC = System.currentTimeMillis(),
                 latitude = latitude,
                 longitude = longitude,
@@ -1021,7 +1044,7 @@ internal class DirectMessageRepository(
                     isOutgoing = true,
                     seqEpoch = contact.counterOut / 65536,
                     seqNum = contact.counterOut,
-                    ackNum = contact.counterIn,
+                    ackNum = contact.receivedBitmapBase,
                     timestamp = System.currentTimeMillis(),
                     textContent = locText,
                     status = if (ctx.isStrictPoissonShaping()) "QUEUED_POISSON" else "SENDING",
@@ -1188,7 +1211,7 @@ internal class DirectMessageRepository(
                     isOutgoing = true,
                     seqEpoch = contact.counterOut / 65536,
                     seqNum = contact.counterOut,
-                    ackNum = contact.counterIn,
+                    ackNum = contact.receivedBitmapBase,
                     timestamp = System.currentTimeMillis(),
                     textContent = storedPayloadText,
                     status = if (ctx.isStrictPoissonShaping()) "QUEUED_POISSON" else "SENDING",
@@ -1308,8 +1331,13 @@ internal class DirectMessageRepository(
                 if (ctx.database != null && !isSelf) {
                     try {
                         val frame = encodeTextFrame(
-                            currentContact, slot, msg.textContent.raw, msg.rawEphemeralTtlSeconds,
-                            msg.rawReplyToSeqEpoch, msg.rawReplyToSeqNum, msg.sqiSignRequested
+                            currentContact,
+                            slot,
+                            msg.textContent.raw,
+                            msg.rawEphemeralTtlSeconds,
+                            msg.rawReplyToSeqEpoch,
+                            msg.rawReplyToSeqNum,
+                            msg.sqiSignRequested
                         )
                         ctx.durableDirectDelivery.reserveText(
                             currentContact, slot, frame, msg.textContent.raw, msg.rawExpiresAtTimestamp,
@@ -1326,12 +1354,17 @@ internal class DirectMessageRepository(
                     continue
                 }
                 val frame = encodeTextFrame(
-                    currentContact, slot, msg.textContent.raw, msg.rawEphemeralTtlSeconds,
-                    msg.rawReplyToSeqEpoch, msg.rawReplyToSeqNum, signed = false
+                    currentContact,
+                    slot,
+                    msg.textContent.raw,
+                    msg.rawEphemeralTtlSeconds,
+                    msg.rawReplyToSeqEpoch,
+                    msg.rawReplyToSeqNum,
+                    signed = false
                 )
                 if (ctx.isStrictPoissonShaping()) {
                     ctx.messageDao.updateMessageStatusAndSeq(msg.id, "QUEUED_POISSON", currentContact.counterOut)
-                    ctx.pendingAckQueue.removeForContact(contactId, currentContact.counterIn)
+                    ctx.clearPiggybackedAcks(contactId, currentContact.receivedBitmapBase)
                     ctx.contactDao.updateOutgoingState(
                         id = contactId,
                         counterOut = currentContact.counterOut + 1,
@@ -1380,7 +1413,7 @@ internal class DirectMessageRepository(
                         skipLocalStore = true
                     )
                     if (ok) {
-                        ctx.pendingAckQueue.removeForContact(contactId, currentContact.counterIn)
+                        ctx.clearPiggybackedAcks(contactId, currentContact.receivedBitmapBase)
                         val newStatus = if (isSelf) "SENT_DHT" else "PENDING_DELIVERY"
                         ctx.messageDao.updateMessageStatusAndSeq(msg.id, newStatus, currentContact.counterOut)
                         if (!isSelf) {
@@ -1449,9 +1482,13 @@ internal class DirectMessageRepository(
                     target = sk.target,
                     direction = contact.inboundDirection
                 )
+                if (frameMsg.seqNum != (sk.slotIndex and 0xFFFF)) {
+                    continue
+                }
+                val signedText = (frameMsg.payload as? BinaryFrameCodec.DecodedPayload.TextMessage)?.sqiSignPublicKey != null
                 val bitmap = SlidingWindowBitmap(contact.receivedBitmapBase, 1024, contact.receivedBitmap)
 
-                when (frameMsg.msgType) {
+                val accepted = when (frameMsg.msgType) {
                     BinaryFrameCodec.TYPE_TEXT_MESSAGE -> {
                         if (ctx.database != null && !isSelf) {
                             val processed = ctx.durableDirectDelivery.storeIncomingText(
@@ -1459,6 +1496,7 @@ internal class DirectMessageRepository(
                                 frameMsg, bitmap, nextChainKey = null, skipped = true
                             )
                             if (processed) {
+                                ctx.pollingCoordinator.processPiggybackedAck(contactId, frameMsg.last_received_seq)
                                 sk.destroy()
                                 anyProcessed = true
                             }
@@ -1466,7 +1504,8 @@ internal class DirectMessageRepository(
                         }
                         val textPayload = frameMsg.payload as BinaryFrameCodec.DecodedPayload.TextMessage
                         val seqEpoch = sk.slotIndex / 65536
-                        if (!ctx.messageDao.existsMessageWithEpoch(contactId, seqEpoch, sk.slotIndex, false)) {
+                        val wasNew = !ctx.messageDao.existsMessageWithEpoch(contactId, seqEpoch, sk.slotIndex, false)
+                        if (wasNew) {
                             val targetAck = CoverAckProtocol.computeAckTarget(sk.rawMsgKey, "${sk.slotIndex}")
                             ctx.messageDao.insertMessage(
                                 MessageEntity(
@@ -1503,9 +1542,27 @@ internal class DirectMessageRepository(
                             bitmapBase = bitmap.windowBase,
                             bitmap = bitmap.toByteArray()
                         )
+                        val rawRatchetKey = sk.rawMsgKey.copyOf()
                         sk.destroy()
                         ctx.skippedKeyDao.deleteSkippedKey(contactId, sk.slotIndex)
-                        anyProcessed = true
+                        if (!isSelf) {
+                            val sack = CoverAckProtocol.buildSelectiveAckWindow(bitmap)
+                            try {
+                                ctx.enqueueCoverAck(
+                                    contactId = contactId,
+                                    messageId = "${sk.slotIndex}",
+                                    ratchetKey = rawRatchetKey,
+                                    seqNum = sk.slotIndex,
+                                    selectiveAckBaseSeq = sack?.first,
+                                    selectiveAckBitmap = sack?.second ?: 0L
+                                )
+                            } finally {
+                                rawRatchetKey.fill(0)
+                            }
+                        } else {
+                            rawRatchetKey.fill(0)
+                        }
+                        true
                     }
 
                     BinaryFrameCodec.TYPE_CHUNK_DATA -> {
@@ -1529,7 +1586,7 @@ internal class DirectMessageRepository(
                         )
                         sk.destroy()
                         ctx.skippedKeyDao.deleteSkippedKey(contactId, sk.slotIndex)
-                        anyProcessed = true
+                        true
                     }
 
                     BinaryFrameCodec.TYPE_REACTION -> {
@@ -1545,7 +1602,7 @@ internal class DirectMessageRepository(
                         )
                         sk.destroy()
                         ctx.skippedKeyDao.deleteSkippedKey(contactId, sk.slotIndex)
-                        anyProcessed = true
+                        true
                     }
 
                     BinaryFrameCodec.TYPE_LOCATION_PIN -> {
@@ -1590,15 +1647,23 @@ internal class DirectMessageRepository(
                         )
                         sk.destroy()
                         ctx.skippedKeyDao.deleteSkippedKey(contactId, sk.slotIndex)
-                        anyProcessed = true
+                        true
                     }
 
                     BinaryFrameCodec.TYPE_VOICE_NOTE -> {
                         if (ctx.database != null && !isSelf) {
                             if (ctx.durableDirectDelivery.storeVoiceSegment(
-                                    contact, sk.slotIndex, sk.target, sk.rawMsgKey, sk.rawEdPrivateKeySeed,
-                                    frameMsg, bitmap, nextChainKey = null
-                                )) {
+                                    contact,
+                                    sk.slotIndex,
+                                    sk.target,
+                                    sk.rawMsgKey,
+                                    sk.rawEdPrivateKeySeed,
+                                    frameMsg,
+                                    bitmap,
+                                    nextChainKey = null
+                                )
+                            ) {
+                                ctx.pollingCoordinator.processPiggybackedAck(contactId, frameMsg.last_received_seq)
                                 sk.destroy()
                                 anyProcessed = true
                             }
@@ -1644,7 +1709,7 @@ internal class DirectMessageRepository(
                         )
                         sk.destroy()
                         ctx.skippedKeyDao.deleteSkippedKey(contactId, sk.slotIndex)
-                        anyProcessed = true
+                        true
                     }
 
                     BinaryFrameCodec.TYPE_GROUP_CONTROL -> {
@@ -1675,7 +1740,7 @@ internal class DirectMessageRepository(
                                 )
                             )
                         }
-                        anyProcessed = true
+                        true
                     }
 
                     BinaryFrameCodec.TYPE_SEALED_GROUP_INVITE -> {
@@ -1702,7 +1767,7 @@ internal class DirectMessageRepository(
                                 )
                             )
                         }
-                        anyProcessed = true
+                        true
                     }
 
                     BinaryFrameCodec.TYPE_SAFETY_CANARY -> {
@@ -1717,7 +1782,9 @@ internal class DirectMessageRepository(
                             }
                             val locPart = if (canaryPayload.latitude != 0.0 || canaryPayload.longitude != 0.0) {
                                 " Location: %.5f, %.5f.".format(Locale.US, canaryPayload.latitude, canaryPayload.longitude)
-                            } else ""
+                            } else {
+                                ""
+                            }
                             val alertText = "[SAFETY CANARY ALERT] Reason: $reasonStr.$locPart Note: ${canaryPayload.note}"
                             val targetAck = CoverAckProtocol.computeAckTarget(sk.rawMsgKey, "${sk.slotIndex}")
                             ctx.messageDao.insertMessage(
@@ -1759,7 +1826,7 @@ internal class DirectMessageRepository(
                                 )
                             )
                         }
-                        anyProcessed = true
+                        true
                     }
 
                     BinaryFrameCodec.TYPE_COMPRESSED_MICRO_DOC -> {
@@ -1820,10 +1887,16 @@ internal class DirectMessageRepository(
                                 seqNum = sk.slotIndex
                             )
                         }
-                        anyProcessed = true
+                        true
                     }
 
-                    else -> {}
+                    else -> false
+                }
+                if (accepted) {
+                    anyProcessed = true
+                    if (!signedText && !isSelf) {
+                        ctx.pollingCoordinator.processPiggybackedAck(contactId, frameMsg.last_received_seq)
+                    }
                 }
             } catch (_: Exception) {
                 ctx.pollingCoordinator.harvestUndecryptableItem(sk.target, item)
@@ -1940,7 +2013,9 @@ internal class DirectMessageRepository(
 
             if (item == null) {
                 val coded = try {
-                    if (codedProbed) CodedAttachmentReceiver.Result.NONE else {
+                    if (codedProbed) {
+                        CodedAttachmentReceiver.Result.NONE
+                    } else {
                         codedProbed = true
                         ctx.codedAttachmentReceiver.probeCurrent(contact, currentSlot)
                     }
@@ -2023,10 +2098,8 @@ internal class DirectMessageRepository(
      * Launches an asynchronous lookahead window scan for `contactId` on `ctx.repositoryScope` to
      * recover out-of-order frames.
      */
-    fun triggerLookaheadWindowAsync(contactId: String): Job {
-        return ctx.repositoryScope.launch {
-            checkLookaheadWindow(contactId)
-        }
+    fun triggerLookaheadWindowAsync(contactId: String): Job = ctx.repositoryScope.launch {
+        checkLookaheadWindow(contactId)
     }
 
     /**
@@ -2140,7 +2213,6 @@ internal class DirectMessageRepository(
             )
 
             val signedText = (frameMsg.payload as? BinaryFrameCodec.DecodedPayload.TextMessage)?.sqiSignPublicKey != null
-            if (!signedText) ctx.pollingCoordinator.processPiggybackedAck(contactId, frameMsg.last_received_seq)
 
             MessageDebugLogger.logIncomingMessage(
                 contactId = contactId,
@@ -2175,6 +2247,15 @@ internal class DirectMessageRepository(
                 )
                 ctx.logW("KeyRevocation", "Dropped incoming frame msgType=${frameMsg.msgType} from revoked contactId=$contactId")
                 return@withContext true
+            }
+
+            if (frameMsg.seqNum != (slot.counter and 0xFFFF)) {
+                ctx.logW("ChatRepository", "Rejected frame with mismatched seqNum=${frameMsg.seqNum} for slot counter=${slot.counter}")
+                return@withContext false
+            }
+
+            if (!signedText && !isSelf) {
+                ctx.pollingCoordinator.processPiggybackedAck(contactId, frameMsg.last_received_seq)
             }
 
             when (frameMsg.msgType) {
@@ -2250,11 +2331,14 @@ internal class DirectMessageRepository(
                             ctx.onIncomingMessageDelivered?.invoke(contactId, notifPreview, false)
 
                             if (!isSelf) {
+                                val sack = CoverAckProtocol.buildSelectiveAckWindow(bitmap)
                                 ctx.enqueueCoverAck(
                                     contactId = contactId,
                                     messageId = "${slot.counter}",
                                     ratchetKey = slot.msgKey,
-                                    seqNum = slot.counter
+                                    seqNum = slot.counter,
+                                    selectiveAckBaseSeq = sack?.first,
+                                    selectiveAckBitmap = sack?.second ?: 0L
                                 )
                             }
                         }
@@ -2421,8 +2505,14 @@ internal class DirectMessageRepository(
                 BinaryFrameCodec.TYPE_VOICE_NOTE -> {
                     if (ctx.database != null && !isSelf) {
                         return@withContext ctx.durableDirectDelivery.storeVoiceSegment(
-                            contact, slot.counter, slot.target, slot.msgKey, slot.edPrivateKeySeed,
-                            frameMsg, bitmap, slot.nextChainKey
+                            contact,
+                            slot.counter,
+                            slot.target,
+                            slot.msgKey,
+                            slot.edPrivateKeySeed,
+                            frameMsg,
+                            bitmap,
+                            slot.nextChainKey
                         )
                     }
                     val voicePayload = frameMsg.payload as BinaryFrameCodec.DecodedPayload.VoiceNote
@@ -2492,7 +2582,9 @@ internal class DirectMessageRepository(
                         }
                         val locPart = if (canaryPayload.latitude != 0.0 || canaryPayload.longitude != 0.0) {
                             " Location: %.5f, %.5f.".format(Locale.US, canaryPayload.latitude, canaryPayload.longitude)
-                        } else ""
+                        } else {
+                            ""
+                        }
                         val alertText = "[SAFETY CANARY ALERT] Reason: $reasonStr.$locPart Note: ${canaryPayload.note}"
                         val targetAck = CoverAckProtocol.computeAckTarget(slot.msgKey, "${slot.counter}")
                         ctx.messageDao.insertMessage(
@@ -2697,8 +2789,13 @@ internal class DirectMessageRepository(
             if (text != null && msg.sqiSignRequested && ctx.database != null) {
                 try {
                     val frame = encodeTextFrame(
-                        contact, slot, text, msg.rawEphemeralTtlSeconds,
-                        msg.rawReplyToSeqEpoch, msg.rawReplyToSeqNum, signed = true
+                        contact,
+                        slot,
+                        text,
+                        msg.rawEphemeralTtlSeconds,
+                        msg.rawReplyToSeqEpoch,
+                        msg.rawReplyToSeqNum,
+                        signed = true
                     )
                     ctx.durableDirectDelivery.reserveText(
                         contact, slot, frame, text, msg.rawExpiresAtTimestamp, msg.rawEphemeralTtlSeconds,
@@ -2715,12 +2812,18 @@ internal class DirectMessageRepository(
 
             val frame = if (text != null) {
                 encodeTextFrame(
-                    contact, slot, text, 0L, msg.rawReplyToSeqEpoch, msg.rawReplyToSeqNum, signed = false
+                    contact,
+                    slot,
+                    text,
+                    0L,
+                    msg.rawReplyToSeqEpoch,
+                    msg.rawReplyToSeqNum,
+                    signed = false
                 )
             } else if (image != null) {
                 val plaintext = BinaryFrameCodec.encodeChunkData(
                     seqNum = contact.counterOut and 0xFFFF,
-                    ackNum = contact.counterIn and 0xFFFF,
+                    ackNum = contact.receivedBitmapBase and 0xFFFF,
                     timestampUTC = System.currentTimeMillis(),
                     transferId = CryptoUtils.secureRandomBytes(16),
                     chunkIndex = 0,
@@ -2770,7 +2873,7 @@ internal class DirectMessageRepository(
                                 id = msg.id,
                                 status = newStatus,
                                 seqNum = contact.counterOut,
-                                ackNum = contact.counterIn,
+                                ackNum = contact.receivedBitmapBase,
                                 timestamp = System.currentTimeMillis(),
                                 slotTarget = slot.target,
                                 slotEdSeed = EncryptedBlob(slot.edPrivateKeySeed, "messages", newRowId, "slotEdSeed"),
@@ -2828,7 +2931,7 @@ internal class DirectMessageRepository(
                     id = msg.id,
                     status = newStatus,
                     seqNum = contact.counterOut,
-                    ackNum = contact.counterIn,
+                    ackNum = contact.receivedBitmapBase,
                     timestamp = System.currentTimeMillis(),
                     slotTarget = slot.target,
                     slotEdSeed = EncryptedBlob(slot.edPrivateKeySeed, "messages", newRowId, "slotEdSeed"),
@@ -2882,7 +2985,7 @@ internal class DirectMessageRepository(
         val plaintext = try {
             BinaryFrameCodec.encodeTextMessage(
                 seqNum = slot.counter and 0xFFFF,
-                ackNum = contact.counterIn and 0xFFFF,
+                ackNum = contact.receivedBitmapBase and 0xFFFF,
                 timestampUTC = System.currentTimeMillis(),
                 text = text,
                 ephemeralTtlSeconds = ttl,
@@ -3053,18 +3156,20 @@ internal class DirectMessageRepository(
         }
         try {
             for (shard in shards) {
-                add(DhtOutboxRecord.signed(
-                    id = UUID.randomUUID().toString(),
-                    messageId = null,
-                    target = shard.target,
-                    value = shard.value,
-                    seq = shard.seq,
-                    seed = shard.signingSeed,
-                    packetClass = PacketClass.BACKGROUND_COVER.name,
-                    nextAttemptAt = now,
-                    deadline = now + DefaultRepublishConfig.MAX_TTL,
-                    remainingAttempts = 3
-                ))
+                add(
+                    DhtOutboxRecord.signed(
+                        id = UUID.randomUUID().toString(),
+                        messageId = null,
+                        target = shard.target,
+                        value = shard.value,
+                        seq = shard.seq,
+                        seed = shard.signingSeed,
+                        packetClass = PacketClass.BACKGROUND_COVER.name,
+                        nextAttemptAt = now,
+                        deadline = now + DefaultRepublishConfig.MAX_TTL,
+                        remainingAttempts = 3
+                    )
+                )
             }
         } finally {
             shards.forEach { it.close() }

@@ -523,11 +523,12 @@ An emergency alert can replace a dummy frame in a scheduled `PoissonTrafficGener
 #### Type 0x0F: Decentralized Key Revocation (`TYPE_KEY_REVOCATION`)
 * Fixed 165-byte header (`KEY_REVOCATION_FIXED_HEADER_SIZE`): `Version(1B=1) | Flags(1B: 0x01 REQUIRE_QR_REHANDSHAKE, 0x02 GROUP_SCOPED) | ReasonCode(1B: 0x01..0x04) | RevokedEpoch(8B BE) | RevokedAtTimestampUtc(8B BE) | GroupId(16B) | CompromisedIdentityHash(32B) | OfflineMasterPublicKey(32B) | OfflineMasterSignature(64B) | IdLen(1B) | NoteLen(1B)`, followed by `RevokedIdentifier` (`<=64` B), `Note` (`<=160` B), and CSPRNG padding to 859 B. Signature binds `"PQCHAT_KEY_REVOCATION_FRAME_V1"` over all fields (`BinaryFrameCodec.buildKeyRevocationTranscript`).
 
-### 7.5. Cover ACK & Read-Receipt Protocol (`CoverAckProtocol`)
+### 7.5. Cover ACK, Selective Delivery ACK (`PQSA`), and Read-Receipt Protocol (`CoverAckProtocol`)
+* **Contiguous Cumulative `ackNum` (13-Byte Header):** Outgoing 1-on-1 frames populate the 16-bit header field `ackNum = receivedBitmapBase & 0xFFFF` (never `counterIn`). Messages received ahead of an unreceived lookahead gap do not advance `receivedBitmapBase` and therefore never prematurely confirm or tombstone missing earlier slots. Senders resolve 16-bit `ackNum` values using RFC 1982 half-space modular arithmetic (`CoverAckProtocol.resolveCumulativeAckFrontier`), rejecting negative, future, or ambiguous (`> 32768` unacknowledged gap) values. Queued cover ACKs are cancelled only strictly below `receivedBitmapBase`.
 * **Addressing & Keying:** For a target message (`messageId` / `seqNum`) under `ratchetKey`:
   $$\text{EdSeed}_{ACK} = \text{HMAC-SHA256}(ratchetKey, \text{"ACK"} \parallel messageId), \quad \text{Target}_{ACK} = \text{SHA-1}(\text{Ed25519}(EdSeed_{ACK}).pk)$$
   $$\text{AesKey}_{ACK} = \text{HMAC-SHA256}(ratchetKey, \text{"ACK\_AES\_"} \parallel messageId), \quad \text{AAD} = \text{Target}_{ACK} \parallel \text{"ACK"}$$
-* **872-Byte Inner Plaintext Layout:** `ACK_MAGIC ("PQAC", 4B) | SeqNum (4B BE) | TimestampUTC (8B BE) | MsgIdLen (2B BE) | MsgId (<=64B) | Optional Read-Receipt Block (16B: READ_RECEIPT_MAGIC "PQRR" 4B + readBaseSeq 4B BE + readSeqBitmap 8B BE 64-bit window) | CSPRNG Noise`, AEAD-wrapped to **900 bytes**.
+* **872-Byte Inner Plaintext Layout:** `ACK_MAGIC ("PQAC", 4B) | SeqNum (4B BE) | TimestampUTC (8B BE) | MsgIdLen (2B BE) | MsgId (<=64B) | Optional Read-Receipt Block (16B: READ_RECEIPT_MAGIC "PQRR" 4B + readBaseSeq 4B BE + readSeqBitmap 8B BE 64-bit window) | Optional Selective Delivery ACK Block (16B: SACK_MAGIC "PQSA" 4B + selectiveAckBaseSeq 4B BE + selectiveAckBitmap 8B BE 64-bit window relative to windowBase) | CSPRNG Noise`, AEAD-wrapped to **900 bytes**. The trailing CSPRNG prefix avoids accidental magic collisions with `"PQRR"` or `"PQSA"`.
 
 ### 7.6. Dual-stack transport and fallback
 

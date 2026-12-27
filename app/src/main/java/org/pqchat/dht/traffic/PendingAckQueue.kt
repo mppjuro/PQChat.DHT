@@ -12,6 +12,8 @@ import java.util.concurrent.ConcurrentLinkedQueue
  * @property readBaseSeq Optional base sequence number for a piggybacked read-receipt bitmap.
  * @property readSeqBitmap 64-bit read-receipt bitmask anchored at [readBaseSeq].
  * @property dhtSeq BEP 44 sequence number used when publishing the cover ACK record.
+ * @property selectiveAckBaseSeq Optional base sequence number for a piggybacked selective delivery ACK bitmap.
+ * @property selectiveAckBitmap 64-bit selective delivery ACK bitmask anchored at [selectiveAckBaseSeq].
  */
 class PendingAck(
     val contactId: String,
@@ -21,7 +23,9 @@ class PendingAck(
     val timestamp: Long = System.currentTimeMillis(),
     val readBaseSeq: Int? = null,
     val readSeqBitmap: Long = 0L,
-    val dhtSeq: Long = org.pqchat.dht.dht.leaf.DhtClient.DEFAULT_MUTABLE_SEQ
+    val dhtSeq: Long = org.pqchat.dht.dht.leaf.DhtClient.DEFAULT_MUTABLE_SEQ,
+    val selectiveAckBaseSeq: Int? = null,
+    val selectiveAckBitmap: Long = 0L
 ) {
     /** Defensive copy of the symmetric ratchet key used to derive the ACK slot and payload. */
     val ratchetKey: ByteArray = ratchetKey.copyOf()
@@ -38,29 +42,32 @@ class PendingAck(
      * @param readSeqBitmap Bitmask of read message sequence offsets.
      * @return Updated [PendingAck] instance.
      */
-    fun withReadReceipt(readBaseSeq: Int, readSeqBitmap: Long): PendingAck =
-        PendingAck(
-            contactId = contactId,
-            messageId = messageId,
-            ratchetKey = ratchetKey,
-            seqNum = seqNum,
-            timestamp = timestamp,
-            readBaseSeq = readBaseSeq,
-            readSeqBitmap = readSeqBitmap,
-            dhtSeq = dhtSeq
-        )
+    fun withReadReceipt(readBaseSeq: Int, readSeqBitmap: Long): PendingAck = PendingAck(
+        contactId = contactId,
+        messageId = messageId,
+        ratchetKey = ratchetKey,
+        seqNum = seqNum,
+        timestamp = timestamp,
+        readBaseSeq = readBaseSeq,
+        readSeqBitmap = readSeqBitmap,
+        dhtSeq = dhtSeq,
+        selectiveAckBaseSeq = selectiveAckBaseSeq,
+        selectiveAckBitmap = selectiveAckBitmap
+    )
 
     /** Compares pending ACKs by contact, message ID, ratchet key, sequence number, and receipt fields. */
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
         if (other !is PendingAck) return false
         return contactId == other.contactId &&
-                messageId == other.messageId &&
-                ratchetKey.contentEquals(other.ratchetKey) &&
-                seqNum == other.seqNum &&
-                readBaseSeq == other.readBaseSeq &&
-                readSeqBitmap == other.readSeqBitmap &&
-                dhtSeq == other.dhtSeq
+            messageId == other.messageId &&
+            ratchetKey.contentEquals(other.ratchetKey) &&
+            seqNum == other.seqNum &&
+            readBaseSeq == other.readBaseSeq &&
+            readSeqBitmap == other.readSeqBitmap &&
+            dhtSeq == other.dhtSeq &&
+            selectiveAckBaseSeq == other.selectiveAckBaseSeq &&
+            selectiveAckBitmap == other.selectiveAckBitmap
     }
 
     /** Computes content-based hash code matching [equals]. */
@@ -72,6 +79,8 @@ class PendingAck(
         result = 31 * result + (readBaseSeq ?: 0)
         result = 31 * result + readSeqBitmap.hashCode()
         result = 31 * result + dhtSeq.hashCode()
+        result = 31 * result + (selectiveAckBaseSeq ?: 0)
+        result = 31 * result + selectiveAckBitmap.hashCode()
         return result
     }
 }

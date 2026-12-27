@@ -519,4 +519,107 @@ class TwoDevicesE2EIntegrationTest {
             }
         }
     }
+
+    @Test
+    fun testLookaheadGapPreservesPendingMessageAndRecoversEndToEnd() = runBlocking {
+        val aDb = aliceDb!!
+        val bDb = bobDb!!
+        val sharedDht = FakeDht(minDelayMs = 0, maxDelayMs = 0).also { it.start() }
+        aliceDhtClient = sharedDht
+        bobDhtClient = sharedDht
+
+        val aliceRepo = ChatRepository(
+            contactDao = aDb.contactDao(),
+            messageDao = aDb.messageDao(),
+            chunkDao = aDb.chunkDao(),
+            pendingRekeyOfferDao = aDb.pendingRekeyOfferDao(),
+            skippedKeyDao = aDb.skippedKeyDao(),
+            dhtLeafNode = sharedDht,
+            database = aDb
+        ).also { it.isFastTestMode = true }
+        val bobRepo = ChatRepository(
+            contactDao = bDb.contactDao(),
+            messageDao = bDb.messageDao(),
+            chunkDao = bDb.chunkDao(),
+            pendingRekeyOfferDao = bDb.pendingRekeyOfferDao(),
+            skippedKeyDao = bDb.skippedKeyDao(),
+            dhtLeafNode = sharedDht,
+            database = bDb
+        ).also { it.isFastTestMode = true }
+
+        try {
+            val aliceInit = HandshakeManager.aliceCreateHandshake()
+            val bobResult = HandshakeManager.bobProcessQr(aliceInit.qrBytes)
+            assertTrue(
+                sharedDht.putMutable(
+                    target = bobResult.target0,
+                    v = bobResult.frame,
+                    seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                    salt = null,
+                    sk = bobResult.edPrivateKeySeed,
+                    skipLocalStore = false
+                )
+            )
+            val item0 = sharedDht.getMutable(aliceInit.target0, null, false, 3000L)!!
+            val aliceSession = HandshakeManager.aliceFinalize(
+                skA = aliceInit.skA,
+                pkA = aliceInit.pkA,
+                seedInit = aliceInit.seedInit,
+                frame = item0.v
+            )
+            aliceRepo.addContact(
+                ContactEntity(
+                    id = "bob",
+                    name = "Bob",
+                    chainKeyOut = aliceSession.chainKeyOut,
+                    chainKeyIn = aliceSession.chainKeyIn,
+                    counterOut = 0,
+                    counterIn = 0,
+                    receivedBitmapBase = 0,
+                    isInitiator = true,
+                    isVerified = true
+                )
+            )
+            bobRepo.addContact(
+                ContactEntity(
+                    id = "alice",
+                    name = "Alice",
+                    chainKeyOut = bobResult.chainKeyBtoA,
+                    chainKeyIn = bobResult.chainKeyAtoB,
+                    counterOut = 0,
+                    counterIn = 0,
+                    receivedBitmapBase = 0,
+                    isInitiator = false,
+                    isVerified = true
+                )
+            )
+
+            assertTrue(aliceRepo.sendTextMessage("bob", "E2E gap message 0"))
+            val msg0 = aDb.messageDao().getMessagesForContactFlow("bob").first().first { it.seqNum == 0 && it.isOutgoing }
+            val slot0Hex = CryptoUtils.toHex(msg0.slotTarget!!)
+            val saved0 = sharedDht.storage.remove(slot0Hex)!!
+            assertTrue(aliceRepo.sendTextMessage("bob", "E2E lookahead message 1"))
+
+            bobRepo.checkLookaheadWindow("alice")
+            assertTrue(bobRepo.sendTextMessage("alice", "E2E reply during gap"))
+            aliceRepo.pollContactIncoming("bob")
+            aliceRepo.checkPendingAcks("bob")
+
+            val msg0AfterGap = aDb.messageDao().getMessagesForContactFlow("bob").first().first { it.seqNum == 0 && it.isOutgoing }
+            val msg1AfterGap = aDb.messageDao().getMessagesForContactFlow("bob").first().first { it.seqNum == 1 && it.isOutgoing }
+            assertEquals("PENDING_DELIVERY", msg0AfterGap.status)
+            assertEquals("DELIVERED", msg1AfterGap.status)
+            assertNull(sharedDht.storage[slot0Hex])
+
+            sharedDht.storage[slot0Hex] = saved0
+            assertTrue(bobRepo.pollContactIncoming("alice"))
+            val recovered = bDb.messageDao().getMessagesForContactFlow("alice").first().firstOrNull { it.seqNum == 0 && !it.isOutgoing }
+            assertEquals("E2E gap message 0", recovered?.rawTextContent)
+        } finally {
+            withContext(NonCancellable) {
+                aliceRepo.closeAndJoin()
+                bobRepo.closeAndJoin()
+            }
+        }
+    }
 }

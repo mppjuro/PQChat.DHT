@@ -1,5 +1,16 @@
 package org.pqchat.dht.data.repository
 
+import java.nio.ByteBuffer
+import java.util.Collections
+import java.util.Random
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedDeque
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -44,17 +55,6 @@ import org.pqchat.dht.traffic.OutboundPoissonQueue
 import org.pqchat.dht.traffic.PacketClass
 import org.pqchat.dht.traffic.PendingAck
 import org.pqchat.dht.traffic.PendingAckQueue
-import java.nio.ByteBuffer
-import java.util.Collections
-import java.util.Random
-import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.ConcurrentLinkedDeque
-import java.util.concurrent.ConcurrentLinkedQueue
-import java.util.concurrent.CopyOnWriteArrayList
-import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Shared state container and dependency context coordinated across single-responsibility
@@ -106,23 +106,31 @@ internal class ChatRepositoryContext(
 ) {
     /** Delegate handling contacts, self-notes, and 1-on-1 PQC ratchet rekeys. */
     lateinit var handshakeRepo: HandshakeRepository
+
     /** Delegate handling 1-on-1 message encryption, outbox draining, and polling. */
     lateinit var directMessageRepo: DirectMessageRepository
+
     /** Delegate handling decentralized sender-key group chats and polls. */
     lateinit var groupChatRepo: GroupChatRepository
+
     /** Delegate handling chunked image transfers and LPC-10 micro-voice notes. */
     lateinit var mediaTransferRepo: MediaTransferRepository
+
     /** Delegate coordinating cover ACKs, republishing, decoy traffic, and batch polling. */
     lateinit var pollingCoordinator: RepublishAndPollingCoordinator
+
     /** Publisher draining persisted DHT outbox records to the network or Poisson queue. */
     val outboxPublisher = DhtOutboxPublisher(this)
+
     /** Helper persisting outgoing direct texts and incoming text/ACK writes transactionally. */
     val durableDirectDelivery = DurableDirectDelivery(this)
+
     /** Receiver probing and recovering erasure-coded attachment shards during polling. */
     val codedAttachmentReceiver = CodedAttachmentReceiver(this)
 
     /** Supervised I/O coroutine scope shared across repository background tasks. */
     val repositoryScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+
     /** Highest observed BEP-44 mutable sequence number keyed by hex DHT target. */
     val targetLastSeenSeq = ConcurrentHashMap<String, Long>()
     private val contactMutexes = ConcurrentHashMap<String, Mutex>()
@@ -131,13 +139,16 @@ internal class ChatRepositoryContext(
 
     /** Mutable state flow tracking contact IDs with an active in-memory rekey operation. */
     val rekeyInProgressContactsFlow = MutableStateFlow<Set<String>>(emptySet())
+
     /** Read-only state flow of contact IDs currently undergoing a PQC ratchet rekey. */
     val rekeyInProgressContacts: StateFlow<Set<String>> = rekeyInProgressContactsFlow.asStateFlow()
 
     /** Verifier and registry for signed Type `0x0F` offline master key revocation frames. */
     val keyRevocationManager = KeyRevocationManager()
+
     /** Mutable state flow storing verified key revocation alerts keyed by identifier. */
     val verifiedRevocationAlertsFlow = MutableStateFlow<Map<String, KeyRevocationManager.VerifiedRevocationAlert>>(emptyMap())
+
     /** Read-only state flow of verified key revocation alerts keyed by revoked identifier. */
     val verifiedRevocationAlerts: StateFlow<Map<String, KeyRevocationManager.VerifiedRevocationAlert>> =
         verifiedRevocationAlertsFlow.asStateFlow()
@@ -147,12 +158,10 @@ internal class ChatRepositoryContext(
     }
 
     /** Returns `true` if `identifier` currently has a verified key revocation alert. */
-    fun isIdentifierRevoked(identifier: String): Boolean =
-        verifiedRevocationAlertsFlow.value.containsKey(identifier)
+    fun isIdentifierRevoked(identifier: String): Boolean = verifiedRevocationAlertsFlow.value.containsKey(identifier)
 
     /** Returns the verified revocation alert for `identifier`, or `null` if not revoked. */
-    fun getRevocationAlert(identifier: String): KeyRevocationManager.VerifiedRevocationAlert? =
-        verifiedRevocationAlertsFlow.value[identifier]
+    fun getRevocationAlert(identifier: String): KeyRevocationManager.VerifiedRevocationAlert? = verifiedRevocationAlertsFlow.value[identifier]
 
     /** Records and persists a verified key revocation `alert` in memory and settings storage. */
     fun recordVerifiedRevocation(alert: KeyRevocationManager.VerifiedRevocationAlert) {
@@ -228,52 +237,71 @@ internal class ChatRepositoryContext(
 
     /** Mutable state flow holding in-progress attachment download states keyed by transfer ID. */
     val imageDownloadProgressFlow = MutableStateFlow<Map<String, ChatRepository.ImageDownloadProgress>>(emptyMap())
+
     /** Read-only state flow of in-progress attachment downloads keyed by transfer ID. */
     val imageDownloadProgress: StateFlow<Map<String, ChatRepository.ImageDownloadProgress>> =
         imageDownloadProgressFlow.asStateFlow()
 
     /** Reassembles multi-segment Type `0x09` voice clips as segments arrive. */
     val voiceSegmentAssembler = VoiceSegmentAssembler()
+
     /** Tracks incoming sequence numbers marked as read per contact for read-receipt bitmaps. */
     val readIncomingSeqsByContact = ConcurrentHashMap<String, MutableSet<Int>>()
+
     /** Last published read-receipt window `(baseSeq, bitmap)` keyed by contact ID. */
     val lastPublishedReadBitmapByContact = ConcurrentHashMap<String, Pair<Int, Long>>()
+
     /** Timestamp in milliseconds of the last Type `0x0E` resync fallback probe per contact. */
     val lastResyncFallbackProbeMs = ConcurrentHashMap<String, Long>()
+
     /** Queue of urgent Type `0x0B` safety-canary frames injected into dummy cover slots. */
     val canaryQueue = ConcurrentLinkedQueue<OutboundPoissonFrame>()
+
     /** Bounded FIFO queue of 20-byte DHT targets scheduled for routing-table pre-warming. */
     val pendingPreWarmQueue = ConcurrentLinkedDeque<ByteArray>()
 
     /** Unacknowledged group control records awaiting ACK confirmation or retransmission. */
     val pendingGroupControls = ConcurrentHashMap<Long, ChatRepository.PendingGroupControlRecord>()
+
     /** Cached outbound Type `0x03` rekey offer frames keyed by contact ID for retry while pending. */
     val pendingRekeyOfferFrames = ConcurrentHashMap<String, PendingRekeyOfferFrame>()
+
     /** Group control actions deferred per contact until an active PQC rekey completes. */
     val deferredGroupControls = ConcurrentHashMap<String, CopyOnWriteArrayList<DeferredGroupControlAction>>()
+
     /** Group IDs whose initial creation and invite fan-out are currently executing. */
     val activeGroupCreations: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
     /** Early group control frames buffered by group ID until the group invite is processed. */
     val pendingEarlyGroupControls = ConcurrentHashMap<String, CopyOnWriteArrayList<BinaryFrameCodec.DecodedPayload.GroupControl>>()
+
     /** Group IDs queued per contact for missing-key relay after releasing the contact lock. */
     val pendingPostUnlockGroupKeyRelays = ConcurrentHashMap<String, MutableSet<String>>()
+
     /** Group IDs queued per contact for sender-key rotation after releasing the contact lock. */
     val pendingPostUnlockGroupLeaveRotations = ConcurrentHashMap<String, MutableSet<String>>()
+
     /** Monotonically decreasing synthetic task ID generator for pending group control records. */
     val nextControlTaskId = AtomicLong(-1000L)
 
     /** Guard preventing concurrent execution of `RepublishAndPollingCoordinator.pollConstantBatch`. */
     val isPollingBatch = AtomicBoolean(false)
+
     /** Timestamp of the most recent automatic missing-key relay pass per group ID. */
     val groupKeyRelayTimestamps = ConcurrentHashMap<String, Long>()
+
     /** Count of automatic missing-key relay passes executed per group ID. */
     val groupKeyRelayCounts = ConcurrentHashMap<String, Int>()
+
     /** Member IDs whose keys have already been relayed for a given group epoch and recipient. */
     val relayedGroupMemberKeys = ConcurrentHashMap<String, Set<String>>()
+
     /** Last group epoch for which our sender key was broadcast to a given group-contact pair. */
     val broadcastedGroupSenderKeyEpochs = ConcurrentHashMap<String, Long>()
+
     /** Highest group rekey epoch observed per `groupId_memberId` key. */
     val groupMemberLastRekeyEpoch = ConcurrentHashMap<String, Long>()
+
     /** Bounded ring of recently sent group frames retained per group ID for republishing. */
     val recentGroupOutboundFrames = ConcurrentHashMap<String, MutableList<ChatRepository.CachedGroupOutboundFrame>>()
 
@@ -311,6 +339,7 @@ internal class ChatRepositoryContext(
 
     /** Optional callback invoked when a new incoming direct or group message is persisted. */
     var onIncomingMessageDelivered: ((contactId: String, textContent: String, isImage: Boolean) -> Unit)? = null
+
     /** Optional callback invoked whenever the set of active republish tasks changes. */
     var onRepublishTaskUpdated: (() -> Unit)? = null
 
@@ -325,16 +354,24 @@ internal class ChatRepositoryContext(
     /** Returns `true` when traffic targets the live BitTorrent Mainline DHT rather than a testbed. */
     val isLiveMainlineDht: Boolean
         get() = !DhtLeafNode.isLocalTestbedActive() &&
-            (dhtLeafNode is DhtLeafNode ||
-                (dhtLeafNode is org.pqchat.dht.network.transport.DualStackDhtClient &&
-                    dhtLeafNode.primaryDht is DhtLeafNode))
+            (
+                dhtLeafNode is DhtLeafNode ||
+                    (
+                        dhtLeafNode is org.pqchat.dht.network.transport.DualStackDhtClient &&
+                            dhtLeafNode.primaryDht is DhtLeafNode
+                        )
+                )
 
     /** Returns `true` when `dhtLeafNode` is backed by a real network transport rather than loopback. */
     val isNetworkBackedDht: Boolean
         get() = !DhtLeafNode.isTestLoopbackMode &&
-            (dhtLeafNode is DhtLeafNode ||
-                (dhtLeafNode is org.pqchat.dht.network.transport.DualStackDhtClient &&
-                    dhtLeafNode.primaryDht is DhtLeafNode))
+            (
+                dhtLeafNode is DhtLeafNode ||
+                    (
+                        dhtLeafNode is org.pqchat.dht.network.transport.DualStackDhtClient &&
+                            dhtLeafNode.primaryDht is DhtLeafNode
+                        )
+                )
 
     /** Current `ResearchTelemetryManager` returned by `researchTelemetryProvider`, or `null`. */
     val researchTelemetry: ResearchTelemetryManager?
@@ -344,29 +381,27 @@ internal class ChatRepositoryContext(
      * Resolves whether strict Poisson outbound shaping is currently active, returning `false` in
      * fast test mode.
      */
-    fun isStrictPoissonShaping(): Boolean =
-        if (isFastTestMode || DhtLeafNode.isFastTestMode) false
-        else strictPoissonShapingEnabledProvider?.invoke()
+    fun isStrictPoissonShaping(): Boolean = if (isFastTestMode || DhtLeafNode.isFastTestMode) {
+        false
+    } else {
+        strictPoissonShapingEnabledProvider?.invoke()
             ?: settingsManager?.isStrictPoissonShapingEnabled?.value
             ?: isStrictPoissonShapingEnabled
+    }
 
     /** Resolves whether read-receipt bitmaps should be attached to outgoing cover ACKs. */
-    fun areReadReceiptsEnabled(): Boolean =
-        readReceiptsEnabledProvider?.invoke()
-            ?: settingsManager?.isReadReceiptsEnabled?.value
-            ?: isReadReceiptsEnabled
+    fun areReadReceiptsEnabled(): Boolean = readReceiptsEnabledProvider?.invoke()
+        ?: settingsManager?.isReadReceiptsEnabled?.value
+        ?: isReadReceiptsEnabled
 
     /** Returns the per-contact `Mutex` serializing ratchet state transitions for `contactId`. */
-    fun getContactMutex(contactId: String): Mutex =
-        contactMutexes.computeIfAbsent(contactId) { Mutex() }
+    fun getContactMutex(contactId: String): Mutex = contactMutexes.computeIfAbsent(contactId) { Mutex() }
 
     /** Returns the per-group `Mutex` serializing outbound group operations for `groupId`. */
-    fun getGroupMutex(groupId: String): Mutex =
-        groupMutexes.computeIfAbsent(groupId) { Mutex() }
+    fun getGroupMutex(groupId: String): Mutex = groupMutexes.computeIfAbsent(groupId) { Mutex() }
 
     /** Returns the per-group `Mutex` protecting member incoming chain state updates for `groupId`. */
-    fun getGroupMemberStateLock(groupId: String): Mutex =
-        groupMemberStateMutexes.computeIfAbsent(groupId) { Mutex() }
+    fun getGroupMemberStateLock(groupId: String): Mutex = groupMemberStateMutexes.computeIfAbsent(groupId) { Mutex() }
 
     /** Records non-negative incoming sequence numbers `seqNums` as read for `contactId`. */
     fun recordReadSeqs(contactId: String, seqNums: Collection<Int>) {
@@ -391,15 +426,28 @@ internal class ChatRepositoryContext(
     }
 
     /**
+     * Cancels queued cover-traffic ACKs strictly below [contiguousReceivedBase] because outgoing
+     * frames only piggyback the contiguous received frontier (`receivedBitmapBase`).
+     */
+    fun clearPiggybackedAcks(contactId: String, contiguousReceivedBase: Int): Int = if (contiguousReceivedBase > 0) {
+        pendingAckQueue.removeForContact(contactId, contiguousReceivedBase - 1)
+    } else {
+        0
+    }
+
+    /**
      * Enqueues a cover-traffic ACK for `contactId` and `messageId` into `pendingAckQueue`,
-     * embedding the current read-receipt window when enabled.
+     * embedding the current read-receipt window when enabled and an optional selective delivery
+     * ACK bitmap (`"PQSA"`).
      */
     fun enqueueCoverAck(
         contactId: String,
         messageId: String,
         ratchetKey: ByteArray,
         seqNum: Int,
-        dhtSeq: Long = DhtClient.DEFAULT_MUTABLE_SEQ
+        dhtSeq: Long = DhtClient.DEFAULT_MUTABLE_SEQ,
+        selectiveAckBaseSeq: Int? = null,
+        selectiveAckBitmap: Long = 0L
     ) {
         val window = currentReadReceiptWindow(contactId)
         pendingAckQueue.enqueue(
@@ -410,7 +458,9 @@ internal class ChatRepositoryContext(
                 seqNum = seqNum,
                 readBaseSeq = window?.first,
                 readSeqBitmap = window?.second ?: 0L,
-                dhtSeq = dhtSeq
+                dhtSeq = dhtSeq,
+                selectiveAckBaseSeq = selectiveAckBaseSeq,
+                selectiveAckBitmap = selectiveAckBitmap
             )
         )
     }
@@ -419,8 +469,7 @@ internal class ChatRepositoryContext(
     fun pollPendingSafetyCanary(): OutboundPoissonFrame? = canaryQueue.poll()
 
     /** Returns the active whole-record erasure coding mode from `settingsManager`. */
-    fun currentRecordCoding(): AttachmentCoding =
-        settingsManager?.attachmentCoding?.value ?: AttachmentCoding.DEFAULT
+    fun currentRecordCoding(): AttachmentCoding = settingsManager?.attachmentCoding?.value ?: AttachmentCoding.DEFAULT
 
     /** Returns `true` when whole-record erasure coding is enabled for DHT writes and reads. */
     fun isRecordCodingEnabled(): Boolean = currentRecordCoding() != AttachmentCoding.OFF
@@ -767,30 +816,26 @@ internal class ChatRepositoryContext(
      * Converts a UUID string `uuidStr` into its 16-byte big-endian representation, falling back
      * to a truncated SHA-256 hash if `uuidStr` is not a valid UUID.
      */
-    fun uuidStringToBytes(uuidStr: String): ByteArray {
-        return try {
-            val u = UUID.fromString(uuidStr)
-            val bb = ByteBuffer.allocate(16)
-            bb.putLong(u.mostSignificantBits)
-            bb.putLong(u.leastSignificantBits)
-            bb.array()
-        } catch (_: Exception) {
-            val hash = CryptoUtils.sha256(uuidStr.toByteArray(Charsets.UTF_8))
-            hash.copyOf(16)
-        }
+    fun uuidStringToBytes(uuidStr: String): ByteArray = try {
+        val u = UUID.fromString(uuidStr)
+        val bb = ByteBuffer.allocate(16)
+        bb.putLong(u.mostSignificantBits)
+        bb.putLong(u.leastSignificantBits)
+        bb.array()
+    } catch (_: Exception) {
+        val hash = CryptoUtils.sha256(uuidStr.toByteArray(Charsets.UTF_8))
+        hash.copyOf(16)
     }
 
     /**
      * Formats a 16-byte big-endian UUID `bytes` array as a canonical UUID string, falling back to
      * lowercase hex on failure.
      */
-    fun bytesToUuidString(bytes: ByteArray): String {
-        return try {
-            val bb = ByteBuffer.wrap(bytes)
-            UUID(bb.long, bb.long).toString()
-        } catch (_: Exception) {
-            CryptoUtils.toHex(bytes)
-        }
+    fun bytesToUuidString(bytes: ByteArray): String = try {
+        val bb = ByteBuffer.wrap(bytes)
+        UUID(bb.long, bb.long).toString()
+    } catch (_: Exception) {
+        CryptoUtils.toHex(bytes)
     }
 
     /** Emits an informational log entry `msg` under `tag` via `SecureLog`. */

@@ -541,7 +541,8 @@ class CoverTrafficAckTest {
                 chainKeyOut = seed,
                 chainKeyIn = seed,
                 counterOut = 5,
-                counterIn = 3
+                counterIn = 3,
+                receivedBitmapBase = 3
             )
         )
 
@@ -575,9 +576,9 @@ class CoverTrafficAckTest {
         queue.enqueue(PendingAck(contactId, "2", CryptoUtils.secureRandomBytes(32), 2))
         assertEquals(1, queue.size)
 
-        // When sending an outgoing message, receiver's pendingAckQueue is cleared for that contact
+        // When sending an outgoing message, receiver's pendingAckQueue is cleared for contiguous seqs < receivedBitmapBase
         repo.sendTextMessage(contactId, "Reply from us")
-        assertEquals("Outgoing message must clear pending ACK queue for that contact", 0, queue.size)
+        assertEquals("Outgoing message must clear pending ACK queue for contiguous received seqs", 0, queue.size)
 
         // When a frame with piggybacked last_received_seq (e.g. 3) arrives from Charlie,
         // any pending messages with seqNum < 3 are acknowledged!
@@ -588,6 +589,116 @@ class CoverTrafficAckTest {
         assertFalse(
             "Republish task must be unregistered on piggybacked ACK",
             PollingWorker.isRepublishTaskRegistered(msgId)
+        )
+    }
+
+    @Test
+    fun testOutgoingReplyDoesNotCancelCoverAckAfterGap() = runBlocking {
+        val contactDao = FakeContactDao()
+        val messageDao = FakeMessageDao()
+        val chunkDao = FakeChunkDao()
+        val queue = PendingAckQueue()
+        val repo = ChatRepository(
+            contactDao = contactDao,
+            messageDao = messageDao,
+            chunkDao = chunkDao,
+            pendingRekeyOfferDao = null,
+            skippedKeyDao = null,
+            dhtLeafNode = fakeDht,
+            pendingAckQueue = queue
+        )
+
+        val seed = CryptoUtils.secureRandomBytes(64)
+        val contactId = "gap_peer"
+        repo.addContact(
+            ContactEntity(
+                id = contactId,
+                name = "Gap Peer",
+                chainKeyOut = seed,
+                chainKeyIn = seed,
+                counterOut = 0,
+                counterIn = 3,
+                receivedBitmapBase = 0
+            )
+        )
+
+        // Simulate msg 1 and msg 2 received out-of-order while msg 0 is still missing.
+        queue.enqueue(PendingAck(contactId, "1", CryptoUtils.secureRandomBytes(32), 1))
+        queue.enqueue(PendingAck(contactId, "2", CryptoUtils.secureRandomBytes(32), 2))
+        assertEquals(2, queue.size)
+
+        assertTrue(repo.sendTextMessage(contactId, "Reply while slot 0 is missing"))
+        assertEquals(
+            "Cover ACKs for messages received after a gap must NOT be cancelled by outgoing reply",
+            2,
+            queue.size
+        )
+    }
+
+    @Test
+    fun testCoverAckSelectiveAckPqsaRoundTripAndCombinedReadReceipt() {
+        val ratchetKey = CryptoUtils.secureRandomBytes(32)
+        val bitmap = org.pqchat.dht.protocol.SlidingWindowBitmap(windowBase = 10)
+        assertTrue(bitmap.markReceived(11))
+        assertTrue(bitmap.markReceived(13))
+        val sack = CoverAckProtocol.buildSelectiveAckWindow(bitmap)
+        assertNotNull(sack)
+
+        val frame = CoverAckProtocol.createAckPayload(
+            ratchetKey = ratchetKey,
+            messageId = "13",
+            seqNum = 13,
+            readBaseSeq = 10,
+            readSeqBitmap = (1L shl 1) or (1L shl 3),
+            selectiveAckBaseSeq = sack!!.first,
+            selectiveAckBitmap = sack.second
+        )
+        assertEquals(BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES, frame.size)
+
+        val parsed = CoverAckProtocol.parseAckPayload(ratchetKey, frame, expectedMessageId = "13", expectedSeqNum = 13)
+        assertNotNull(parsed)
+        assertTrue(parsed!!.hasReadReceipt)
+        assertTrue(parsed.isSeqRead(11))
+        assertTrue(parsed.isSeqRead(13))
+        assertFalse(parsed.isSeqRead(10))
+
+        assertTrue(parsed.hasSelectiveAck)
+        assertEquals(10, parsed.selectiveAckBaseSeq)
+        assertTrue(parsed.isSeqDelivered(11))
+        assertTrue(parsed.isSeqDelivered(13))
+        assertFalse(parsed.isSeqDelivered(10))
+        assertFalse(parsed.isSeqDelivered(12))
+        assertEquals(listOf(11, 13), parsed.extractDeliveredSequenceNumbers())
+    }
+
+    @Test
+    fun testResolveCumulativeAckFrontierModular16WrapAndAmbiguityRejection() {
+        assertNull(CoverAckProtocol.resolveCumulativeAckFrontier(wireAck = -1, senderCounterOut = 5))
+        assertNull(CoverAckProtocol.resolveCumulativeAckFrontier(wireAck = 1, senderCounterOut = 0))
+        assertEquals(3, CoverAckProtocol.resolveCumulativeAckFrontier(wireAck = 3, senderCounterOut = 5, oldestPendingSeq = 0))
+        assertNull(CoverAckProtocol.resolveCumulativeAckFrontier(wireAck = 6, senderCounterOut = 5, oldestPendingSeq = 0))
+
+        // Wrap-around across 65535 -> 65536 -> 65538
+        assertEquals(
+            65535,
+            CoverAckProtocol.resolveCumulativeAckFrontier(wireAck = 65535, senderCounterOut = 65538, oldestPendingSeq = 65534)
+        )
+        assertEquals(
+            65536,
+            CoverAckProtocol.resolveCumulativeAckFrontier(wireAck = 0, senderCounterOut = 65538, oldestPendingSeq = 65534)
+        )
+        assertEquals(
+            65537,
+            CoverAckProtocol.resolveCumulativeAckFrontier(wireAck = 1, senderCounterOut = 65538, oldestPendingSeq = 65534)
+        )
+        assertEquals(
+            65534,
+            CoverAckProtocol.resolveCumulativeAckFrontier(wireAck = 65534, senderCounterOut = 65538, oldestPendingSeq = 65534)
+        )
+
+        // Ambiguous >32768 unacked gap must reject 16-bit wire ackNum
+        assertNull(
+            CoverAckProtocol.resolveCumulativeAckFrontier(wireAck = 10, senderCounterOut = 40000, oldestPendingSeq = 500)
         )
     }
 }

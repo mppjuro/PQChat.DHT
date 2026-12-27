@@ -1,13 +1,14 @@
 package org.pqchat.dht.data.repository
 
 import androidx.room.withTransaction
+import java.nio.ByteBuffer
 import kotlinx.coroutines.launch
 import org.pqchat.dht.crypto.BinaryFrameCodec
 import org.pqchat.dht.crypto.CryptoUtils
 import org.pqchat.dht.crypto.Ed25519Engine
 import org.pqchat.dht.data.db.ContactEntity
-import org.pqchat.dht.data.db.DirectSignatureKey
 import org.pqchat.dht.data.db.DhtOutboxRecord
+import org.pqchat.dht.data.db.DirectSignatureKey
 import org.pqchat.dht.data.db.MessageEntity
 import org.pqchat.dht.data.db.PendingChunkTransferEntity
 import org.pqchat.dht.data.settings.AttachmentCoding
@@ -18,7 +19,6 @@ import org.pqchat.dht.protocol.CoverAckProtocol
 import org.pqchat.dht.protocol.RatchetChain
 import org.pqchat.dht.protocol.SlidingWindowBitmap
 import org.pqchat.dht.traffic.PacketClass
-import java.nio.ByteBuffer
 
 internal const val VOICE_TRANSFER_PREFIX = "voice/"
 
@@ -48,26 +48,28 @@ internal class DurableDirectDelivery(private val ctx: ChatRepositoryContext) {
         val seq = slot.counter
         val contactId = contact.id
         database.withTransaction {
-            val id = ctx.messageDao.insertMessage(MessageEntity(
-                id = existing?.id ?: 0,
-                contactId = contactId,
-                isOutgoing = true,
-                seqEpoch = seq / 65536,
-                seqNum = seq,
-                ackNum = contact.counterIn,
-                timestamp = existing?.timestamp ?: now,
-                textContent = text,
-                status = "PENDING_DELIVERY",
-                ackTarget = CoverAckProtocol.computeAckTarget(slot.msgKey, seq),
-                ackRatchetKey = slot.msgKey,
-                slotTarget = slot.target,
-                slotEdSeed = slot.edPrivateKeySeed,
-                ephemeralTtlSeconds = ephemeralTtlSeconds,
-                expiresAtTimestamp = expiresAt,
-                replyToSeqEpoch = replyToSeqEpoch,
-                replyToSeqNum = replyToSeqNum,
-                sqiSignRequested = signed
-            ))
+            val id = ctx.messageDao.insertMessage(
+                MessageEntity(
+                    id = existing?.id ?: 0,
+                    contactId = contactId,
+                    isOutgoing = true,
+                    seqEpoch = seq / 65536,
+                    seqNum = seq,
+                    ackNum = contact.receivedBitmapBase,
+                    timestamp = existing?.timestamp ?: now,
+                    textContent = text,
+                    status = "PENDING_DELIVERY",
+                    ackTarget = CoverAckProtocol.computeAckTarget(slot.msgKey, seq),
+                    ackRatchetKey = slot.msgKey,
+                    slotTarget = slot.target,
+                    slotEdSeed = slot.edPrivateKeySeed,
+                    ephemeralTtlSeconds = ephemeralTtlSeconds,
+                    expiresAtTimestamp = expiresAt,
+                    replyToSeqEpoch = replyToSeqEpoch,
+                    replyToSeqNum = replyToSeqNum,
+                    sqiSignRequested = signed
+                )
+            )
             val isVector = VectorSketchCodec.isVectorSketchWireText(text)
             val baseId = if (isVector) "direct-message/$contactId/$seq/vector" else "direct-message/$contactId/$seq"
             if (signed && existing != null) database.dhtOutboxDao().deleteForMessage(id)
@@ -121,7 +123,7 @@ internal class DurableDirectDelivery(private val ctx: ChatRepositoryContext) {
             database.dhtOutboxDao().insertAll(recordsToInsert)
             ctx.contactDao.updateOutgoingState(contactId, seq + 1, slot.nextChainKey)
         }
-        ctx.pendingAckQueue.removeForContact(contactId, contact.counterIn)
+        ctx.clearPiggybackedAcks(contactId, contact.receivedBitmapBase)
     }
 
     /**
@@ -159,36 +161,40 @@ internal class DurableDirectDelivery(private val ctx: ChatRepositoryContext) {
                     val segment = voice.copyOfRange(offset, end)
                     try {
                         if (index == 0) {
-                            messageId = ctx.messageDao.insertMessage(MessageEntity(
-                                id = message.id,
-                                contactId = contact.id,
-                                isOutgoing = true,
-                                seqEpoch = start / 65536,
-                                seqNum = start,
-                                ackNum = contact.counterIn,
-                                timestamp = message.timestamp,
-                                voiceBytes = voice,
-                                voiceDurationMs = duration,
-                                status = "PENDING_DELIVERY",
-                                ackTarget = CoverAckProtocol.computeAckTarget(slot.msgKey, start),
-                                ackRatchetKey = slot.msgKey,
-                                slotTarget = slot.target,
-                                slotEdSeed = slot.edPrivateKeySeed,
-                                ephemeralTtlSeconds = message.rawEphemeralTtlSeconds,
-                                expiresAtTimestamp = message.rawExpiresAtTimestamp,
-                                replyToSeqEpoch = replyEpoch,
-                                replyToSeqNum = replySeq
-                            ))
+                            messageId = ctx.messageDao.insertMessage(
+                                MessageEntity(
+                                    id = message.id,
+                                    contactId = contact.id,
+                                    isOutgoing = true,
+                                    seqEpoch = start / 65536,
+                                    seqNum = start,
+                                    ackNum = contact.receivedBitmapBase,
+                                    timestamp = message.timestamp,
+                                    voiceBytes = voice,
+                                    voiceDurationMs = duration,
+                                    status = "PENDING_DELIVERY",
+                                    ackTarget = CoverAckProtocol.computeAckTarget(slot.msgKey, start),
+                                    ackRatchetKey = slot.msgKey,
+                                    slotTarget = slot.target,
+                                    slotEdSeed = slot.edPrivateKeySeed,
+                                    ephemeralTtlSeconds = message.rawEphemeralTtlSeconds,
+                                    expiresAtTimestamp = message.rawExpiresAtTimestamp,
+                                    replyToSeqEpoch = replyEpoch,
+                                    replyToSeqNum = replySeq
+                                )
+                            )
                         }
                         val plaintext = BinaryFrameCodec.encodeVoiceNote(
                             seqNum = counter and 0xFFFF,
-                            ackNum = contact.counterIn and 0xFFFF,
+                            ackNum = contact.receivedBitmapBase and 0xFFFF,
                             timestampUTC = message.timestamp,
                             voiceClipId = clipId,
                             segmentIndex = index,
                             totalSegments = segmentCount,
-                            durationMs = (end.toLong() * duration / voice.size -
-                                offset.toLong() * duration / voice.size).toInt(),
+                            durationMs = (
+                                end.toLong() * duration / voice.size -
+                                    offset.toLong() * duration / voice.size
+                                ).toInt(),
                             codecMode = VoiceCodec.CODEC_MODE_LPC10_COMPACT,
                             ephemeralTtlSeconds = message.rawEphemeralTtlSeconds,
                             voiceBytes = segment,
@@ -198,24 +204,29 @@ internal class DurableDirectDelivery(private val ctx: ChatRepositoryContext) {
                         )
                         val frame = try {
                             BinaryFrameCodec.packAeadFrame(
-                                slot.msgKey, plaintext, slot.target, contact.outboundDirection
+                                slot.msgKey,
+                                plaintext,
+                                slot.target,
+                                contact.outboundDirection
                             )
                         } finally {
                             plaintext.fill(0)
                         }
-                        database.dhtOutboxDao().insertAll(ctx.buildCodedOutboxRecords(
-                            baseId = "direct-message/${contact.id}/$counter/voice",
-                            messageId = messageId,
-                            target = slot.target,
-                            frame = frame,
-                            seq = DhtClient.DEFAULT_MUTABLE_SEQ,
-                            seed = slot.edPrivateKeySeed,
-                            packetClass = PacketClass.DIRECT_MESSAGE.name,
-                            nextAttemptAt = now,
-                            deadline = minOf(message.rawExpiresAtTimestamp ?: Long.MAX_VALUE, now + DELIVERY_WINDOW_MS),
-                            remainingAttempts = MAX_ATTEMPTS,
-                            coding = coding
-                        ))
+                        database.dhtOutboxDao().insertAll(
+                            ctx.buildCodedOutboxRecords(
+                                baseId = "direct-message/${contact.id}/$counter/voice",
+                                messageId = messageId,
+                                target = slot.target,
+                                frame = frame,
+                                seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                                seed = slot.edPrivateKeySeed,
+                                packetClass = PacketClass.DIRECT_MESSAGE.name,
+                                nextAttemptAt = now,
+                                deadline = minOf(message.rawExpiresAtTimestamp ?: Long.MAX_VALUE, now + DELIVERY_WINDOW_MS),
+                                remainingAttempts = MAX_ATTEMPTS,
+                                coding = coding
+                            )
+                        )
                     } finally {
                         segment.fill(0)
                         slot.msgKey.fill(0)
@@ -227,7 +238,7 @@ internal class DurableDirectDelivery(private val ctx: ChatRepositoryContext) {
         } finally {
             chain.fill(0)
         }
-        ctx.pendingAckQueue.removeForContact(contact.id, contact.counterIn)
+        ctx.clearPiggybackedAcks(contact.id, contact.receivedBitmapBase)
     }
 
     /**
@@ -251,7 +262,9 @@ internal class DurableDirectDelivery(private val ctx: ChatRepositoryContext) {
         val start = counter - index
         if (frame.seqNum != (counter and 0xFFFF) || count !in 1..VoiceCodec.MAX_VOICE_NOTE_SEGMENTS ||
             index !in 0 until count || start < 0 || voice.voiceBytes.isEmpty()
-        ) return false
+        ) {
+            return false
+        }
         val contactId = contact.id
         val transferId = "$VOICE_TRANSFER_PREFIX$contactId/$start/${voice.voiceClipId}"
         val now = System.currentTimeMillis()
@@ -262,9 +275,13 @@ internal class DurableDirectDelivery(private val ctx: ChatRepositoryContext) {
             val stored = ctx.chunkDao.getPendingTransfer(transferId)
             try {
                 if (stored != null && stored.totalChunks != count) return@withTransaction false
+                bitmap.markReceived(counter)
                 if (count == 1) {
-                    persistIncomingVoice(contactId, start, target, key, signingSeed, frame.ackNum,
-                        frame.timestampUTC, voice, voice.voiceBytes, voice.durationMs)
+                    persistIncomingVoice(
+                        contactId, start, target, key, signingSeed, frame.ackNum,
+                        frame.timestampUTC, voice, voice.voiceBytes, voice.durationMs,
+                        selectiveAck = CoverAckProtocol.buildSelectiveAckWindow(bitmap)
+                    )
                     deliveredDuration = voice.durationMs
                 } else {
                     val bytes = ByteBuffer.allocate(Int.SIZE_BYTES + voice.voiceBytes.size)
@@ -277,19 +294,21 @@ internal class DurableDirectDelivery(private val ctx: ChatRepositoryContext) {
                     val indices = ctx.chunkDao.getExistingChunkIndices(transferId).toSet()
                     val missing = (0 until count).filterNot(indices::contains)
                     if (index == 0 || stored == null) {
-                        ctx.chunkDao.insertPendingTransfer(PendingChunkTransferEntity(
-                            transferId = transferId,
-                            contactId = contactId,
-                            seqNum = start,
-                            totalChunks = count,
-                            missingIndices = missing,
-                            baseEdSeed = if (index == 0) signingSeed else ByteArray(0),
-                            baseMsgKey = if (index == 0) key else ByteArray(0),
-                            direction = contact.inboundDirection,
-                            ackNum = frame.ackNum,
-                            timestampUTC = frame.timestampUTC,
-                            expiresAt = now + DELIVERY_WINDOW_MS
-                        ))
+                        ctx.chunkDao.insertPendingTransfer(
+                            PendingChunkTransferEntity(
+                                transferId = transferId,
+                                contactId = contactId,
+                                seqNum = start,
+                                totalChunks = count,
+                                missingIndices = missing,
+                                baseEdSeed = if (index == 0) signingSeed else ByteArray(0),
+                                baseMsgKey = if (index == 0) key else ByteArray(0),
+                                direction = contact.inboundDirection,
+                                ackNum = frame.ackNum,
+                                timestampUTC = frame.timestampUTC,
+                                expiresAt = now + DELIVERY_WINDOW_MS
+                            )
+                        )
                     } else {
                         ctx.chunkDao.updateMissingIndices(transferId, missing.joinToString(","))
                     }
@@ -305,9 +324,12 @@ internal class DurableDirectDelivery(private val ctx: ChatRepositoryContext) {
                             }
                             val pair = Ed25519Engine.generateKeyPairFromSeed(head.rawBaseEdSeed)
                             pair.seed.fill(0)
-                            persistIncomingVoice(contactId, start, Ed25519Engine.computeTarget(pair.publicKey),
+                            persistIncomingVoice(
+                                contactId, start, Ed25519Engine.computeTarget(pair.publicKey),
                                 head.rawBaseMsgKey, head.rawBaseEdSeed, head.ackNum, head.timestampUTC,
-                                voice, clip.array(), duration)
+                                voice, clip.array(), duration,
+                                selectiveAck = CoverAckProtocol.buildSelectiveAckWindow(bitmap)
+                            )
                             deliveredDuration = duration
                             ctx.chunkDao.deleteChunks(transferId)
                             ctx.chunkDao.deletePendingTransfer(transferId)
@@ -318,10 +340,12 @@ internal class DurableDirectDelivery(private val ctx: ChatRepositoryContext) {
                         }
                     }
                 }
-                bitmap.markReceived(counter)
                 ctx.contactDao.updateIncomingStateWithBitmap(
-                    contactId, if (nextChainKey == null) contact.counterIn else counter + 1,
-                    nextChainKey ?: contact.rawChainKeyIn, bitmap.windowBase, bitmap.toByteArray()
+                    contactId,
+                    if (nextChainKey == null) contact.counterIn else counter + 1,
+                    nextChainKey ?: contact.rawChainKeyIn,
+                    bitmap.windowBase,
+                    bitmap.toByteArray()
                 )
                 if (nextChainKey == null) ctx.skippedKeyDao?.deleteSkippedKey(contactId, counter)
                 true
@@ -347,30 +371,33 @@ internal class DurableDirectDelivery(private val ctx: ChatRepositoryContext) {
         timestamp: Long,
         voice: BinaryFrameCodec.DecodedPayload.VoiceNote,
         bytes: ByteArray,
-        duration: Int
+        duration: Int,
+        selectiveAck: Pair<Int, Long>? = null
     ) {
         val epoch = counter / 65536
         if (ctx.messageDao.existsMessageWithEpoch(contactId, epoch, counter, false)) return
         val ackTarget = CoverAckProtocol.computeAckTarget(key, counter)
-        val id = ctx.messageDao.insertMessage(MessageEntity(
-            contactId = contactId,
-            isOutgoing = false,
-            seqEpoch = epoch,
-            seqNum = counter,
-            ackNum = ackNum,
-            timestamp = timestamp,
-            voiceBytes = bytes,
-            voiceDurationMs = duration,
-            status = "DELIVERED",
-            ackTarget = ackTarget,
-            ackRatchetKey = key,
-            slotTarget = target,
-            slotEdSeed = signingSeed,
-            ephemeralTtlSeconds = voice.ephemeralTtlSeconds,
-            replyToSeqEpoch = voice.replyToSeqEpoch,
-            replyToSeqNum = voice.replyToSeqNum
-        ))
-        reserveAck(contactId, counter, id, key, ackTarget)
+        val id = ctx.messageDao.insertMessage(
+            MessageEntity(
+                contactId = contactId,
+                isOutgoing = false,
+                seqEpoch = epoch,
+                seqNum = counter,
+                ackNum = ackNum,
+                timestamp = timestamp,
+                voiceBytes = bytes,
+                voiceDurationMs = duration,
+                status = "DELIVERED",
+                ackTarget = ackTarget,
+                ackRatchetKey = key,
+                slotTarget = target,
+                slotEdSeed = signingSeed,
+                ephemeralTtlSeconds = voice.ephemeralTtlSeconds,
+                replyToSeqEpoch = voice.replyToSeqEpoch,
+                replyToSeqNum = voice.replyToSeqNum
+            )
+        )
+        reserveAck(contactId, counter, id, key, ackTarget, selectiveAck)
     }
 
     /**
@@ -407,29 +434,38 @@ internal class DurableDirectDelivery(private val ctx: ChatRepositoryContext) {
                 }
             }
             val newMessage = !ctx.messageDao.existsMessageWithEpoch(contactId, seqEpoch, counter, false)
+            bitmap.markReceived(counter)
             if (newMessage) {
                 val targetAck = CoverAckProtocol.computeAckTarget(key, counter)
-                val id = ctx.messageDao.insertMessage(MessageEntity(
+                val id = ctx.messageDao.insertMessage(
+                    MessageEntity(
+                        contactId = contactId,
+                        isOutgoing = false,
+                        seqEpoch = seqEpoch,
+                        seqNum = counter,
+                        ackNum = frame.ackNum,
+                        timestamp = frame.timestampUTC,
+                        textContent = decoded.text,
+                        status = "DELIVERED",
+                        ackTarget = targetAck,
+                        ackRatchetKey = key,
+                        slotTarget = target,
+                        slotEdSeed = signingSeed,
+                        ephemeralTtlSeconds = decoded.ephemeralTtlSeconds,
+                        replyToSeqEpoch = decoded.replyToSeqEpoch,
+                        replyToSeqNum = decoded.replyToSeqNum,
+                        sqiSignVerified = signatureVerified
+                    )
+                )
+                reserveAck(
                     contactId = contactId,
-                    isOutgoing = false,
-                    seqEpoch = seqEpoch,
-                    seqNum = counter,
-                    ackNum = frame.ackNum,
-                    timestamp = frame.timestampUTC,
-                    textContent = decoded.text,
-                    status = "DELIVERED",
-                    ackTarget = targetAck,
-                    ackRatchetKey = key,
-                    slotTarget = target,
-                    slotEdSeed = signingSeed,
-                    ephemeralTtlSeconds = decoded.ephemeralTtlSeconds,
-                    replyToSeqEpoch = decoded.replyToSeqEpoch,
-                    replyToSeqNum = decoded.replyToSeqNum,
-                    sqiSignVerified = signatureVerified
-                ))
-                reserveAck(contactId, counter, id, key, targetAck)
+                    counter = counter,
+                    id = id,
+                    key = key,
+                    target = targetAck,
+                    selectiveAck = CoverAckProtocol.buildSelectiveAckWindow(bitmap)
+                )
             }
-            bitmap.markReceived(counter)
             ctx.contactDao.updateIncomingStateWithBitmap(
                 contactId,
                 if (nextChainKey == null) contact.counterIn else counter + 1,
@@ -447,23 +483,38 @@ internal class DurableDirectDelivery(private val ctx: ChatRepositoryContext) {
         return true
     }
 
-    private suspend fun reserveAck(contactId: String, counter: Int, id: Long, key: ByteArray, target: ByteArray) {
+    private suspend fun reserveAck(
+        contactId: String,
+        counter: Int,
+        id: Long,
+        key: ByteArray,
+        target: ByteArray,
+        selectiveAck: Pair<Int, Long>? = null
+    ) {
         val now = System.currentTimeMillis()
         val seed = CoverAckProtocol.deriveAckSeed(key, counter.toString())
-        val payload = CoverAckProtocol.createAckPayload(key, counter.toString(), counter)
+        val payload = CoverAckProtocol.createAckPayload(
+            ratchetKey = key,
+            messageId = counter.toString(),
+            seqNum = counter,
+            selectiveAckBaseSeq = selectiveAck?.first,
+            selectiveAckBitmap = selectiveAck?.second ?: 0L
+        )
         try {
-            checkNotNull(ctx.database).dhtOutboxDao().insertAll(ctx.buildCodedOutboxRecords(
-                baseId = "direct-ack/$contactId/$counter",
-                messageId = id,
-                target = target,
-                frame = payload,
-                seq = DhtClient.DEFAULT_MUTABLE_SEQ,
-                seed = seed,
-                packetClass = PacketClass.BACKGROUND_COVER.name,
-                nextAttemptAt = now,
-                deadline = now + DELIVERY_WINDOW_MS,
-                remainingAttempts = MAX_ATTEMPTS
-            ))
+            checkNotNull(ctx.database).dhtOutboxDao().insertAll(
+                ctx.buildCodedOutboxRecords(
+                    baseId = "direct-ack/$contactId/$counter",
+                    messageId = id,
+                    target = target,
+                    frame = payload,
+                    seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                    seed = seed,
+                    packetClass = PacketClass.BACKGROUND_COVER.name,
+                    nextAttemptAt = now,
+                    deadline = now + DELIVERY_WINDOW_MS,
+                    remainingAttempts = MAX_ATTEMPTS
+                )
+            )
         } finally {
             seed.fill(0)
             payload.fill(0)

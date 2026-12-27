@@ -1,5 +1,7 @@
 package org.pqchat.dht.data.repository
 
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -40,8 +42,6 @@ import org.pqchat.dht.research.PacketRole
 import org.pqchat.dht.traffic.PollingWorker
 import org.pqchat.dht.traffic.RepublishPolicy
 import org.pqchat.dht.traffic.putScheduledFrame
-import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Coordinates cover-traffic ACKs, cyclic BEP-44 message republishing, decoy GET/PUT traffic,
@@ -218,8 +218,7 @@ internal class RepublishAndPollingCoordinator(
     }
 
     /** Returns a snapshot of all unacknowledged pending group control records. */
-    fun getPendingGroupControls(): List<ChatRepository.PendingGroupControlRecord> =
-        ctx.pendingGroupControls.values.toList()
+    fun getPendingGroupControls(): List<ChatRepository.PendingGroupControlRecord> = ctx.pendingGroupControls.values.toList()
 
     /** Returns the number of unacknowledged pending group control records. */
     fun getPendingGroupControlCount(): Int = ctx.pendingGroupControls.size
@@ -329,6 +328,36 @@ internal class RepublishAndPollingCoordinator(
         acksFound
     }
 
+    private suspend fun markOutgoingMessageDeliveredAndTombstone(msg: MessageEntity) {
+        ctx.messageDao.updateStatus(msg.id, "DELIVERED")
+        ctx.database?.dhtOutboxDao()?.deleteForMessage(msg.id)
+        PollingWorker.unregisterRepublishTask(msg.id)
+        ctx.onRepublishTaskUpdated?.invoke()
+
+        val slotTarget = msg.slotTarget
+        if (slotTarget != null) {
+            ctx.researchTelemetry?.recordDeliveryAck(slotTarget)
+        }
+
+        val slotEdSeed = msg.slotEdSeed?.raw
+        if (slotTarget != null && slotEdSeed != null) {
+            try {
+                val tombOk = ctx.putCodedTombstones(
+                    target = slotTarget,
+                    seq = DhtClient.DEFAULT_MUTABLE_SEQ + 1,
+                    seed = slotEdSeed,
+                    skipLocalStore = true
+                )
+                ctx.researchTelemetry?.recordPacketEvent(
+                    role = PacketRole.TOMBSTONE_SENT,
+                    target = slotTarget,
+                    payloadBytes = 900,
+                    success = tombOk
+                )
+            } catch (_: Exception) {}
+        }
+    }
+
     private suspend fun applyParsedAckUpdate(
         msg: MessageEntity,
         parsedAck: CoverAckProtocol.ParsedAck
@@ -372,6 +401,23 @@ internal class RepublishAndPollingCoordinator(
             changed = true
         }
 
+        if (parsedAck.hasSelectiveAck) {
+            val deliveredSeqs = parsedAck.extractDeliveredSequenceNumbers().toSet()
+            if (deliveredSeqs.isNotEmpty()) {
+                val pending = ctx.messageDao.getPendingDeliveryMessagesForContact(msg.contactId)
+                for (candidate in pending) {
+                    if (candidate.id != msg.id &&
+                        candidate.seqNum in deliveredSeqs &&
+                        candidate.voiceBytes == null &&
+                        candidate.imageBytes == null
+                    ) {
+                        markOutgoingMessageDeliveredAndTombstone(candidate)
+                        changed = true
+                    }
+                }
+            }
+        }
+
         if (parsedAck.hasReadReceipt) {
             val readSeqs = parsedAck.extractReadSequenceNumbers().toSet()
             if (readSeqs.isNotEmpty()) {
@@ -390,44 +436,30 @@ internal class RepublishAndPollingCoordinator(
     }
 
     /**
-     * Marks pending outgoing messages for `contactId` with sequence numbers strictly below
-     * `lastReceivedSeq` as `DELIVERED` and overwrites their DHT slots with tombstones.
+     * Marks pending outgoing messages for `contactId` with sequence numbers strictly below the
+     * resolved contiguous cumulative ACK frontier (`lastReceivedSeq`, modular 16-bit safe) as
+     * `DELIVERED` and overwrites their DHT slots with tombstones.
      */
     suspend fun processPiggybackedAck(contactId: String, lastReceivedSeq: Int) = withContext(Dispatchers.IO) {
-        if (lastReceivedSeq <= 0) return@withContext
+        if (contactId == ChatRepository.SELF_CONTACT_ID) return@withContext
+        if (lastReceivedSeq < 0) return@withContext
+        val contact = ctx.contactDao.getContactById(contactId) ?: return@withContext
         val pending = ctx.messageDao.getPendingDeliveryMessagesForContact(contactId)
+        if (pending.isEmpty()) return@withContext
+        val oldestPendingSeq = pending.minOf { it.seqNum }
+        val resolvedFrontier = CoverAckProtocol.resolveCumulativeAckFrontier(
+            wireAck = lastReceivedSeq,
+            senderCounterOut = contact.counterOut,
+            oldestPendingSeq = oldestPendingSeq
+        ) ?: return@withContext
+        if (resolvedFrontier <= 0) return@withContext
         for (msg in pending) {
-            // Media and sketches wait for their own ACK because lookahead can skip their slots.
-            if (msg.seqNum < lastReceivedSeq && msg.voiceBytes == null && msg.imageBytes == null &&
+            // Media and sketches wait for their own ACK because multi-part transfers or lookahead
+            // can advance the base window independently of completion.
+            if (msg.seqNum < resolvedFrontier && msg.voiceBytes == null && msg.imageBytes == null &&
                 !VectorSketchCodec.isVectorSketchWireText(msg.rawTextContent)
             ) {
-                ctx.messageDao.updateStatus(msg.id, "DELIVERED")
-                ctx.database?.dhtOutboxDao()?.deleteForMessage(msg.id)
-                PollingWorker.unregisterRepublishTask(msg.id)
-                ctx.onRepublishTaskUpdated?.invoke()
-
-                val slotTarget = msg.slotTarget
-                if (slotTarget != null) {
-                    ctx.researchTelemetry?.recordDeliveryAck(slotTarget)
-                }
-
-                val slotEdSeed = msg.slotEdSeed?.raw
-                if (slotTarget != null && slotEdSeed != null) {
-                    try {
-                        val tombOk = ctx.putCodedTombstones(
-                            target = slotTarget,
-                            seq = DhtClient.DEFAULT_MUTABLE_SEQ + 1,
-                            seed = slotEdSeed,
-                            skipLocalStore = true
-                        )
-                        ctx.researchTelemetry?.recordPacketEvent(
-                            role = PacketRole.TOMBSTONE_SENT,
-                            target = slotTarget,
-                            payloadBytes = 900,
-                            success = tombOk
-                        )
-                    } catch (_: Exception) {}
-                }
+                markOutgoingMessageDeliveredAndTombstone(msg)
             }
         }
     }
@@ -699,8 +731,7 @@ internal class RepublishAndPollingCoordinator(
         override val entityId: String get() = contactId
         override val priorityWeight: Double = 1.0
 
-        override suspend fun execute(item: DhtLeafNode.MutableItem?): Boolean =
-            item != null && ctx.codedAttachmentReceiver.acceptProbe(contactId, probe, item) != CodedAttachmentReceiver.Result.NONE
+        override suspend fun execute(item: DhtLeafNode.MutableItem?): Boolean = item != null && ctx.codedAttachmentReceiver.acceptProbe(contactId, probe, item) != CodedAttachmentReceiver.Result.NONE
     }
 
     private inner class LegacyAttachmentPollTask(
@@ -714,8 +745,7 @@ internal class RepublishAndPollingCoordinator(
         override val priorityWeight: Double get() = if (probe.transferId == null) 1.0 else 4.0
         override val packetType: TransportPacketType = TransportPacketType.VECTOR_GRAPHIC
 
-        override suspend fun execute(item: DhtLeafNode.MutableItem?): Boolean =
-            item != null && ctx.mediaTransferRepo.acceptLegacyChunkProbe(entityId, probe, item)
+        override suspend fun execute(item: DhtLeafNode.MutableItem?): Boolean = item != null && ctx.mediaTransferRepo.acceptLegacyChunkProbe(entityId, probe, item)
     }
 
     private inner class ContactSlotPollTask(
@@ -855,8 +885,12 @@ internal class RepublishAndPollingCoordinator(
                         target = skippedKey.target,
                         direction = contact.inboundDirection
                     )
+                    if (frameMsg.seqNum != (skippedKey.slotIndex and 0xFFFF)) {
+                        return@withLock false
+                    }
+                    val signedText = (frameMsg.payload as? BinaryFrameCodec.DecodedPayload.TextMessage)?.sqiSignPublicKey != null
                     val bitmap = SlidingWindowBitmap(contact.receivedBitmapBase, 1024, contact.receivedBitmap)
-                    when (frameMsg.msgType) {
+                    val handled = when (frameMsg.msgType) {
                         BinaryFrameCodec.TYPE_TEXT_MESSAGE -> {
                             if (ctx.database != null && !isSelf) {
                                 val processed = ctx.durableDirectDelivery.storeIncomingText(
@@ -864,7 +898,10 @@ internal class RepublishAndPollingCoordinator(
                                     skippedKey.rawEdPrivateKeySeed, frameMsg, bitmap,
                                     nextChainKey = null, skipped = true
                                 )
-                                if (processed) skippedKey.destroy()
+                                if (processed) {
+                                    processPiggybackedAck(contactId, frameMsg.last_received_seq)
+                                    skippedKey.destroy()
+                                }
                                 return@withLock processed
                             }
                             val textPayload = frameMsg.payload as BinaryFrameCodec.DecodedPayload.TextMessage
@@ -894,8 +931,26 @@ internal class RepublishAndPollingCoordinator(
                                 bitmapBase = bitmap.windowBase,
                                 bitmap = bitmap.toByteArray()
                             )
+                            val rawRatchetKey = skippedKey.rawMsgKey.copyOf()
                             skippedKey.destroy()
                             ctx.skippedKeyDao?.deleteSkippedKey(contactId, skippedKey.slotIndex)
+                            if (!isSelf) {
+                                val sack = CoverAckProtocol.buildSelectiveAckWindow(bitmap)
+                                try {
+                                    ctx.enqueueCoverAck(
+                                        contactId = contactId,
+                                        messageId = "${skippedKey.slotIndex}",
+                                        ratchetKey = rawRatchetKey,
+                                        seqNum = skippedKey.slotIndex,
+                                        selectiveAckBaseSeq = sack?.first,
+                                        selectiveAckBitmap = sack?.second ?: 0L
+                                    )
+                                } finally {
+                                    rawRatchetKey.fill(0)
+                                }
+                            } else {
+                                rawRatchetKey.fill(0)
+                            }
                             true
                         }
 
@@ -956,8 +1011,14 @@ internal class RepublishAndPollingCoordinator(
                         BinaryFrameCodec.TYPE_VOICE_NOTE -> {
                             if (ctx.database != null && !isSelf) {
                                 val processed = ctx.durableDirectDelivery.storeVoiceSegment(
-                                    contact, skippedKey.slotIndex, skippedKey.target, skippedKey.rawMsgKey,
-                                    skippedKey.rawEdPrivateKeySeed, frameMsg, bitmap, nextChainKey = null
+                                    contact,
+                                    skippedKey.slotIndex,
+                                    skippedKey.target,
+                                    skippedKey.rawMsgKey,
+                                    skippedKey.rawEdPrivateKeySeed,
+                                    frameMsg,
+                                    bitmap,
+                                    nextChainKey = null
                                 )
                                 if (processed) skippedKey.destroy()
                                 return@withLock processed
@@ -1068,7 +1129,9 @@ internal class RepublishAndPollingCoordinator(
                                 }
                                 val locPart = if (canaryPayload.latitude != 0.0 || canaryPayload.longitude != 0.0) {
                                     " Location: %.5f, %.5f.".format(java.util.Locale.US, canaryPayload.latitude, canaryPayload.longitude)
-                                } else ""
+                                } else {
+                                    ""
+                                }
                                 val alertText = "[SAFETY CANARY ALERT] Reason: $reasonStr.$locPart Note: ${canaryPayload.note}"
                                 val targetAck = CoverAckProtocol.computeAckTarget(skippedKey.rawMsgKey, "${skippedKey.slotIndex}")
                                 ctx.messageDao.insertMessage(
@@ -1216,6 +1279,10 @@ internal class RepublishAndPollingCoordinator(
                             false
                         }
                     }
+                    if (handled && !signedText && !isSelf) {
+                        processPiggybackedAck(contactId, frameMsg.last_received_seq)
+                    }
+                    handled
                 } catch (_: Exception) {
                     harvestUndecryptableItem(skippedKey.target, item)
                     false
@@ -1964,8 +2031,12 @@ internal class RepublishAndPollingCoordinator(
                                     if (seed != null && seed.size == 32) {
                                         ctx.getCodedRecord(task.target, seed, skipLocalStore = task.isSelf, minSeq = minExpectedSeq)
                                     } else if (dht is DualStackDhtClient) {
-                                        dht.getMutableForPacketType(task.target, skipLocalStore = task.isSelf,
-                                            minSeq = minExpectedSeq, packetType = task.packetType)
+                                        dht.getMutableForPacketType(
+                                            task.target,
+                                            skipLocalStore = task.isSelf,
+                                            minSeq = minExpectedSeq,
+                                            packetType = task.packetType
+                                        )
                                     } else {
                                         dht.getMutable(task.target, skipLocalStore = task.isSelf, minSeq = minExpectedSeq)
                                     }

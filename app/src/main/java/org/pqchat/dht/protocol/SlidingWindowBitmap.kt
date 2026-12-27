@@ -76,6 +76,19 @@ class SlidingWindowBitmap(
         }
     }
 
+    /**
+     * Returns a 64-bit little-endian bitmask relative to [windowBase] where bit `offset`
+     * is set if sequence `windowBase + offset` has been received.
+     */
+    fun extractSelectiveAckMask64(): Long {
+        var mask = 0L
+        val byteCount = minOf(8, bitmap.size)
+        for (i in 0 until byteCount) {
+            mask = mask or ((bitmap[i].toLong() and 0xFFL) shl (i * 8))
+        }
+        return mask
+    }
+
     /** Returns a defensive copy of [bitmap] suitable for persistence. */
     fun toByteArray(): ByteArray = bitmap.copyOf()
 }

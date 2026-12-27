@@ -26,8 +26,46 @@ object CoverAckProtocol {
     val READ_RECEIPT_MAGIC = byteArrayOf(0x50.toByte(), 0x51.toByte(), 0x52.toByte(), 0x52.toByte()) // "PQRR"
     private const val READ_RECEIPT_BLOCK_SIZE = 16 // 4B magic + 4B baseSeq + 8B 64-bit bitmap
 
+    /** Magic header `"PQSA"` marking an embedded 64-bit selective delivery ACK window inside ACK padding. */
+    val SACK_MAGIC = byteArrayOf(0x50.toByte(), 0x51.toByte(), 0x53.toByte(), 0x41.toByte()) // "PQSA"
+    private const val SACK_BLOCK_SIZE = 16 // 4B magic + 4B baseSeq + 8B 64-bit bitmap
+    private const val MAX_MOD16_ACK_LAG = 32768
+    private const val MOD16_RANGE = 65536
+
     /**
-     * Decrypted and authenticated Cover-Traffic ACK payload with optional embedded read receipts.
+     * Resolves a piggybacked cumulative ACK frontier against the sender's outgoing ratchet counter
+     * using RFC 1982-style half-space modular arithmetic for 16-bit wire `ackNum` values.
+     *
+     * Returns `null` when the value is negative, in the future relative to [senderCounterOut], or
+     * ambiguous because an unacknowledged gap exceeds 32768 sequence numbers.
+     */
+    fun resolveCumulativeAckFrontier(
+        wireAck: Int,
+        senderCounterOut: Int,
+        oldestPendingSeq: Int? = null
+    ): Int? {
+        if (wireAck < 0 || senderCounterOut <= 0) return null
+        if (oldestPendingSeq != null && (senderCounterOut - oldestPendingSeq) > MAX_MOD16_ACK_LAG && wireAck <= 0xFFFF) {
+            return null
+        }
+        if (wireAck > 0xFFFF) {
+            return if (wireAck <= senderCounterOut) wireAck else null
+        }
+        val ack16 = wireAck and 0xFFFF
+        val epochBase = (senderCounterOut / MOD16_RANGE) * MOD16_RANGE
+        val candidate = if (epochBase + ack16 <= senderCounterOut) {
+            epochBase + ack16
+        } else {
+            epochBase - MOD16_RANGE + ack16
+        }
+        if (candidate < 0) return null
+        val lag = senderCounterOut - candidate
+        return if (lag in 0..MAX_MOD16_ACK_LAG) candidate else null
+    }
+
+    /**
+     * Decrypted and authenticated Cover-Traffic ACK payload with optional embedded read receipts
+     * and selective delivery acknowledgments (`"PQSA"`).
      */
     data class ParsedAck(
         /** Sequence number of the acknowledged message. */
@@ -41,7 +79,13 @@ object CoverAckProtocol {
         /** Starting sequence number corresponding to bit 0 of [readSeqBitmap]. */
         val readBaseSeq: Int = 0,
         /** 64-bit bitmap where bit `i` indicates sequence `readBaseSeq + i` has been read. */
-        val readSeqBitmap: Long = 0L
+        val readSeqBitmap: Long = 0L,
+        /** True if a valid non-zero selective delivery ACK bitmap was embedded in the ACK padding. */
+        val hasSelectiveAck: Boolean = false,
+        /** Starting sequence number corresponding to bit 0 of [selectiveAckBitmap]. */
+        val selectiveAckBaseSeq: Int = 0,
+        /** 64-bit bitmap where bit `i` indicates sequence `selectiveAckBaseSeq + i` has been received. */
+        val selectiveAckBitmap: Long = 0L
     ) {
         /** Returns true if [targetSeqNum] is marked as read in the embedded receipt bitmap. */
         fun isSeqRead(targetSeqNum: Int): Boolean {
@@ -65,6 +109,38 @@ object CoverAckProtocol {
             }
             return result
         }
+
+        /** Returns true if [targetSeqNum] is marked as received in the embedded selective ACK bitmap. */
+        fun isSeqDelivered(targetSeqNum: Int): Boolean {
+            if (!hasSelectiveAck) return false
+            val delta = targetSeqNum - selectiveAckBaseSeq
+            if (delta !in 0..63) return false
+            return ((selectiveAckBitmap ushr delta) and 1L) != 0L
+        }
+
+        /** Expands [selectiveAckBitmap] relative to [selectiveAckBaseSeq] into a sorted list of delivered sequence numbers. */
+        fun extractDeliveredSequenceNumbers(): List<Int> {
+            if (!hasSelectiveAck || selectiveAckBitmap == 0L) return emptyList()
+            val result = ArrayList<Int>(16)
+            for (bit in 0 until 64) {
+                if (((selectiveAckBitmap ushr bit) and 1L) != 0L) {
+                    val seq = selectiveAckBaseSeq.toLong() + bit.toLong()
+                    if (seq in 0L..Int.MAX_VALUE.toLong()) {
+                        result.add(seq.toInt())
+                    }
+                }
+            }
+            return result
+        }
+    }
+
+    /**
+     * Builds a `(windowBase, 64-bit mask)` selective delivery ACK window from [bitmap]
+     * suitable for zero-overhead embedding inside a Cover ACK frame's unused CSPRNG padding.
+     */
+    fun buildSelectiveAckWindow(bitmap: SlidingWindowBitmap): Pair<Int, Long>? {
+        val mask = bitmap.extractSelectiveAckMask64()
+        return if (mask != 0L) Pair(bitmap.windowBase, mask) else null
     }
 
     /**
@@ -114,8 +190,7 @@ object CoverAckProtocol {
     /**
      * Overload accepting integer sequence number.
      */
-    fun computeAckTarget(ratchetKey: ByteArray, seqNum: Int): ByteArray =
-        computeAckTarget(ratchetKey, seqNum.toString())
+    fun computeAckTarget(ratchetKey: ByteArray, seqNum: Int): ByteArray = computeAckTarget(ratchetKey, seqNum.toString())
 
     /**
      * Derives symmetric AES-256 key for encrypting/decrypting the ACK token:
@@ -128,7 +203,8 @@ object CoverAckProtocol {
 
     /**
      * Creates an encrypted ACK payload of exactly BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES (900 bytes).
-     * The plaintext contains magic, seqNum, timestamp, messageId, and random CSPRNG padding.
+     * The plaintext contains magic, seqNum, timestamp, messageId, optional `"PQRR"` / `"PQSA"` blocks,
+     * and random CSPRNG padding.
      */
     fun createAckPayload(
         ratchetKey: ByteArray,
@@ -136,7 +212,9 @@ object CoverAckProtocol {
         seqNum: Int,
         timestampUTC: Long = BinaryFrameCodec.obfuscateTimestamp(System.currentTimeMillis()),
         readBaseSeq: Int? = null,
-        readSeqBitmap: Long = 0L
+        readSeqBitmap: Long = 0L,
+        selectiveAckBaseSeq: Int? = null,
+        selectiveAckBitmap: Long = 0L
     ): ByteArray {
         val msgIdBytes = messageId.toByteArray(Charsets.UTF_8)
         require(msgIdBytes.size <= 64) { "messageId exceeds maximum length of 64 bytes" }
@@ -157,12 +235,19 @@ object CoverAckProtocol {
                 plaintext.putLong(readSeqBitmap)
             }
 
+            if (selectiveAckBaseSeq != null && selectiveAckBitmap != 0L && plaintext.remaining() >= SACK_BLOCK_SIZE) {
+                plaintext.put(SACK_MAGIC)
+                plaintext.putInt(selectiveAckBaseSeq)
+                plaintext.putLong(selectiveAckBitmap)
+            }
+
             val paddingSize = BinaryFrameCodec.CIPHERTEXT_SIZE - plaintext.position()
             if (paddingSize > 0) {
                 val noise = CryptoUtils.secureRandomBytes(paddingSize)
-                if ((readBaseSeq == null || readSeqBitmap == 0L) && noise.size >= READ_RECEIPT_MAGIC.size) {
-                    val prefixMatchesMagic = (0 until READ_RECEIPT_MAGIC.size).all { i -> noise[i] == READ_RECEIPT_MAGIC[i] }
-                    if (prefixMatchesMagic) {
+                if (noise.size >= READ_RECEIPT_MAGIC.size) {
+                    val matchesReadMagic = (0 until READ_RECEIPT_MAGIC.size).all { i -> noise[i] == READ_RECEIPT_MAGIC[i] }
+                    val matchesSackMagic = (0 until SACK_MAGIC.size).all { i -> noise[i] == SACK_MAGIC[i] }
+                    if (matchesReadMagic || matchesSackMagic) {
                         noise[0] = (noise[0].toInt() xor 0xFF).toByte()
                     }
                 }
@@ -180,7 +265,7 @@ object CoverAckProtocol {
 
     /**
      * Decrypts, authenticates, and parses the ACK payload including any embedded zero-overhead
-     * read receipt bitmap (`readBaseSeq` + 64-bit `readSeqBitmap`). Returns null if invalid.
+     * read receipt bitmap (`"PQRR"`) and selective delivery ACK bitmap (`"PQSA"`). Returns null if invalid.
      */
     fun parseAckPayload(
         ratchetKey: ByteArray,
@@ -233,13 +318,31 @@ object CoverAckProtocol {
             var hasReadReceipt = false
             var parsedReadBaseSeq = 0
             var parsedReadBitmap = 0L
-            if (buf.remaining() >= READ_RECEIPT_BLOCK_SIZE) {
-                val receiptMagic = ByteArray(READ_RECEIPT_MAGIC.size)
-                buf.get(receiptMagic)
-                if (CryptoUtils.constantTimeEquals(receiptMagic, READ_RECEIPT_MAGIC)) {
-                    parsedReadBaseSeq = buf.int
-                    parsedReadBitmap = buf.long
-                    hasReadReceipt = parsedReadBitmap != 0L
+            var hasSelectiveAck = false
+            var parsedSackBaseSeq = 0
+            var parsedSackBitmap = 0L
+            var parsedReadBlock = false
+            var parsedSackBlock = false
+            val blockMagic = ByteArray(READ_RECEIPT_MAGIC.size)
+            for (step in 0 until 2) {
+                if (buf.remaining() < READ_RECEIPT_BLOCK_SIZE) break
+                buf.get(blockMagic)
+                when {
+                    !parsedReadBlock && CryptoUtils.constantTimeEquals(blockMagic, READ_RECEIPT_MAGIC) -> {
+                        parsedReadBaseSeq = buf.int
+                        parsedReadBitmap = buf.long
+                        hasReadReceipt = parsedReadBitmap != 0L
+                        parsedReadBlock = true
+                    }
+
+                    !parsedSackBlock && CryptoUtils.constantTimeEquals(blockMagic, SACK_MAGIC) -> {
+                        parsedSackBaseSeq = buf.int
+                        parsedSackBitmap = buf.long
+                        hasSelectiveAck = parsedSackBitmap != 0L
+                        parsedSackBlock = true
+                    }
+
+                    else -> break
                 }
             }
 
@@ -249,7 +352,10 @@ object CoverAckProtocol {
                 messageId = parsedMsgId,
                 hasReadReceipt = hasReadReceipt,
                 readBaseSeq = parsedReadBaseSeq,
-                readSeqBitmap = parsedReadBitmap
+                readSeqBitmap = parsedReadBitmap,
+                hasSelectiveAck = hasSelectiveAck,
+                selectiveAckBaseSeq = parsedSackBaseSeq,
+                selectiveAckBitmap = parsedSackBitmap
             )
         } finally {
             aesKey.fill(0)
