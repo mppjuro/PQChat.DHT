@@ -186,7 +186,8 @@ class PQChatApplication : Application() {
             safetyCanaryProvider = { repository.pollPendingSafetyCanary() },
             researchTelemetryProvider = { if (::researchTelemetryManager.isInitialized) researchTelemetryManager else null },
             strictShapingEnabled = repository::isStrictPoissonShaping,
-            recordCodingProvider = { settingsManager.attachmentCoding.value }
+            recordCodingProvider = { settingsManager.attachmentCoding.value },
+            onBeforeTickRefill = { repository.publishPendingDhtWrites() }
         ).apply { start() }
         pollingScheduler = PollingScheduler(this, repository, dualStackClient, settingsManager).apply { start() }
         embeddedTorManager = org.pqchat.dht.network.tor.EmbeddedTorManager(this).apply {
@@ -218,7 +219,10 @@ class PQChatApplication : Application() {
                 if (bridges == null) {
                     embeddedTorManager.stop()
                     dualStackClient.setTorProxy(null)
-                    appScope.launch { repository.flushOutboundPoissonQueue() }
+                    appScope.launch {
+                        repository.publishPendingDhtWrites()
+                        repository.flushOutboundPoissonQueue()
+                    }
                     return@collectLatest
                 }
 
@@ -233,8 +237,13 @@ class PQChatApplication : Application() {
                             settingsManager.torBridgeSettings.value == bridges
                         ) {
                             dualStackClient.setTorProxy(blocked.copy(socksPort = port))
-                            trafficGenerator.triggerImmediateTick()
-                            appScope.launch { repository.flushOutboundPoissonQueue() }
+                            if (!repository.isStrictPoissonShaping()) {
+                                trafficGenerator.triggerImmediateTick()
+                            }
+                            appScope.launch {
+                                repository.publishPendingDhtWrites()
+                                repository.flushOutboundPoissonQueue()
+                            }
                         } else {
                             dualStackClient.setTorProxy(blocked)
                         }

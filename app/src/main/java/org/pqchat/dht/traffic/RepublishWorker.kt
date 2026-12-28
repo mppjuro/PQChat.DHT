@@ -54,14 +54,11 @@ class RepublishWorker(
             // 2b. Retransmit unconfirmed group control frames (Invites & Rekeys) for offline members
             repository.retransmitUnconfirmedGroupControls(policy)
 
+            // 2c. Refill durable DHT outbox records due for refresh or retry
+            repository.publishPendingDhtWrites()
+
             // 3. Execute periodic republish pass with Exponential Backoff (60-90m tiers)
-            executeRepublishPass(
-                dhtClient = repository.dhtLeafNode,
-                policy = policy,
-                onMessageExpired = { messageId ->
-                    repository.markMessageExpiredOffline(messageId)
-                }
-            )
+            repository.republishUnacknowledgedMessages(policy = policy)
 
             // 3b. Execute blind cooperative republish pass for cached third-party BEP-44 records
             if (app.dualStackClient.torTransportMode != org.pqchat.dht.dht.leaf.TorTransportMode.BLOCKED_ERROR) {
@@ -147,9 +144,20 @@ class RepublishWorker(
             dhtClient: DhtClient,
             policy: RepublishPolicy = RepublishPolicy(),
             currentTimeMs: Long = System.currentTimeMillis(),
-            onMessageExpired: (suspend (messageId: Long) -> Unit)? = null
+            onMessageExpired: (suspend (messageId: Long) -> Unit)? = null,
+            strictPoissonShaping: Boolean = false,
+            outboundQueue: OutboundPoissonQueue? = null,
+            onEnqueueRepublish: (suspend (PollingWorker.RepublishTask, Long) -> Boolean)? = null
         ): Int {
-            return PollingWorker.executeRepublishPass(dhtClient, policy, currentTimeMs, onMessageExpired)
+            return PollingWorker.executeRepublishPass(
+                dhtClient = dhtClient,
+                policy = policy,
+                currentTimeMs = currentTimeMs,
+                onMessageExpired = onMessageExpired,
+                strictPoissonShaping = strictPoissonShaping,
+                outboundQueue = outboundQueue,
+                onEnqueueRepublish = onEnqueueRepublish
+            )
         }
 
         /**
@@ -177,6 +185,12 @@ class RepublishWorker(
             if (!isCrowdsourcedEnabled || !blindRepublishPool.isEnabled) return false
             if (blindRepublishPool.size(currentTimeMs) == 0) return false
             if (trafficGenerator != null) {
+                if (!delayBeforeEmit && trafficGenerator.isStrictShapingActive() &&
+                    (trafficGenerator.isLoopRunning || trafficGenerator.nextScheduledTickAtMs > 0L)
+                ) {
+                    val event = trafficGenerator.processScheduledTickIfDue(currentTimeMs) ?: return false
+                    return event.isBlindRepublish && event.success && event.payloadSize > 0
+                }
                 val delayMs = if (delayBeforeEmit) {
                     trafficGenerator.computeNextIntervalMs().also { kotlinx.coroutines.delay(it) }
                 } else {

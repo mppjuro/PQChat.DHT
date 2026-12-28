@@ -158,17 +158,43 @@ internal class GroupChatRepository(
                     delay(intv + jitter)
                     if (!ctx.pendingGroupControls.containsKey(controlTaskId)) break
                     try {
-                        withTimeoutOrNull(20_000L) {
-                            ctx.putCodedRecord(
-                                target = targetCopy,
-                                frame = frameCopy,
-                                seq = DhtClient.DEFAULT_MUTABLE_SEQ,
-                                seed = seedCopy,
-                                skipLocalStore = true,
-                                packetType = TransportPacketType.HANDSHAKE
-                            )
+                        if (ctx.isStrictPoissonShaping()) {
+                            if (ctx.queuedGroupControlRetransmits.add(controlTaskId)) {
+                                ctx.enqueueCodedFrame(
+                                    target = targetCopy,
+                                    frame = frameCopy,
+                                    seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                                    seed = seedCopy,
+                                    skipLocalStore = true,
+                                    contactId = null,
+                                    packetClass = PacketClass.URGENT_CONTROL,
+                                    transportPacketType = TransportPacketType.HANDSHAKE,
+                                    beforeSend = { ctx.pendingGroupControls.containsKey(controlTaskId) },
+                                    onSent = { ok ->
+                                        ctx.queuedGroupControlRetransmits.remove(controlTaskId)
+                                        if (ok) {
+                                            ctx.pendingGroupControls[controlTaskId]?.let { rec ->
+                                                rec.maxPublishedSeq = maxOf(rec.maxPublishedSeq, DhtClient.DEFAULT_MUTABLE_SEQ)
+                                            }
+                                        }
+                                    }
+                                )
+                            }
+                        } else {
+                            withTimeoutOrNull(20_000L) {
+                                ctx.putCodedRecord(
+                                    target = targetCopy,
+                                    frame = frameCopy,
+                                    seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                                    seed = seedCopy,
+                                    skipLocalStore = true,
+                                    packetType = TransportPacketType.HANDSHAKE
+                                )
+                            }
                         }
-                    } catch (_: Exception) {}
+                    } catch (_: Exception) {
+                        ctx.queuedGroupControlRetransmits.remove(controlTaskId)
+                    }
                 }
             } finally {
                 seedCopy.fill(0)
@@ -183,24 +209,33 @@ internal class GroupChatRepository(
         val putTimeoutMs = if (isLiveDht) 25_000L else 12_000L
         var allSuccess = true
         for (task in previousTasks) {
-            val retransmitSeq = DhtClient.DEFAULT_MUTABLE_SEQ + (task.currentAttempts + 1).toLong()
+            if (!ctx.pendingGroupControls.containsKey(task.taskId)) continue
+            val retransmitSeq = DhtClient.DEFAULT_MUTABLE_SEQ
             val ok = if (ctx.isStrictPoissonShaping()) {
-                ctx.enqueueCodedFrame(
-                    target = task.slotTarget,
-                    frame = task.payload,
-                    seq = retransmitSeq,
-                    seed = task.slotEdSeed,
-                    skipLocalStore = true,
-                    seqNum = task.seqNum,
-                    contactId = task.contactId,
-                    packetClass = PacketClass.URGENT_CONTROL,
-                    onSent = { success ->
-                        if (success) {
-                            ctx.decoyTargetPool.registerPopulatedTarget(task.slotTarget)
+                if (ctx.queuedGroupControlRetransmits.add(task.taskId)) {
+                    ctx.enqueueCodedFrame(
+                        target = task.slotTarget,
+                        frame = task.payload,
+                        seq = retransmitSeq,
+                        seed = task.slotEdSeed,
+                        skipLocalStore = true,
+                        seqNum = task.seqNum,
+                        contactId = task.contactId,
+                        packetClass = PacketClass.URGENT_CONTROL,
+                        transportPacketType = TransportPacketType.HANDSHAKE,
+                        beforeSend = { ctx.pendingGroupControls.containsKey(task.taskId) },
+                        onSent = { success ->
+                            ctx.queuedGroupControlRetransmits.remove(task.taskId)
+                            if (success) {
+                                task.maxPublishedSeq = maxOf(task.maxPublishedSeq, retransmitSeq)
+                                ctx.decoyTargetPool.registerPopulatedTarget(task.slotTarget)
+                            }
                         }
-                    }
-                )
-                true
+                    )
+                    true
+                } else {
+                    false
+                }
             } else {
                 var success = withTimeoutOrNull(putTimeoutMs) {
                     ctx.putCodedRecord(
@@ -213,6 +248,7 @@ internal class GroupChatRepository(
                 } ?: false
                 if (!success && isLiveDht) {
                     delay(1000L)
+                    if (!ctx.pendingGroupControls.containsKey(task.taskId)) continue
                     success = withTimeoutOrNull(putTimeoutMs) {
                         ctx.putCodedRecord(
                             target = task.slotTarget,
@@ -224,6 +260,7 @@ internal class GroupChatRepository(
                     } ?: false
                 }
                 if (success) {
+                    task.maxPublishedSeq = maxOf(task.maxPublishedSeq, retransmitSeq)
                     ctx.decoyTargetPool.registerPopulatedTarget(task.slotTarget)
                 }
                 success
@@ -624,6 +661,11 @@ internal class GroupChatRepository(
                 seqNum = contact.counterOut,
                 contactId = contactId,
                 packetClass = PacketClass.URGENT_CONTROL,
+                beforeSend = if (!isSelf) {
+                    { ctx.pendingGroupControls.containsKey(controlTaskId) }
+                } else {
+                    null
+                },
                 onSent = { success ->
                     if (success) {
                         ctx.decoyTargetPool.registerPopulatedTarget(slot.target)
@@ -1048,6 +1090,11 @@ internal class GroupChatRepository(
                 seqNum = contact.counterOut,
                 contactId = contactId,
                 packetClass = PacketClass.URGENT_CONTROL,
+                beforeSend = if (!isSelf) {
+                    { ctx.pendingGroupControls.containsKey(controlTaskId) }
+                } else {
+                    null
+                },
                 onSent = { success ->
                     if (success) {
                         ctx.decoyTargetPool.registerPopulatedTarget(slot.target)
@@ -1217,6 +1264,11 @@ internal class GroupChatRepository(
                 seqNum = contact.counterOut,
                 contactId = contactId,
                 packetClass = PacketClass.URGENT_CONTROL,
+                beforeSend = if (!isSelf) {
+                    { ctx.pendingGroupControls.containsKey(controlTaskId) }
+                } else {
+                    null
+                },
                 onSent = { success ->
                     if (success) {
                         ctx.decoyTargetPool.registerPopulatedTarget(slot.target)
@@ -1374,15 +1426,35 @@ internal class GroupChatRepository(
             if (pendingOffer != null) {
                 ctx.pendingRekeyOfferFrames[contactId]?.let { offerFrame ->
                     try {
-                        val ok = ctx.putCodedRecord(
-                            target = offerFrame.target,
-                            frame = offerFrame.frame,
-                            seq = DhtClient.DEFAULT_MUTABLE_SEQ,
-                            seed = offerFrame.edSeed,
-                            skipLocalStore = true
-                        )
-                        if (ok) retransmittedCount++
-                    } catch (_: Exception) {}
+                        if (ctx.isStrictPoissonShaping()) {
+                            if (ctx.queuedRekeyOfferContacts.add(contactId)) {
+                                ctx.enqueueCodedFrame(
+                                    target = offerFrame.target,
+                                    frame = offerFrame.frame,
+                                    seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                                    seed = offerFrame.edSeed,
+                                    skipLocalStore = true,
+                                    contactId = contactId,
+                                    packetClass = PacketClass.URGENT_CONTROL,
+                                    transportPacketType = TransportPacketType.HANDSHAKE,
+                                    beforeSend = { ctx.pendingRekeyOfferDao.getPendingOffer(contactId) != null },
+                                    onSent = { ctx.queuedRekeyOfferContacts.remove(contactId) }
+                                )
+                                retransmittedCount++
+                            }
+                        } else {
+                            val ok = ctx.putCodedRecord(
+                                target = offerFrame.target,
+                                frame = offerFrame.frame,
+                                seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                                seed = offerFrame.edSeed,
+                                skipLocalStore = true
+                            )
+                            if (ok) retransmittedCount++
+                        }
+                    } catch (_: Exception) {
+                        ctx.queuedRekeyOfferContacts.remove(contactId)
+                    }
                 }
                 if (hasDeferred) {
                     try {
@@ -4028,7 +4100,9 @@ internal class GroupChatRepository(
             } else {
                 framesToRepublish
             }
-            val outboundFrames = shuffled.map { item ->
+            val outboundFrames = shuffled.mapNotNull { item ->
+                val slotHex = CryptoUtils.toHex(item.target)
+                if (!ctx.queuedGroupFrameRepublishes.add(slotHex)) return@mapNotNull null
                 OutboundPoissonFrame(
                     target = item.target,
                     payload = item.frame,
@@ -4038,7 +4112,9 @@ internal class GroupChatRepository(
                     skipLocalStore = true,
                     contactId = groupId,
                     packetClass = PacketClass.GROUP_MESSAGE,
+                    beforeSend = { (ctx.targetLastSeenSeq[slotHex] ?: 0L) <= DhtClient.DEFAULT_MUTABLE_SEQ },
                     onSent = { ok ->
+                        ctx.queuedGroupFrameRepublishes.remove(slotHex)
                         if (ok) {
                             item.lastRepublishAt = System.currentTimeMillis()
                             ctx.decoyTargetPool.registerPopulatedTarget(item.target)
@@ -4046,10 +4122,12 @@ internal class GroupChatRepository(
                     }
                 )
             }
-            ctx.outboundPoissonQueue.enqueueInterleaved(
-                ctx.expandCodedFramesForPoisson(outboundFrames),
-                dummyFactory = { OutboundPoissonQueue.createDummyFrame() }
-            )
+            if (outboundFrames.isNotEmpty()) {
+                ctx.outboundPoissonQueue.enqueueInterleaved(
+                    ctx.expandCodedFramesForPoisson(outboundFrames),
+                    dummyFactory = { OutboundPoissonQueue.createDummyFrame() }
+                )
+            }
             return@withContext outboundFrames.size
         }
 
@@ -4217,7 +4295,7 @@ internal class GroupChatRepository(
         ctx.targetLastSeenSeq[slotHex] = maxOf(ctx.targetLastSeenSeq[slotHex] ?: 0L, tombSeq)
         val targetCopy = slot.target.copyOf()
         val edSeedCopy = slot.edPrivateKeySeed.copyOf()
-        if (ctx.isNetworkBackedDht) {
+        if (ctx.isNetworkBackedDht && !ctx.isStrictPoissonShaping()) {
             ctx.repositoryScope.launch {
                 try {
                     ctx.putCodedTombstones(

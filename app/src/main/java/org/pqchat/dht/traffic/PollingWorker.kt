@@ -179,6 +179,7 @@ class PollingWorker(
         const val MAX_DATASYNC_WORKER_DURATION_MS = 180_000L
 
         private val republishTasks = java.util.concurrent.ConcurrentHashMap<Long, RepublishTask>()
+        private val queuedRepublishTaskIds = java.util.concurrent.ConcurrentHashMap.newKeySet<Long>()
 
         /**
          * Builds the `FOREGROUND_SERVICE_TYPE_DATA_SYNC` notification wrapper used by WorkManager
@@ -209,6 +210,14 @@ class PollingWorker(
             trafficGenerator: PoissonTrafficGenerator,
             powerProfile: BatteryOptimizationHelper.PowerProfile
         ): Int {
+            if (trafficGenerator.isStrictShapingActive()) {
+                val event = if (trafficGenerator.isLoopRunning || trafficGenerator.nextScheduledTickAtMs > 0L) {
+                    trafficGenerator.processScheduledTickIfDue()
+                } else {
+                    trafficGenerator.processCoverTrafficTick(delayMs = 0L)
+                }
+                return if (event != null && event.payloadSize > 0) 1 else 0
+            }
             var emitted = 0
             val maxTicks = if (powerProfile.coalescePoissonTicks) 1 else 2
             for (i in 0 until maxTicks) {
@@ -238,6 +247,7 @@ class PollingWorker(
                 val entry = iterator.next()
                 if (entry.value.contactId == task.contactId && entry.value.target.contentEquals(task.target) && entry.key != task.messageId) {
                     iterator.remove()
+                    queuedRepublishTaskIds.remove(entry.key)
                 }
             }
             republishTasks[task.messageId] = task
@@ -250,6 +260,7 @@ class PollingWorker(
          * @return The removed [RepublishTask], or `null` if not found.
          */
         fun unregisterRepublishTask(messageId: Long): RepublishTask? {
+            queuedRepublishTaskIds.remove(messageId)
             return republishTasks.remove(messageId)
         }
 
@@ -275,23 +286,60 @@ class PollingWorker(
         /** Clears all registered republish tasks from the in-memory pool. */
         fun clearRepublishTasks() {
             republishTasks.clear()
+            queuedRepublishTaskIds.clear()
+        }
+
+        /** Marks a previously queued strict-Poisson republish attempt finished and updates counters on success. */
+        internal fun markStrictRepublishCompleted(
+            task: RepublishTask,
+            success: Boolean,
+            ageMs: Long,
+            dhtClient: DhtClient
+        ) {
+            queuedRepublishTaskIds.remove(task.messageId)
+            try {
+                org.pqchat.dht.PQChatApplication.instance.researchTelemetryManager.recordPacketEvent(
+                    role = org.pqchat.dht.research.PacketRole.OWN_REPUBLISH,
+                    target = task.target,
+                    seqNum = task.seq,
+                    payloadBytes = task.payload.size,
+                    rttMs = 0L,
+                    nodesQueried = dhtClient.lastNodesQueried,
+                    nodesResponded = dhtClient.lastNodesResponded,
+                    lookupHops = dhtClient.lastLookupHops,
+                    success = success,
+                    republishAttempt = task.currentAttempts + 1,
+                    messageAgeMs = ageMs
+                )
+            } catch (_: Throwable) {}
+            if (success) {
+                task.lastRepublishedTimestamp = System.currentTimeMillis()
+                task.currentAttempts++
+            }
         }
 
         /**
          * Evaluates all registered positive-ID republish tasks against [policy], expires tasks
-         * past TTL, and republishes due BEP 44 records via [dhtClient].
+         * past TTL, and republishes due BEP 44 records via [dhtClient] (or enqueues them into
+         * [outboundQueue] / [onEnqueueRepublish] when [strictPoissonShaping] is enabled).
          *
          * @param dhtClient DHT client used to perform mutable `put` operations.
          * @param policy Exponential-backoff and TTL policy governing republish intervals.
          * @param currentTimeMs Current epoch timestamp in milliseconds.
          * @param onMessageExpired Optional callback invoked when a task exceeds [RepublishPolicy.maxTtlMs].
-         * @return Number of records successfully republished in this pass.
+         * @param strictPoissonShaping When `true`, queues due republish frames instead of calling `putMutable` directly.
+         * @param outboundQueue Optional queue used when [strictPoissonShaping] is `true` and [onEnqueueRepublish] is unset.
+         * @param onEnqueueRepublish Optional hook invoked to enqueue a due task under [strictPoissonShaping].
+         * @return Number of records successfully republished (or enqueued in strict mode) in this pass.
          */
         suspend fun executeRepublishPass(
             dhtClient: DhtClient,
             policy: RepublishPolicy = RepublishPolicy(),
             currentTimeMs: Long = System.currentTimeMillis(),
-            onMessageExpired: (suspend (messageId: Long) -> Unit)? = null
+            onMessageExpired: (suspend (messageId: Long) -> Unit)? = null,
+            strictPoissonShaping: Boolean = false,
+            outboundQueue: OutboundPoissonQueue? = null,
+            onEnqueueRepublish: (suspend (RepublishTask, Long) -> Boolean)? = null
         ): Int {
             var count = 0
             val tasks = republishTasks.values.toList()
@@ -301,12 +349,14 @@ class PollingWorker(
                 val age = (currentTimeMs - task.initialSentTimestamp).coerceAtLeast(0L)
                 if (policy.isExpired(age)) {
                     republishTasks.remove(task.messageId)
+                    queuedRepublishTaskIds.remove(task.messageId)
                     onMessageExpired?.invoke(task.messageId)
                     continue
                 }
 
                 if (task.currentAttempts >= task.maxRetries) {
                     republishTasks.remove(task.messageId)
+                    queuedRepublishTaskIds.remove(task.messageId)
                     continue
                 }
 
@@ -318,6 +368,36 @@ class PollingWorker(
                 }
 
                 if (timeSinceLast >= interval) {
+                    if (strictPoissonShaping && (onEnqueueRepublish != null || outboundQueue != null)) {
+                        if (!queuedRepublishTaskIds.add(task.messageId)) continue
+                        val enqueued = if (onEnqueueRepublish != null) {
+                            onEnqueueRepublish(task, age)
+                        } else {
+                            outboundQueue!!.enqueue(
+                                OutboundPoissonFrame(
+                                    target = task.target,
+                                    payload = task.payload.copyOf(),
+                                    seq = task.seq,
+                                    salt = null,
+                                    sk = task.edPrivateKeySeed.copyOf(),
+                                    skipLocalStore = true,
+                                    messageId = task.messageId,
+                                    contactId = task.contactId,
+                                    packetClass = PacketClass.BACKGROUND_COVER,
+                                    beforeSend = { isRepublishTaskRegistered(task.messageId) },
+                                    onSent = { ok -> markStrictRepublishCompleted(task, ok, age, dhtClient) }
+                                )
+                            )
+                            true
+                        }
+                        if (enqueued) {
+                            count++
+                        } else {
+                            queuedRepublishTaskIds.remove(task.messageId)
+                        }
+                        continue
+                    }
+
                     val tStart = System.currentTimeMillis()
                     val ok = dhtClient.putMutable(
                         target = task.target,

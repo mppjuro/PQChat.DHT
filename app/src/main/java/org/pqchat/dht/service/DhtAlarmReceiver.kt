@@ -54,7 +54,11 @@ class DhtAlarmReceiver : BroadcastReceiver() {
                 repository.pollConstantBatch(null)
                 // Coalesce a single Poisson cover/outbound tick into the same radio wake window
                 if (app.dualStackClient.torTransportMode != TorTransportMode.BLOCKED_ERROR) {
-                    app.trafficGenerator.processCoverTrafficTick(delayMs = 0L)
+                    if (app.trafficGenerator.isStrictShapingActive()) {
+                        app.trafficGenerator.processScheduledTickIfDue()
+                    } else {
+                        app.trafficGenerator.processCoverTrafficTick(delayMs = 0L)
+                    }
                 }
             } catch (e: Exception) {
                 SecureLog.e(TAG, "Error during Doze DHT poll pass", e)

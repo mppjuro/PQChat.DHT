@@ -39,6 +39,7 @@ import org.pqchat.dht.protocol.LocationPinData
 import org.pqchat.dht.protocol.RatchetChain
 import org.pqchat.dht.protocol.SlidingWindowBitmap
 import org.pqchat.dht.research.PacketRole
+import org.pqchat.dht.traffic.PacketClass
 import org.pqchat.dht.traffic.PollingWorker
 import org.pqchat.dht.traffic.RepublishPolicy
 import org.pqchat.dht.traffic.putScheduledFrame
@@ -87,7 +88,7 @@ internal class RepublishAndPollingCoordinator(
     }
 
     internal suspend fun publishDecoyPutSlots(count: Int) {
-        if (ctx.isFastTestMode || count <= 0) return
+        if (ctx.isFastTestMode || ctx.isStrictPoissonShaping() || count <= 0) return
         for (i in 0 until count) {
             val dummySeed = CryptoUtils.secureRandomBytes(32)
             val dummyKeyPair = Ed25519Engine.generateKeyPairFromSeed(dummySeed)
@@ -264,17 +265,13 @@ internal class RepublishAndPollingCoordinator(
                 ctx.researchTelemetry?.recordDeliveryAck(record.slotTarget)
 
                 try {
-                    val tombOk = ctx.putCodedTombstones(
+                    val tombSeq = maxOf(DhtClient.DEFAULT_MUTABLE_SEQ + 1L, record.maxPublishedSeq + 1L)
+                    ctx.putCodedTombstones(
                         target = record.slotTarget,
-                        seq = DhtClient.DEFAULT_MUTABLE_SEQ + 1,
+                        seq = tombSeq,
                         seed = record.slotEdSeed,
-                        skipLocalStore = true
-                    )
-                    ctx.researchTelemetry?.recordPacketEvent(
-                        role = PacketRole.TOMBSTONE_SENT,
-                        target = record.slotTarget,
-                        payloadBytes = 900,
-                        success = tombOk
+                        skipLocalStore = true,
+                        recordTelemetry = true
                     )
                 } catch (_: Exception) {}
                 acksFound++
@@ -331,6 +328,9 @@ internal class RepublishAndPollingCoordinator(
     private suspend fun markOutgoingMessageDeliveredAndTombstone(msg: MessageEntity) {
         ctx.messageDao.updateStatus(msg.id, "DELIVERED")
         ctx.database?.dhtOutboxDao()?.deleteForMessage(msg.id)
+        if (ctx.database == null) {
+            ctx.outboundPoissonQueue.removeForMessageId(msg.id)
+        }
         PollingWorker.unregisterRepublishTask(msg.id)
         ctx.onRepublishTaskUpdated?.invoke()
 
@@ -342,17 +342,12 @@ internal class RepublishAndPollingCoordinator(
         val slotEdSeed = msg.slotEdSeed?.raw
         if (slotTarget != null && slotEdSeed != null) {
             try {
-                val tombOk = ctx.putCodedTombstones(
+                ctx.putCodedTombstones(
                     target = slotTarget,
                     seq = DhtClient.DEFAULT_MUTABLE_SEQ + 1,
                     seed = slotEdSeed,
-                    skipLocalStore = true
-                )
-                ctx.researchTelemetry?.recordPacketEvent(
-                    role = PacketRole.TOMBSTONE_SENT,
-                    target = slotTarget,
-                    payloadBytes = 900,
-                    success = tombOk
+                    skipLocalStore = true,
+                    recordTelemetry = true
                 )
             } catch (_: Exception) {}
         }
@@ -370,6 +365,9 @@ internal class RepublishAndPollingCoordinator(
             val targetStatus = if (primaryRead) "READ" else "DELIVERED"
             ctx.messageDao.updateStatus(msg.id, targetStatus)
             ctx.database?.dhtOutboxDao()?.deleteForMessage(msg.id)
+            if (ctx.database == null) {
+                ctx.outboundPoissonQueue.removeForMessageId(msg.id)
+            }
             PollingWorker.unregisterRepublishTask(msg.id)
             ctx.onRepublishTaskUpdated?.invoke()
 
@@ -381,17 +379,12 @@ internal class RepublishAndPollingCoordinator(
             val slotEdSeed = msg.slotEdSeed?.raw
             if (slotTarget != null && slotEdSeed != null) {
                 try {
-                    val tombOk = ctx.putCodedTombstones(
+                    ctx.putCodedTombstones(
                         target = slotTarget,
                         seq = DhtClient.DEFAULT_MUTABLE_SEQ + 1,
                         seed = slotEdSeed,
-                        skipLocalStore = true
-                    )
-                    ctx.researchTelemetry?.recordPacketEvent(
-                        role = PacketRole.TOMBSTONE_SENT,
-                        target = slotTarget,
-                        payloadBytes = 900,
-                        success = tombOk
+                        skipLocalStore = true,
+                        recordTelemetry = true
                     )
                 } catch (_: Exception) {}
             }
@@ -474,6 +467,7 @@ internal class RepublishAndPollingCoordinator(
     ): Job {
         PollingWorker.registerRepublishTask(task)
         ctx.onRepublishTaskUpdated?.invoke()
+        val inFlight = AtomicBoolean(false)
         return ctx.repositoryScope.launch {
             while (isActive && PollingWorker.isRepublishTaskRegistered(task.messageId)) {
                 val effectivePolicy = policy ?: RepublishPolicy()
@@ -497,6 +491,34 @@ internal class RepublishAndPollingCoordinator(
                 if (effectivePolicy.isExpired(republishAge)) {
                     markMessageExpiredOffline(task.messageId)
                     break
+                }
+
+                if (ctx.isStrictPoissonShaping()) {
+                    if (inFlight.compareAndSet(false, true)) {
+                        ctx.enqueueCodedFrame(
+                            target = task.target,
+                            frame = task.payload.copyOf(),
+                            seq = task.seq,
+                            seed = task.edPrivateKeySeed,
+                            skipLocalStore = true,
+                            messageId = task.messageId,
+                            contactId = task.contactId,
+                            packetClass = PacketClass.BACKGROUND_COVER,
+                            beforeSend = { PollingWorker.isRepublishTaskRegistered(task.messageId) },
+                            onSent = { ok ->
+                                inFlight.set(false)
+                                if (ok) {
+                                    task.lastRepublishedTimestamp = System.currentTimeMillis()
+                                    task.currentAttempts++
+                                    if (task.currentAttempts >= task.maxRetries) {
+                                        PollingWorker.unregisterRepublishTask(task.messageId)
+                                        ctx.onRepublishTaskUpdated?.invoke()
+                                    }
+                                }
+                            }
+                        )
+                    }
+                    continue
                 }
 
                 ctx.dhtLeafNode.putMutable(
@@ -537,11 +559,35 @@ internal class RepublishAndPollingCoordinator(
         } else {
             policy
         }
+        val strict = ctx.isStrictPoissonShaping()
         PollingWorker.executeRepublishPass(
             dhtClient = ctx.dhtLeafNode,
             policy = effectivePolicy,
             currentTimeMs = currentTimeMs,
-            onMessageExpired = { messageId -> markMessageExpiredOffline(messageId) }
+            onMessageExpired = { messageId -> markMessageExpiredOffline(messageId) },
+            strictPoissonShaping = strict,
+            outboundQueue = if (strict) ctx.outboundPoissonQueue else null,
+            onEnqueueRepublish = if (strict) {
+                { task, age ->
+                    ctx.enqueueCodedFrame(
+                        target = task.target,
+                        frame = task.payload.copyOf(),
+                        seq = task.seq,
+                        seed = task.edPrivateKeySeed,
+                        skipLocalStore = true,
+                        messageId = task.messageId,
+                        contactId = task.contactId,
+                        packetClass = PacketClass.BACKGROUND_COVER,
+                        beforeSend = { PollingWorker.isRepublishTaskRegistered(task.messageId) },
+                        onSent = { ok ->
+                            PollingWorker.markStrictRepublishCompleted(task, ok, age, ctx.dhtLeafNode)
+                        }
+                    )
+                    true
+                }
+            } else {
+                null
+            }
         )
     }
 
@@ -1411,7 +1457,7 @@ internal class RepublishAndPollingCoordinator(
                     ctx.targetLastSeenSeq[slotHex] = maxOf(ctx.targetLastSeenSeq[slotHex] ?: 0L, tombSeq)
                     val targetCopy = slot.target.copyOf()
                     val edSeedCopy = slot.edPrivateKeySeed.copyOf()
-                    if (ctx.isNetworkBackedDht) {
+                    if (ctx.isNetworkBackedDht && !ctx.isStrictPoissonShaping()) {
                         ctx.repositoryScope.launch {
                             try {
                                 ctx.putCodedTombstones(
@@ -1508,11 +1554,13 @@ internal class RepublishAndPollingCoordinator(
                 ctx.onRepublishTaskUpdated?.invoke()
                 ctx.researchTelemetry?.recordDeliveryAck(record.slotTarget)
                 try {
+                    val tombSeq = maxOf(DhtClient.DEFAULT_MUTABLE_SEQ + 1L, record.maxPublishedSeq + 1L)
                     ctx.putCodedTombstones(
                         target = record.slotTarget,
-                        seq = DhtClient.DEFAULT_MUTABLE_SEQ + 1,
+                        seq = tombSeq,
                         seed = record.slotEdSeed,
-                        skipLocalStore = true
+                        skipLocalStore = true,
+                        recordTelemetry = true
                     )
                 } catch (_: Exception) {}
                 return true

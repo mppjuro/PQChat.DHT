@@ -137,10 +137,18 @@ data class OutboundPoissonFrame(
     }
 }
 
-internal suspend fun DhtClient.putScheduledFrame(frame: OutboundPoissonFrame): Boolean {
+internal suspend fun DhtClient.putScheduledFrame(
+    frame: OutboundPoissonFrame,
+    uniformCoverTransport: Boolean = false
+): Boolean {
     if (frame.beforeSend?.invoke() == false) return false
     val publicKey = frame.preSignedPublicKey
     val signature = frame.preSignedSig
+    val effectivePacketType = if (uniformCoverTransport) {
+        TransportPacketType.COVER_AND_BACKGROUND
+    } else {
+        frame.transportPacketType
+    }
     return if (this is DualStackDhtClient) {
         if (frame.forceDhtFallback && publicKey != null && signature != null) {
             val timing = frame.onDhtFallbackStarted?.invoke()
@@ -152,7 +160,7 @@ internal suspend fun DhtClient.putScheduledFrame(frame: OutboundPoissonFrame): B
                 pk = publicKey,
                 sig = signature,
                 skipLocalStore = frame.skipLocalStore,
-                packetType = frame.transportPacketType
+                packetType = effectivePacketType
             )
             timing?.let { frame.onDhtFallbackCompleted?.invoke(it) }
             result.success
@@ -165,7 +173,7 @@ internal suspend fun DhtClient.putScheduledFrame(frame: OutboundPoissonFrame): B
                 pk = publicKey,
                 sig = signature,
                 skipLocalStore = frame.skipLocalStore,
-                packetType = frame.transportPacketType
+                packetType = effectivePacketType
             ).success
         } else {
             putMutableForPacketType(
@@ -175,7 +183,7 @@ internal suspend fun DhtClient.putScheduledFrame(frame: OutboundPoissonFrame): B
                 salt = frame.salt,
                 sk = frame.sk,
                 skipLocalStore = frame.skipLocalStore,
-                packetType = frame.transportPacketType
+                packetType = effectivePacketType
             ).success
         }
     } else if (publicKey != null && signature != null) {

@@ -4,6 +4,7 @@ import androidx.room.Dao
 import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.Insert
+import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Transaction
 import org.pqchat.dht.crypto.BinaryFrameCodec
@@ -103,6 +104,10 @@ interface DhtOutboxDao {
     /** Inserts a batch of outbound DHT records into `dht_outbox`. */
     @Insert
     suspend fun insertAll(records: List<DhtOutboxRecord>)
+
+    /** Inserts outbound DHT records while ignoring primary-key conflicts for idempotent tombstones. */
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertAllIgnoreConflicts(records: List<DhtOutboxRecord>)
 
     /** Returns up to `limit` eligible outbox records ordered by packet priority class, active group epoch, `nextAttemptAt`, and `id`. */
     @Query("""

@@ -796,6 +796,7 @@ internal class DirectMessageRepository(
                                 val republishDelays = if (isLiveDht) listOf(4000L, 10000L) else listOf(3000L, 3000L)
                                 for (republishDelayMs in republishDelays) {
                                     delay(republishDelayMs)
+                                    if (ctx.isStrictPoissonShaping()) break
                                     if (ctx.messageDao.getMessageById(msgId)?.status != "PENDING_DELIVERY") break
                                     ctx.putCodedRecord(
                                         target = slot.target,
@@ -1192,7 +1193,7 @@ internal class DirectMessageRepository(
 
             val contact = ctx.contactDao.getContactById(contactId) ?: return@withLock false
             val slot = RatchetChain.deriveSlot(contact.chainKeyOut, contact.counterOut)
-            val plaintext = encodePlaintext(contact.counterOut and 0xFFFF, contact.counterIn and 0xFFFF)
+            val plaintext = encodePlaintext(contact.counterOut and 0xFFFF, contact.receivedBitmapBase and 0xFFFF)
             val frame = try {
                 BinaryFrameCodec.packAeadFrame(
                     key = slot.msgKey,
@@ -1379,7 +1380,7 @@ internal class DirectMessageRepository(
                         seqNum = currentContact.counterOut,
                         messageId = msg.id,
                         contactId = contactId,
-                        packetClass = PacketClass.IMAGE_CHUNK,
+                        packetClass = PacketClass.DIRECT_MESSAGE,
                         onSent = { success ->
                             if (success) {
                                 ctx.decoyTargetPool.registerPopulatedTarget(slot.target)

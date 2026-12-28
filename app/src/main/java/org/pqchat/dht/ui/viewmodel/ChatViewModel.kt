@@ -76,7 +76,8 @@ class ChatViewModel @JvmOverloads constructor(
         crowdsourcedRepublishEnabledProvider = { settingsManager.isCrowdsourcedRepublishEnabled.value },
         readReceiptsEnabledProvider = { settingsManager.isReadReceiptsEnabled.value },
         strictShapingEnabled = repository::isStrictPoissonShaping,
-        recordCodingProvider = { settingsManager.attachmentCoding.value }
+        recordCodingProvider = { settingsManager.attachmentCoding.value },
+        onBeforeTickRefill = { repository.publishPendingDhtWrites() }
     )
 
     /** Background polling and WorkManager/AlarmManager coordinator. */
@@ -518,7 +519,7 @@ class ChatViewModel @JvmOverloads constructor(
         }
         if (queuedCanary > 0) {
             try {
-                trafficGenerator.triggerImmediateTick()
+                trafficGenerator.triggerImmediateTick(allowDuringStrictShaping = true)
             } catch (_: Throwable) {
             }
         }
@@ -2137,6 +2138,70 @@ class ChatViewModel @JvmOverloads constructor(
         val lookupHops: Int
     )
 
+    private suspend fun enqueueHandshakeShardsAndAwait(
+        target: ByteArray,
+        seed: ByteArray,
+        frame: ByteArray,
+        seq: Long,
+        coding: AttachmentCoding
+    ): Boolean {
+        val shards = WholeRecordCoding.encode(
+            frame = frame,
+            baseTarget = target,
+            baseSeed = seed,
+            seq = seq,
+            dataShards = coding.dataShards,
+            totalShards = coding.totalShards
+        )
+        val canceled = java.util.concurrent.atomic.AtomicBoolean(false)
+        val succeeded = java.util.concurrent.atomic.AtomicInteger(0)
+        val failed = java.util.concurrent.atomic.AtomicInteger(0)
+        val outcome = kotlinx.coroutines.CompletableDeferred<Boolean>()
+        return try {
+            for (shard in shards) {
+                val pair = org.pqchat.dht.crypto.Ed25519Engine.generateKeyPairFromSeed(shard.signingSeed)
+                val sig = try {
+                    org.pqchat.dht.crypto.Ed25519Engine.sign(
+                        shard.signingSeed,
+                        org.pqchat.dht.dht.bencode.Bencode.encodeBep44SignData(shard.value, shard.seq, null)
+                    )
+                } finally {
+                    pair.seed.fill(0)
+                }
+                repository.outboundPoissonQueue.enqueue(
+                    org.pqchat.dht.traffic.OutboundPoissonFrame(
+                        target = shard.target.copyOf(),
+                        payload = shard.value.copyOf(),
+                        seq = shard.seq,
+                        salt = null,
+                        sk = ByteArray(0),
+                        skipLocalStore = true,
+                        packetClass = org.pqchat.dht.traffic.PacketClass.URGENT_CONTROL,
+                        preSignedPublicKey = pair.publicKey,
+                        preSignedSig = sig,
+                        transportPacketType = org.pqchat.dht.network.transport.TransportPacketType.HANDSHAKE,
+                        beforeSend = { !canceled.get() },
+                        onSent = { ok ->
+                            if (ok) {
+                                if (succeeded.incrementAndGet() >= coding.dataShards) {
+                                    outcome.complete(true)
+                                }
+                            } else if (failed.incrementAndGet() > coding.totalShards - coding.dataShards) {
+                                outcome.complete(false)
+                            }
+                        }
+                    )
+                )
+            }
+            outcome.await()
+        } catch (ce: CancellationException) {
+            canceled.set(true)
+            throw ce
+        } finally {
+            shards.forEach { it.close() }
+        }
+    }
+
     private suspend fun publishAndVerifyHandshakeSlot(
         target: ByteArray,
         seed: ByteArray,
@@ -2149,16 +2214,22 @@ class ChatViewModel @JvmOverloads constructor(
         republishAttempt: Int = 0
     ): HandshakeSlotVerifyOutcome {
         val tStart = System.currentTimeMillis()
-        val publication = WholeRecordCoding.publish(
-            dht = transportClient,
-            frame = frame,
-            baseTarget = target,
-            baseSeed = seed,
-            seq = seq,
-            dataShards = coding.dataShards,
-            totalShards = coding.totalShards,
-            packetType = org.pqchat.dht.network.transport.TransportPacketType.HANDSHAKE
-        )
+        val publication = if (repository.isStrictPoissonShaping()) {
+            WholeRecordCoding.Publication(
+                success = enqueueHandshakeShardsAndAwait(target, seed, frame, seq, coding)
+            )
+        } else {
+            WholeRecordCoding.publish(
+                dht = transportClient,
+                frame = frame,
+                baseTarget = target,
+                baseSeed = seed,
+                seq = seq,
+                dataShards = coding.dataShards,
+                totalShards = coding.totalShards,
+                packetType = org.pqchat.dht.network.transport.TransportPacketType.HANDSHAKE
+            )
+        }
         val success = publication.success
         val rttMs = System.currentTimeMillis() - tStart
         val putAck = transportClient.lastPutNodesSucceeded
@@ -2268,27 +2339,34 @@ class ChatViewModel @JvmOverloads constructor(
                 for ((idx, delayMs) in delays.withIndex()) {
                     delay(delayMs)
                     val extraSeq = DhtClient.DEFAULT_MUTABLE_SEQ + (idx + 1).toLong()
-                    WholeRecordCoding.put(
-                        dht = transportClient,
-                        frame = frameCopy,
-                        baseTarget = target0Copy,
-                        baseSeed = edPrivateKeySeedCopy,
-                        seq = extraSeq,
-                        dataShards = coding.dataShards,
-                        totalShards = coding.totalShards,
-                        packetType = org.pqchat.dht.network.transport.TransportPacketType.HANDSHAKE
-                    )
-                    if (extraTargetCopy != null && extraSeedCopy != null && extraFrameCopy != null) {
+                    if (repository.isStrictPoissonShaping()) {
+                        enqueueHandshakeShardsAndAwait(target0Copy, edPrivateKeySeedCopy, frameCopy, extraSeq, coding)
+                        if (extraTargetCopy != null && extraSeedCopy != null && extraFrameCopy != null) {
+                            enqueueHandshakeShardsAndAwait(extraTargetCopy, extraSeedCopy, extraFrameCopy, extraSeq, coding)
+                        }
+                    } else {
                         WholeRecordCoding.put(
                             dht = transportClient,
-                            frame = extraFrameCopy,
-                            baseTarget = extraTargetCopy,
-                            baseSeed = extraSeedCopy,
+                            frame = frameCopy,
+                            baseTarget = target0Copy,
+                            baseSeed = edPrivateKeySeedCopy,
                             seq = extraSeq,
                             dataShards = coding.dataShards,
                             totalShards = coding.totalShards,
                             packetType = org.pqchat.dht.network.transport.TransportPacketType.HANDSHAKE
                         )
+                        if (extraTargetCopy != null && extraSeedCopy != null && extraFrameCopy != null) {
+                            WholeRecordCoding.put(
+                                dht = transportClient,
+                                frame = extraFrameCopy,
+                                baseTarget = extraTargetCopy,
+                                baseSeed = extraSeedCopy,
+                                seq = extraSeq,
+                                dataShards = coding.dataShards,
+                                totalShards = coding.totalShards,
+                                packetType = org.pqchat.dht.network.transport.TransportPacketType.HANDSHAKE
+                            )
+                        }
                     }
                     org.pqchat.dht.debug.SecureLog.i("BobHandshake", "Background extra republish #${idx + 1} sent")
                 }

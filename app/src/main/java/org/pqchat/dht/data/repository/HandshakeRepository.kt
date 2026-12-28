@@ -231,6 +231,7 @@ internal class HandshakeRepository(
                 try {
                     for (delayMs in listOf(1500L, 4000L)) {
                         delay(delayMs)
+                        if (ctx.isStrictPoissonShaping()) break
                         if (ctx.pendingRekeyOfferDao?.getPendingOffer(contactId) == null) break
                         ctx.putCodedRecord(
                             target = nextTarget,
@@ -353,6 +354,7 @@ internal class HandshakeRepository(
                         try {
                             for (delayMs in listOf(1500L, 4000L)) {
                                 delay(delayMs)
+                                if (ctx.isStrictPoissonShaping()) break
                                 ctx.putCodedRecord(
                                     target = outSlot.target,
                                     frame = respFrame,
@@ -456,14 +458,33 @@ internal class HandshakeRepository(
             if (attempt < attempts - 1) {
                 ctx.pendingRekeyOfferFrames[contactId]?.let { offer ->
                     try {
-                        ctx.putCodedRecord(
-                            target = offer.target,
-                            frame = offer.frame,
-                            seq = DhtClient.DEFAULT_MUTABLE_SEQ,
-                            seed = offer.edSeed,
-                            skipLocalStore = contactId == ChatRepository.SELF_CONTACT_ID
-                        )
-                    } catch (_: Exception) {}
+                        if (ctx.isStrictPoissonShaping()) {
+                            if (ctx.queuedRekeyOfferContacts.add(contactId)) {
+                                ctx.enqueueCodedFrame(
+                                    target = offer.target,
+                                    frame = offer.frame,
+                                    seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                                    seed = offer.edSeed,
+                                    skipLocalStore = contactId == ChatRepository.SELF_CONTACT_ID,
+                                    contactId = contactId,
+                                    packetClass = PacketClass.URGENT_CONTROL,
+                                    transportPacketType = TransportPacketType.HANDSHAKE,
+                                    beforeSend = { ctx.pendingRekeyOfferDao.getPendingOffer(contactId) != null },
+                                    onSent = { ctx.queuedRekeyOfferContacts.remove(contactId) }
+                                )
+                            }
+                        } else {
+                            ctx.putCodedRecord(
+                                target = offer.target,
+                                frame = offer.frame,
+                                seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                                seed = offer.edSeed,
+                                skipLocalStore = contactId == ChatRepository.SELF_CONTACT_ID
+                            )
+                        }
+                    } catch (_: Exception) {
+                        ctx.queuedRekeyOfferContacts.remove(contactId)
+                    }
                 }
                 delay(400L)
             }

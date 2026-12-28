@@ -45,7 +45,7 @@ internal class DhtOutboxPublisher(private val ctx: ChatRepositoryContext) {
         val inferredPacketType = when {
             record.id.contains("/vector") || record.id.startsWith("out/") -> TransportPacketType.VECTOR_GRAPHIC
             record.id.contains("/voice") -> TransportPacketType.VOICE_NOTE_LPC10
-            record.id.startsWith("direct-ack/") -> TransportPacketType.COVER_AND_BACKGROUND
+            record.id.startsWith("direct-ack/") || record.id.startsWith("tombstone/") -> TransportPacketType.COVER_AND_BACKGROUND
             else -> TransportPacketType.fromPacketClass(packetClass)
         }
         return OutboundPoissonFrame(
@@ -78,6 +78,14 @@ internal class DhtOutboxPublisher(private val ctx: ChatRepositoryContext) {
             onSent = { sent ->
                 try {
                     if (claimed) {
+                        if (record.id.startsWith("tombstone/")) {
+                            telemetry?.recordPacketEvent(
+                                role = org.pqchat.dht.research.PacketRole.TOMBSTONE_SENT,
+                                target = record.target,
+                                payloadBytes = record.value.raw.size,
+                                success = sent
+                            )
+                        }
                         suspend fun finalizeRecord() {
                             if (!sent) {
                                 if (record.id.startsWith("out/") && record.id.endsWith("/0")) {
@@ -165,7 +173,7 @@ internal class DhtOutboxPublisher(private val ctx: ChatRepositoryContext) {
                     record.value.zeroSensitiveMemory()
                     continue
                 }
-                ctx.outboundPoissonQueue.enqueue(buildFrame(dao, record, synchronizeDbAccess = false))
+                ctx.outboundPoissonQueue.enqueue(buildFrame(dao, record, synchronizeDbAccess = true))
             }
         }
         if (strict) return

@@ -5,6 +5,8 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.pqchat.dht.crypto.CryptoUtils
 import org.pqchat.dht.crypto.Ed25519Engine
 import org.pqchat.dht.data.settings.AttachmentCoding
@@ -61,7 +63,9 @@ class PoissonTrafficGenerator(
     private val strictShapingEnabled: () -> Boolean = { true },
     private val recordCodingProvider: () -> AttachmentCoding = { AttachmentCoding.OFF },
     private val dispatcher: CoroutineDispatcher = Dispatchers.IO,
-    private val clock: () -> Long = { System.currentTimeMillis() }
+    private val clock: () -> Long = { System.currentTimeMillis() },
+    /** Optional suspending hook invoked right before polling queues on each tick to refill due outbox rows. */
+    var onBeforeTickRefill: (suspend () -> Unit)? = null
 ) : java.io.Closeable {
     /**
      * Telemetry event emitted whenever a cover or real outbound packet tick completes.
@@ -94,7 +98,11 @@ class PoissonTrafficGenerator(
     fun areReadReceiptsEnabled(): Boolean =
         readReceiptsEnabledProvider?.invoke() ?: isReadReceiptsEnabled
 
+    /** Returns whether strict Poisson traffic shaping is currently enabled. */
+    fun isStrictShapingActive(): Boolean = strictShapingEnabled()
+
     private val scope = CoroutineScope(dispatcher + SupervisorJob())
+    private val tickMutex = Mutex()
     private val _eventFlow = MutableSharedFlow<CoverEvent>(replay = 50)
 
     /** Shared flow emitting [CoverEvent] records for diagnostics and network visualization. */
@@ -106,6 +114,7 @@ class PoissonTrafficGenerator(
         set(value) {
             if (field != value) {
                 field = value
+                nextScheduledTickAtMs = 0L
                 rescheduleSignal.trySend(Unit)
             }
         }
@@ -113,6 +122,19 @@ class PoissonTrafficGenerator(
     @Volatile
     private var isRunning = false
     private var loopJob: Job? = null
+
+    /** Returns `true` while the background Poisson tick loop is active. */
+    val isLoopRunning: Boolean get() = isRunning
+
+    /** Epoch millisecond deadline for the next scheduled Poisson tick, or `0L` if unscheduled. */
+    @Volatile
+    var nextScheduledTickAtMs: Long = 0L
+        private set
+
+    /** Epoch millisecond timestamp when the most recent tick finished executing, or `0L` if none. */
+    @Volatile
+    var lastTickCompletedAtMs: Long = 0L
+        private set
 
     private val rescheduleSignal = Channel<Unit>(Channel.CONFLATED)
 
@@ -135,14 +157,56 @@ class PoissonTrafficGenerator(
      * 3. Priority 3: Crowdsourced third-party BEP 44 republish from BlindRepublishPool (CROWD_REPUBLISH).
      * 4. Priority 4 (Fallback): Synthetic CSPRNG dummy decoy packet (COVER_DUMMY_SENT).
      */
-    suspend fun processCoverTrafficTick(delayMs: Long = 0L): CoverEvent {
+    suspend fun processCoverTrafficTick(delayMs: Long = 0L): CoverEvent = tickMutex.withLock {
+        val event = executeCoverTrafficTickLocked(delayMs)
+        if (isRunning) {
+            nextScheduledTickAtMs = clock() + computeNextIntervalMs()
+            rescheduleSignal.trySend(Unit)
+        }
+        event
+    }
+
+    /**
+     * Executes a single scheduled tick only when [nextScheduledTickAtMs] has elapsed (or is unset),
+     * preventing background workers and Doze alarms from injecting extra writes between Poisson ticks.
+     *
+     * @param nowMs Current epoch timestamp in milliseconds used to check the scheduled deadline.
+     * @return The emitted [CoverEvent], or `null` if the next tick is not yet due or emission is blocked.
+     */
+    suspend fun processScheduledTickIfDue(nowMs: Long = clock()): CoverEvent? = tickMutex.withLock {
+        if (org.pqchat.dht.crypto.KeystoreCrypto.isMasterKeyWiped() ||
+            dhtLeafNode.torTransportMode == org.pqchat.dht.dht.leaf.TorTransportMode.BLOCKED_ERROR
+        ) {
+            return@withLock null
+        }
+        val deadline = nextScheduledTickAtMs
+        if (deadline > 0L && nowMs < deadline) {
+            return@withLock null
+        }
+        val elapsedDelayMs = if (lastTickCompletedAtMs > 0L) (nowMs - lastTickCompletedAtMs).coerceAtLeast(0L) else 0L
+        val event = executeCoverTrafficTickLocked(elapsedDelayMs)
+        if (isRunning || deadline > 0L) {
+            nextScheduledTickAtMs = clock() + computeNextIntervalMs()
+            rescheduleSignal.trySend(Unit)
+        }
+        event
+    }
+
+    private suspend fun executeCoverTrafficTickLocked(delayMs: Long): CoverEvent {
         if (org.pqchat.dht.crypto.KeystoreCrypto.isMasterKeyWiped() ||
             dhtLeafNode.torTransportMode == org.pqchat.dht.dht.leaf.TorTransportMode.BLOCKED_ERROR
         ) {
             return CoverEvent(clock(), "", delayMs / 1000.0, payloadSize = 0, success = false)
         }
 
-        if (!strictShapingEnabled()) {
+        try {
+            onBeforeTickRefill?.invoke()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {}
+
+        val strict = strictShapingEnabled()
+        if (!strict) {
             val coding = recordCodingProvider()
             if (coding != AttachmentCoding.OFF) {
                 val pendingAck = pendingAckQueue.poll()
@@ -159,7 +223,9 @@ class PoissonTrafficGenerator(
                             messageId = pendingAck.messageId,
                             seqNum = pendingAck.seqNum,
                             readBaseSeq = if (receiptsEnabled) pendingAck.readBaseSeq else null,
-                            readSeqBitmap = if (receiptsEnabled) pendingAck.readSeqBitmap else 0L
+                            readSeqBitmap = if (receiptsEnabled) pendingAck.readSeqBitmap else 0L,
+                            selectiveAckBaseSeq = pendingAck.selectiveAckBaseSeq,
+                            selectiveAckBitmap = pendingAck.selectiveAckBitmap
                         )
                     } finally {
                         pendingAck.zeroSensitiveMemory()
@@ -206,6 +272,7 @@ class PoissonTrafficGenerator(
                         payloadSize = ackPayload.size,
                         success = ok
                     )
+                    lastTickCompletedAtMs = event.timestamp
                     _eventFlow.emit(event)
                     return event
                 }
@@ -322,25 +389,39 @@ class PoissonTrafficGenerator(
             null
         }
 
-        val queuedFrame = if (strictShapingEnabled()) {
-            outboundPoissonQueue.poll(coverProvider)
-        } else {
-            outboundPoissonQueue.pollTickOnly()
+        var outboundFrame: OutboundPoissonFrame? = null
+        var skips = 0
+        while (outboundFrame == null && skips < MAX_CANCELED_SKIPS) {
+            val candidate = if (strict) {
+                outboundPoissonQueue.poll(coverProvider)
+            } else {
+                outboundPoissonQueue.pollTickOnly()
+            }
+            if (candidate == null) {
+                break
+            } else if (candidate.beforeSend?.invoke() == false) {
+                try {
+                    candidate.onSent?.invoke(false)
+                } finally {
+                    candidate.sk.fill(0)
+                }
+                skips++
+            } else {
+                outboundFrame = candidate
+            }
         }
-        val queueDelayNanos = queuedFrame?.enqueuedAtNanos?.let { System.nanoTime() - it }
-        val outboundFrame = queuedFrame ?: coverProvider()
+        if (outboundFrame == null) {
+            outboundFrame = coverProvider()
+        }
+        val queueDelayNanos = outboundFrame?.enqueuedAtNanos?.let { System.nanoTime() - it }
         val event = if (outboundFrame != null) {
             val tStart = clock()
-            if (outboundFrame.beforeSend?.invoke() == false) {
-                outboundFrame.onSent?.invoke(false)
-                outboundFrame.sk.fill(0)
-                return emitDummyCover(delayMs).also { fallback ->
-                    if (fallback.payloadSize > 0) _eventFlow.emit(fallback)
-                }
-            }
             var ok = false
             try {
-                ok = dhtLeafNode.putScheduledFrame(outboundFrame.copy(beforeSend = null))
+                ok = dhtLeafNode.putScheduledFrame(
+                    frame = outboundFrame.copy(beforeSend = null),
+                    uniformCoverTransport = strict
+                )
             } finally {
                 outboundFrame.sk.fill(0)
                 outboundFrame.onSent?.invoke(ok)
@@ -390,6 +471,7 @@ class PoissonTrafficGenerator(
             emitDummyCover(delayMs)
         }
         if (event.payloadSize > 0) {
+            lastTickCompletedAtMs = event.timestamp
             if (org.pqchat.dht.BuildConfig.DEBUG) {
                 val category = when {
                     event.isAck -> org.pqchat.dht.debug.MessageDebugLogger.TrafficPacketCategory.COVER_ACK
@@ -423,13 +505,9 @@ class PoissonTrafficGenerator(
         if (canaryFrame != null) {
             val tStart = clock()
             val ok = try {
-                dhtLeafNode.putMutable(
-                    target = canaryFrame.target,
-                    v = canaryFrame.payload,
-                    seq = canaryFrame.seq,
-                    salt = canaryFrame.salt,
-                    sk = canaryFrame.sk,
-                    skipLocalStore = canaryFrame.skipLocalStore
+                dhtLeafNode.putScheduledFrame(
+                    frame = canaryFrame,
+                    uniformCoverTransport = strictShapingEnabled()
                 )
             } finally {
                 canaryFrame.sk.fill(0)
@@ -505,7 +583,15 @@ class PoissonTrafficGenerator(
 
         loopJob = scope.launch {
             while (isRunning) {
-                val delayMs = computeNextIntervalMs()
+                val delayMs = tickMutex.withLock {
+                    val now = clock()
+                    val existing = nextScheduledTickAtMs
+                    if (existing > now) {
+                        (existing - now).coerceAtLeast(1L)
+                    } else {
+                        computeNextIntervalMs().also { nextScheduledTickAtMs = now + it }
+                    }
+                }
                 val sleepStartMs = clock()
                 val rescheduled = withTimeoutOrNull(delayMs) {
                     rescheduleSignal.receive()
@@ -517,7 +603,14 @@ class PoissonTrafficGenerator(
                 val jitterMs = (actualDelayMs - delayMs).coerceAtLeast(0L)
 
                 try {
-                    val event = processCoverTrafficTick(delayMs)
+                    val event = tickMutex.withLock {
+                        if (!isRunning || clock() < nextScheduledTickAtMs) {
+                            return@withLock null
+                        }
+                        executeCoverTrafficTickLocked(delayMs).also {
+                            nextScheduledTickAtMs = clock() + computeNextIntervalMs()
+                        }
+                    } ?: continue
                     if (event.payloadSize == 0) continue
                     val telemetry = researchTelemetryProvider?.invoke()
                     if (telemetry?.isSamplingNetwork == true) {
@@ -546,6 +639,7 @@ class PoissonTrafficGenerator(
         loopJob?.cancel()
         loopJob = null
         scope.coroutineContext.cancelChildren()
+        nextScheduledTickAtMs = 0L
         rescheduleSignal.tryReceive()
     }
 
@@ -562,13 +656,20 @@ class PoissonTrafficGenerator(
 
     /**
      * Immediately triggers processing of a pending cover traffic tick (e.g. when Tor connection is established).
+     * Under Strict Poisson shaping this is a no-op unless [allowDuringStrictShaping] is explicitly `true`
+     * (reserved for the one-shot emergency duress safety canary before permanent pause).
      */
-    fun triggerImmediateTick() {
+    fun triggerImmediateTick(allowDuringStrictShaping: Boolean = false) {
         if (!isRunning || org.pqchat.dht.crypto.KeystoreCrypto.isMasterKeyWiped()) return
+        if (!allowDuringStrictShaping && strictShapingEnabled()) return
         scope.launch {
             try {
                 processCoverTrafficTick(0L)
             } catch (_: Exception) {}
         }
+    }
+
+    private companion object {
+        const val MAX_CANCELED_SKIPS = 64
     }
 }

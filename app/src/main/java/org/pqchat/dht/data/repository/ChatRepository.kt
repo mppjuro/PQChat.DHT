@@ -444,7 +444,9 @@ class ChatRepository(
         /** Timestamp in epoch milliseconds of the most recent retransmission attempt. */
         var lastRepublishedTimestamp: Long = 0L,
         /** Number of retransmission attempts performed so far. */
-        var currentAttempts: Int = 0
+        var currentAttempts: Int = 0,
+        /** Highest BEP-44 sequence number successfully published for this control slot. */
+        @Volatile var maxPublishedSeq: Long = DhtClient.DEFAULT_MUTABLE_SEQ
     )
 
     /**
@@ -818,7 +820,10 @@ class ChatRepository(
     internal suspend fun flushOutboundPoissonQueueOnChanges(strictShapingEnabled: StateFlow<Boolean>) {
         combine(strictShapingEnabled, outboundPoissonQueue.enqueueCount) { enabled, _ -> enabled }
             .collect { enabled ->
-                if (!enabled) flushOutboundPoissonQueue()
+                if (!enabled) {
+                    flushOutboundPoissonQueue()
+                    publishPendingDhtWrites()
+                }
             }
     }
     /** Executes a single constant-size stratified polling cycle across contacts, groups, ACKs, and decoys. */

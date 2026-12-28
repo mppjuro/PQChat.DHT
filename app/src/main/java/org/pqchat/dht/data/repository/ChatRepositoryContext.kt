@@ -37,6 +37,7 @@ import org.pqchat.dht.data.db.PollDao
 import org.pqchat.dht.data.db.SkippedKeyDao
 import org.pqchat.dht.data.settings.AppSettingsManager
 import org.pqchat.dht.data.settings.AttachmentCoding
+import org.pqchat.dht.data.settings.DefaultRepublishConfig
 import org.pqchat.dht.dht.bencode.Bencode
 import org.pqchat.dht.dht.leaf.DhtClient
 import org.pqchat.dht.dht.leaf.DhtLeafNode
@@ -47,6 +48,7 @@ import org.pqchat.dht.protocol.CoverAckProtocol
 import org.pqchat.dht.protocol.KeyRevocationManager
 import org.pqchat.dht.protocol.RatchetChain
 import org.pqchat.dht.protocol.WholeRecordCoding
+import org.pqchat.dht.research.PacketRole
 import org.pqchat.dht.research.ResearchTelemetryManager
 import org.pqchat.dht.traffic.BlindRepublishPool
 import org.pqchat.dht.traffic.DecoyTargetPool
@@ -268,6 +270,15 @@ internal class ChatRepositoryContext(
 
     /** Group control actions deferred per contact until an active PQC rekey completes. */
     val deferredGroupControls = ConcurrentHashMap<String, CopyOnWriteArrayList<DeferredGroupControlAction>>()
+
+    /** Task IDs of pending group control frames currently queued for strict-Poisson retransmission. */
+    val queuedGroupControlRetransmits: MutableSet<Long> = ConcurrentHashMap.newKeySet()
+
+    /** Contact IDs whose pending rekey offer frame is currently queued for strict-Poisson retry. */
+    val queuedRekeyOfferContacts: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    /** Target hex keys of recent group outbound frames currently queued for strict-Poisson republish. */
+    val queuedGroupFrameRepublishes: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
     /** Group IDs whose initial creation and invite fan-out are currently executing. */
     val activeGroupCreations: MutableSet<String> = ConcurrentHashMap.newKeySet()
@@ -504,10 +515,76 @@ internal class ChatRepositoryContext(
         seq: Long,
         seed: ByteArray,
         skipLocalStore: Boolean = true,
-        coding: AttachmentCoding = currentRecordCoding()
+        coding: AttachmentCoding = currentRecordCoding(),
+        recordTelemetry: Boolean = false
     ): Boolean {
-        if (coding.totalShards == 1) {
-            return dhtLeafNode.putMutable(
+        if (isStrictPoissonShaping()) {
+            val now = System.currentTimeMillis()
+            val shards = WholeRecordCoding.tombstones(target, seed, seq, coding.totalShards)
+            return try {
+                val db = database
+                if (db != null) {
+                    val records = shards.map { shard ->
+                        DhtOutboxRecord.signed(
+                            id = "tombstone/${CryptoUtils.toHex(shard.target)}/$seq/${shard.index}",
+                            messageId = null,
+                            target = shard.target,
+                            value = shard.value,
+                            seq = shard.seq,
+                            seed = shard.signingSeed,
+                            packetClass = PacketClass.BACKGROUND_COVER.name,
+                            nextAttemptAt = now,
+                            deadline = now + DefaultRepublishConfig.MAX_TTL,
+                            remainingAttempts = 3
+                        )
+                    }
+                    db.dhtOutboxDao().insertAllIgnoreConflicts(records)
+                    outboxPublisher.pushDue()
+                } else {
+                    for (shard in shards) {
+                        val pair = Ed25519Engine.generateKeyPairFromSeed(shard.signingSeed)
+                        val sig = try {
+                            Ed25519Engine.sign(
+                                shard.signingSeed,
+                                Bencode.encodeBep44SignData(shard.value, shard.seq, null)
+                            )
+                        } finally {
+                            pair.seed.fill(0)
+                        }
+                        val isPrimaryShard = shard.index == 0
+                        outboundPoissonQueue.enqueue(
+                            OutboundPoissonFrame(
+                                target = shard.target.copyOf(),
+                                payload = shard.value.copyOf(),
+                                seq = shard.seq,
+                                salt = null,
+                                sk = ByteArray(0),
+                                skipLocalStore = skipLocalStore,
+                                packetClass = PacketClass.BACKGROUND_COVER,
+                                preSignedPublicKey = pair.publicKey,
+                                preSignedSig = sig,
+                                transportPacketType = TransportPacketType.COVER_AND_BACKGROUND,
+                                onSent = { ok ->
+                                    if (recordTelemetry && isPrimaryShard) {
+                                        researchTelemetry?.recordPacketEvent(
+                                            role = PacketRole.TOMBSTONE_SENT,
+                                            target = target,
+                                            payloadBytes = BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES,
+                                            success = ok
+                                        )
+                                    }
+                                }
+                            )
+                        )
+                    }
+                }
+                true
+            } finally {
+                shards.forEach { it.close() }
+            }
+        }
+        val ok = if (coding.totalShards == 1) {
+            dhtLeafNode.putMutable(
                 target = target,
                 v = BinaryFrameCodec.createTombstonePayload(),
                 seq = seq,
@@ -515,32 +592,42 @@ internal class ChatRepositoryContext(
                 sk = seed,
                 skipLocalStore = skipLocalStore
             )
-        }
-        val shards = WholeRecordCoding.tombstones(target, seed, seq, coding.totalShards)
-        return try {
-            coroutineScope {
-                shards.map { shard ->
-                    async {
-                        try {
-                            dhtLeafNode.putMutable(
-                                target = shard.target,
-                                v = shard.value,
-                                seq = shard.seq,
-                                salt = null,
-                                sk = shard.signingSeed,
-                                skipLocalStore = skipLocalStore
-                            )
-                        } catch (error: kotlinx.coroutines.CancellationException) {
-                            throw error
-                        } catch (_: Exception) {
-                            false
+        } else {
+            val shards = WholeRecordCoding.tombstones(target, seed, seq, coding.totalShards)
+            try {
+                coroutineScope {
+                    shards.map { shard ->
+                        async {
+                            try {
+                                dhtLeafNode.putMutable(
+                                    target = shard.target,
+                                    v = shard.value,
+                                    seq = shard.seq,
+                                    salt = null,
+                                    sk = shard.signingSeed,
+                                    skipLocalStore = skipLocalStore
+                                )
+                            } catch (error: kotlinx.coroutines.CancellationException) {
+                                throw error
+                            } catch (_: Exception) {
+                                false
+                            }
                         }
-                    }
-                }.awaitAll().any { it }
+                    }.awaitAll().any { it }
+                }
+            } finally {
+                shards.forEach { it.close() }
             }
-        } finally {
-            shards.forEach { it.close() }
         }
+        if (recordTelemetry) {
+            researchTelemetry?.recordPacketEvent(
+                role = PacketRole.TOMBSTONE_SENT,
+                target = target,
+                payloadBytes = BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES,
+                success = ok
+            )
+        }
+        return ok
     }
 
     /**
@@ -715,6 +802,7 @@ internal class ChatRepositoryContext(
         isCoverAck: Boolean = false,
         coding: AttachmentCoding = currentRecordCoding(),
         transportPacketType: TransportPacketType = TransportPacketType.fromPacketClass(packetClass),
+        beforeSend: (suspend () -> Boolean)? = null,
         onSent: (suspend (success: Boolean) -> Unit)? = null
     ) {
         if (coding.totalShards == 1) {
@@ -732,6 +820,7 @@ internal class ChatRepositoryContext(
                     packetClass = packetClass,
                     isCoverAck = isCoverAck,
                     transportPacketType = transportPacketType,
+                    beforeSend = beforeSend,
                     onSent = onSent
                 )
             )
@@ -772,6 +861,7 @@ internal class ChatRepositoryContext(
                         preSignedPublicKey = pair.publicKey,
                         preSignedSig = sig,
                         transportPacketType = transportPacketType,
+                        beforeSend = beforeSend,
                         onSent = { ok ->
                             if (ok) {
                                 decoyTargetPool.registerPopulatedTarget(shard.target)
@@ -872,6 +962,9 @@ internal class ChatRepositoryContext(
         pendingRekeyOfferFrames.values.forEach { it.edSeed.fill(0) }
         pendingRekeyOfferFrames.clear()
         deferredGroupControls.clear()
+        queuedGroupControlRetransmits.clear()
+        queuedRekeyOfferContacts.clear()
+        queuedGroupFrameRepublishes.clear()
         pendingEarlyGroupControls.clear()
         pendingPostUnlockGroupKeyRelays.clear()
         pendingPostUnlockGroupLeaveRotations.clear()

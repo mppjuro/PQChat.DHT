@@ -329,7 +329,7 @@ internal class MediaTransferRepository(
             var allSucceeded = true
             val segmentDurationMs = (durationMs / totalSegments).coerceAtLeast(1)
             val dualClient = ctx.dhtLeafNode as? DualStackDhtClient
-            val useBatchDirectDispatch = dualClient != null && (!ctx.isStrictPoissonShaping() || isSelf) && !ctx.isRecordCodingEnabled()
+            val useBatchDirectDispatch = dualClient != null && !ctx.isStrictPoissonShaping() && !ctx.isRecordCodingEnabled()
             val preparedBatch = if (useBatchDirectDispatch) ArrayList<SignedFrameUnit>(totalSegments) else null
             val seedsToZero = if (useBatchDirectDispatch) ArrayList<ByteArray>(totalSegments) else null
 
@@ -369,7 +369,7 @@ internal class MediaTransferRepository(
                 currentCounter++
                 currentChainKey = slot.nextChainKey
 
-                if (ctx.isStrictPoissonShaping() && !isSelf) {
+                if (ctx.isStrictPoissonShaping()) {
                     ctx.enqueueCodedFrame(
                         target = slot.target,
                         frame = frame,
@@ -438,7 +438,7 @@ internal class MediaTransferRepository(
                 chainKeyOut = currentChainKey
             )
 
-            if (!ctx.isStrictPoissonShaping() || isSelf) {
+            if (!ctx.isStrictPoissonShaping()) {
                 if (allSucceeded) {
                     ctx.messageDao.updateStatus(msgId, if (isSelf) "SENT_DHT" else "PENDING_DELIVERY")
                 } else {
@@ -1064,11 +1064,15 @@ internal class MediaTransferRepository(
                     ackRatchetKey = slot.msgKey
                 ))
                 val shards = if (plan != null) {
-                    ChunkingEngine.splitCoded(bytes, plan, slot, contact.counterIn, contact.outboundDirection)
+                    ChunkingEngine.splitCoded(bytes, plan, slot, contact.receivedBitmapBase, contact.outboundDirection)
                 } else {
                     ChunkingEngine.splitData(
-                        bytes, slot.edPrivateKeySeed, slot.msgKey,
-                        seq and 0xFFFF, contact.counterIn and 0xFFFF, contact.outboundDirection
+                        bytes,
+                        slot.edPrivateKeySeed,
+                        slot.msgKey,
+                        seq and 0xFFFF,
+                        contact.receivedBitmapBase and 0xFFFF,
+                        contact.outboundDirection
                     )
                 }
                 val deadline = now + if (requirePoisson || ctx.isStrictPoissonShaping()) {

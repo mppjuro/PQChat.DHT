@@ -70,7 +70,11 @@ class AdaptivePollingManager(
         if (isFastMode || org.pqchat.dht.crypto.KeystoreCrypto.isMasterKeyWiped()) return
         val tg = trafficGenerator
         if (tg != null) {
-            tg.processCoverTrafficTick()
+            if (tg.isStrictShapingActive() && (tg.isLoopRunning || tg.nextScheduledTickAtMs > 0L)) {
+                tg.processScheduledTickIfDue()
+            } else {
+                tg.processCoverTrafficTick()
+            }
             return
         }
         val customHook = onCoverTrafficTick
