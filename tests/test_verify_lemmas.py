@@ -90,6 +90,7 @@ class TestVerifyLemmas(unittest.TestCase):
             "RESULT not attacker(secret_introducer_card[]) is true.",
             "RESULT not attacker(secret_introducer_seed_C[]) is true.",
             "RESULT inj-event(AliceAcceptedIntroducer(a,ck,cx,sc)) ==> inj-event(BobIntroducedContact(a,ck,cx,sc)) is true.",
+            "RESULT event(BobAcceptedHybridRevocation(edPk,sqiPk,revEp,newEp,newPkHash)) ==> event(AliceIssuedHybridRevocation(edPk,sqiPk,revEp,newEp,newPkHash)) is true.",
             "=== MODEL: pqchat_unlinkability.pv ===",
             "RESULT Observational equivalence is true.",
         ])
