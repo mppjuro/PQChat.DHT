@@ -154,21 +154,23 @@ class AcvpVectorsAndKeyRevocationTest {
         val bobXPubBytes = hexToBytes("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f")
         val ssEcdhJdk = jdkSunEcX25519(bobXPrivBytes, aliceKp.x25519PublicKey)
 
-        val hybridInfo = "Hybrid_X25519_MLKEM512_v2".toByteArray(Charsets.UTF_8)
+        val combinedCt = mlKemEnc.ciphertext + bobXPubBytes
+        assertEquals(HybridKemEngine.HYBRID_CIPHERTEXT_SIZE, combinedCt.size)
+        val transcriptPkCt = aliceKp.combinedPublicKey + combinedCt
+        val hybridInfo = "Hybrid_X25519_MLKEM512_v3".toByteArray(Charsets.UTF_8) + CryptoUtils.sha256(transcriptPkCt)
         val bobCombinedSecret = independentHkdfSha512(
             salt = ssEcdhJdk,
             ikm = mlKemEnc.sharedSecret,
             info = hybridInfo,
             length = 32
         )
-        val combinedCt = mlKemEnc.ciphertext + bobXPubBytes
-        assertEquals(HybridKemEngine.HYBRID_CIPHERTEXT_SIZE, combinedCt.size)
 
         // Alice decapsulates with PQChat's HybridKemEngine
         val aliceCombinedSecret = HybridKemEngine.decapsulate(
             mlKemPrivateKey = aliceKp.mlKemPrivateKey,
             x25519PrivateKey = aliceKp.x25519PrivateKey,
-            combinedCiphertext = combinedCt
+            combinedCiphertext = combinedCt,
+            combinedPublicKey = aliceKp.combinedPublicKey
         )
         assertArrayEquals(
             "Hybrid shared secret must match byte-for-byte between Bouncy Castle and independent JDK SunEC+JCA",
@@ -180,6 +182,59 @@ class AcvpVectorsAndKeyRevocationTest {
         val transcriptAlice = CryptoUtils.sha256(aliceKp.combinedPublicKey + combinedCt + initSeed + aliceCombinedSecret)
         val transcriptBob = CryptoUtils.sha256(aliceKp.combinedPublicKey + combinedCt + initSeed + bobCombinedSecret)
         assertArrayEquals("Hybrid handshake transcript hash mismatch", transcriptBob, transcriptAlice)
+
+        // Mismatched combinedPublicKey supplied to decapsulate must be rejected
+        val wrongPk = aliceKp.combinedPublicKey.copyOf().also { it[0] = (it[0].toInt() xor 0x01).toByte() }
+        assertThrows(IllegalArgumentException::class.java) {
+            HybridKemEngine.decapsulate(
+                mlKemPrivateKey = aliceKp.mlKemPrivateKey,
+                x25519PrivateKey = aliceKp.x25519PrivateKey,
+                combinedCiphertext = combinedCt,
+                combinedPublicKey = wrongPk
+            )
+        }
+    }
+
+    @Test
+    fun `HybridKemEngine rejects all RFC 7748 low-order X25519 points and binds (pk, ct) into combiner`() {
+        // Canonical RFC 7748 Section 6.1 small-order u-coordinates (plus non-canonical equivalents)
+        val lowOrderPoints = listOf(
+            "0000000000000000000000000000000000000000000000000000000000000000", // 0
+            "0100000000000000000000000000000000000000000000000000000000000000", // 1
+            "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800", // order 8
+            "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157", // order 8
+            "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", // p - 1
+            "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", // p (mod p = 0)
+            "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"  // p + 1 (mod p = 1)
+        ).map { hexToBytes(it) }
+
+        val validKp = HybridKemEngine.generateKeyPair()
+        val encValid = HybridKemEngine.encapsulate(validKp.combinedPublicKey)
+        try {
+            for ((idx, badPoint) in lowOrderPoints.withIndex()) {
+                val badPk = validKp.combinedPublicKey.copyOf()
+                System.arraycopy(badPoint, 0, badPk, MLKemEngine.PUBLIC_KEY_SIZE, 32)
+                assertThrows("encapsulate must reject low-order point #$idx", IllegalArgumentException::class.java) {
+                    HybridKemEngine.encapsulate(badPk)
+                }
+
+                val badCt = encValid.combinedCiphertext.copyOf()
+                System.arraycopy(badPoint, 0, badCt, MLKemEngine.CIPHERTEXT_SIZE, 32)
+                assertThrows("decapsulate must reject low-order point #$idx", IllegalArgumentException::class.java) {
+                    HybridKemEngine.decapsulate(validKp.mlKemPrivateKey, validKp.x25519PrivateKey, badCt)
+                }
+            }
+
+            // Changing pk or ct changes buildCombinerInfo digest
+            val infoBase = HybridKemEngine.buildCombinerInfo(validKp.combinedPublicKey, encValid.combinedCiphertext)
+            val alteredPk = validKp.combinedPublicKey.copyOf().also { it[10] = (it[10].toInt() xor 0x80).toByte() }
+            val alteredCt = encValid.combinedCiphertext.copyOf().also { it[10] = (it[10].toInt() xor 0x80).toByte() }
+            assertFalse(infoBase.contentEquals(HybridKemEngine.buildCombinerInfo(alteredPk, encValid.combinedCiphertext)))
+            assertFalse(infoBase.contentEquals(HybridKemEngine.buildCombinerInfo(validKp.combinedPublicKey, alteredCt)))
+        } finally {
+            validKp.wipe()
+            encValid.wipe()
+        }
     }
 
     @Test

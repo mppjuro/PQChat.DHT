@@ -1,16 +1,16 @@
 {
   "overall_status": "PASS",
   "models_count": 10,
-  "total_lemmas": 64,
-  "passed_lemmas": 64,
+  "total_lemmas": 66,
+  "passed_lemmas": 66,
   "failed_lemmas": 0,
   "models": [
     {
       "model": "pqchat_protocol.pv",
       "title": "Unified Protocol (Hybrid KEM, SAS, Cover ACKs, Resync, SQIsign)",
       "status": "PASS",
-      "total_lemmas": 26,
-      "passed_lemmas": 26,
+      "total_lemmas": 27,
+      "passed_lemmas": 27,
       "failed_lemmas": 0,
       "reachability_checks_passed": 0,
       "control_falsifications_passed": 0,
@@ -21,6 +21,8 @@
         "BinaryFrameCodec.kt::packIntroducerQrPayload/unpackIntroducerQrPayload",
         "HandshakeRepository.kt::pollRatchetResyncFallbackInternal",
         "BinaryFrameCodec.kt::encodeTextMessage/readTextSignature",
+        "BinaryFrameCodec.kt::encodeKeyRevocationV2/verifyKeyRevocationSignature",
+        "KeyRevocationManager.kt::registerHybridRecoveryBinding/completePendingEpochTransition",
         "DurableDirectDelivery.kt::storeIncomingText"
       ],
       "jvm_tests": [
@@ -28,7 +30,9 @@
         "CryptoEngineTest",
         "CoverTrafficAckTest",
         "ChatRepositoryRekeyIntegrationTest",
-        "SqiSignEngineTest"
+        "SqiSignEngineTest",
+        "SqiSignKatAndRevocationV2Test",
+        "KeyRevocationV2PersistenceAndRsTest"
       ],
       "observer_assumptions": "Active Dolev-Yao network adversary on public DHT; out-of-band SAS and Bob<->Charlie QR channels; symbolic timing abstraction.",
       "timing_experiment": "docs/measurements/blinded_private_dht_experiment.md",
@@ -56,19 +60,20 @@
     },
     {
       "model": "pqchat_post_compromise.pv",
-      "title": "Post-Compromise Security (PCS) via 50-Message Hybrid KEM Rekey",
+      "title": "Post-Compromise Security (PCS) via 50-Message Hybrid KEM Rekey & Key Confirmation",
       "status": "PASS",
-      "total_lemmas": 2,
-      "passed_lemmas": 2,
+      "total_lemmas": 3,
+      "passed_lemmas": 3,
       "failed_lemmas": 0,
       "reachability_checks_passed": 0,
       "control_falsifications_passed": 0,
       "kotlin_functions": [
-        "RekeyCoordinator.kt::createRekeyOffer/processOfferAndCreateResponse/processResponse",
-        "HybridKemEngine.kt::encapsulate"
+        "RekeyCoordinator.kt::createRekeyOffer/processOfferAndCreateResponse/processResponse/buildRekeyTranscript",
+        "HybridKemEngine.kt::encapsulate/decapsulate/buildCombinerInfo"
       ],
       "jvm_tests": [
-        "ChatRepositoryRekeyIntegrationTest"
+        "ChatRepositoryRekeyIntegrationTest",
+        "SqiSignKatAndRevocationV2Test"
       ],
       "observer_assumptions": "Adversary compromised prior ratchet state but cannot forge fresh ephemeral X25519+ML-KEM-512 randomness.",
       "timing_experiment": "docs/measurements/blinded_private_dht_experiment.md",

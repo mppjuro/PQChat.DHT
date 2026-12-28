@@ -219,18 +219,17 @@ When $Counter_{out} > 0$ and $Counter_{out} \equiv 0 \pmod{50}$:
 * Securely stores $sk_{new}$ in the database (encrypted with Android Keystore) as a `PendingRekeyOfferEntity`.
 * Transmits a Type `0x03` packet containing $RekeyEpoch$ and $pk_{new}$ ($832\text{ B}$: 800 B ML-KEM-512 + 32 B X25519).
 
-### 6.2. Type 0x04: PQC Rekey Response
-* Upon receiving the offer, the recipient executes `Encapsulate(pk_new)`, obtaining $(SS_{rekey}, ct_{rekey})$.
-* Immediately injects the new shared secret into their incoming chain:
+### 6.2. Type 0x04: PQC Rekey Response & Key Confirmation
+* Both `HybridKemEngine.encapsulate` and `HybridKemEngine.decapsulate` reject low-order X25519 public keys yielding an all-zero shared secret in constant time (RFC 7748 Section 6.1) and bind `SHA-256(pk_hybrid || ct_hybrid)` into the HKDF combiner label `"Hybrid_X25519_MLKEM512_v3"`.
+* Upon receiving the offer, the recipient executes `Encapsulate(pk_new)`, computes the rekey transcript hash `SHA-256("PQChat_Rekey_Transcript_v1" || epoch(8B BE) || pk_new || ct_rekey)`, and derives both the bound secret `SS_rekey` (`"PQChat_Rekey_SS_v1"`) and a 32-byte key-confirmation tag (`"PQChat_Rekey_KeyConfirm_v1"`).
+* Immediately injects the bound shared secret into their incoming chain:
   $$ChainKey_{in} \leftarrow \text{HKDF-Extract}(ChainKey_{in}, SS_{rekey})$$
-* In their return channel, transmits a Type `0x04` packet containing $RekeyEpoch$ and $ct_{rekey}$ ($800\text{ B}$: 768 B ML-KEM-512 + 32 B X25519 eph pk).
+* In their return channel, transmits a Type `0x04` packet containing $RekeyEpoch$ (4 B), $ct_{rekey}$ (800 B: 768 B ML-KEM-512 + 32 B X25519 eph pk), `MAGIC_REKEY_CONFIRM_V1` (`0x5051435F524B4331L`, 8 B), the 32-byte key-confirmation tag, and 15 B random padding (total 859 B inner payload).
 
 ### 6.3. Response Consumption by Initiator
-* The initiator receives the Type `0x04` packet and decapsulates the secret:
-  $$SS_{rekey} \leftarrow \text{Hybrid-KEM.Decapsulate}(sk_{new}, ct_{rekey})$$
-* Injects the secret into their outgoing chain:
-  $$ChainKey_{out} \leftarrow \text{HKDF-Extract}(ChainKey_{out}, SS_{rekey})$$
-* Destroys $sk_{new}$ (zeroing ML-KEM and X25519 private key memory) and deletes the entity from the database.
+* The initiator receives the Type `0x04` packet, decapsulates the raw secret while verifying `pk_new` matches the pending offer's private key pair, recomputes the transcript and expected confirmation tag, and verifies the 32-byte tag in constant time.
+* Missing or invalid confirmation tags throw `SecurityException`, reject the frame, and leave `PendingRekeyOffer` intact in Room so a legitimate response can still arrive.
+* Only after confirmation succeeds does the initiator derive the bound $SS_{rekey}$, inject it into `ChainKey_out`, destroy `sk_new` (zeroing ML-KEM and X25519 private key memory), and delete the pending offer from Room.
 
 ### 6.4. Type 0x0E: Ratchet Resynchronization
 
@@ -521,7 +520,14 @@ An emergency alert can replace a dummy frame in a scheduled `PoissonTrafficGener
 * Fixed 20-byte header (`RATCHET_RESYNC_HEADER_SIZE`): `Version(1B=1) | Flags(1B: 0x01 RESYNC_FLAG_HAS_HYBRID_PK) | ResyncEpoch(4B BE) | SenderCounterOut(4B BE) | ResyncTimestampUtc(8B BE) | HybridPkLen(2B BE)`, followed by optional 832-byte Hybrid KEM public key (`T3_PUBLIC_KEY_SIZE`) and CSPRNG padding to 859 B. Keyed and addressed from `resyncRootKey` per §6.4.
 
 #### Type 0x0F: Decentralized Key Revocation (`TYPE_KEY_REVOCATION`)
-* Fixed 165-byte header (`KEY_REVOCATION_FIXED_HEADER_SIZE`): `Version(1B=1) | Flags(1B: 0x01 REQUIRE_QR_REHANDSHAKE, 0x02 GROUP_SCOPED) | ReasonCode(1B: 0x01..0x04) | RevokedEpoch(8B BE) | RevokedAtTimestampUtc(8B BE) | GroupId(16B) | CompromisedIdentityHash(32B) | OfflineMasterPublicKey(32B) | OfflineMasterSignature(64B) | IdLen(1B) | NoteLen(1B)`, followed by `RevokedIdentifier` (`<=64` B), `Note` (`<=160` B), and CSPRNG padding to 859 B. Signature binds `"PQCHAT_KEY_REVOCATION_FRAME_V1"` over all fields (`BinaryFrameCodec.buildKeyRevocationTranscript`).
+* **Legacy `v1` (`KEY_REVOCATION_VERSION = 0x01`, currently active in production):**
+  * Fixed 165-byte header (`KEY_REVOCATION_FIXED_HEADER_SIZE`): `Version(1B=1) | Flags(1B: 0x01 REQUIRE_QR_REHANDSHAKE, 0x02 GROUP_SCOPED) | ReasonCode(1B: 0x01..0x04) | RevokedEpoch(8B BE) | RevokedAtTimestampUtc(8B BE) | GroupId(16B) | CompromisedIdentityHash(32B) | OfflineMasterPublicKey(32B) | OfflineMasterSignature(64B) | IdLen(1B) | NoteLen(1B)`, followed by `RevokedIdentifier` (`<=64` B), `Note` (`<=160` B), and CSPRNG padding to 859 B. Signature binds `"PQCHAT_KEY_REVOCATION_FRAME_V1"` over all fields (`BinaryFrameCodec.buildKeyRevocationTranscript`).
+* **Hybrid `v2` (`KEY_REVOCATION_VERSION_V2 = 0x02`, Ed25519 + SQIsign Level III — experimental / non-production):**
+  * **NIST Round 3 & library-availability notice:** SQIsign remains an experimental candidate in the NIST Additional Digital Signature Schemes standardization process (Round 3). The latest stable Maven Central release of Bouncy Castle (`org.bouncycastle:bcprov-jdk18on:1.87`) implements **SQIsign v2.0** (`pk=97 B`, `sig=224 B`, `sk=529 B`), whereas **SQIsign 3.0** (`2026-09-01`, `p500_27`, `pk=129 B`, `sig=306 B`, `sk=417 B`) is not yet published in a stable Maven Central release. In accordance with the verified-library policy, `KeyRevocationManager.HYBRID_REVOCATION_V2_PRODUCTION_ENABLED` remains `false`, `KeyRevocationManager.isHybridRevocationV2ProductionReady()` returns `false` on BC 1.87, and production senders remain on `0x0F v1` while `0x0F v2` is exposed strictly via experimental/non-production APIs (`encodeKeyRevocationV2`, `sendHybridKeyRevocationFrameExperimental`).
+  * **Base fixed header (`KEY_REVOCATION_V2_BASE_FIXED_SIZE = 206` B) plus SQIsign fields:** `Version(1B=2) | Flags(1B) | ReasonCode(1B) | CryptoParamVersion(1B: 0x02=v2.0 lvl3, 0x03=v3.0 lvl3) | RevokedEpoch(8B BE) | NewEpoch(8B BE) | RevokedAtTimestampUtc(8B BE) | GroupId(16B) | CompromisedIdentityHash(32B) | NewHybridPkHash(32B) | Ed25519Pk(32B) | Ed25519Sig(64B) | SqiSignRecoveryPk(97B/129B) | SqiSignRecoverySig(224B/306B) | IdLen(1B) | NoteLen(1B)`, followed by `RevokedIdentifier` (`1..64` B), `Note` (`<=160` B for `0x02`, `<=154` B for `0x03`), and CSPRNG padding to exactly 859 B (900 B AEAD frame, 904 B Bencode). Oversized fields are rejected without silent truncation.
+  * **Dual-signature & transcript binding:** Both Ed25519 and SQIsign Level III signatures must verify over `"PQCHAT_KEY_REVOCATION_FRAME_V2"` covering every header and variable field (`BinaryFrameCodec.buildKeyRevocationV2Transcript`). Parameter set `0x03` fails closed (`UNAVAILABLE_SQISIGN_3_0_LIBRARY`) on BC 1.87 without falling back to Ed25519-only verification.
+  * **Separated 832 B key delivery & key-purpose separation:** The 832-byte replacement hybrid public key is transferred separately and verified against the signed 32-byte `NewHybridPkHash` commitment (`completePendingEpochTransition`), enforcing fresh QR/SAS re-verification when `REQUIRE_QR_REHANDSHAKE` is set. SQIsign revocation keys are strictly separated from direct-text signing keys (`direct_signature_keys`) and stored in Room v24 tables `revocation_recovery_bindings` (with `minAcceptedRevocationVersion` anti-downgrade floor and `lastVerifiedRevokedEpoch` watermark) and `local_revocation_keys`, both row-bound with `MAGIC_ROW_BOUND_V2`.
+  * **Direct-text signature versioning:** Legacy `MAGIC_SQISIGN_V1` direct-text messages remain readable under explicit `V2_0_LVL3` verification, and `MAGIC_SQISIGN_V2` carries an explicit 1-byte `SqiSignParamSet` version tag. BEP-44 outer-layer Ed25519 record signatures remain unchanged.
 
 ### 7.5. Cover ACK, Selective Delivery ACK (`PQSA`), and Read-Receipt Protocol (`CoverAckProtocol`)
 * **Contiguous Cumulative `ackNum` (13-Byte Header):** Outgoing 1-on-1 frames populate the 16-bit header field `ackNum = receivedBitmapBase & 0xFFFF` (never `counterIn`). Messages received ahead of an unreceived lookahead gap do not advance `receivedBitmapBase` and therefore never prematurely confirm or tombstone missing earlier slots. Senders resolve 16-bit `ackNum` values using RFC 1982 half-space modular arithmetic (`CoverAckProtocol.resolveCumulativeAckFrontier`), rejecting negative, future, or ambiguous (`> 32768` unacknowledged gap) values. Queued cover ACKs are cancelled only strictly below `receivedBitmapBase`.

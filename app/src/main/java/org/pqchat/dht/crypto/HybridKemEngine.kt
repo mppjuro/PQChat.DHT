@@ -73,7 +73,45 @@ object HybridKemEngine {
      */
     const val SHARED_SECRET_SIZE = 32
 
-    private val HYBRID_KDF_INFO = "Hybrid_X25519_MLKEM512_v2".toByteArray(Charsets.UTF_8)
+    private val HYBRID_KDF_INFO_PREFIX = "Hybrid_X25519_MLKEM512_v3".toByteArray(Charsets.UTF_8)
+
+    /**
+     * Checks whether [bytes] consists exclusively of zero bytes in constant time
+     * (RFC 7748 Section 6.1 low-order curve point rejection).
+     */
+    private fun isAllZero(bytes: ByteArray): Boolean {
+        var acc = 0
+        for (b in bytes) {
+            acc = acc or b.toInt()
+        }
+        return acc == 0
+    }
+
+    /**
+     * Builds the HKDF `info` parameter binding the static combiner version label to
+     * `SHA-256(combinedPublicKey || combinedCiphertext)`.
+     */
+    fun buildCombinerInfo(combinedPublicKey: ByteArray, combinedCiphertext: ByteArray): ByteArray {
+        require(combinedPublicKey.size == HYBRID_PUBLIC_KEY_SIZE) {
+            "Invalid hybrid public key size: ${combinedPublicKey.size}, expected $HYBRID_PUBLIC_KEY_SIZE"
+        }
+        require(combinedCiphertext.size == HYBRID_CIPHERTEXT_SIZE) {
+            "Invalid hybrid ciphertext size: ${combinedCiphertext.size}, expected $HYBRID_CIPHERTEXT_SIZE"
+        }
+        val transcript = ByteArray(HYBRID_PUBLIC_KEY_SIZE + HYBRID_CIPHERTEXT_SIZE)
+        val digest = try {
+            System.arraycopy(combinedPublicKey, 0, transcript, 0, HYBRID_PUBLIC_KEY_SIZE)
+            System.arraycopy(combinedCiphertext, 0, transcript, HYBRID_PUBLIC_KEY_SIZE, HYBRID_CIPHERTEXT_SIZE)
+            CryptoUtils.sha256(transcript)
+        } finally {
+            transcript.fill(0)
+        }
+        return ByteArray(HYBRID_KDF_INFO_PREFIX.size + digest.size).also { out ->
+            System.arraycopy(HYBRID_KDF_INFO_PREFIX, 0, out, 0, HYBRID_KDF_INFO_PREFIX.size)
+            System.arraycopy(digest, 0, out, HYBRID_KDF_INFO_PREFIX.size, digest.size)
+            digest.fill(0)
+        }
+    }
 
     /**
      * Combined post-quantum (ML-KEM-512) and classical (X25519) key pair.
@@ -201,6 +239,7 @@ object HybridKemEngine {
 
     /**
      * Encapsulates a shared secret against a combined recipient public key (832 bytes: 800B ML-KEM + 32B X25519).
+     * Rejects low-order X25519 public keys that yield an all-zero shared secret and binds `(pk, ct)` into HKDF.
      */
     fun encapsulate(
         combinedPublicKey: ByteArray,
@@ -212,55 +251,73 @@ object HybridKemEngine {
 
         val mlKemPk = combinedPublicKey.copyOfRange(0, MLKemEngine.PUBLIC_KEY_SIZE)
         val x25519PkBytes = combinedPublicKey.copyOfRange(MLKemEngine.PUBLIC_KEY_SIZE, HYBRID_PUBLIC_KEY_SIZE)
+        var ssKem: ByteArray? = null
+        var ssEcdh: ByteArray? = null
+        var kdfInfo: ByteArray? = null
 
-        // 1. Post-quantum encapsulation
-        val mlKemResult = MLKemEngine.encapsulate(mlKemPk, random)
-        val ssKem = mlKemResult.sharedSecret
-        val ctKem = mlKemResult.ciphertext
+        return try {
+            // 1. Post-quantum encapsulation
+            val mlKemResult = MLKemEngine.encapsulate(mlKemPk, random)
+            ssKem = mlKemResult.sharedSecret
+            val ctKem = mlKemResult.ciphertext
 
-        // 2. Classical X25519 ephemeral key agreement
-        val xKeyGen = X25519KeyPairGenerator()
-        xKeyGen.init(X25519KeyGenerationParameters(random))
-        val ephPair = xKeyGen.generateKeyPair()
-        val ephPub = (ephPair.public as X25519PublicKeyParameters).encoded
-        val ephPriv = ephPair.private as X25519PrivateKeyParameters
+            // 2. Classical X25519 ephemeral key agreement
+            val xKeyGen = X25519KeyPairGenerator()
+            xKeyGen.init(X25519KeyGenerationParameters(random))
+            val ephPair = xKeyGen.generateKeyPair()
+            val ephPub = (ephPair.public as X25519PublicKeyParameters).encoded
+            val ephPriv = ephPair.private as X25519PrivateKeyParameters
 
-        val recipientXPub = X25519PublicKeyParameters(x25519PkBytes, 0)
-        val agreement = X25519Agreement()
-        agreement.init(ephPriv)
-        val ssEcdh = ByteArray(X25519_SHARED_SECRET_SIZE)
-        agreement.calculateAgreement(recipientXPub, ssEcdh, 0)
+            val recipientXPub = X25519PublicKeyParameters(x25519PkBytes, 0)
+            val agreement = X25519Agreement()
+            agreement.init(ephPriv)
+            val sharedEcdh = ByteArray(X25519_SHARED_SECRET_SIZE).also { ssEcdh = it }
+            try {
+                agreement.calculateAgreement(recipientXPub, sharedEcdh, 0)
+            } catch (e: IllegalStateException) {
+                throw IllegalArgumentException("X25519 low-order public key produced all-zero shared secret", e)
+            }
+            if (isAllZero(sharedEcdh)) {
+                throw IllegalArgumentException("X25519 low-order public key produced all-zero shared secret")
+            }
 
-        // 3. Combine secrets via HKDF: salt = ssEcdh, IKM = ssKem
-        val combinedSecret = HkdfSha512.derive(
-            salt = ssEcdh,
-            ikm = ssKem,
-            info = HYBRID_KDF_INFO,
-            length = SHARED_SECRET_SIZE
-        )
+            // 3. Combined ciphertext: 768B ML-KEM ct + 32B X25519 ephemeral pk
+            val combinedCt = ByteArray(HYBRID_CIPHERTEXT_SIZE)
+            System.arraycopy(ctKem, 0, combinedCt, 0, MLKemEngine.CIPHERTEXT_SIZE)
+            System.arraycopy(ephPub, 0, combinedCt, MLKemEngine.CIPHERTEXT_SIZE, X25519_PUBLIC_KEY_SIZE)
 
-        // Zero ephemeral secrets
-        ssKem.fill(0)
-        ssEcdh.fill(0)
+            // 4. Combine secrets via HKDF binding (combinedPublicKey || combinedCt)
+            val info = buildCombinerInfo(combinedPublicKey, combinedCt).also { kdfInfo = it }
+            val combinedSecret = HkdfSha512.derive(
+                salt = sharedEcdh,
+                ikm = ssKem,
+                info = info,
+                length = SHARED_SECRET_SIZE
+            )
 
-        // 4. Combined ciphertext: 768B ML-KEM ct + 32B X25519 ephemeral pk
-        val combinedCt = ByteArray(HYBRID_CIPHERTEXT_SIZE)
-        System.arraycopy(ctKem, 0, combinedCt, 0, MLKemEngine.CIPHERTEXT_SIZE)
-        System.arraycopy(ephPub, 0, combinedCt, MLKemEngine.CIPHERTEXT_SIZE, X25519_PUBLIC_KEY_SIZE)
-
-        return HybridEncapsulationResult(
-            sharedSecret = combinedSecret,
-            combinedCiphertext = combinedCt
-        )
+            HybridEncapsulationResult(
+                sharedSecret = combinedSecret,
+                combinedCiphertext = combinedCt
+            )
+        } finally {
+            mlKemPk.fill(0)
+            x25519PkBytes.fill(0)
+            ssKem?.fill(0)
+            ssEcdh?.fill(0)
+            kdfInfo?.fill(0)
+        }
     }
 
     /**
      * Decapsulates combined ciphertext (800 bytes) using recipient's private keys.
+     * Rejects low-order ephemeral X25519 public keys and binds `(pk, ct)` into HKDF.
+     * When [combinedPublicKey] is supplied, validates it matches the key pair derived from the private keys.
      */
     fun decapsulate(
         mlKemPrivateKey: ByteArray,
         x25519PrivateKey: ByteArray,
-        combinedCiphertext: ByteArray
+        combinedCiphertext: ByteArray,
+        combinedPublicKey: ByteArray? = null
     ): ByteArray {
         require(combinedCiphertext.size == HYBRID_CIPHERTEXT_SIZE) {
             "Invalid hybrid ciphertext size: ${combinedCiphertext.size}, expected $HYBRID_CIPHERTEXT_SIZE"
@@ -268,30 +325,61 @@ object HybridKemEngine {
 
         val ctKem = combinedCiphertext.copyOfRange(0, MLKemEngine.CIPHERTEXT_SIZE)
         val ephXPubBytes = combinedCiphertext.copyOfRange(MLKemEngine.CIPHERTEXT_SIZE, HYBRID_CIPHERTEXT_SIZE)
+        var ssKem: ByteArray? = null
+        var ssEcdh: ByteArray? = null
+        var derivedPk: ByteArray? = null
+        var mlKemPk: ByteArray? = null
+        var xPubBytes: ByteArray? = null
+        var kdfInfo: ByteArray? = null
 
-        // 1. Decapsulate ML-KEM
-        val ssKem = MLKemEngine.decapsulate(mlKemPrivateKey, ctKem)
+        return try {
+            // 1. Derive recipient combined public key for transcript binding and optional verification
+            val recipientPriv = X25519PrivateKeyParameters(x25519PrivateKey, 0)
+            val recMlKemPk = MLKemEngine.extractPublicKey(mlKemPrivateKey).also { mlKemPk = it }
+            val recXPub = recipientPriv.generatePublicKey().encoded.also { xPubBytes = it }
+            val recCombinedPk = ByteArray(HYBRID_PUBLIC_KEY_SIZE).also { derivedPk = it }
+            System.arraycopy(recMlKemPk, 0, recCombinedPk, 0, MLKemEngine.PUBLIC_KEY_SIZE)
+            System.arraycopy(recXPub, 0, recCombinedPk, MLKemEngine.PUBLIC_KEY_SIZE, X25519_PUBLIC_KEY_SIZE)
+            if (combinedPublicKey != null) {
+                require(combinedPublicKey.size == HYBRID_PUBLIC_KEY_SIZE && combinedPublicKey.contentEquals(recCombinedPk)) {
+                    "Provided hybrid public key does not match private key pair"
+                }
+            }
 
-        // 2. Classical X25519 agreement
-        val recipientPriv = X25519PrivateKeyParameters(x25519PrivateKey, 0)
-        val ephXPub = X25519PublicKeyParameters(ephXPubBytes, 0)
-        val agreement = X25519Agreement()
-        agreement.init(recipientPriv)
-        val ssEcdh = ByteArray(X25519_SHARED_SECRET_SIZE)
-        agreement.calculateAgreement(ephXPub, ssEcdh, 0)
+            // 2. Decapsulate ML-KEM
+            val kemSecret = MLKemEngine.decapsulate(mlKemPrivateKey, ctKem).also { ssKem = it }
 
-        // 3. Combine secrets
-        val combinedSecret = HkdfSha512.derive(
-            salt = ssEcdh,
-            ikm = ssKem,
-            info = HYBRID_KDF_INFO,
-            length = SHARED_SECRET_SIZE
-        )
+            // 3. Classical X25519 agreement with low-order point rejection
+            val ephXPub = X25519PublicKeyParameters(ephXPubBytes, 0)
+            val agreement = X25519Agreement()
+            agreement.init(recipientPriv)
+            val sharedEcdh = ByteArray(X25519_SHARED_SECRET_SIZE).also { ssEcdh = it }
+            try {
+                agreement.calculateAgreement(ephXPub, sharedEcdh, 0)
+            } catch (e: IllegalStateException) {
+                throw IllegalArgumentException("X25519 low-order public key produced all-zero shared secret", e)
+            }
+            if (isAllZero(sharedEcdh)) {
+                throw IllegalArgumentException("X25519 low-order public key produced all-zero shared secret")
+            }
 
-        // Zero ephemeral secrets
-        ssKem.fill(0)
-        ssEcdh.fill(0)
-
-        return combinedSecret
+            // 4. Combine secrets via HKDF binding (derivedPk || combinedCiphertext)
+            val info = buildCombinerInfo(recCombinedPk, combinedCiphertext).also { kdfInfo = it }
+            HkdfSha512.derive(
+                salt = sharedEcdh,
+                ikm = kemSecret,
+                info = info,
+                length = SHARED_SECRET_SIZE
+            )
+        } finally {
+            ctKem.fill(0)
+            ephXPubBytes.fill(0)
+            ssKem?.fill(0)
+            ssEcdh?.fill(0)
+            derivedPk?.fill(0)
+            mlKemPk?.fill(0)
+            xPubBytes?.fill(0)
+            kdfInfo?.fill(0)
+        }
     }
 }

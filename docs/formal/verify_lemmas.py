@@ -29,6 +29,8 @@ MODEL_TRACEABILITY: Dict[str, Dict[str, Any]] = {
             "BinaryFrameCodec.kt::packIntroducerQrPayload/unpackIntroducerQrPayload",
             "HandshakeRepository.kt::pollRatchetResyncFallbackInternal",
             "BinaryFrameCodec.kt::encodeTextMessage/readTextSignature",
+            "BinaryFrameCodec.kt::encodeKeyRevocationV2/verifyKeyRevocationSignature",
+            "KeyRevocationManager.kt::registerHybridRecoveryBinding/completePendingEpochTransition",
             "DurableDirectDelivery.kt::storeIncomingText",
         ],
         "jvm_tests": [
@@ -37,6 +39,8 @@ MODEL_TRACEABILITY: Dict[str, Dict[str, Any]] = {
             "CoverTrafficAckTest",
             "ChatRepositoryRekeyIntegrationTest",
             "SqiSignEngineTest",
+            "SqiSignKatAndRevocationV2Test",
+            "KeyRevocationV2PersistenceAndRsTest",
         ],
         "observer_assumptions": "Active Dolev-Yao network adversary on public DHT; out-of-band SAS and Bob<->Charlie QR channels; symbolic timing abstraction.",
         "timing_experiment": "docs/measurements/blinded_private_dht_experiment.md",
@@ -61,12 +65,12 @@ MODEL_TRACEABILITY: Dict[str, Dict[str, Any]] = {
         "timing_experiment": "docs/measurements/blinded_private_dht_experiment.md",
     },
     "pqchat_post_compromise.pv": {
-        "title": "Post-Compromise Security (PCS) via 50-Message Hybrid KEM Rekey",
+        "title": "Post-Compromise Security (PCS) via 50-Message Hybrid KEM Rekey & Key Confirmation",
         "kotlin_functions": [
-            "RekeyCoordinator.kt::createRekeyOffer/processOfferAndCreateResponse/processResponse",
-            "HybridKemEngine.kt::encapsulate",
+            "RekeyCoordinator.kt::createRekeyOffer/processOfferAndCreateResponse/processResponse/buildRekeyTranscript",
+            "HybridKemEngine.kt::encapsulate/decapsulate/buildCombinerInfo",
         ],
-        "jvm_tests": ["ChatRepositoryRekeyIntegrationTest"],
+        "jvm_tests": ["ChatRepositoryRekeyIntegrationTest", "SqiSignKatAndRevocationV2Test"],
         "observer_assumptions": "Adversary compromised prior ratchet state but cannot forge fresh ephemeral X25519+ML-KEM-512 randomness.",
         "timing_experiment": "docs/measurements/blinded_private_dht_experiment.md",
     },
@@ -159,6 +163,12 @@ REQUIRED_LEMMA_PATTERNS: Dict[str, List[str]] = {
         "secret_introducer_seed_C",
         "AliceAcceptedIntroducer",
         "BobIntroducedContact",
+        "AliceIssuedHybridRevocation",
+        "BobAcceptedHybridRevocation",
+    ],
+    "pqchat_post_compromise.pv": [
+        "AliceAcceptedRekey",
+        "BobConfirmedRekey",
     ],
     "pqchat_unlinkability.pv": [
         "Observational equivalence",

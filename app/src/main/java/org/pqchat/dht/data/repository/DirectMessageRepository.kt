@@ -268,6 +268,135 @@ internal class DirectMessageRepository(
         }
     }
 
+    /**
+     * Experimental, non-production sender for hybrid Type `0x0F` v2 (`Ed25519 + SQIsign Level III`)
+     * revocation frames. Production callers remain on [sendKeyRevocationFrame] (`0x0F v1`) until
+     * a stable Bouncy Castle release ships SQIsign 3.0 (`129/306/417`).
+     *
+     * @throws IllegalStateException when [requireProductionReady] is `true` and
+     *   [KeyRevocationManager.isHybridRevocationV2ProductionReady] is `false`.
+     */
+    suspend fun sendHybridKeyRevocationFrameExperimental(
+        contactId: String,
+        revokedIdentifier: String = contactId,
+        reasonCode: Byte = BinaryFrameCodec.REVOCATION_REASON_DEVICE_COMPROMISED,
+        offlineMasterSeed: ByteArray,
+        sqiSignRecoveryKeyPair: ByteArray? = null,
+        paramSet: org.pqchat.dht.crypto.SqiSignParamSet = org.pqchat.dht.crypto.SqiSignEngine.activeParamSet,
+        revokedEpochOverride: Long? = null,
+        newEpoch: Long = 0L,
+        newHybridPkHash: ByteArray = ByteArray(32),
+        compromisedIdentityHash: ByteArray = CryptoUtils.sha256(revokedIdentifier.toByteArray(Charsets.UTF_8)),
+        groupId: String? = null,
+        note: String = "",
+        requireProductionReady: Boolean = false
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (requireProductionReady && !KeyRevocationManager.isHybridRevocationV2ProductionReady()) {
+            throw IllegalStateException(
+                "Hybrid 0x0F v2 key revocation is not activated for production: " +
+                    "runtime Bouncy Castle does not ship SQIsign 3.0 (active: ${org.pqchat.dht.crypto.SqiSignEngine.activeParamSet.specVersion})"
+            )
+        }
+        require(offlineMasterSeed.size == org.pqchat.dht.crypto.Ed25519Engine.SEED_SIZE) {
+            "offlineMasterSeed must be ${org.pqchat.dht.crypto.Ed25519Engine.SEED_SIZE} bytes"
+        }
+        ctx.getContactMutex(contactId).withLock {
+            val contact = ctx.contactDao.getContactById(contactId) ?: return@withLock false
+            val ownedKeyPair = if (sqiSignRecoveryKeyPair == null) {
+                ctx.getOrCreateLocalRevocationSqiSignKeyPair(paramSet)
+            } else {
+                sqiSignRecoveryKeyPair.copyOf()
+            }
+            val slot = RatchetChain.deriveSlot(contact.chainKeyOut, contact.counterOut)
+            val now = System.currentTimeMillis()
+            val groupBytes = groupId?.let { ctx.uuidStringToBytes(it) } ?: ByteArray(16)
+            var flags = BinaryFrameCodec.KEY_REVOCATION_FLAG_REQUIRE_QR_REHANDSHAKE
+            if (groupId != null) {
+                flags = (flags.toInt() or BinaryFrameCodec.KEY_REVOCATION_FLAG_GROUP_SCOPED.toInt()).toByte()
+            }
+            val revokedEpoch = revokedEpochOverride ?: maxOf(1L, contact.rekeyEpoch + 1L)
+            val resolvedNewEpoch = if (newEpoch > 0L) {
+                newEpoch
+            } else if (newHybridPkHash.any { it != 0.toByte() }) {
+                revokedEpoch + 1L
+            } else {
+                0L
+            }
+            val plaintext = try {
+                BinaryFrameCodec.encodeKeyRevocationV2(
+                    seqNum = contact.counterOut and 0xFFFF,
+                    ackNum = contact.receivedBitmapBase and 0xFFFF,
+                    timestampUTC = now,
+                    flags = flags,
+                    reasonCode = reasonCode,
+                    paramSet = paramSet,
+                    revokedEpoch = revokedEpoch,
+                    newEpoch = resolvedNewEpoch,
+                    revokedAtTimestampUtc = now,
+                    groupId = groupBytes,
+                    compromisedIdentityHash = compromisedIdentityHash,
+                    newHybridPkHash = newHybridPkHash,
+                    offlineMasterPrivateSeed = offlineMasterSeed,
+                    sqiSignRecoveryKeyPair = ownedKeyPair,
+                    revokedIdentifier = revokedIdentifier,
+                    note = note,
+                    obfuscateTimestamp = true
+                )
+            } finally {
+                ownedKeyPair.fill(0)
+            }
+            val frame = try {
+                BinaryFrameCodec.packAeadFrame(
+                    key = slot.msgKey,
+                    plaintext = plaintext,
+                    target = slot.target,
+                    direction = contact.outboundDirection
+                )
+            } finally {
+                plaintext.fill(0)
+                slot.msgKey.fill(0)
+            }
+
+            ctx.contactDao.updateOutgoingState(
+                id = contactId,
+                counterOut = contact.counterOut + 1,
+                chainKeyOut = slot.nextChainKey
+            )
+
+            val sent = try {
+                if (ctx.isStrictPoissonShaping()) {
+                    ctx.enqueueCodedFrame(
+                        target = slot.target,
+                        frame = frame,
+                        seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                        seed = slot.edPrivateKeySeed,
+                        skipLocalStore = true,
+                        seqNum = contact.counterOut,
+                        contactId = contactId,
+                        packetClass = PacketClass.URGENT_CONTROL,
+                        onSent = { ok ->
+                            if (ok) ctx.decoyTargetPool.registerPopulatedTarget(slot.target)
+                        }
+                    )
+                    true
+                } else {
+                    val ok = ctx.putCodedRecord(
+                        target = slot.target,
+                        frame = frame,
+                        seq = DhtClient.DEFAULT_MUTABLE_SEQ,
+                        seed = slot.edPrivateKeySeed,
+                        skipLocalStore = true
+                    )
+                    if (ok) ctx.decoyTargetPool.registerPopulatedTarget(slot.target)
+                    ok
+                }
+            } finally {
+                slot.edPrivateKeySeed.fill(0)
+            }
+            sent
+        }
+    }
+
     internal suspend fun handleIncomingKeyRevocation(
         contactId: String,
         payload: BinaryFrameCodec.DecodedPayload.KeyRevocation,
@@ -279,103 +408,117 @@ internal class DirectMessageRepository(
         senderName: String? = null,
         signerIdentifier: String? = null,
         deferredGroupRotations: MutableList<String>? = null
-    ): Boolean = when (val verification = ctx.keyRevocationManager.verifyKeyRevocationFrame(payload, contactId, groupId, signerIdentifier)) {
-        is KeyRevocationManager.FrameRevocationVerification.Rejected -> {
-            ctx.researchTelemetry?.recordAdversarialEvent(
-                anomalyType = "FORGED_KEY_REVOCATION",
-                target = CryptoUtils.sha256(payload.revokedIdentifier.toByteArray(Charsets.UTF_8)).copyOf(20),
-                details = "Rejected 0x0F key revocation for ${payload.revokedIdentifier}: ${verification.reason}",
-                mitigated = true
-            )
-            false
+    ): Boolean {
+        if (ctx.database != null && ctx.keyRevocationManager.getRecoveryBinding(contactId) == null) {
+            ctx.hydrateRevocationBindingsFromDb()
         }
-
-        is KeyRevocationManager.FrameRevocationVerification.Verified -> {
-            val alert = verification.alert
-            ctx.recordVerifiedRevocation(alert)
-            if (groupId == null && contactId != alert.revokedIdentifier) {
-                ctx.recordVerifiedRevocation(alert.copy(revokedIdentifier = contactId, associatedContactId = contactId))
+        return when (val verification = ctx.keyRevocationManager.verifyKeyRevocationFrame(payload, contactId, groupId, signerIdentifier)) {
+            is KeyRevocationManager.FrameRevocationVerification.Rejected -> {
+                ctx.researchTelemetry?.recordAdversarialEvent(
+                    anomalyType = "FORGED_KEY_REVOCATION",
+                    target = CryptoUtils.sha256(payload.revokedIdentifier.toByteArray(Charsets.UTF_8)).copyOf(20),
+                    details = "Rejected 0x0F key revocation for ${payload.revokedIdentifier}: ${verification.reason}",
+                    mitigated = true
+                )
+                false
             }
 
-            val allGroups = ctx.groupDao?.getAllActiveGroups() ?: emptyList()
-            for (g in allGroups) {
-                val members = ctx.groupMemberDao?.getMembersForGroup(g.groupId) ?: emptyList()
-                val matchingMembers = members.filter { m ->
-                    m.memberId != g.myMemberId && (
-                        m.memberId == alert.revokedIdentifier ||
-                            m.contactId == alert.revokedIdentifier ||
-                            (groupId == null && m.contactId == contactId)
-                        )
+            is KeyRevocationManager.FrameRevocationVerification.Verified -> {
+                val alert = verification.alert
+                ctx.recordVerifiedRevocation(alert)
+                ctx.persistRevocationBinding(alert.associatedContactId ?: contactId)
+                if (payload.revokedIdentifier != contactId) {
+                    ctx.persistRevocationBinding(payload.revokedIdentifier)
                 }
-                if (matchingMembers.isNotEmpty()) {
-                    for (m in matchingMembers) {
-                        ctx.groupMemberDao?.markMemberInactive(g.groupId, m.memberId)
-                        ctx.recordVerifiedRevocation(
-                            alert.copy(
-                                revokedIdentifier = m.memberId,
-                                associatedContactId = m.contactId,
-                                groupId = g.groupId
+                if (groupId == null && contactId != alert.revokedIdentifier) {
+                    ctx.recordVerifiedRevocation(alert.copy(revokedIdentifier = contactId, associatedContactId = contactId))
+                }
+
+                val allGroups = ctx.groupDao?.getAllActiveGroups() ?: emptyList()
+                for (g in allGroups) {
+                    val members = ctx.groupMemberDao?.getMembersForGroup(g.groupId) ?: emptyList()
+                    val matchingMembers = members.filter { m ->
+                        m.memberId != g.myMemberId && (
+                            m.memberId == alert.revokedIdentifier ||
+                                m.contactId == alert.revokedIdentifier ||
+                                (groupId == null && m.contactId == contactId)
                             )
-                        )
-                        m.contactId?.let { cId ->
+                    }
+                    if (matchingMembers.isNotEmpty()) {
+                        for (m in matchingMembers) {
+                            ctx.groupMemberDao?.markMemberInactive(g.groupId, m.memberId)
                             ctx.recordVerifiedRevocation(
                                 alert.copy(
-                                    revokedIdentifier = cId,
-                                    associatedContactId = cId,
+                                    revokedIdentifier = m.memberId,
+                                    associatedContactId = m.contactId,
                                     groupId = g.groupId
                                 )
                             )
+                            m.contactId?.let { cId ->
+                                ctx.recordVerifiedRevocation(
+                                    alert.copy(
+                                        revokedIdentifier = cId,
+                                        associatedContactId = cId,
+                                        groupId = g.groupId
+                                    )
+                                )
+                            }
+                        }
+                        if (deferredGroupRotations != null) {
+                            deferredGroupRotations.add(g.groupId)
+                        } else {
+                            try {
+                                ctx.groupChatRepo.rotateGroupSenderKey(g.groupId)
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (_: Exception) {}
                         }
                     }
-                    if (deferredGroupRotations != null) {
-                        deferredGroupRotations.add(g.groupId)
-                    } else {
-                        try {
-                            ctx.groupChatRepo.rotateGroupSenderKey(g.groupId)
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (_: Exception) {}
+                }
+
+                val targetChatId = groupId ?: contactId
+                val reasonLabel = when (payload.reasonCode) {
+                    BinaryFrameCodec.REVOCATION_REASON_DEVICE_COMPROMISED -> "Device Compromised"
+                    BinaryFrameCodec.REVOCATION_REASON_KEY_LOST -> "Private Key Lost"
+                    BinaryFrameCodec.REVOCATION_REASON_DURESS_COMPROMISE -> "Duress Compromise"
+                    BinaryFrameCodec.REVOCATION_REASON_GROUP_MEMBER_REJECTED -> "Group Member Rejected"
+                    else -> "Key Revoked"
+                }
+                val verifierLabel = if (payload.version == BinaryFrameCodec.KEY_REVOCATION_VERSION_V2) {
+                    "Hybrid Ed25519 + SQIsign (param=0x%02X, experimental NIST Round 3)".format(payload.cryptoParamVersion)
+                } else {
+                    "Offline Master Key ${alert.offlineMasterPublicKeyHex.take(16)}..."
+                }
+                val alertText = buildString {
+                    append("[VERIFIED KEY REVOCATION] ")
+                    append("Identity '${alert.revokedIdentifier}' revoked at epoch ${alert.revokedEpoch} ($reasonLabel). ")
+                    append("Verified by $verifierLabel. ")
+                    if (alert.note.isNotBlank()) {
+                        append("Note: ${alert.note}. ")
                     }
+                    append("Communication blocked — new QR handshake (ML-KEM/Ed25519) required.")
                 }
-            }
 
-            val targetChatId = groupId ?: contactId
-            val reasonLabel = when (payload.reasonCode) {
-                BinaryFrameCodec.REVOCATION_REASON_DEVICE_COMPROMISED -> "Device Compromised"
-                BinaryFrameCodec.REVOCATION_REASON_KEY_LOST -> "Private Key Lost"
-                BinaryFrameCodec.REVOCATION_REASON_DURESS_COMPROMISE -> "Duress Compromise"
-                BinaryFrameCodec.REVOCATION_REASON_GROUP_MEMBER_REJECTED -> "Group Member Rejected"
-                else -> "Key Revoked"
-            }
-            val alertText = buildString {
-                append("[VERIFIED KEY REVOCATION] ")
-                append("Identity '${alert.revokedIdentifier}' revoked at epoch ${alert.revokedEpoch} ($reasonLabel). ")
-                append("Verified by Offline Master Key ${alert.offlineMasterPublicKeyHex.take(16)}... ")
-                if (alert.note.isNotBlank()) {
-                    append("Note: ${alert.note}. ")
-                }
-                append("Communication blocked — new QR handshake (ML-KEM/Ed25519) required.")
-            }
-
-            val seqEpoch = seqNum / 65536
-            if (!ctx.messageDao.existsMessageWithEpoch(targetChatId, seqEpoch, seqNum, false)) {
-                ctx.messageDao.insertMessage(
-                    MessageEntity(
-                        contactId = targetChatId,
-                        isOutgoing = false,
-                        seqEpoch = seqEpoch,
-                        seqNum = seqNum,
-                        ackNum = ackNum,
-                        timestamp = timestampUtc,
-                        textContent = alertText,
-                        status = "DELIVERED",
-                        senderMemberId = senderMemberId,
-                        senderName = senderName
+                val seqEpoch = seqNum / 65536
+                if (!ctx.messageDao.existsMessageWithEpoch(targetChatId, seqEpoch, seqNum, false)) {
+                    ctx.messageDao.insertMessage(
+                        MessageEntity(
+                            contactId = targetChatId,
+                            isOutgoing = false,
+                            seqEpoch = seqEpoch,
+                            seqNum = seqNum,
+                            ackNum = ackNum,
+                            timestamp = timestampUtc,
+                            textContent = alertText,
+                            status = "DELIVERED",
+                            senderMemberId = senderMemberId,
+                            senderName = senderName
+                        )
                     )
-                )
+                }
+                ctx.onIncomingMessageDelivered?.invoke(targetChatId, alertText, false)
+                true
             }
-            ctx.onIncomingMessageDelivered?.invoke(targetChatId, alertText, false)
-            true
         }
     }
 

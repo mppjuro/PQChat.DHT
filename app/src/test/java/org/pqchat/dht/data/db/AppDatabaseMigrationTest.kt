@@ -957,5 +957,32 @@ class AppDatabaseMigrationTest {
         assertTrue(executedSql.any { it == "ALTER TABLE messages ADD COLUMN replyToSeqEpoch TEXT" })
         assertTrue(executedSql.any { it == "ALTER TABLE messages ADD COLUMN replyToSeqNum TEXT" })
     }
+
+    @Test
+    fun testMigration23To24CreatesRevocationBindingsAndLocalKeys() {
+        val executedSql = mutableListOf<String>()
+        val dbProxy = Proxy.newProxyInstance(
+            SupportSQLiteDatabase::class.java.classLoader,
+            arrayOf(SupportSQLiteDatabase::class.java)
+        ) { _, method, args ->
+            when (method.name) {
+                "execSQL" -> {
+                    executedSql.add(args[0] as String)
+                    null
+                }
+                else -> null
+            }
+        } as SupportSQLiteDatabase
+
+        AppDatabase.MIGRATION_23_24.migrate(dbProxy)
+
+        assertTrue(executedSql.any { it.contains("CREATE TABLE IF NOT EXISTS `revocation_recovery_bindings`") })
+        assertTrue(executedSql.any { it.contains("`minAcceptedRevocationVersion` INTEGER NOT NULL") })
+        assertTrue(executedSql.any { it.contains("`sqiSignRecoveryPublicKey` BLOB") })
+        assertTrue(executedSql.any { it.contains("`pendingNewHybridPkHash` BLOB") })
+        assertTrue(executedSql.any { it.contains("FOREIGN KEY(`contactId`) REFERENCES `contacts`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE") })
+        assertTrue(executedSql.any { it.contains("CREATE TABLE IF NOT EXISTS `local_revocation_keys`") })
+        assertTrue(executedSql.any { it.contains("PRIMARY KEY(`purpose`)") })
+    }
 }
 

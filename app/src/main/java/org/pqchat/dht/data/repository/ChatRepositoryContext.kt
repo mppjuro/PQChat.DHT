@@ -208,7 +208,13 @@ internal class ChatRepositoryContext(
                     offlineMasterPublicKeyHex = obj.getString("offlineMasterPublicKeyHex"),
                     compromisedIdentityHashHex = obj.getString("compromisedIdentityHashHex"),
                     note = obj.optString("note", ""),
-                    requiresQrRehandshake = obj.optBoolean("requiresQrRehandshake", true)
+                    requiresQrRehandshake = obj.optBoolean("requiresQrRehandshake", true),
+                    cryptoParamVersion = obj.optInt(
+                        "cryptoParamVersion",
+                        org.pqchat.dht.crypto.BinaryFrameCodec.CRYPTO_PARAM_ED25519_ONLY_V1.toInt()
+                    ).toByte(),
+                    newEpoch = obj.optLong("newEpoch", 0L),
+                    newHybridPkHashHex = obj.optString("newHybridPkHashHex", "")
                 )
             }
             if (map.isNotEmpty()) {
@@ -234,10 +240,145 @@ internal class ChatRepositoryContext(
                 obj.put("compromisedIdentityHashHex", alert.compromisedIdentityHashHex)
                 obj.put("note", alert.note)
                 obj.put("requiresQrRehandshake", alert.requiresQrRehandshake)
+                obj.put("cryptoParamVersion", alert.cryptoParamVersion.toInt())
+                obj.put("newEpoch", alert.newEpoch)
+                obj.put("newHybridPkHashHex", alert.newHybridPkHashHex)
                 arr.put(obj)
             }
             sm.saveVerifiedRevocationAlertsJson(arr.toString())
         } catch (_: Throwable) {
+        }
+    }
+
+    /** Hydrates persisted contact revocation recovery bindings from Room into [keyRevocationManager]. */
+    suspend fun hydrateRevocationBindingsFromDb() {
+        val dao = database?.revocationRecoveryBindingDao() ?: return
+        val entities = dao.getAllBindings()
+        if (entities.isEmpty()) return
+        val bindings = entities.map { entity ->
+            val pendingHash = entity.pendingNewHybridPkHash?.raw
+            val pendingEpoch = entity.pendingNewEpoch
+            val pending = if (pendingHash != null && pendingEpoch != null) {
+                KeyRevocationManager.PendingHybridKeyTransition(
+                    contactId = entity.contactId,
+                    revokedEpoch = entity.lastVerifiedRevokedEpoch,
+                    newEpoch = pendingEpoch,
+                    expectedNewHybridPkHash = pendingHash,
+                    requiresQrRehandshake = entity.requiresQrRehandshake
+                )
+            } else {
+                null
+            }
+            KeyRevocationManager.RecoveryKeyBinding(
+                contactId = entity.contactId,
+                cryptoParamVersion = entity.cryptoParamVersion.toByte(),
+                minAcceptedRevocationVersion = entity.minAcceptedRevocationVersion,
+                sasVerified = entity.sasVerified,
+                initialHybridPkHash = entity.initialHybridPkHash.raw,
+                ed25519RecoveryPublicKey = entity.ed25519RecoveryPublicKey.raw,
+                sqiSignRecoveryPublicKey = entity.sqiSignRecoveryPublicKey?.raw,
+                currentEpoch = entity.currentEpoch,
+                lastVerifiedRevokedEpoch = entity.lastVerifiedRevokedEpoch,
+                pendingTransition = pending,
+                boundAtTimestampUtc = entity.boundAtTimestampUtc
+            )
+        }
+        keyRevocationManager.restoreBindingsSnapshot(bindings)
+    }
+
+    /** Persists the current in-memory revocation recovery binding for [contactId] to Room. */
+    suspend fun persistRevocationBinding(contactId: String) {
+        val dao = database?.revocationRecoveryBindingDao() ?: return
+        val binding = keyRevocationManager.getRecoveryBinding(contactId) ?: return
+        dao.upsertBinding(
+            org.pqchat.dht.data.db.RevocationRecoveryBindingEntity.create(
+                contactId = binding.contactId,
+                cryptoParamVersion = binding.cryptoParamVersion.toInt(),
+                minAcceptedRevocationVersion = binding.minAcceptedRevocationVersion,
+                sasVerified = binding.sasVerified,
+                initialHybridPkHash = binding.initialHybridPkHash,
+                ed25519RecoveryPublicKey = binding.ed25519RecoveryPublicKey,
+                sqiSignRecoveryPublicKey = binding.sqiSignRecoveryPublicKey,
+                currentEpoch = binding.currentEpoch,
+                lastVerifiedRevokedEpoch = binding.lastVerifiedRevokedEpoch,
+                pendingNewEpoch = binding.pendingTransition?.newEpoch,
+                pendingNewHybridPkHash = binding.pendingTransition?.expectedNewHybridPkHash,
+                requiresQrRehandshake = binding.pendingTransition?.requiresQrRehandshake ?: false,
+                boundAtTimestampUtc = binding.boundAtTimestampUtc
+            )
+        )
+    }
+
+    /**
+     * Registers and persists an SAS-verified hybrid recovery binding (`Ed25519 + SQIsign Level III`)
+     * while enforcing strict separation from the contact's pinned direct-text SQIsign key.
+     */
+    suspend fun bindHybridRecoveryKeyForContact(
+        contactId: String,
+        initialHybridPublicKey: ByteArray,
+        ed25519RecoveryPublicKey: ByteArray,
+        sqiSignRecoveryPublicKey: ByteArray,
+        paramSet: org.pqchat.dht.crypto.SqiSignParamSet,
+        sasVerified: Boolean
+    ): KeyRevocationManager.RecoveryKeyBinding {
+        val directInboundKey = database?.directSignatureKeyDao()?.get(contactId, inbound = true)?.keyBytes?.raw
+        val binding = keyRevocationManager.registerHybridRecoveryBinding(
+            contactId = contactId,
+            initialHybridPublicKey = initialHybridPublicKey,
+            ed25519RecoveryPublicKey = ed25519RecoveryPublicKey,
+            sqiSignRecoveryPublicKey = sqiSignRecoveryPublicKey,
+            paramSet = paramSet,
+            sasVerified = sasVerified,
+            directTextSqiSignPublicKey = directInboundKey
+        )
+        persistRevocationBinding(contactId)
+        return binding
+    }
+
+    /**
+     * Loads or generates the local device's dedicated SQIsign revocation recovery keypair
+     * stored in `local_revocation_keys`, ensuring it never collides with `direct_signature_keys`.
+     * Caller must wipe the returned keypair buffer after use.
+     */
+    suspend fun getOrCreateLocalRevocationSqiSignKeyPair(
+        paramSet: org.pqchat.dht.crypto.SqiSignParamSet = org.pqchat.dht.crypto.SqiSignEngine.activeParamSet
+    ): ByteArray {
+        val db = checkNotNull(database) { "Room database required for persistent local revocation keys" }
+        val revDao = db.revocationRecoveryBindingDao()
+        val purpose = org.pqchat.dht.data.db.LocalRevocationKeyEntity.PURPOSE_REVOCATION_RECOVERY
+        val existing = revDao.getLocalRecoveryKey(purpose)
+        if (existing != null && existing.cryptoParamVersion == paramSet.wireId.toInt()) {
+            return existing.keyBytes.raw
+        }
+        val directTextRows = db.directSignatureKeyDao().getAllByDirection(inbound = false)
+        val directTextPubKeys = directTextRows.mapNotNull { row ->
+            val raw = row.keyBytes.raw
+            try {
+                if (raw.size == paramSet.keyPairSize) {
+                    org.pqchat.dht.crypto.SqiSignEngine.publicKey(paramSet, raw)
+                } else {
+                    null
+                }
+            } finally {
+                raw.fill(0)
+            }
+        }
+        val fresh = org.pqchat.dht.crypto.SqiSignEngine.generateKeyPair(paramSet)
+        return try {
+            val freshPub = org.pqchat.dht.crypto.SqiSignEngine.publicKey(paramSet, fresh)
+            check(directTextPubKeys.none { it.contentEquals(freshPub) }) {
+                "SQISIGN_KEY_PURPOSE_COLLISION: generated revocation key matched a direct-text signing key"
+            }
+            revDao.upsertLocalRecoveryKey(
+                org.pqchat.dht.data.db.LocalRevocationKeyEntity.bind(
+                    purpose = purpose,
+                    cryptoParamVersion = paramSet.wireId.toInt(),
+                    bytes = fresh
+                )
+            )
+            fresh.copyOf()
+        } finally {
+            fresh.fill(0)
         }
     }
 

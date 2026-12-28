@@ -420,7 +420,8 @@ object HandshakeManager {
             ssInit = HybridKemEngine.decapsulate(
                 mlKemPrivateKey = mlKemSk,
                 x25519PrivateKey = x25519Sk,
-                combinedCiphertext = handshakePayload.hybridCiphertext
+                combinedCiphertext = handshakePayload.hybridCiphertext,
+                combinedPublicKey = pkA
             )
 
             // Bind transcript: (pkA, ctB, seedInit, salt)

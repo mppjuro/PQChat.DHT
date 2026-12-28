@@ -85,7 +85,9 @@ class RowBoundEncryptionAuditTest {
             "group_recipient_deliveries",
             "attachment_budgets",
             "restored_peers",
-            "direct_signature_keys"
+            "direct_signature_keys",
+            "revocation_recovery_bindings",
+            "local_revocation_keys"
         )
         assertEquals("Every AppDatabase table must be covered by the forensic audit", expectedTables, discoveredTables)
 
@@ -155,6 +157,15 @@ class RowBoundEncryptionAuditTest {
             ),
             DirectSignatureKey::class.java to mapOf(
                 "keyBytes" to EncryptedBlob::class.java
+            ),
+            RevocationRecoveryBindingEntity::class.java to mapOf(
+                "initialHybridPkHash" to EncryptedBlob::class.java,
+                "ed25519RecoveryPublicKey" to EncryptedBlob::class.java,
+                "sqiSignRecoveryPublicKey" to EncryptedBlob::class.java,
+                "pendingNewHybridPkHash" to EncryptedBlob::class.java
+            ),
+            LocalRevocationKeyEntity::class.java to mapOf(
+                "keyBytes" to EncryptedBlob::class.java
             )
         )
 
@@ -171,7 +182,19 @@ class RowBoundEncryptionAuditTest {
             PollVoteEntity::class.java to setOf("pollId", "memberId"),
             DhtOutboxRecord::class.java to setOf("id", "messageId", "target", "seq", "publicKey", "signature", "packetClass", "nextAttemptAt", "deadline", "remainingAttempts", "requiredShards", "totalShards", "publishedAt", "recipientId"),
             RestoredPeer::class.java to setOf("backupContactId"),
-            DirectSignatureKey::class.java to setOf("contactId", "inbound")
+            DirectSignatureKey::class.java to setOf("contactId", "inbound"),
+            RevocationRecoveryBindingEntity::class.java to setOf(
+                "contactId",
+                "cryptoParamVersion",
+                "minAcceptedRevocationVersion",
+                "sasVerified",
+                "currentEpoch",
+                "lastVerifiedRevokedEpoch",
+                "pendingNewEpoch",
+                "requiresQrRehandshake",
+                "boundAtTimestampUtc"
+            ),
+            LocalRevocationKeyEntity::class.java to setOf("purpose", "cryptoParamVersion")
         )
 
         val wrapperTypes = setOf(EncryptedBlob::class.java, EncryptedText::class.java, EncryptedLong::class.java)
@@ -753,7 +776,8 @@ class RowBoundEncryptionAuditTest {
                     MigrationResyncKeys,
                     AppDatabase.MIGRATION_20_21,
                     AppDatabase.MIGRATION_21_22,
-                    AppDatabase.MIGRATION_22_23
+                    AppDatabase.MIGRATION_22_23,
+                    AppDatabase.MIGRATION_23_24
                 )
                 .allowMainThreadQueries()
                 .build()
@@ -875,7 +899,7 @@ class RowBoundEncryptionAuditTest {
             helper.close()
 
             val migratedDb = Room.databaseBuilder(context, AppDatabase::class.java, migDbFile.absolutePath)
-                .addMigrations(AppDatabase.MIGRATION_22_23)
+                .addMigrations(AppDatabase.MIGRATION_22_23, AppDatabase.MIGRATION_23_24)
                 .allowMainThreadQueries()
                 .build()
             try {

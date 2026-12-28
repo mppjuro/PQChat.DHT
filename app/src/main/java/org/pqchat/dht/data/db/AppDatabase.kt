@@ -29,9 +29,11 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         AttachmentBudgetReservation::class,
         RestoredPeer::class,
         DirectSignatureKey::class,
-        GroupRecipientDeliveryEntity::class
+        GroupRecipientDeliveryEntity::class,
+        RevocationRecoveryBindingEntity::class,
+        LocalRevocationKeyEntity::class
     ],
-    version = 23,
+    version = 24,
     exportSchema = true
 )
 @TypeConverters(KeystoreConverters::class)
@@ -77,6 +79,9 @@ abstract class AppDatabase : RoomDatabase() {
 
     /** Returns the DAO for per-recipient group publication and delivery status rows. */
     abstract fun groupRecipientDeliveryDao(): GroupRecipientDeliveryDao
+
+    /** Returns the DAO for persistent revocation recovery bindings and local dedicated revocation keys. */
+    abstract fun revocationRecoveryBindingDao(): RevocationRecoveryBindingDao
 
     /** Database singleton factory and schema migration definitions. */
     companion object {
@@ -900,8 +905,45 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        /** Creates persistent row-bound revocation recovery bindings and separate local SQIsign revocation keys. */
+        val MIGRATION_23_24 = object : Migration(23, 24) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `revocation_recovery_bindings` (
+                        `contactId` TEXT NOT NULL,
+                        `cryptoParamVersion` INTEGER NOT NULL,
+                        `minAcceptedRevocationVersion` INTEGER NOT NULL,
+                        `sasVerified` INTEGER NOT NULL,
+                        `initialHybridPkHash` BLOB NOT NULL,
+                        `ed25519RecoveryPublicKey` BLOB NOT NULL,
+                        `sqiSignRecoveryPublicKey` BLOB,
+                        `currentEpoch` INTEGER NOT NULL,
+                        `lastVerifiedRevokedEpoch` INTEGER NOT NULL,
+                        `pendingNewEpoch` INTEGER,
+                        `pendingNewHybridPkHash` BLOB,
+                        `requiresQrRehandshake` INTEGER NOT NULL,
+                        `boundAtTimestampUtc` INTEGER NOT NULL,
+                        PRIMARY KEY(`contactId`),
+                        FOREIGN KEY(`contactId`) REFERENCES `contacts`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `local_revocation_keys` (
+                        `purpose` TEXT NOT NULL,
+                        `cryptoParamVersion` INTEGER NOT NULL,
+                        `keyBytes` BLOB NOT NULL,
+                        PRIMARY KEY(`purpose`)
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
         /**
-         * Returns the singleton `AppDatabase` instance configured with all schema migrations (`1..23`).
+         * Returns the singleton `AppDatabase` instance configured with all schema migrations (`1..24`).
          */
         fun getInstance(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
@@ -916,7 +958,7 @@ abstract class AppDatabase : RoomDatabase() {
                         MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13,
                         MIGRATION_13_14, MIGRATION_14_15, MIGRATION_15_16, MIGRATION_16_17,
                         MIGRATION_17_18, MIGRATION_18_19, MigrationResyncKeys, MIGRATION_20_21,
-                        MIGRATION_21_22, MIGRATION_22_23
+                        MIGRATION_21_22, MIGRATION_22_23, MIGRATION_23_24
                     )
                     .fallbackToDestructiveMigrationOnDowngrade(true)
                     .build()

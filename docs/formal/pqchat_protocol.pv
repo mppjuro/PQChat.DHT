@@ -44,8 +44,8 @@ fun x_pk(x_skey): x_pkey.
 fun x_ecdh(x_skey, x_pkey): bitstring.
 equation forall a: x_skey, b: x_skey; x_ecdh(a, x_pk(b)) = x_ecdh(b, x_pk(a)).
 
-(* --- Hybrid Secret Combiner (HKDF-Extract(ssEcdh, ssKem)) --- *)
-fun hybrid_combine(bitstring, bitstring): bitstring.
+(* --- Hybrid Secret Combiner (HKDF-Extract(ssEcdh, ssKem) bound to pk || ct) --- *)
+fun hybrid_combine(bitstring, bitstring, kem_pkey, x_pkey, kem_ct, x_pkey): bitstring.
 
 (* --- Ed25519 Ephemeral Signature & BEP 44 Token --- *)
 fun ed_pk(ed_skey): ed_pkey.
@@ -117,6 +117,7 @@ const READ_RECEIPT_MAGIC: bitstring.
 const MICRO_DOC_SUBTYPE_INTRODUCER: bitstring.
 const TAG_SQISIGN_FIRST: bitstring.
 const TAG_SQISIGN_NEXT: bitstring.
+const TAG_REVOCATION_V2: bitstring.
 
 (* One direction of the persisted contact row: local ID, direction, counter,
    epoch, and separately bound chain/root blobs with their nonces. *)
@@ -130,6 +131,7 @@ table room_message_slot(bitstring, bitstring, bitstring, bitstring, bitstring).
 free c_dht: channel.             (* Public untrusted DHT transport (Dolev-Yao attacker) *)
 free c_qr: channel [private].    (* Visual QR Code channel (Authentic out-of-band scan) *)
 free c_qr_BC: channel [private]. (* Authentic out-of-band Bob <-> Charlie QR channel *)
+free c_rev_bind: channel [private]. (* SAS-authenticated recovery key binding channel *)
 free alice_keystore: bitstring [private].
 free bob_keystore: bitstring [private].
 
@@ -175,6 +177,8 @@ event AliceSentMicroReply(bitstring, bitstring, bitstring, bitstring).
 event BobRecvMicroReply(bitstring, bitstring, bitstring, bitstring).
 event AliceSignedText(bitstring, bitstring, bitstring, bitstring, sqi_pkey).
 event BobVerifiedText(bitstring, bitstring, bitstring, bitstring, sqi_pkey).
+event AliceIssuedHybridRevocation(ed_pkey, sqi_pkey, bitstring, bitstring, bitstring).
+event BobAcceptedHybridRevocation(ed_pkey, sqi_pkey, bitstring, bitstring, bitstring).
 
 (* ============================================================================== *)
 (* SECURITY QUERIES                                                               *)
@@ -239,6 +243,12 @@ query target: bitstring, seq: bitstring, rref: bitstring, msg: bitstring;
 query target: bitstring, seq: bitstring, header: bitstring, msg: bitstring, pk: sqi_pkey;
   inj-event(BobVerifiedText(target, seq, header, msg, pk)) ==>
   inj-event(AliceSignedText(target, seq, header, msg, pk)).
+
+(* Hybrid 0x0F v2 revocation remains authentic via the separate SQIsign recovery key even if Ed25519 is compromised;
+   monotonic epoch anti-replay is enforced by the persisted lastVerifiedRevokedEpoch watermark. *)
+query edPk: ed_pkey, sqiPk: sqi_pkey, revEp: bitstring, newEp: bitstring, newPkHash: bitstring;
+  event(BobAcceptedHybridRevocation(edPk, sqiPk, revEp, newEp, newPkHash)) ==>
+  event(AliceIssuedHybridRevocation(edPk, sqiPk, revEp, newEp, newPkHash)).
 
 (* ============================================================================== *)
 (* PROTOCOL ROLES                                                                 *)
@@ -313,7 +323,7 @@ let processAlice =
   (* 5. Alice decapsulates Hybrid KEM and derives secrets with transcript binding *)
   let ss_kem = kem_decap(sk_kem_A, ct_kem_B) in
   let ss_ecdh = x_ecdh(sk_x_A, pk_x_B) in
-  let ss_hybrid = hybrid_combine(ss_ecdh, ss_kem) in
+  let ss_hybrid = hybrid_combine(ss_ecdh, ss_kem, pk_kem_A, pk_x_A, ct_kem_B, pk_x_B) in
   let transcript = (pk_kem_A, pk_x_A, ct_kem_B, pk_x_B, seed_init, salt) in
   let commitment = sha256((TAG_ANTIGRIND, seed_init, transcript)) in
   let prk = hkdf_extract(salt, ss_hybrid) in
@@ -490,7 +500,7 @@ let processBob =
   new sk_x_B: x_skey;
   let pk_x_B = x_pk(sk_x_B) in
   let ss_ecdh = x_ecdh(sk_x_B, pk_x_A) in
-  let ss_hybrid = hybrid_combine(ss_ecdh, ss_kem) in
+  let ss_hybrid = hybrid_combine(ss_ecdh, ss_kem, pk_kem_A, pk_x_A, ct_kem_B, pk_x_B) in
   
   new salt: bitstring;
   let transcript = (pk_kem_A, pk_x_A, ct_kem_B, pk_x_B, seed_init, salt) in
@@ -658,5 +668,37 @@ let processCharlieIntro =
   let pk_x_C = x_pk(sk_x_C) in
   out(c_qr_BC, (pk_kem_C, pk_x_C, secret_introducer_seed_C)).
 
+(* Experimental Type 0x0F v2 hybrid revocation (Ed25519 + SQIsign Level III).
+   Models a dedicated SQIsign recovery key distinct from direct-text sqi_sk,
+   separated 832 B replacement key delivery via SHA-256 commitment, and a
+   classical Ed25519 compromise (rev_ed_sk leaked to c_dht). *)
+let processHybridRevocationV2 =
+  new rev_ed_sk: ed_skey;
+  new rev_sqi_sk: sqi_skey;
+  let rev_ed_pk = ed_pk(rev_ed_sk) in
+  let rev_sqi_pk = sqi_pk(rev_sqi_sk) in
+  out(c_rev_bind, (rev_ed_pk, rev_sqi_pk));
+  (* Classical compromise: attacker learns Ed25519 recovery private key *)
+  out(c_dht, rev_ed_sk);
+  (
+    new revoked_epoch: bitstring;
+    new new_epoch: bitstring;
+    new new_hybrid_pk: bitstring;
+    let new_pk_hash = sha256(new_hybrid_pk) in
+    let rev_tr = (TAG_REVOCATION_V2, revoked_epoch, new_epoch, new_pk_hash, rev_ed_pk, rev_sqi_pk) in
+    let rev_ed_sig = ed_sign(rev_ed_sk, rev_tr) in
+    let rev_sqi_sig = sqi_sign(rev_sqi_sk, rev_tr) in
+    event AliceIssuedHybridRevocation(rev_ed_pk, rev_sqi_pk, revoked_epoch, new_epoch, new_pk_hash);
+    out(c_dht, (TAG_REVOCATION_V2, revoked_epoch, new_epoch, new_pk_hash, rev_ed_pk, rev_sqi_pk, rev_ed_sig, rev_sqi_sig))
+  ) | (
+    in(c_rev_bind, (pinned_ed_pk: ed_pkey, pinned_sqi_pk: sqi_pkey));
+    in(c_dht, (=TAG_REVOCATION_V2, r_rev_ep: bitstring, r_new_ep: bitstring, r_new_pk_hash: bitstring,
+               =pinned_ed_pk, =pinned_sqi_pk, r_ed_sig: bitstring, r_sqi_sig: bitstring));
+    let r_tr = (TAG_REVOCATION_V2, r_rev_ep, r_new_ep, r_new_pk_hash, pinned_ed_pk, pinned_sqi_pk) in
+    if ed_verify(pinned_ed_pk, r_tr, r_ed_sig) = true then
+    if sqi_verify(pinned_sqi_pk, r_tr, r_sqi_sig) = true then
+    event BobAcceptedHybridRevocation(pinned_ed_pk, pinned_sqi_pk, r_rev_ep, r_new_ep, r_new_pk_hash)
+  ).
+
 process
-  (!processAlice) | (!processBob) | (!processCharlieIntro)
+  (!processAlice) | (!processBob) | (!processCharlieIntro) | (!processHybridRevocationV2)

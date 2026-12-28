@@ -379,6 +379,86 @@ class ChatRepository(
         ctx.keyRevocationManager.clearVerifiedRevokedEpoch(contactId)
     }
 
+    /**
+     * Hydrates persisted Room revocation recovery bindings into memory after a process restart.
+     */
+    suspend fun hydrateRevocationBindingsFromDb() = ctx.hydrateRevocationBindingsFromDb()
+
+    /**
+     * Registers and persists an SAS-verified hybrid recovery binding (`Ed25519 + SQIsign Level III`)
+     * for [contactId], enforcing strict separation from direct-text SQIsign keys.
+     */
+    suspend fun bindHybridRecoveryKeyForContact(
+        contactId: String,
+        initialHybridPublicKey: ByteArray,
+        ed25519RecoveryPublicKey: ByteArray,
+        sqiSignRecoveryPublicKey: ByteArray,
+        paramSet: org.pqchat.dht.crypto.SqiSignParamSet,
+        sasVerified: Boolean
+    ): KeyRevocationManager.RecoveryKeyBinding = ctx.bindHybridRecoveryKeyForContact(
+        contactId = contactId,
+        initialHybridPublicKey = initialHybridPublicKey,
+        ed25519RecoveryPublicKey = ed25519RecoveryPublicKey,
+        sqiSignRecoveryPublicKey = sqiSignRecoveryPublicKey,
+        paramSet = paramSet,
+        sasVerified = sasVerified
+    )
+
+    /**
+     * Completes a separated 832-byte replacement hybrid key transition committed by a verified
+     * `0x0F v2` frame and persists the updated binding state to Room.
+     */
+    suspend fun completePendingEpochTransition(
+        contactId: String,
+        newHybridPublicKey: ByteArray,
+        qrSasReverified: Boolean
+    ): KeyRevocationManager.TransitionCompletionResult {
+        val result = ctx.keyRevocationManager.completePendingEpochTransition(
+            contactId = contactId,
+            newHybridPublicKey = newHybridPublicKey,
+            qrSasReverified = qrSasReverified
+        )
+        if (result is KeyRevocationManager.TransitionCompletionResult.Completed) {
+            ctx.persistRevocationBinding(contactId)
+        }
+        return result
+    }
+
+    /**
+     * Experimental, non-production sender for hybrid Type `0x0F` v2 (`Ed25519 + SQIsign Level III`)
+     * revocation frames. Production callers remain on [sendKeyRevocationFrame] (`0x0F v1`) until
+     * a stable Bouncy Castle release ships SQIsign 3.0 (`129/306/417`).
+     */
+    suspend fun sendHybridKeyRevocationFrameExperimental(
+        contactId: String,
+        revokedIdentifier: String = contactId,
+        reasonCode: Byte = BinaryFrameCodec.REVOCATION_REASON_DEVICE_COMPROMISED,
+        offlineMasterSeed: ByteArray,
+        sqiSignRecoveryKeyPair: ByteArray? = null,
+        paramSet: org.pqchat.dht.crypto.SqiSignParamSet = org.pqchat.dht.crypto.SqiSignEngine.activeParamSet,
+        revokedEpochOverride: Long? = null,
+        newEpoch: Long = 0L,
+        newHybridPkHash: ByteArray = ByteArray(32),
+        compromisedIdentityHash: ByteArray = CryptoUtils.sha256(revokedIdentifier.toByteArray(Charsets.UTF_8)),
+        groupId: String? = null,
+        note: String = "",
+        requireProductionReady: Boolean = false
+    ): Boolean = directMessageRepo.sendHybridKeyRevocationFrameExperimental(
+        contactId = contactId,
+        revokedIdentifier = revokedIdentifier,
+        reasonCode = reasonCode,
+        offlineMasterSeed = offlineMasterSeed,
+        sqiSignRecoveryKeyPair = sqiSignRecoveryKeyPair,
+        paramSet = paramSet,
+        revokedEpochOverride = revokedEpochOverride,
+        newEpoch = newEpoch,
+        newHybridPkHash = newHybridPkHash,
+        compromisedIdentityHash = compromisedIdentityHash,
+        groupId = groupId,
+        note = note,
+        requireProductionReady = requireProductionReady
+    )
+
     /** Reassembles multi-segment Type `0x09` voice clips as segments arrive. */
     val voiceSegmentAssembler: VoiceSegmentAssembler
         get() = ctx.voiceSegmentAssembler

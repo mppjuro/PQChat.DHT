@@ -406,7 +406,7 @@ internal class HandshakeRepository(
         val respPayload = frameMsg.payload as BinaryFrameCodec.DecodedPayload.RekeyResponse
         bitmap.markReceived(slot.counter)
 
-        withContext(NonCancellable) {
+        val confirmed = withContext(NonCancellable) {
             val pendingOfferEntity = ctx.pendingRekeyOfferDao?.getPendingOffer(contactId)
             if (pendingOfferEntity != null && pendingOfferEntity.epoch == respPayload.rekeyEpoch) {
                 val pendingOffer = RekeyCoordinator.PendingRekeyOffer(
@@ -414,7 +414,12 @@ internal class HandshakeRepository(
                     skNew = pendingOfferEntity.rawSkNew,
                     pkNew = pendingOfferEntity.pkNew
                 )
-                val ssRekey = RekeyCoordinator.processResponse(respPayload, pendingOffer)
+                val ssRekey = try {
+                    RekeyCoordinator.processResponse(respPayload, pendingOffer)
+                } catch (_: SecurityException) {
+                    pendingOffer.destroy()
+                    return@withContext false
+                }
                 try {
                     pendingOfferEntity.destroy()
                     val latestContact = ctx.contactDao.getContactById(contactId) ?: contact
@@ -446,8 +451,10 @@ internal class HandshakeRepository(
                 bitmapBase = bitmap.windowBase,
                 bitmap = bitmap.toByteArray()
             )
-            ctx.preWarmNextIncomingTarget(slot.nextChainKey, slot.counter + 1)
+            true
         }
+        if (!confirmed) return false
+        ctx.preWarmNextIncomingTarget(slot.nextChainKey, slot.counter + 1)
         return true
     }
 

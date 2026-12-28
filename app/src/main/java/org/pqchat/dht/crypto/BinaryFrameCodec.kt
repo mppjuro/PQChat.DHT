@@ -115,9 +115,32 @@ object BinaryFrameCodec {
     const val TYPE_KEY_REVOCATION: Byte = 0x0F
 
     /**
-     * Wire format version for Type `0x0F` key revocation frames (`0x01`).
+     * Wire format version for legacy Type `0x0F` key revocation frames (`0x01`, Ed25519-only).
      */
     const val KEY_REVOCATION_VERSION: Byte = 0x01
+
+    /**
+     * Wire format version for hybrid Type `0x0F` key revocation frames (`0x02`, Ed25519 + SQIsign Level III).
+     *
+     * Experimental / non-production until a stable Bouncy Castle release ships SQIsign 3.0 (`129/306/417`).
+     */
+    const val KEY_REVOCATION_VERSION_V2: Byte = 0x02
+
+    /**
+     * Cryptographic parameter version (`0x01`): Ed25519-only revocation signature (`0x0F v1`).
+     */
+    const val CRYPTO_PARAM_ED25519_ONLY_V1: Byte = 0x01
+
+    /**
+     * Cryptographic parameter version (`0x02`): hybrid Ed25519 + SQIsign v2.0 Level III (`97/224`, BC 1.87).
+     */
+    const val CRYPTO_PARAM_HYBRID_ED25519_SQISIGN_V2_LVL3: Byte = 0x02
+
+    /**
+     * Cryptographic parameter version (`0x03`): hybrid Ed25519 + SQIsign v3.0 Level III (`129/306`, NIST Round 3).
+     */
+    const val CRYPTO_PARAM_HYBRID_ED25519_SQISIGN_V3_LVL3: Byte = 0x03
+
     /**
      * Revocation flag (`0x01`) requiring peers to establish a fresh QR handshake before resuming communication.
      */
@@ -144,15 +167,25 @@ object BinaryFrameCodec {
      */
     const val REVOCATION_REASON_GROUP_MEMBER_REJECTED: Byte = 0x04
 
-    // Type 0x0F fixed body layout:
+    // Type 0x0F v1 fixed body layout:
     // version(1) + flags(1) + reasonCode(1) + revokedEpoch(8) + revokedAtTimestampUtc(8)
     // + groupId(16) + compromisedIdentityHash(32) + offlineMasterPublicKey(32)
     // + offlineMasterSignature(64) + idLen(1) + noteLen(1) = 165 bytes
 
     /**
-     * Fixed header byte size of a Type `0x0F` key revocation body before variable-length strings (`165` bytes).
+     * Fixed header byte size of a Type `0x0F` v1 key revocation body before variable-length strings (`165` bytes).
      */
     const val KEY_REVOCATION_FIXED_HEADER_SIZE = 165
+
+    // Type 0x0F v2 fixed base layout before SQIsign public key and signature:
+    // version(1) + flags(1) + reasonCode(1) + cryptoParamVersion(1) + revokedEpoch(8) + newEpoch(8)
+    // + revokedAtTimestampUtc(8) + groupId(16) + compromisedIdentityHash(32) + newHybridPkHash(32)
+    // + ed25519Pk(32) + ed25519Sig(64) + idLen(1) + noteLen(1) = 206 bytes
+
+    /**
+     * Base fixed header size of a Type `0x0F` v2 body excluding the SQIsign public key and signature (`206` bytes).
+     */
+    const val KEY_REVOCATION_V2_BASE_FIXED_SIZE = 206
     /**
      * Maximum UTF-8 byte length of the revoked identifier field in Type `0x0F` frames (`64` bytes).
      */
@@ -163,6 +196,17 @@ object BinaryFrameCodec {
     const val KEY_REVOCATION_MAX_NOTE_BYTES = 160
     private val KEY_REVOCATION_TRANSCRIPT_DOMAIN =
         "PQCHAT_KEY_REVOCATION_FRAME_V1".toByteArray(Charsets.UTF_8)
+    private val KEY_REVOCATION_V2_TRANSCRIPT_DOMAIN =
+        "PQCHAT_KEY_REVOCATION_FRAME_V2".toByteArray(Charsets.UTF_8)
+
+    /** Returns the total fixed byte size (excluding `id` and `note`) of a Type `0x0F` v2 payload for [paramSet]. */
+    fun keyRevocationV2FixedSize(paramSet: SqiSignParamSet): Int = KEY_REVOCATION_V2_BASE_FIXED_SIZE + paramSet.publicKeySize + paramSet.signatureSize
+
+    /** Returns the maximum UTF-8 note byte length fitting in an 859-byte Type `0x0F` v2 inner payload for [paramSet]. */
+    fun keyRevocationV2MaxNoteBytes(paramSet: SqiSignParamSet): Int = minOf(
+        KEY_REVOCATION_MAX_NOTE_BYTES,
+        INNER_PAYLOAD_SIZE - keyRevocationV2FixedSize(paramSet) - KEY_REVOCATION_MAX_ID_BYTES
+    )
 
     // Micro-Reply 8-byte embedded header: MAGIC_REPLY (2B) + replyToSeqEpoch (2B) + replyToSeqNum (4B)
 
@@ -446,6 +490,7 @@ object BinaryFrameCodec {
     const val T2_MAX_TEXT_WITH_REPLY_SIZE = T2_MAX_TEXT_SIZE - REPLY_HEADER_SIZE // 849
 
     private const val MAGIC_SQISIGN_V1 = 0x5051535149533031L // PQSQIS01
+    private const val MAGIC_SQISIGN_V2 = 0x5051535149533032L // PQSQIS02
     private const val T2_SQISIGN_SIZE = Long.SIZE_BYTES + SqiSignEngine.PUBLIC_KEY_SIZE + SqiSignEngine.SIGNATURE_SIZE
 
     /** Maximum UTF-8 bytes in a text frame with the selected metadata and signature. */
@@ -467,14 +512,30 @@ object BinaryFrameCodec {
      */
     const val T3_PADDING_SIZE = 23 // 859 - 836
 
-    // Type 0x04 limits: Hybrid ct (800 B: 768 B ML-KEM + 32 B X25519) + RekeyEpoch (4 B) = 804 <= 859
+    // Type 0x04 limits: Hybrid ct (800 B) + RekeyEpoch (4 B) + optional ConfirmBlock (40 B) = 844 <= 859
 
     /**
      * Hybrid KEM ciphertext size in Type `0x04` rekey response frames (`800` bytes).
      */
     const val T4_CIPHERTEXT_SIZE = HybridKemEngine.HYBRID_CIPHERTEXT_SIZE // 800
+
     /**
-     * Random trailing padding size in Type `0x04` rekey response frames (`55` bytes).
+     * Magic 64-bit tag (`"PQC_RKC1"`) marking a transcript-bound key-confirmation block on Type `0x04`.
+     */
+    const val MAGIC_REKEY_CONFIRM_V1: Long = 0x5051435F524B4331L
+
+    /**
+     * Length of the HKDF-SHA512 key-confirmation tag carried inside Type `0x04` frames (`32` bytes).
+     */
+    const val T4_CONFIRM_TAG_SIZE = 32
+
+    /**
+     * Total size of the optional confirmation block (`MAGIC_REKEY_CONFIRM_V1` + 32-byte tag = `40` bytes).
+     */
+    const val T4_CONFIRM_BLOCK_SIZE = Long.SIZE_BYTES + T4_CONFIRM_TAG_SIZE
+
+    /**
+     * Random trailing padding size in legacy Type `0x04` rekey response frames without confirmation (`55` bytes).
      */
     const val T4_PADDING_SIZE = 55 // 859 - 804
 
@@ -652,7 +713,11 @@ object BinaryFrameCodec {
             /**
              * 800-byte hybrid KEM ciphertext encapsulated against the peer's offered public key.
              */
-            val hybridCiphertext: ByteArray
+            val hybridCiphertext: ByteArray,
+            /**
+             * Optional 32-byte HKDF-SHA512 key-confirmation tag bound to `(epoch, pkNew, ctNew)`.
+             */
+            val keyConfirmationTag: ByteArray? = null
         ) : DecodedPayload() {
             // Backward-compatible alias
             /**
@@ -661,19 +726,31 @@ object BinaryFrameCodec {
             val mlKemCiphertext: ByteArray get() = hybridCiphertext
 
             /**
-             * Compares two [RekeyResponse] instances by [rekeyEpoch] and [hybridCiphertext] content equality.
+             * Compares two [RekeyResponse] instances by [rekeyEpoch], [hybridCiphertext], and [keyConfirmationTag].
              */
             override fun equals(other: Any?): Boolean {
                 if (this === other) return true
                 if (other !is RekeyResponse) return false
+                val tagsEqual = if (keyConfirmationTag == null && other.keyConfirmationTag == null) {
+                    true
+                } else if (keyConfirmationTag != null && other.keyConfirmationTag != null) {
+                    keyConfirmationTag.contentEquals(other.keyConfirmationTag)
+                } else {
+                    false
+                }
                 return rekeyEpoch == other.rekeyEpoch &&
-                        hybridCiphertext.contentEquals(other.hybridCiphertext)
+                    hybridCiphertext.contentEquals(other.hybridCiphertext) &&
+                    tagsEqual
             }
+
             /**
-             * Computes a content-based hash code from [rekeyEpoch] and [hybridCiphertext].
+             * Computes a content-based hash code from [rekeyEpoch], [hybridCiphertext], and [keyConfirmationTag].
              */
-            override fun hashCode(): Int =
-                31 * rekeyEpoch.hashCode() + hybridCiphertext.contentHashCode()
+            override fun hashCode(): Int {
+                var result = 31 * rekeyEpoch.hashCode() + hybridCiphertext.contentHashCode()
+                result = 31 * result + (keyConfirmationTag?.contentHashCode() ?: 0)
+                return result
+            }
         }
 
         /**
@@ -1481,7 +1558,27 @@ object BinaryFrameCodec {
             /**
              * Optional explanatory note accompanying the revocation.
              */
-            val note: String
+            val note: String,
+            /**
+             * Cryptographic parameter version (`CRYPTO_PARAM_*`).
+             */
+            val cryptoParamVersion: Byte = CRYPTO_PARAM_ED25519_ONLY_V1,
+            /**
+             * Replacement epoch committed by a `0x0F v2` revocation (`0` for legacy v1 frames).
+             */
+            val newEpoch: Long = 0L,
+            /**
+             * 32-byte SHA-256 hash of the replacement 832-byte hybrid public key delivered separately (empty for v1).
+             */
+            val newHybridPkHash: ByteArray = ByteArray(0),
+            /**
+             * SQIsign Level III recovery public key bytes (`97 B` for v2.0, `129 B` for v3.0, empty for v1).
+             */
+            val sqiSignRecoveryPublicKey: ByteArray = ByteArray(0),
+            /**
+             * Detached SQIsign Level III signature bytes (`224 B` for v2.0, `306 B` for v3.0, empty for v1).
+             */
+            val sqiSignRecoverySignature: ByteArray = ByteArray(0)
         ) : DecodedPayload() {
             /**
              * Whether peers must complete a fresh QR handshake before accepting new sessions.
@@ -1512,6 +1609,11 @@ object BinaryFrameCodec {
                 if (!offlineMasterSignature.contentEquals(other.offlineMasterSignature)) return false
                 if (revokedIdentifier != other.revokedIdentifier) return false
                 if (note != other.note) return false
+                if (cryptoParamVersion != other.cryptoParamVersion) return false
+                if (newEpoch != other.newEpoch) return false
+                if (!newHybridPkHash.contentEquals(other.newHybridPkHash)) return false
+                if (!sqiSignRecoveryPublicKey.contentEquals(other.sqiSignRecoveryPublicKey)) return false
+                if (!sqiSignRecoverySignature.contentEquals(other.sqiSignRecoverySignature)) return false
                 return true
             }
 
@@ -1530,6 +1632,11 @@ object BinaryFrameCodec {
                 result = 31 * result + offlineMasterSignature.contentHashCode()
                 result = 31 * result + revokedIdentifier.hashCode()
                 result = 31 * result + note.hashCode()
+                result = 31 * result + cryptoParamVersion.toInt()
+                result = 31 * result + newEpoch.hashCode()
+                result = 31 * result + newHybridPkHash.contentHashCode()
+                result = 31 * result + sqiSignRecoveryPublicKey.contentHashCode()
+                result = 31 * result + sqiSignRecoverySignature.contentHashCode()
                 return result
             }
         }
@@ -1684,16 +1791,36 @@ object BinaryFrameCodec {
     }
 
     private fun readTextSignature(buffer: ByteBuffer, plaintext: ByteArray, aad: ByteArray): ByteArray? {
-        if (buffer.remaining() < Long.SIZE_BYTES || buffer.long != MAGIC_SQISIGN_V1) return null
-        require(buffer.remaining() >= T2_SQISIGN_SIZE - Long.SIZE_BYTES) { "Truncated SQIsign extension" }
-        val publicKey = ByteArray(SqiSignEngine.PUBLIC_KEY_SIZE)
+        if (buffer.remaining() < Long.SIZE_BYTES) return null
+        val mark = buffer.position()
+        val magic = buffer.long
+        val (paramSet, minRequired) = when (magic) {
+            MAGIC_SQISIGN_V1 -> {
+                SqiSignParamSet.V2_0_LVL3 to (T2_SQISIGN_SIZE - Long.SIZE_BYTES)
+            }
+
+            MAGIC_SQISIGN_V2 -> {
+                require(buffer.remaining() >= 1) { "Truncated SQIsign v2 extension header" }
+                val versionByte = buffer.get()
+                val resolved = SqiSignParamSet.fromWireId(versionByte)
+                    ?: throw IllegalArgumentException("Unsupported SQIsign parameter version: 0x%02X".format(versionByte))
+                resolved to (resolved.publicKeySize + resolved.signatureSize)
+            }
+
+            else -> {
+                buffer.position(mark)
+                return null
+            }
+        }
+        require(buffer.remaining() >= minRequired) { "Truncated SQIsign extension" }
+        val publicKey = ByteArray(paramSet.publicKeySize)
         buffer.get(publicKey)
         val end = buffer.position()
-        val signature = ByteArray(SqiSignEngine.SIGNATURE_SIZE)
+        val signature = ByteArray(paramSet.signatureSize)
         buffer.get(signature)
         val transcript = sqiSignTranscript(plaintext, end, aad)
         try {
-            require(SqiSignEngine.verify(publicKey, transcript, signature)) { "Invalid SQIsign signature" }
+            require(SqiSignEngine.verify(paramSet, publicKey, transcript, signature)) { "Invalid SQIsign signature" }
         } finally {
             transcript.fill(0)
         }
@@ -1722,7 +1849,8 @@ object BinaryFrameCodec {
     }
 
     /**
-     * Encodes a Type `0x04` ([TYPE_REKEY_RESPONSE]) frame carrying an 800-byte hybrid KEM ciphertext for [rekeyEpoch].
+     * Encodes a Type `0x04` ([TYPE_REKEY_RESPONSE]) frame carrying an 800-byte hybrid KEM ciphertext
+     * for [rekeyEpoch] and an optional 32-byte transcript-bound [keyConfirmationTag].
      */
     fun encodeRekeyResponse(
         seqNum: Int,
@@ -1730,14 +1858,24 @@ object BinaryFrameCodec {
         timestampUTC: Long,
         rekeyEpoch: Long,
         hybridCiphertext: ByteArray,
-        obfuscateTimestamp: Boolean = false
+        obfuscateTimestamp: Boolean = false,
+        keyConfirmationTag: ByteArray? = null
     ): ByteArray {
         require(hybridCiphertext.size == T4_CIPHERTEXT_SIZE)
 
         val buffer = ByteBuffer.allocate(INNER_PAYLOAD_SIZE).order(ByteOrder.BIG_ENDIAN)
         buffer.putInt(rekeyEpoch.toInt())
         buffer.put(hybridCiphertext)
-        buffer.put(CryptoUtils.secureRandomBytes(T4_PADDING_SIZE))
+        if (keyConfirmationTag != null) {
+            require(keyConfirmationTag.size == T4_CONFIRM_TAG_SIZE) {
+                "Invalid rekey confirmation tag size: ${keyConfirmationTag.size}, expected $T4_CONFIRM_TAG_SIZE"
+            }
+            buffer.putLong(MAGIC_REKEY_CONFIRM_V1)
+            buffer.put(keyConfirmationTag)
+            buffer.put(CryptoUtils.secureRandomBytes(T4_PADDING_SIZE - T4_CONFIRM_BLOCK_SIZE))
+        } else {
+            buffer.put(CryptoUtils.secureRandomBytes(T4_PADDING_SIZE))
+        }
 
         return packPlaintext(TYPE_REKEY_RESPONSE, seqNum, ackNum, timestampUTC, buffer.array(), obfuscateTimestamp)
     }
@@ -2696,34 +2834,129 @@ object BinaryFrameCodec {
     }
 
     /**
-     * Verifies the Ed25519 Offline Master Key signature embedded in a decoded Type `0x0F` payload.
+     * Builds the canonical domain-separated transcript signed by BOTH Ed25519 and SQIsign Level III
+     * inside a Type `0x0F` v2 (`KEY_REVOCATION_VERSION_V2`) frame.
+     */
+    fun buildKeyRevocationV2Transcript(
+        version: Byte,
+        flags: Byte,
+        reasonCode: Byte,
+        cryptoParamVersion: Byte,
+        revokedEpoch: Long,
+        newEpoch: Long,
+        revokedAtTimestampUtc: Long,
+        groupId: ByteArray,
+        compromisedIdentityHash: ByteArray,
+        newHybridPkHash: ByteArray,
+        offlineMasterPublicKey: ByteArray,
+        sqiSignRecoveryPublicKey: ByteArray,
+        idBytes: ByteArray,
+        noteBytes: ByteArray
+    ): ByteArray {
+        val totalLen = KEY_REVOCATION_V2_TRANSCRIPT_DOMAIN.size +
+            1 + 1 + 1 + 1 + 8 + 8 + 8 + 16 + 32 + 32 + 32 +
+            sqiSignRecoveryPublicKey.size + 1 + idBytes.size + 1 + noteBytes.size
+        val buf = ByteBuffer.allocate(totalLen).order(ByteOrder.BIG_ENDIAN)
+        buf.put(KEY_REVOCATION_V2_TRANSCRIPT_DOMAIN)
+        buf.put(version)
+        buf.put(flags)
+        buf.put(reasonCode)
+        buf.put(cryptoParamVersion)
+        buf.putLong(revokedEpoch)
+        buf.putLong(newEpoch)
+        buf.putLong(revokedAtTimestampUtc)
+        buf.put(groupId)
+        buf.put(compromisedIdentityHash)
+        buf.put(newHybridPkHash)
+        buf.put(offlineMasterPublicKey)
+        buf.put(sqiSignRecoveryPublicKey)
+        buf.put(idBytes.size.toByte())
+        buf.put(idBytes)
+        buf.put(noteBytes.size.toByte())
+        buf.put(noteBytes)
+        return buf.array()
+    }
+
+    /**
+     * Verifies the embedded signature(s) in a decoded Type `0x0F` payload.
+     *
+     * - For `version == 0x01`: verifies the Ed25519 Offline Master Key signature.
+     * - For `version == 0x02`: requires **BOTH** the Ed25519 signature AND the SQIsign Level III
+     *   signature (matching `cryptoParamVersion`) to verify. Fails closed if the parameter set
+     *   is unavailable in the runtime Bouncy Castle library.
      */
     fun verifyKeyRevocationSignature(payload: DecodedPayload.KeyRevocation): Boolean {
         if (payload.groupId.size != 16) return false
         if (payload.compromisedIdentityHash.size != 32) return false
         if (payload.offlineMasterPublicKey.size != Ed25519Engine.PUBLIC_KEY_SIZE) return false
         if (payload.offlineMasterSignature.size != Ed25519Engine.SIGNATURE_SIZE) return false
-        val transcript = buildKeyRevocationTranscript(
-            version = payload.version,
-            flags = payload.flags,
-            reasonCode = payload.reasonCode,
-            revokedEpoch = payload.revokedEpoch,
-            revokedAtTimestampUtc = payload.revokedAtTimestampUtc,
-            groupId = payload.groupId,
-            compromisedIdentityHash = payload.compromisedIdentityHash,
-            offlineMasterPublicKey = payload.offlineMasterPublicKey,
-            revokedIdentifier = payload.revokedIdentifier,
-            note = payload.note
-        )
-        return Ed25519Engine.verify(
-            payload.offlineMasterPublicKey,
-            transcript,
-            payload.offlineMasterSignature
-        )
+        return when (payload.version) {
+            KEY_REVOCATION_VERSION -> {
+                val transcript = buildKeyRevocationTranscript(
+                    version = payload.version,
+                    flags = payload.flags,
+                    reasonCode = payload.reasonCode,
+                    revokedEpoch = payload.revokedEpoch,
+                    revokedAtTimestampUtc = payload.revokedAtTimestampUtc,
+                    groupId = payload.groupId,
+                    compromisedIdentityHash = payload.compromisedIdentityHash,
+                    offlineMasterPublicKey = payload.offlineMasterPublicKey,
+                    revokedIdentifier = payload.revokedIdentifier,
+                    note = payload.note
+                )
+                Ed25519Engine.verify(
+                    payload.offlineMasterPublicKey,
+                    transcript,
+                    payload.offlineMasterSignature
+                )
+            }
+
+            KEY_REVOCATION_VERSION_V2 -> {
+                val paramSet = SqiSignParamSet.fromWireId(payload.cryptoParamVersion) ?: return false
+                if (payload.newHybridPkHash.size != 32) return false
+                if (payload.sqiSignRecoveryPublicKey.size != paramSet.publicKeySize) return false
+                if (payload.sqiSignRecoverySignature.size != paramSet.signatureSize) return false
+                val idBytes = payload.revokedIdentifier.toByteArray(Charsets.UTF_8)
+                val noteBytes = payload.note.toByteArray(Charsets.UTF_8)
+                if (idBytes.size !in 1..KEY_REVOCATION_MAX_ID_BYTES) return false
+                if (noteBytes.size > keyRevocationV2MaxNoteBytes(paramSet)) return false
+                if (keyRevocationV2FixedSize(paramSet) + idBytes.size + noteBytes.size > INNER_PAYLOAD_SIZE) return false
+                val transcript = buildKeyRevocationV2Transcript(
+                    version = payload.version,
+                    flags = payload.flags,
+                    reasonCode = payload.reasonCode,
+                    cryptoParamVersion = payload.cryptoParamVersion,
+                    revokedEpoch = payload.revokedEpoch,
+                    newEpoch = payload.newEpoch,
+                    revokedAtTimestampUtc = payload.revokedAtTimestampUtc,
+                    groupId = payload.groupId,
+                    compromisedIdentityHash = payload.compromisedIdentityHash,
+                    newHybridPkHash = payload.newHybridPkHash,
+                    offlineMasterPublicKey = payload.offlineMasterPublicKey,
+                    sqiSignRecoveryPublicKey = payload.sqiSignRecoveryPublicKey,
+                    idBytes = idBytes,
+                    noteBytes = noteBytes
+                )
+                val edValid = Ed25519Engine.verify(
+                    payload.offlineMasterPublicKey,
+                    transcript,
+                    payload.offlineMasterSignature
+                )
+                if (!edValid) return false
+                SqiSignEngine.verify(
+                    paramSet = paramSet,
+                    publicKey = payload.sqiSignRecoveryPublicKey,
+                    message = transcript,
+                    signature = payload.sqiSignRecoverySignature
+                )
+            }
+
+            else -> false
+        }
     }
 
     /**
-     * Encodes and signs a Type `0x0F` (`TYPE_KEY_REVOCATION`) configuration frame into an
+     * Encodes and signs a legacy Type `0x0F` v1 (`Ed25519`-only) configuration frame into an
      * 872-byte padded plaintext block ready for 900-byte AEAD BEP-44 transport.
      */
     fun encodeKeyRevocation(
@@ -2796,6 +3029,187 @@ object BinaryFrameCodec {
         } finally {
             offlineMasterKp.seed.fill(0)
         }
+    }
+
+    /**
+     * Encodes and dual-signs an experimental Type `0x0F` v2 (`Ed25519 + SQIsign Level III`)
+     * revocation frame into an 872-byte padded plaintext block (exact 900-byte AEAD frame).
+     *
+     * Strictly rejects oversized fields instead of silently truncating them. Fails closed if
+     * [paramSet] is unsupported by the runtime Bouncy Castle library.
+     *
+     * Note: SQIsign is an experimental NIST Round 3 candidate; this format is **not** activated
+     * as production on Bouncy Castle 1.87 (which implements SQIsign v2.0 rather than v3.0).
+     */
+    fun encodeKeyRevocationV2(
+        seqNum: Int,
+        ackNum: Int,
+        timestampUTC: Long,
+        flags: Byte = KEY_REVOCATION_FLAG_REQUIRE_QR_REHANDSHAKE,
+        reasonCode: Byte = REVOCATION_REASON_DEVICE_COMPROMISED,
+        paramSet: SqiSignParamSet = SqiSignEngine.activeParamSet,
+        revokedEpoch: Long,
+        newEpoch: Long,
+        revokedAtTimestampUtc: Long = timestampUTC,
+        groupId: ByteArray = ByteArray(16),
+        compromisedIdentityHash: ByteArray,
+        newHybridPkHash: ByteArray = ByteArray(32),
+        offlineMasterPrivateSeed: ByteArray,
+        sqiSignRecoveryKeyPair: ByteArray,
+        revokedIdentifier: String,
+        note: String = "",
+        obfuscateTimestamp: Boolean = true
+    ): ByteArray {
+        require(groupId.size == 16) { "groupId must be 16 bytes, got ${groupId.size}" }
+        require(compromisedIdentityHash.size == 32) {
+            "compromisedIdentityHash must be 32 bytes, got ${compromisedIdentityHash.size}"
+        }
+        require(newHybridPkHash.size == 32) {
+            "newHybridPkHash must be 32 bytes, got ${newHybridPkHash.size}"
+        }
+        require(offlineMasterPrivateSeed.size == Ed25519Engine.SEED_SIZE) {
+            "offlineMasterPrivateSeed must be ${Ed25519Engine.SEED_SIZE} bytes"
+        }
+        require(revokedEpoch >= 0L) { "revokedEpoch must be non-negative" }
+        require(newEpoch == 0L || newEpoch > revokedEpoch) {
+            "newEpoch ($newEpoch) must be 0 or strictly greater than revokedEpoch ($revokedEpoch)"
+        }
+
+        val idBytes = revokedIdentifier.toByteArray(Charsets.UTF_8)
+        val noteBytes = note.toByteArray(Charsets.UTF_8)
+        require(idBytes.size in 1..KEY_REVOCATION_MAX_ID_BYTES) {
+            "revokedIdentifier UTF-8 length ${idBytes.size} out of range 1..$KEY_REVOCATION_MAX_ID_BYTES"
+        }
+        val maxNote = keyRevocationV2MaxNoteBytes(paramSet)
+        require(noteBytes.size <= maxNote) {
+            "note UTF-8 length ${noteBytes.size} exceeds max $maxNote bytes for ${paramSet.specVersion}"
+        }
+        val totalRequired = keyRevocationV2FixedSize(paramSet) + idBytes.size + noteBytes.size
+        require(totalRequired <= INNER_PAYLOAD_SIZE) {
+            "Type 0x0F v2 payload ($totalRequired B) exceeds $INNER_PAYLOAD_SIZE bytes"
+        }
+
+        val offlineMasterKp = Ed25519Engine.generateKeyPairFromSeed(offlineMasterPrivateSeed)
+        val sqiPk = SqiSignEngine.publicKey(paramSet, sqiSignRecoveryKeyPair)
+        return try {
+            val transcript = buildKeyRevocationV2Transcript(
+                version = KEY_REVOCATION_VERSION_V2,
+                flags = flags,
+                reasonCode = reasonCode,
+                cryptoParamVersion = paramSet.wireId,
+                revokedEpoch = revokedEpoch,
+                newEpoch = newEpoch,
+                revokedAtTimestampUtc = revokedAtTimestampUtc,
+                groupId = groupId,
+                compromisedIdentityHash = compromisedIdentityHash,
+                newHybridPkHash = newHybridPkHash,
+                offlineMasterPublicKey = offlineMasterKp.publicKey,
+                sqiSignRecoveryPublicKey = sqiPk,
+                idBytes = idBytes,
+                noteBytes = noteBytes
+            )
+            val edSignature = Ed25519Engine.sign(offlineMasterKp.seed, transcript)
+            val sqiSignature = SqiSignEngine.sign(paramSet, sqiSignRecoveryKeyPair, transcript)
+            encodeKeyRevocationV2WithRawSignatures(
+                seqNum = seqNum,
+                ackNum = ackNum,
+                timestampUTC = timestampUTC,
+                flags = flags,
+                reasonCode = reasonCode,
+                paramSet = paramSet,
+                revokedEpoch = revokedEpoch,
+                newEpoch = newEpoch,
+                revokedAtTimestampUtc = revokedAtTimestampUtc,
+                groupId = groupId,
+                compromisedIdentityHash = compromisedIdentityHash,
+                newHybridPkHash = newHybridPkHash,
+                offlineMasterPublicKey = offlineMasterKp.publicKey,
+                offlineMasterSignature = edSignature,
+                sqiSignRecoveryPublicKey = sqiPk,
+                sqiSignRecoverySignature = sqiSignature,
+                idBytes = idBytes,
+                noteBytes = noteBytes,
+                obfuscateTimestamp = obfuscateTimestamp
+            )
+        } finally {
+            offlineMasterKp.seed.fill(0)
+        }
+    }
+
+    /**
+     * Serializes a Type `0x0F` v2 frame from precomputed field bytes without invoking SQIsign signing.
+     * Used strictly by boundary-size and fail-closed verification tests (e.g., validating `0x03` v3.0
+     * `129/306`-byte wire layout on Bouncy Castle 1.87).
+     */
+    internal fun encodeKeyRevocationV2WithRawSignatures(
+        seqNum: Int,
+        ackNum: Int,
+        timestampUTC: Long,
+        flags: Byte,
+        reasonCode: Byte,
+        paramSet: SqiSignParamSet,
+        revokedEpoch: Long,
+        newEpoch: Long,
+        revokedAtTimestampUtc: Long,
+        groupId: ByteArray,
+        compromisedIdentityHash: ByteArray,
+        newHybridPkHash: ByteArray,
+        offlineMasterPublicKey: ByteArray,
+        offlineMasterSignature: ByteArray,
+        sqiSignRecoveryPublicKey: ByteArray,
+        sqiSignRecoverySignature: ByteArray,
+        idBytes: ByteArray,
+        noteBytes: ByteArray,
+        obfuscateTimestamp: Boolean = true
+    ): ByteArray {
+        require(groupId.size == 16) { "groupId must be 16 bytes" }
+        require(compromisedIdentityHash.size == 32) { "compromisedIdentityHash must be 32 bytes" }
+        require(newHybridPkHash.size == 32) { "newHybridPkHash must be 32 bytes" }
+        require(offlineMasterPublicKey.size == Ed25519Engine.PUBLIC_KEY_SIZE) { "Invalid Ed25519 public key size" }
+        require(offlineMasterSignature.size == Ed25519Engine.SIGNATURE_SIZE) { "Invalid Ed25519 signature size" }
+        require(sqiSignRecoveryPublicKey.size == paramSet.publicKeySize) {
+            "Invalid ${paramSet.specVersion} public key size: ${sqiSignRecoveryPublicKey.size}"
+        }
+        require(sqiSignRecoverySignature.size == paramSet.signatureSize) {
+            "Invalid ${paramSet.specVersion} signature size: ${sqiSignRecoverySignature.size}"
+        }
+        require(idBytes.size in 1..KEY_REVOCATION_MAX_ID_BYTES) {
+            "revokedIdentifier UTF-8 length ${idBytes.size} out of range 1..$KEY_REVOCATION_MAX_ID_BYTES"
+        }
+        val maxNote = keyRevocationV2MaxNoteBytes(paramSet)
+        require(noteBytes.size <= maxNote) {
+            "note UTF-8 length ${noteBytes.size} exceeds max $maxNote bytes for ${paramSet.specVersion}"
+        }
+        val totalRequired = keyRevocationV2FixedSize(paramSet) + idBytes.size + noteBytes.size
+        require(totalRequired <= INNER_PAYLOAD_SIZE) {
+            "Type 0x0F v2 payload ($totalRequired B) exceeds $INNER_PAYLOAD_SIZE bytes"
+        }
+
+        val buffer = ByteBuffer.allocate(INNER_PAYLOAD_SIZE).order(ByteOrder.BIG_ENDIAN)
+        buffer.put(KEY_REVOCATION_VERSION_V2)
+        buffer.put(flags)
+        buffer.put(reasonCode)
+        buffer.put(paramSet.wireId)
+        buffer.putLong(revokedEpoch)
+        buffer.putLong(newEpoch)
+        buffer.putLong(revokedAtTimestampUtc)
+        buffer.put(groupId)
+        buffer.put(compromisedIdentityHash)
+        buffer.put(newHybridPkHash)
+        buffer.put(offlineMasterPublicKey)
+        buffer.put(offlineMasterSignature)
+        buffer.put(sqiSignRecoveryPublicKey)
+        buffer.put(sqiSignRecoverySignature)
+        buffer.put(idBytes.size.toByte())
+        buffer.put(noteBytes.size.toByte())
+        buffer.put(idBytes)
+        buffer.put(noteBytes)
+
+        val paddingNeeded = INNER_PAYLOAD_SIZE - buffer.position()
+        if (paddingNeeded > 0) {
+            buffer.put(CryptoUtils.secureRandomBytes(paddingNeeded))
+        }
+        return packPlaintext(TYPE_KEY_REVOCATION, seqNum, ackNum, timestampUTC, buffer.array(), obfuscateTimestamp)
     }
 
     internal fun deflateBytes(input: ByteArray): ByteArray {
@@ -3044,7 +3458,19 @@ object BinaryFrameCodec {
                     val epoch = buffer.int.toLong() and 0xFFFFFFFFL
                     val ct = ByteArray(T4_CIPHERTEXT_SIZE)
                     buffer.get(ct)
-                    DecodedPayload.RekeyResponse(epoch, ct)
+                    val confirmTag = if (buffer.remaining() >= T4_CONFIRM_BLOCK_SIZE) {
+                        val mark = buffer.position()
+                        val magic = buffer.long
+                        if (magic == MAGIC_REKEY_CONFIRM_V1) {
+                            ByteArray(T4_CONFIRM_TAG_SIZE).also { buffer.get(it) }
+                        } else {
+                            buffer.position(mark)
+                            null
+                        }
+                    } else {
+                        null
+                    }
+                    DecodedPayload.RekeyResponse(epoch, ct, confirmTag)
                 }
 
                 TYPE_CHUNK_DATA -> {
@@ -3506,44 +3932,111 @@ object BinaryFrameCodec {
                 }
 
                 TYPE_KEY_REVOCATION -> {
-                    require(buffer.remaining() >= KEY_REVOCATION_FIXED_HEADER_SIZE) {
-                        "Truncated Type 0x0F key revocation header: ${buffer.remaining()} bytes"
+                    require(buffer.remaining() >= 1) {
+                        "Truncated Type 0x0F key revocation payload: ${buffer.remaining()} bytes"
                     }
-                    val version = buffer.get()
-                    val flags = buffer.get()
-                    val reasonCode = buffer.get()
-                    val revokedEpoch = buffer.long
-                    val revokedAtTs = buffer.long
-                    val groupId = ByteArray(16).also { buffer.get(it) }
-                    val compromisedIdentityHash = ByteArray(32).also { buffer.get(it) }
-                    val offlineMasterPublicKey = ByteArray(Ed25519Engine.PUBLIC_KEY_SIZE).also { buffer.get(it) }
-                    val offlineMasterSignature = ByteArray(Ed25519Engine.SIGNATURE_SIZE).also { buffer.get(it) }
-                    val idLen = buffer.get().toInt() and 0xFF
-                    val noteLen = buffer.get().toInt() and 0xFF
-                    require(idLen in 1..KEY_REVOCATION_MAX_ID_BYTES) {
-                        "Invalid Type 0x0F revokedIdentifier length: $idLen"
+                    when (val version = buffer.get()) {
+                        KEY_REVOCATION_VERSION -> {
+                            require(buffer.remaining() >= KEY_REVOCATION_FIXED_HEADER_SIZE - 1) {
+                                "Truncated Type 0x0F v1 key revocation header: ${buffer.remaining()} bytes"
+                            }
+                            val flags = buffer.get()
+                            val reasonCode = buffer.get()
+                            val revokedEpoch = buffer.long
+                            val revokedAtTs = buffer.long
+                            val groupId = ByteArray(16).also { buffer.get(it) }
+                            val compromisedIdentityHash = ByteArray(32).also { buffer.get(it) }
+                            val offlineMasterPublicKey = ByteArray(Ed25519Engine.PUBLIC_KEY_SIZE).also { buffer.get(it) }
+                            val offlineMasterSignature = ByteArray(Ed25519Engine.SIGNATURE_SIZE).also { buffer.get(it) }
+                            val idLen = buffer.get().toInt() and 0xFF
+                            val noteLen = buffer.get().toInt() and 0xFF
+                            require(idLen in 1..KEY_REVOCATION_MAX_ID_BYTES) {
+                                "Invalid Type 0x0F revokedIdentifier length: $idLen"
+                            }
+                            require(noteLen <= KEY_REVOCATION_MAX_NOTE_BYTES) {
+                                "Invalid Type 0x0F note length: $noteLen"
+                            }
+                            require(buffer.remaining() >= idLen + noteLen) {
+                                "Truncated Type 0x0F variable body: idLen=$idLen noteLen=$noteLen remaining=${buffer.remaining()}"
+                            }
+                            val idBytes = ByteArray(idLen).also { buffer.get(it) }
+                            val noteBytes = ByteArray(noteLen).also { buffer.get(it) }
+                            DecodedPayload.KeyRevocation(
+                                version = version,
+                                flags = flags,
+                                reasonCode = reasonCode,
+                                revokedEpoch = revokedEpoch,
+                                revokedAtTimestampUtc = revokedAtTs,
+                                groupId = groupId,
+                                compromisedIdentityHash = compromisedIdentityHash,
+                                offlineMasterPublicKey = offlineMasterPublicKey,
+                                offlineMasterSignature = offlineMasterSignature,
+                                revokedIdentifier = String(idBytes, Charsets.UTF_8),
+                                note = String(noteBytes, Charsets.UTF_8)
+                            )
+                        }
+
+                        KEY_REVOCATION_VERSION_V2 -> {
+                            require(buffer.remaining() >= 3) {
+                                "Truncated Type 0x0F v2 key revocation prefix: ${buffer.remaining()} bytes"
+                            }
+                            val flags = buffer.get()
+                            val reasonCode = buffer.get()
+                            val cryptoParamVersion = buffer.get()
+                            val paramSet = SqiSignParamSet.fromWireId(cryptoParamVersion)
+                                ?: throw IllegalArgumentException(
+                                    "Unsupported Type 0x0F v2 cryptoParamVersion: 0x%02X".format(cryptoParamVersion)
+                                )
+                            val remainingFixed = keyRevocationV2FixedSize(paramSet) - 4
+                            require(buffer.remaining() >= remainingFixed) {
+                                "Truncated Type 0x0F v2 key revocation header: ${buffer.remaining()} bytes, need $remainingFixed"
+                            }
+                            val revokedEpoch = buffer.long
+                            val newEpoch = buffer.long
+                            val revokedAtTs = buffer.long
+                            val groupId = ByteArray(16).also { buffer.get(it) }
+                            val compromisedIdentityHash = ByteArray(32).also { buffer.get(it) }
+                            val newHybridPkHash = ByteArray(32).also { buffer.get(it) }
+                            val offlineMasterPublicKey = ByteArray(Ed25519Engine.PUBLIC_KEY_SIZE).also { buffer.get(it) }
+                            val offlineMasterSignature = ByteArray(Ed25519Engine.SIGNATURE_SIZE).also { buffer.get(it) }
+                            val sqiSignRecoveryPublicKey = ByteArray(paramSet.publicKeySize).also { buffer.get(it) }
+                            val sqiSignRecoverySignature = ByteArray(paramSet.signatureSize).also { buffer.get(it) }
+                            val idLen = buffer.get().toInt() and 0xFF
+                            val noteLen = buffer.get().toInt() and 0xFF
+                            val maxNote = keyRevocationV2MaxNoteBytes(paramSet)
+                            require(idLen in 1..KEY_REVOCATION_MAX_ID_BYTES) {
+                                "Invalid Type 0x0F v2 revokedIdentifier length: $idLen"
+                            }
+                            require(noteLen <= maxNote) {
+                                "Invalid Type 0x0F v2 note length: $noteLen (max $maxNote for ${paramSet.specVersion})"
+                            }
+                            require(buffer.remaining() >= idLen + noteLen) {
+                                "Truncated Type 0x0F v2 variable body: idLen=$idLen noteLen=$noteLen remaining=${buffer.remaining()}"
+                            }
+                            val idBytes = ByteArray(idLen).also { buffer.get(it) }
+                            val noteBytes = ByteArray(noteLen).also { buffer.get(it) }
+                            DecodedPayload.KeyRevocation(
+                                version = version,
+                                flags = flags,
+                                reasonCode = reasonCode,
+                                revokedEpoch = revokedEpoch,
+                                revokedAtTimestampUtc = revokedAtTs,
+                                groupId = groupId,
+                                compromisedIdentityHash = compromisedIdentityHash,
+                                offlineMasterPublicKey = offlineMasterPublicKey,
+                                offlineMasterSignature = offlineMasterSignature,
+                                revokedIdentifier = String(idBytes, Charsets.UTF_8),
+                                note = String(noteBytes, Charsets.UTF_8),
+                                cryptoParamVersion = cryptoParamVersion,
+                                newEpoch = newEpoch,
+                                newHybridPkHash = newHybridPkHash,
+                                sqiSignRecoveryPublicKey = sqiSignRecoveryPublicKey,
+                                sqiSignRecoverySignature = sqiSignRecoverySignature
+                            )
+                        }
+
+                        else -> throw IllegalArgumentException("Unsupported Type 0x0F key revocation version: 0x%02X".format(version))
                     }
-                    require(noteLen <= KEY_REVOCATION_MAX_NOTE_BYTES) {
-                        "Invalid Type 0x0F note length: $noteLen"
-                    }
-                    require(buffer.remaining() >= idLen + noteLen) {
-                        "Truncated Type 0x0F variable body: idLen=$idLen noteLen=$noteLen remaining=${buffer.remaining()}"
-                    }
-                    val idBytes = ByteArray(idLen).also { buffer.get(it) }
-                    val noteBytes = ByteArray(noteLen).also { buffer.get(it) }
-                    DecodedPayload.KeyRevocation(
-                        version = version,
-                        flags = flags,
-                        reasonCode = reasonCode,
-                        revokedEpoch = revokedEpoch,
-                        revokedAtTimestampUtc = revokedAtTs,
-                        groupId = groupId,
-                        compromisedIdentityHash = compromisedIdentityHash,
-                        offlineMasterPublicKey = offlineMasterPublicKey,
-                        offlineMasterSignature = offlineMasterSignature,
-                        revokedIdentifier = String(idBytes, Charsets.UTF_8),
-                        note = String(noteBytes, Charsets.UTF_8)
-                    )
                 }
 
                 else -> throw IllegalArgumentException("Unknown message type: 0x%02X".format(msgType))

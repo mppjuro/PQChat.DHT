@@ -67,6 +67,10 @@ interface DirectSignatureKeyDao {
     @Query("SELECT isVerified FROM contacts WHERE id = :contactId")
     suspend fun isContactVerified(contactId: String): Boolean?
 
+    /** Returns all stored direct-signature key rows matching the requested [inbound] direction. */
+    @Query("SELECT * FROM direct_signature_keys WHERE inbound = :inbound")
+    suspend fun getAllByDirection(inbound: Boolean): List<DirectSignatureKey>
+
     /** Returns the inserted row ID, or -1 if a key already exists for the same contact and direction. */
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insert(key: DirectSignatureKey): Long
