@@ -121,55 +121,64 @@ class Socks5Client(
      */
     fun connectTcp(targetHost: String, targetPort: Int): Socket {
         val socket = Socket()
-        socket.soTimeout = readTimeoutMs
-        socket.connect(InetSocketAddress(proxyHost, proxyPort), connectTimeoutMs)
+        var handedOff = false
+        try {
+            socket.soTimeout = readTimeoutMs
+            socket.connect(InetSocketAddress(proxyHost, proxyPort), connectTimeoutMs)
 
-        val out = DataOutputStream(socket.getOutputStream())
-        val `in` = DataInputStream(socket.getInputStream())
+            val out = DataOutputStream(socket.getOutputStream())
+            val `in` = DataInputStream(socket.getInputStream())
 
-        // 1. Initial Handshake: Version 5, 1 Method, Method 0x00 (NO AUTH)
-        out.write(byteArrayOf(0x05, 0x01, 0x00))
-        out.flush()
+            // 1. Initial Handshake: Version 5, 1 Method, Method 0x00 (NO AUTH)
+            out.write(byteArrayOf(0x05, 0x01, 0x00))
+            out.flush()
 
-        val serverVer = `in`.readUnsignedByte()
-        val selectedMethod = `in`.readUnsignedByte()
-        if (serverVer != 0x05 || selectedMethod != 0x00) {
-            socket.close()
-            throw IOException("SOCKS5 authentication failed or version mismatch: ver=$serverVer, method=$selectedMethod")
+            val serverVer = `in`.readUnsignedByte()
+            val selectedMethod = `in`.readUnsignedByte()
+            if (serverVer != 0x05 || selectedMethod != 0x00) {
+                throw IOException("SOCKS5 authentication failed or version mismatch: ver=$serverVer, method=$selectedMethod")
+            }
+
+            // 2. Connect Request with Domain Name (ATYP 0x03) to prevent local DNS leak
+            val hostBytes = targetHost.toByteArray(StandardCharsets.US_ASCII)
+            require(hostBytes.size <= 255) { "Host length cannot exceed 255 bytes: $targetHost" }
+
+            val req = ByteBuffer.allocate(7 + hostBytes.size)
+            req.put(0x05.toByte()) // VER
+            req.put(0x01.toByte()) // CMD = CONNECT
+            req.put(0x00.toByte()) // RSV
+            req.put(0x03.toByte()) // ATYP = DOMAINNAME
+            req.put(hostBytes.size.toByte())
+            req.put(hostBytes)
+            req.putShort(targetPort.toShort())
+
+            out.write(req.array())
+            out.flush()
+
+            // 3. Connect Reply
+            val repVer = `in`.readUnsignedByte()
+            val repCode = `in`.readUnsignedByte()
+            `in`.readUnsignedByte() // RSV
+            val atyp = `in`.readUnsignedByte()
+
+            if (repVer != 0x05 || repCode != 0x00) {
+                throw IOException("SOCKS5 connect failed: code=$repCode (server=$proxyHost:$proxyPort, target=$targetHost:$targetPort)")
+            }
+
+            // Read bound address and port
+            readBoundAddress(`in`, atyp)
+            `in`.readUnsignedShort() // Bound port
+
+            handedOff = true
+            return socket
+        } finally {
+            if (!handedOff) {
+                try {
+                    socket.close()
+                } catch (_: Exception) {
+                }
+            }
         }
-
-        // 2. Connect Request with Domain Name (ATYP 0x03) to prevent local DNS leak
-        val hostBytes = targetHost.toByteArray(StandardCharsets.US_ASCII)
-        require(hostBytes.size <= 255) { "Host length cannot exceed 255 bytes: $targetHost" }
-
-        val req = ByteBuffer.allocate(7 + hostBytes.size)
-        req.put(0x05.toByte()) // VER
-        req.put(0x01.toByte()) // CMD = CONNECT
-        req.put(0x00.toByte()) // RSV
-        req.put(0x03.toByte()) // ATYP = DOMAINNAME
-        req.put(hostBytes.size.toByte())
-        req.put(hostBytes)
-        req.putShort(targetPort.toShort())
-
-        out.write(req.array())
-        out.flush()
-
-        // 3. Connect Reply
-        val repVer = `in`.readUnsignedByte()
-        val repCode = `in`.readUnsignedByte()
-        `in`.readUnsignedByte() // RSV
-        val atyp = `in`.readUnsignedByte()
-
-        if (repVer != 0x05 || repCode != 0x00) {
-            socket.close()
-            throw IOException("SOCKS5 connect failed: code=$repCode (server=$proxyHost:$proxyPort, target=$targetHost:$targetPort)")
-        }
-
-        // Read bound address and port
-        readBoundAddress(`in`, atyp)
-        `in`.readUnsignedShort() // Bound port
-
-        return socket
     }
 
     /**
@@ -178,89 +187,102 @@ class Socks5Client(
      */
     fun createUdpAssociation(): Socks5UdpAssociation {
         val controlSocket = Socket()
-        controlSocket.soTimeout = 0 // Keep-alive socket
-        controlSocket.connect(InetSocketAddress(proxyHost, proxyPort), connectTimeoutMs)
+        var udpSocket: DatagramSocket? = null
+        var handedOff = false
+        try {
+            controlSocket.soTimeout = 0 // Keep-alive socket
+            controlSocket.connect(InetSocketAddress(proxyHost, proxyPort), connectTimeoutMs)
 
-        val out = DataOutputStream(controlSocket.getOutputStream())
-        val `in` = DataInputStream(controlSocket.getInputStream())
+            val out = DataOutputStream(controlSocket.getOutputStream())
+            val `in` = DataInputStream(controlSocket.getInputStream())
 
-        // 1. Handshake
-        out.write(byteArrayOf(0x05, 0x01, 0x00))
-        out.flush()
+            // 1. Handshake
+            out.write(byteArrayOf(0x05, 0x01, 0x00))
+            out.flush()
 
-        val serverVer = `in`.readUnsignedByte()
-        val selectedMethod = `in`.readUnsignedByte()
-        if (serverVer != 0x05 || selectedMethod != 0x00) {
-            controlSocket.close()
-            throw IOException("SOCKS5 handshake failed: ver=$serverVer, method=$selectedMethod")
-        }
-
-        // 2. Request UDP ASSOCIATE (CMD 0x03)
-        // Client specifies 0.0.0.0:0 as DST.ADDR/PORT
-        out.write(byteArrayOf(0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
-        out.flush()
-
-        // 3. Response
-        val repVer = `in`.readUnsignedByte()
-        val repCode = `in`.readUnsignedByte()
-        `in`.readUnsignedByte() // RSV
-        val atyp = `in`.readUnsignedByte()
-
-        if (repVer != 0x05 || repCode != 0x00) {
-            controlSocket.close()
-            if (repCode == 0x07 || repCode == 0x01) {
-                throw Socks5CommandNotSupportedException(
-                    replyCode = repCode,
-                    message = "SOCKS5 UDP ASSOCIATE (CMD 0x03) rejected with code 0x%02X (Command not supported by Tor daemon)".format(repCode)
-                )
-            }
-            throw IOException("SOCKS5 UDP ASSOCIATE rejected with code $repCode")
-        }
-
-        val bndAddr = readBoundAddress(`in`, atyp)
-        val bndPort = `in`.readUnsignedShort()
-
-        // If relay reports 0.0.0.0, use the proxy IP address that accepted the TCP connection
-        val relayIp = if (bndAddr.isAnyLocalAddress || bndAddr.hostAddress == "0.0.0.0") {
-            controlSocket.inetAddress
-        } else {
-            bndAddr
-        }
-
-        val relayEndpoint = InetSocketAddress(relayIp, bndPort)
-        val udpSocket = DatagramSocket().apply { reuseAddress = true }
-
-        return Socks5UdpAssociation(controlSocket, udpSocket, relayEndpoint)
-    }
-
-    private fun readBoundAddress(`in`: DataInputStream, atyp: Int): InetAddress {
-        return when (atyp) {
-            0x01 -> { // IPv4
-                val addrBytes = ByteArray(4)
-                `in`.readFully(addrBytes)
-                InetAddress.getByAddress(addrBytes)
+            val serverVer = `in`.readUnsignedByte()
+            val selectedMethod = `in`.readUnsignedByte()
+            if (serverVer != 0x05 || selectedMethod != 0x00) {
+                throw IOException("SOCKS5 handshake failed: ver=$serverVer, method=$selectedMethod")
             }
 
-            0x03 -> { // Domain name
-                val len = `in`.readUnsignedByte()
-                val domainBytes = ByteArray(len)
-                `in`.readFully(domainBytes)
-                val domain = String(domainBytes, StandardCharsets.US_ASCII)
+            // 2. Request UDP ASSOCIATE (CMD 0x03)
+            // Client specifies 0.0.0.0:0 as DST.ADDR/PORT
+            out.write(byteArrayOf(0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
+            out.flush()
+
+            // 3. Response
+            val repVer = `in`.readUnsignedByte()
+            val repCode = `in`.readUnsignedByte()
+            `in`.readUnsignedByte() // RSV
+            val atyp = `in`.readUnsignedByte()
+
+            if (repVer != 0x05 || repCode != 0x00) {
+                if (repCode == 0x07 || repCode == 0x01) {
+                    throw Socks5CommandNotSupportedException(
+                        replyCode = repCode,
+                        message = "SOCKS5 UDP ASSOCIATE (CMD 0x03) rejected with code 0x%02X (Command not supported by Tor daemon)".format(repCode)
+                    )
+                }
+                throw IOException("SOCKS5 UDP ASSOCIATE rejected with code $repCode")
+            }
+
+            val bndAddr = readBoundAddress(`in`, atyp)
+            val bndPort = `in`.readUnsignedShort()
+
+            // If relay reports 0.0.0.0, use the proxy IP address that accepted the TCP connection
+            val relayIp = if (bndAddr.isAnyLocalAddress || bndAddr.hostAddress == "0.0.0.0") {
+                controlSocket.inetAddress
+            } else {
+                bndAddr
+            }
+
+            val relayEndpoint = InetSocketAddress(relayIp, bndPort)
+            udpSocket = DatagramSocket().apply { reuseAddress = true }
+
+            val association = Socks5UdpAssociation(controlSocket, udpSocket, relayEndpoint)
+            handedOff = true
+            return association
+        } finally {
+            if (!handedOff) {
                 try {
-                    InetAddress.getByName(domain)
+                    udpSocket?.close()
                 } catch (_: Exception) {
-                    InetAddress.getByName("127.0.0.1")
+                }
+                try {
+                    controlSocket.close()
+                } catch (_: Exception) {
                 }
             }
-
-            0x04 -> { // IPv6
-                val addrBytes = ByteArray(16)
-                `in`.readFully(addrBytes)
-                InetAddress.getByAddress(addrBytes)
-            }
-
-            else -> throw IOException("Unsupported SOCKS5 address type: $atyp")
         }
+    }
+
+    private fun readBoundAddress(`in`: DataInputStream, atyp: Int): InetAddress = when (atyp) {
+        0x01 -> { // IPv4
+            val addrBytes = ByteArray(4)
+            `in`.readFully(addrBytes)
+            InetAddress.getByAddress(addrBytes)
+        }
+
+        0x03 -> { // Domain name
+            val len = `in`.readUnsignedByte()
+            val domainBytes = ByteArray(len)
+            `in`.readFully(domainBytes)
+            val domain = String(domainBytes, StandardCharsets.US_ASCII)
+            try {
+                InetAddress.getByName(domain)
+            } catch (_: Exception) {
+                InetAddress.getByName("127.0.0.1")
+            }
+        }
+
+        0x04 -> { // IPv6
+            val addrBytes = ByteArray(16)
+            `in`.readFully(addrBytes)
+            InetAddress.getByAddress(addrBytes)
+        }
+
+        else -> throw IOException("Unsupported SOCKS5 address type: $atyp")
     }
 
     /**
@@ -305,8 +327,8 @@ class Socks5Client(
             val hostBytes = targetHost.toByteArray(StandardCharsets.US_ASCII)
             val header = ByteBuffer.allocate(7 + hostBytes.size)
             header.putShort(0.toShort()) // RSV
-            header.put(0.toByte())       // FRAG
-            header.put(0x03.toByte())    // ATYP = DOMAINNAME
+            header.put(0.toByte()) // FRAG
+            header.put(0x03.toByte()) // ATYP = DOMAINNAME
             header.put(hostBytes.size.toByte())
             header.put(hostBytes)
             header.putShort(targetPort.toShort())
@@ -371,27 +393,25 @@ class Socks5Client(
             return Socks5UdpPacket(payload, senderAddress)
         }
 
-        private fun buildHeader(target: InetSocketAddress): ByteArray {
-            return if (target.isUnresolved) {
-                val hostBytes = target.hostName.toByteArray(StandardCharsets.US_ASCII)
-                val bb = ByteBuffer.allocate(7 + hostBytes.size)
-                bb.putShort(0.toShort()) // RSV
-                bb.put(0.toByte())       // FRAG
-                bb.put(0x03.toByte())    // ATYP = DOMAINNAME
-                bb.put(hostBytes.size.toByte())
-                bb.put(hostBytes)
-                bb.putShort(target.port.toShort())
-                bb.array()
-            } else {
-                val ip = target.address.address
-                val bb = ByteBuffer.allocate(4 + ip.size + 2)
-                bb.putShort(0.toShort()) // RSV
-                bb.put(0.toByte())       // FRAG
-                bb.put(if (ip.size == 4) 0x01.toByte() else 0x04.toByte())
-                bb.put(ip)
-                bb.putShort(target.port.toShort())
-                bb.array()
-            }
+        private fun buildHeader(target: InetSocketAddress): ByteArray = if (target.isUnresolved) {
+            val hostBytes = target.hostName.toByteArray(StandardCharsets.US_ASCII)
+            val bb = ByteBuffer.allocate(7 + hostBytes.size)
+            bb.putShort(0.toShort()) // RSV
+            bb.put(0.toByte()) // FRAG
+            bb.put(0x03.toByte()) // ATYP = DOMAINNAME
+            bb.put(hostBytes.size.toByte())
+            bb.put(hostBytes)
+            bb.putShort(target.port.toShort())
+            bb.array()
+        } else {
+            val ip = target.address.address
+            val bb = ByteBuffer.allocate(4 + ip.size + 2)
+            bb.putShort(0.toShort()) // RSV
+            bb.put(0.toByte()) // FRAG
+            bb.put(if (ip.size == 4) 0x01.toByte() else 0x04.toByte())
+            bb.put(ip)
+            bb.putShort(target.port.toShort())
+            bb.array()
         }
 
         /**

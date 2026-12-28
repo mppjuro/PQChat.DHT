@@ -19,10 +19,12 @@ import org.pqchat.dht.dht.leaf.TorTransportMode
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.security.Security
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -123,15 +125,17 @@ class Libp2pInteropAndTorTransportTest {
     }
 
     private class LocalSocks5TcpProxy {
-        private val server = ServerSocket(0)
+        private val server = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
         private val running = AtomicBoolean(true)
+        private val activeSockets = ConcurrentHashMap.newKeySet<Socket>()
         val forwardedConnections = AtomicInteger(0)
         val port: Int get() = server.localPort
 
         private val thread = Thread {
             while (running.get()) {
                 val client = try { server.accept() } catch (_: Exception) { break }
-                Thread { handleClient(client) }.start()
+                activeSockets.add(client)
+                Thread { handleClient(client) }.apply { isDaemon = true; start() }
             }
         }.apply { isDaemon = true; start() }
 
@@ -170,17 +174,25 @@ class Libp2pInteropAndTorTransportTest {
                     val pLo = inp.read()
                     val dstPort = ((pHi and 0xFF) shl 8) or (pLo and 0xFF)
 
-                    Socket().use { upstream ->
-                        upstream.connect(InetSocketAddress(host, dstPort), 2000)
-                        forwardedConnections.incrementAndGet()
-                        out.write(byteArrayOf(0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0))
-                        out.flush()
-                        val t1 = Thread { pipe(inp, upstream.getOutputStream()) }.apply { isDaemon = true; start() }
-                        pipe(upstream.getInputStream(), out)
-                        t1.join(1000)
+                    val upstream = Socket()
+                    activeSockets.add(upstream)
+                    try {
+                        upstream.use { u ->
+                            u.connect(InetSocketAddress(host, dstPort), 2000)
+                            forwardedConnections.incrementAndGet()
+                            out.write(byteArrayOf(0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0))
+                            out.flush()
+                            val t1 = Thread { pipe(inp, u.getOutputStream()) }.apply { isDaemon = true; start() }
+                            pipe(u.getInputStream(), out)
+                            t1.join(1000)
+                        }
+                    } finally {
+                        activeSockets.remove(upstream)
                     }
                 }
             } catch (_: Exception) {
+            } finally {
+                activeSockets.remove(client)
             }
         }
 
@@ -200,6 +212,9 @@ class Libp2pInteropAndTorTransportTest {
         fun stop() {
             running.set(false)
             try { server.close() } catch (_: Throwable) {}
+            activeSockets.forEach { s -> try { s.close() } catch (_: Throwable) {} }
+            activeSockets.clear()
+            try { thread.join(500) } catch (_: InterruptedException) {}
         }
     }
 
@@ -265,13 +280,15 @@ class Libp2pInteropAndTorTransportTest {
     fun `tor TCP transport delivers over SOCKS5 and leaks zero direct DHT packets after proxy failure`(): Unit = runBlocking {
         val remotePeer = startNode()
         val socksProxy = LocalSocks5TcpProxy()
-        val clearnetCanary = ServerSocket(0)
+        val clearnetCanary = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
         val directLeakHits = AtomicInteger(0)
+        val canaryHits = ConcurrentLinkedQueue<String>()
         val canaryRunning = AtomicBoolean(true)
         val canaryThread = Thread {
             while (canaryRunning.get()) {
                 val s = try { clearnetCanary.accept() } catch (_: Exception) { break }
                 directLeakHits.incrementAndGet()
+                canaryHits.add("remote=${s.remoteSocketAddress}->local=${s.localSocketAddress}")
                 try { s.close() } catch (_: Throwable) {}
             }
         }.apply { isDaemon = true; start() }
@@ -300,8 +317,17 @@ class Libp2pInteropAndTorTransportTest {
             localConformanceRows.add("| Tor SOCKS5 TCP Transport Delivery | PASS | Delivered PUT+GET via SOCKS5 TCP tunnel (${socksProxy.forwardedConnections.get()} proxied conns) |")
 
             // 2. Kill Tor SOCKS5 proxy and verify fail-closed + ZERO direct clearnet packets to canary
+            val deadSocksPort = socksProxy.port
             socksProxy.stop()
+            assertEquals(0, directLeakHits.get(), "Canary must observe 0 hits before fail-closed phase; hits=$canaryHits")
             val clientFailClosed = startNode(listenPort = -1)
+            clientFailClosed.setTorProxy(
+                TorProxyConfig(
+                    enabled = true,
+                    socksHost = "127.0.0.1",
+                    socksPort = deadSocksPort
+                )
+            )
             clientFailClosed.addPeer(
                 Libp2pKademliaTransport.Libp2pPeer(
                     CryptoUtils.secureRandomBytes(20),
@@ -309,19 +335,12 @@ class Libp2pInteropAndTorTransportTest {
                     clearnetCanary.localPort
                 )
             )
-            clientFailClosed.setTorProxy(
-                TorProxyConfig(
-                    enabled = true,
-                    socksHost = "127.0.0.1",
-                    socksPort = socksProxy.port
-                )
-            )
 
             val putAfterFailure = clientFailClosed.putMutable(target, payload, DhtClient.DEFAULT_MUTABLE_SEQ, null, kp.seed, skipLocalStore = true)
             val getAfterFailure = clientFailClosed.getMutable(target, null, skipLocalStore = true, timeoutMs = 1500L)
             assertFalse(putAfterFailure, "PUT must fail closed when Tor proxy is down")
             assertNull(getAfterFailure, "GET must fail closed when Tor proxy is down")
-            assertEquals(0, directLeakHits.get(), "Zero direct clearnet DHT packets allowed after Tor proxy failure")
+            assertEquals(0, directLeakHits.get(), "Zero direct clearnet DHT packets allowed after Tor proxy failure; hits=$canaryHits")
             localConformanceRows.add("| Tor Failure Zero Clearnet Leak | PASS | Fail-closed enforced with 0 direct packets to clearnet canary |")
         } finally {
             canaryRunning.set(false)

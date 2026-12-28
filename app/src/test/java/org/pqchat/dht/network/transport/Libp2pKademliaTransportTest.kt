@@ -19,6 +19,7 @@ import org.pqchat.dht.dht.leaf.TorProxyConfig
 import org.pqchat.dht.dht.leaf.TorTransportMode
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -223,7 +224,7 @@ class Libp2pKademliaTransportTest {
 
         // Canary socket simulating an un-proxied clearnet peer
         val canaryAccepts = AtomicInteger(0)
-        val canaryServer = ServerSocket(0)
+        val canaryServer = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
         val canaryThread = Thread {
             while (!canaryServer.isClosed) {
                 try {
@@ -257,7 +258,7 @@ class Libp2pKademliaTransportTest {
             val socksRunning = AtomicBoolean(true)
             val sawAtypDomain = AtomicBoolean(false)
             val proxiedConnections = AtomicInteger(0)
-            val socksServer = ServerSocket(0)
+            val socksServer = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
             val socksThread = Thread {
                 while (socksRunning.get() && !socksServer.isClosed) {
                     val clientSock = try { socksServer.accept() } catch (_: Exception) { break }

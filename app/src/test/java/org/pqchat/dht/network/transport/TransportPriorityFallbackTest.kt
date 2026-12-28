@@ -32,6 +32,7 @@ import org.pqchat.dht.test.BaseFakeChunkDao
 import org.pqchat.dht.test.BaseFakeMessageDao
 import org.pqchat.dht.traffic.OutboundPoissonQueue
 import java.io.IOException
+import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.security.Security
@@ -492,7 +493,7 @@ class TransportPriorityFallbackTest {
         val closedPort = closedPortSock.localPort
         closedPortSock.close()
 
-        val blackholeServer = ServerSocket(0).also { openSockets.add(it) }
+        val blackholeServer = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1")).also { openSockets.add(it) }
         val acceptedBlackholeSockets = Collections.synchronizedList(mutableListOf<Socket>())
         val blackholeThread = Thread {
             while (!blackholeServer.isClosed) {
@@ -772,7 +773,7 @@ class TransportPriorityFallbackTest {
         val mainDht = FaultInjectableDhtClient()
         val libClient = startLibp2pNode(listenPort = -1)
         val canaryAccepts = AtomicInteger(0)
-        val canaryServer = ServerSocket(0).also { openSockets.add(it) }
+        val canaryServer = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1")).also { openSockets.add(it) }
         val canaryThread = Thread {
             while (!canaryServer.isClosed) {
                 try {
