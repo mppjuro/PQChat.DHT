@@ -166,7 +166,7 @@ object WholeRecordCoding {
         item: DhtLeafNode.MutableItem
     ): AuthenticatedShard? = decodeAt(baseTarget, baseSeed, target(baseTarget, baseSeed, index), index, item)
 
-    private fun decodeAt(
+    internal fun decodeAt(
         baseTarget: ByteArray,
         baseSeed: ByteArray,
         target: ByteArray,
@@ -264,7 +264,7 @@ object WholeRecordCoding {
         }
     }
 
-    /** Uses one normal GET on an ordinary hit, with opt-in bounded discovery on a miss. */
+    /** Uses one normal GET on an ordinary hit, with staged early-stopping discovery for coded shards. */
     suspend fun get(
         dht: DhtClient,
         baseTarget: ByteArray,
@@ -273,7 +273,8 @@ object WholeRecordCoding {
         timeoutMs: Long,
         minSeq: Long = -1L,
         skipLocalStore: Boolean = true,
-        packetType: TransportPacketType = TransportPacketType.SMALL_TEXT
+        packetType: TransportPacketType = TransportPacketType.SMALL_TEXT,
+        maxMissingProbesBeforeHit: Int = MAX_SHARDS - 1
     ): LogicalRecord? {
         validateAddress(baseTarget, baseSeed)
         if (dht.torTransportMode == TorTransportMode.BLOCKED_ERROR) return null
@@ -290,9 +291,10 @@ object WholeRecordCoding {
 
         val received = ConcurrentLinkedQueue<AuthenticatedShard>()
         if (root != null) received.add(root)
-        return try {
+        suspend fun fetchIndices(indices: List<Int>) {
+            if (indices.isEmpty()) return
             coroutineScope {
-                (1 until (root?.totalShards ?: MAX_SHARDS)).map { index ->
+                indices.map { index ->
                     async {
                         val target = target(baseTarget, baseSeed, index)
                         try {
@@ -305,12 +307,43 @@ object WholeRecordCoding {
                         } catch (error: CancellationException) {
                             throw error
                         } catch (_: Exception) {
-                            // A failed alias lookup does not cancel other shards in the same round.
+                            // A failed alias lookup does not cancel other shards in the same wave.
                         }
                     }
                 }.awaitAll()
             }
-            recover(received)
+        }
+        return try {
+            if (root != null) {
+                fetchIndices((1 until root.dataShards).toList())
+                recover(received)?.let { return it }
+                fetchIndices((root.dataShards until root.totalShards).toList())
+                return recover(received)
+            }
+            val probeCeiling = maxMissingProbesBeforeHit.coerceIn(0, MAX_SHARDS - 1)
+            if (probeCeiling == 0) return null
+            val probed = HashSet<Int>()
+            val wave1 = (1..minOf(2, probeCeiling)).toList()
+            probed.addAll(wave1)
+            fetchIndices(wave1)
+            if (received.isNotEmpty()) {
+                recover(received)?.let { return it }
+                val targetN = received.maxByOrNull { it.seq }?.totalShards ?: MAX_SHARDS
+                fetchIndices((1 until targetN).filter { it !in probed })
+                return recover(received)
+            }
+            if (probeCeiling > 2) {
+                val wave2 = (3..probeCeiling).toList()
+                probed.addAll(wave2)
+                fetchIndices(wave2)
+                if (received.isNotEmpty()) {
+                    recover(received)?.let { return it }
+                    val targetN = received.maxByOrNull { it.seq }?.totalShards ?: MAX_SHARDS
+                    fetchIndices((1 until targetN).filter { it !in probed })
+                    return recover(received)
+                }
+            }
+            null
         } finally {
             received.forEach { it.close() }
         }

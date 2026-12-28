@@ -121,7 +121,7 @@ class DirectDhtOutboxRestartTest {
         alice.repository.settingsManager = AppSettingsManager().apply {
             setSignDirectText(true)
             setStrictPoissonShapingEnabled(true)
-            setAttachmentCoding(AttachmentCoding.THREE_OF_FIVE)
+            setAttachmentCoding(AttachmentCoding.OFF)
         }
 
         assertTrue(alice.repository.sendTextMessage("bob", "A single durable message"))
@@ -161,6 +161,64 @@ class DirectDhtOutboxRestartTest {
         assertEquals(0, sent.seqNum)
         assertEquals("DELIVERED", sent.status)
         assertEquals(1, alice.repository.getContact("bob")?.counterOut)
+    }
+
+    @Test
+    fun `SQIsign text with Reed-Solomon 3-of-5 survives restarts and recovers without shard 0 on default OFF receiver`() = runBlocking {
+        val aToB = Random(27).nextBytes(64)
+        val bToA = Random(43).nextBytes(64)
+        alice.repository.addContact(ContactEntity("bob", "Bob", aToB, bToA, 0, 0))
+        bob.repository.addContact(ContactEntity("alice", "Alice", bToA, aToB, 0, 0, isInitiator = false, isVerified = true))
+        alice.repository.settingsManager = AppSettingsManager().apply {
+            setSignDirectText(true)
+            setStrictPoissonShapingEnabled(true)
+            setAttachmentCoding(AttachmentCoding.THREE_OF_FIVE)
+        }
+        bob.repository.settingsManager = AppSettingsManager().apply {
+            setStrictPoissonShapingEnabled(true)
+            setAttachmentCoding(AttachmentCoding.OFF)
+        }
+
+        val slot0 = org.pqchat.dht.protocol.RatchetChain.deriveSlot(aToB, 0)
+        try {
+            assertTrue(alice.repository.sendTextMessage("bob", "Signed RS 3-of-5 message"))
+            val shards = (0 until 5).map { idx ->
+                checkNotNull(outboxRecord(alice, "direct-message/bob/0/s$idx"))
+            }
+            assertTrue(shards.all { it.requiredShards == 3 && it.totalShards == 5 })
+            alice = restart(alice)
+            alice.repository.settingsManager = AppSettingsManager().apply {
+                setSignDirectText(true)
+                setStrictPoissonShapingEnabled(true)
+                setAttachmentCoding(AttachmentCoding.THREE_OF_FIVE)
+            }
+            repeat(5) { tick(alice) }
+            assertEquals(5, dht.storage.size)
+
+            // Drop shard 0 and shard 1 so receiver must recover via RS parity under default OFF setting.
+            dht.storage.remove(CryptoUtils.toHex(slot0.target))
+            dht.storage.remove(
+                CryptoUtils.toHex(
+                    org.pqchat.dht.protocol.WholeRecordCoding.target(slot0.target, slot0.edPrivateKeySeed, 1)
+                )
+            )
+            assertTrue(bob.repository.pollContactIncoming("alice"))
+            val received = bob.db.messageDao().getMessagesForContactFlow("alice").first().single()
+            assertEquals("Signed RS 3-of-5 message", received.rawTextContent)
+            assertTrue(received.sqiSignVerified)
+
+            assertEquals(900, tick(bob).payloadSize)
+            assertEquals(1, alice.repository.checkPendingAcks("bob"))
+            val sent = alice.db.messageDao().getMessagesForContactFlow("bob").first().single()
+            assertEquals("DELIVERED", sent.status)
+            for (idx in 0 until 5) {
+                assertFalse(hasOutboxRow(alice, "direct-message/bob/0/s$idx"))
+            }
+        } finally {
+            slot0.msgKey.fill(0)
+            slot0.edPrivateKeySeed.fill(0)
+            slot0.nextChainKey.fill(0)
+        }
     }
 
     @Test

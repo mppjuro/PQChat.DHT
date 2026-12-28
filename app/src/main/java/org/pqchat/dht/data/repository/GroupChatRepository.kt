@@ -20,15 +20,19 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.pqchat.dht.crypto.BinaryFrameCodec
 import org.pqchat.dht.crypto.CryptoUtils
+import org.pqchat.dht.crypto.Ed25519Engine
 import org.pqchat.dht.crypto.HkdfSha512
 import org.pqchat.dht.data.db.DhtOutboxRecord
 import org.pqchat.dht.data.db.EncryptedBlob
 import org.pqchat.dht.data.db.GroupEntity
 import org.pqchat.dht.data.db.GroupMemberEntity
+import org.pqchat.dht.data.db.GroupRecipientDeliveryEntity
 import org.pqchat.dht.data.db.MessageEntity
 import org.pqchat.dht.data.db.PollEntity
 import org.pqchat.dht.data.db.PollVoteEntity
+import org.pqchat.dht.data.settings.AttachmentCoding
 import org.pqchat.dht.debug.MessageDebugLogger
+import org.pqchat.dht.dht.bencode.Bencode
 import org.pqchat.dht.dht.leaf.DhtClient
 import org.pqchat.dht.dht.leaf.DhtLeafNode
 import org.pqchat.dht.media.VectorSketchCodec
@@ -65,6 +69,7 @@ internal class GroupChatRepository(
         const val GROUP_DELIVERY_WINDOW_MS = 48 * 60 * 60 * 1_000L
         const val GROUP_DELIVERY_MAX_ATTEMPTS = 256
         const val GROUP_POLL_LOOKAHEAD_WINDOW = 6
+        val SHARD_SUFFIX_REGEX = Regex("/s\\d+$")
     }
 
     private enum class GroupSlotStepStatus {
@@ -2202,6 +2207,7 @@ internal class GroupChatRepository(
         frames: List<ChatRepository.CachedGroupOutboundFrame>,
         outboxTag: String,
         expiresAtTimestamp: Long? = null,
+        coding: AttachmentCoding = ctx.currentRecordCoding(),
         localWrite: suspend () -> Long?
     ): Long? {
         val database = ctx.database
@@ -2221,9 +2227,25 @@ internal class GroupChatRepository(
                         packetClass = PacketClass.GROUP_MESSAGE.name,
                         nextAttemptAt = now,
                         deadline = deadline,
-                        remainingAttempts = GROUP_DELIVERY_MAX_ATTEMPTS
+                        remainingAttempts = GROUP_DELIVERY_MAX_ATTEMPTS,
+                        coding = coding,
+                        recipientId = frame.recipientMemberId
                     )
                 })
+                if (id != null && id > 0L) {
+                    val recipientRows = frames.mapNotNull { it.recipientMemberId }
+                        .distinct()
+                        .map { recipientMemberId ->
+                            GroupRecipientDeliveryEntity(
+                                messageId = id,
+                                groupId = group.groupId,
+                                recipientMemberId = recipientMemberId
+                            )
+                        }
+                    if (recipientRows.isNotEmpty()) {
+                        database.groupRecipientDeliveryDao().insertAll(recipientRows)
+                    }
+                }
             }
             checkNotNull(ctx.groupDao).updateOutgoingState(group.groupId, nextCounter, nextChainKey, now)
             return id
@@ -2237,7 +2259,8 @@ internal class GroupChatRepository(
         nextCounter: Int,
         nextChainKey: ByteArray,
         frames: List<ChatRepository.CachedGroupOutboundFrame>,
-        outboxTag: String = ""
+        outboxTag: String = "",
+        coding: AttachmentCoding = ctx.currentRecordCoding()
     ): Long = checkNotNull(
         reserveGroupOutbox(
             group = group,
@@ -2247,6 +2270,7 @@ internal class GroupChatRepository(
             frames = frames,
             outboxTag = outboxTag,
             expiresAtTimestamp = message.rawExpiresAtTimestamp,
+            coding = coding,
             localWrite = { ctx.messageDao.insertMessage(message) }
         )
     )
@@ -2283,7 +2307,7 @@ internal class GroupChatRepository(
     private suspend fun dispatchNonDurableGroupFrames(
         cachedFrames: List<ChatRepository.CachedGroupOutboundFrame>,
         packetType: TransportPacketType = TransportPacketType.SMALL_TEXT
-    ): Boolean = withContext(NonCancellable) {
+    ): Int = withContext(NonCancellable) {
         if (ctx.isFastTestMode) {
             val results = coroutineScope {
                 cachedFrames.mapIndexed { idx, cached ->
@@ -2293,7 +2317,8 @@ internal class GroupChatRepository(
                             target = cached.target,
                             frame = cached.frame,
                             signingKey = cached.signingKey,
-                            packetType = packetType
+                            packetType = packetType,
+                            coding = cached.coding
                         )
                         if (success) {
                             ctx.decoyTargetPool.registerPopulatedTarget(cached.target)
@@ -2302,9 +2327,9 @@ internal class GroupChatRepository(
                     }
                 }.awaitAll()
             }
-            results.any { it }
+            results.count { it }
         } else {
-            var overallSuccess = false
+            var succeededCount = 0
             for ((idx, cached) in cachedFrames.withIndex()) {
                 if (idx > 0) {
                     val jitterMs = 40L + (CryptoUtils.secureRandomBytes(1)[0].toInt() and 0x7F)
@@ -2314,14 +2339,15 @@ internal class GroupChatRepository(
                     target = cached.target,
                     frame = cached.frame,
                     signingKey = cached.signingKey,
-                    packetType = packetType
+                    packetType = packetType,
+                    coding = cached.coding
                 )
                 if (success) {
                     ctx.decoyTargetPool.registerPopulatedTarget(cached.target)
-                    overallSuccess = true
+                    succeededCount++
                 }
             }
-            overallSuccess
+            succeededCount
         }
     }
 
@@ -2337,6 +2363,7 @@ internal class GroupChatRepository(
     ): PreparedGroupSingleCounterDispatch {
         val durable = ctx.database != null
         val strictPoisson = ctx.isStrictPoissonShaping()
+        val coding = ctx.currentRecordCoding()
         val groupId = group.groupId
         val baseSlot = RatchetChain.deriveSlot(group.rawMyChainKeyOut, group.myCounterOut)
         val groupIdBytes = ctx.uuidStringToBytes(groupId)
@@ -2352,10 +2379,10 @@ internal class GroupChatRepository(
             activeMembers
         }
 
-        val targetSlots = if (orderedMembers.isNotEmpty()) {
+        val targetEntries = if (orderedMembers.isNotEmpty()) {
             orderedMembers.map { member ->
                 val recipientMemberIdBytes = ctx.uuidStringToBytes(member.memberId)
-                RatchetChain.deriveGroupRecipientSlot(
+                member.memberId to RatchetChain.deriveGroupRecipientSlot(
                     chainKey = group.rawMyChainKeyOut,
                     counter = group.myCounterOut,
                     groupId = groupIdBytes,
@@ -2364,12 +2391,12 @@ internal class GroupChatRepository(
                 )
             }
         } else {
-            listOf(baseSlot)
+            listOf(null to baseSlot)
         }
 
         val cachedFrames = mutableListOf<ChatRepository.CachedGroupOutboundFrame>()
         val msgId = try {
-            for (slot in targetSlots) {
+            for ((recipientMemberId, slot) in targetEntries) {
                 val frame = BinaryFrameCodec.packGroupAeadFrame(
                     key = slot.msgKey,
                     plaintext = plaintext,
@@ -2382,7 +2409,9 @@ internal class GroupChatRepository(
                         target = slot.target,
                         frame = frame,
                         signingKey = slot.edPrivateKeySeed.copyOf(),
-                        timestamp = timestampMs
+                        timestamp = timestampMs,
+                        recipientMemberId = recipientMemberId,
+                        coding = coding
                     )
                 )
             }
@@ -2394,11 +2423,12 @@ internal class GroupChatRepository(
                 frames = cachedFrames,
                 outboxTag = outboxTag,
                 expiresAtTimestamp = expiresAtTimestamp,
+                coding = coding,
                 localWrite = localWrite
             )
         } finally {
             plaintext.fill(0)
-            targetSlots.forEach { it.clearGroupSlot() }
+            targetEntries.forEach { it.second.clearGroupSlot() }
             baseSlot.clearGroupSlot()
             if (durable) {
                 cachedFrames.forEach { it.signingKey.fill(0) }
@@ -2418,7 +2448,7 @@ internal class GroupChatRepository(
         cacheRecentGroupOutboundFrames(groupId, cachedFrames)
         if (strictPoisson) {
             val framesRemaining = AtomicInteger(cachedFrames.size)
-            val anySuccess = AtomicBoolean(false)
+            val succeededFrames = AtomicInteger(0)
             val outboundFrames = cachedFrames.map { cached ->
                 OutboundPoissonFrame(
                     target = cached.target,
@@ -2436,18 +2466,22 @@ internal class GroupChatRepository(
                     onSent = if (msgId != null && msgId >= 0L) {
                         { success ->
                             if (success) {
-                                anySuccess.set(true)
+                                succeededFrames.incrementAndGet()
                                 ctx.decoyTargetPool.registerPopulatedTarget(cached.target)
                             }
-                            if (framesRemaining.decrementAndGet() == 0 && anySuccess.get()) {
-                                ctx.messageDao.updateStatus(msgId, "SENT_DHT")
+                            if (framesRemaining.decrementAndGet() == 0) {
+                                val done = succeededFrames.get()
+                                when {
+                                    done == cachedFrames.size && done > 0 -> ctx.messageDao.updateStatus(msgId, "SENT_DHT")
+                                    done in 1 until cachedFrames.size -> ctx.messageDao.updateStatus(msgId, "PARTIALLY_PUBLISHED")
+                                }
                             }
                         }
                     } else null
                 )
             }
             ctx.outboundPoissonQueue.enqueueInterleaved(
-                ctx.expandCodedFramesForPoisson(outboundFrames),
+                ctx.expandCodedFramesForPoisson(outboundFrames, coding = coding),
                 dummyFactory = { OutboundPoissonQueue.createDummyFrame() }
             )
             return PreparedGroupSingleCounterDispatch(
@@ -2486,13 +2520,21 @@ internal class GroupChatRepository(
         if (dispatch.strictlyQueuedPoisson) {
             return true
         }
-        val overallSuccess = dispatchNonDurableGroupFrames(dispatch.cachedFrames, packetType)
-        if (overallSuccess && updateMessageStatusOnSuccess) {
+        val succeededCount = dispatchNonDurableGroupFrames(dispatch.cachedFrames, packetType)
+        if (updateMessageStatusOnSuccess) {
             dispatch.msgId?.let { id ->
-                if (id >= 0L) ctx.messageDao.updateStatus(id, "SENT_DHT")
+                if (id >= 0L) {
+                    when {
+                        succeededCount == dispatch.cachedFrames.size && succeededCount > 0 ->
+                            ctx.messageDao.updateStatus(id, "SENT_DHT")
+
+                        succeededCount in 1 until dispatch.cachedFrames.size ->
+                            ctx.messageDao.updateStatus(id, "PARTIALLY_PUBLISHED")
+                    }
+                }
             }
         }
-        return overallSuccess
+        return succeededCount > 0
     }
 
     /**
@@ -2543,6 +2585,7 @@ internal class GroupChatRepository(
                 pendingRekey = rotateGroupSenderKeyStateLocked(group)
             }
             val currentGroup = ctx.groupDao.getGroupById(groupId) ?: group
+            val coding = ctx.currentRecordCoding()
 
             val baseSlot = RatchetChain.deriveSlot(currentGroup.rawMyChainKeyOut, currentGroup.myCounterOut)
             val groupIdBytes = ctx.uuidStringToBytes(groupId)
@@ -2570,10 +2613,10 @@ internal class GroupChatRepository(
                 activeMembers
             }
 
-            val targetSlots = if (shuffledMembers.isNotEmpty()) {
+            val targetEntries = if (shuffledMembers.isNotEmpty()) {
                 shuffledMembers.map { member ->
                     val recipientMemberIdBytes = ctx.uuidStringToBytes(member.memberId)
-                    RatchetChain.deriveGroupRecipientSlot(
+                    member.memberId to RatchetChain.deriveGroupRecipientSlot(
                         chainKey = currentGroup.rawMyChainKeyOut,
                         counter = currentGroup.myCounterOut,
                         groupId = groupIdBytes,
@@ -2582,7 +2625,7 @@ internal class GroupChatRepository(
                     )
                 }
             } else {
-                listOf(baseSlot)
+                listOf(null to baseSlot)
             }
 
             val message = MessageEntity(
@@ -2593,7 +2636,7 @@ internal class GroupChatRepository(
                 ackNum = 0,
                 timestamp = System.currentTimeMillis(),
                 textContent = text,
-                status = if (ctx.isStrictPoissonShaping()) "QUEUED_POISSON" else if (durable) "SENDING" else "SENT_DHT",
+                status = if (ctx.isStrictPoissonShaping()) "QUEUED_POISSON" else "SENDING",
                 senderMemberId = currentGroup.myMemberId,
                 senderName = "You",
                 ephemeralTtlSeconds = ephemeralTtlSeconds,
@@ -2606,7 +2649,7 @@ internal class GroupChatRepository(
             val groupPacketType = if (isVector) TransportPacketType.VECTOR_GRAPHIC else TransportPacketType.SMALL_TEXT
             val cachedFrames = mutableListOf<ChatRepository.CachedGroupOutboundFrame>()
             val msgId = try {
-                for (slot in targetSlots) {
+                for ((recipientMemberId, slot) in targetEntries) {
                     val frame = BinaryFrameCodec.packGroupAeadFrame(
                         key = slot.msgKey,
                         plaintext = plaintext,
@@ -2622,9 +2665,16 @@ internal class GroupChatRepository(
                         ackNum = 0,
                         frame = frame
                     )
-                    cachedFrames.add(ChatRepository.CachedGroupOutboundFrame(
-                        slot.target, frame, slot.edPrivateKeySeed.copyOf(), System.currentTimeMillis()
-                    ))
+                    cachedFrames.add(
+                        ChatRepository.CachedGroupOutboundFrame(
+                            target = slot.target,
+                            frame = frame,
+                            signingKey = slot.edPrivateKeySeed.copyOf(),
+                            timestamp = System.currentTimeMillis(),
+                            recipientMemberId = recipientMemberId,
+                            coding = coding
+                        )
+                    )
                 }
                 reserveGroupMessage(
                     group = currentGroup,
@@ -2632,13 +2682,14 @@ internal class GroupChatRepository(
                     nextCounter = currentGroup.myCounterOut + 1,
                     nextChainKey = baseSlot.nextChainKey,
                     frames = cachedFrames,
-                    outboxTag = if (isVector) "/vector" else ""
+                    outboxTag = if (isVector) "/vector" else "",
+                    coding = coding
                 )
             } finally {
                 plaintext.fill(0)
                 if (durable) {
                     cachedFrames.forEach { it.signingKey.fill(0) }
-                    targetSlots.forEach { it.clearGroupSlot() }
+                    targetEntries.forEach { it.second.clearGroupSlot() }
                     baseSlot.clearGroupSlot()
                 }
             }
@@ -2654,11 +2705,11 @@ internal class GroupChatRepository(
                 }
             }
 
-            val framesRemaining = AtomicInteger(targetSlots.size)
-            val anySuccess = AtomicBoolean(false)
+            val framesRemaining = AtomicInteger(targetEntries.size)
+            val succeededFrames = AtomicInteger(0)
 
             if (ctx.isStrictPoissonShaping()) {
-                val outboundFrames = targetSlots.mapIndexed { idx, slot ->
+                val outboundFrames = targetEntries.mapIndexed { idx, (_, slot) ->
                     val frame = cachedFrames[idx].frame
                     OutboundPoissonFrame(
                         target = slot.target,
@@ -2674,18 +2725,20 @@ internal class GroupChatRepository(
                         transportPacketType = groupPacketType,
                         onSent = { success ->
                             if (success) {
-                                anySuccess.set(true)
+                                succeededFrames.incrementAndGet()
                                 ctx.decoyTargetPool.registerPopulatedTarget(slot.target)
                             }
                             if (framesRemaining.decrementAndGet() == 0) {
-                                if (anySuccess.get()) {
-                                    ctx.messageDao.updateStatus(msgId, "SENT_DHT")
+                                val done = succeededFrames.get()
+                                when {
+                                    done == cachedFrames.size && done > 0 -> ctx.messageDao.updateStatus(msgId, "SENT_DHT")
+                                    done in 1 until cachedFrames.size -> ctx.messageDao.updateStatus(msgId, "PARTIALLY_PUBLISHED")
                                 }
                             }
                         }
                     )
                 }
-                ctx.outboundPoissonQueue.enqueueInterleaved(ctx.expandCodedFramesForPoisson(outboundFrames))
+                ctx.outboundPoissonQueue.enqueueInterleaved(ctx.expandCodedFramesForPoisson(outboundFrames, coding = coding))
                 immediateReturn = true
                 return@withLock null
             }
@@ -2706,7 +2759,7 @@ internal class GroupChatRepository(
         val fanOutStartMs = System.currentTimeMillis()
         var firstCompletionMs = 0L
         var lastCompletionMs = 0L
-        var overallSuccess = false
+        var succeededCount = 0
         withContext(NonCancellable) {
             if (ctx.isFastTestMode) {
                 val results = coroutineScope {
@@ -2722,7 +2775,8 @@ internal class GroupChatRepository(
                                     TransportPacketType.VECTOR_GRAPHIC
                                 } else {
                                     TransportPacketType.SMALL_TEXT
-                                }
+                                },
+                                coding = cached.coding
                             )
                             val putRtt = System.currentTimeMillis() - putStart
                             ctx.researchTelemetry?.recordPacketEvent(
@@ -2742,7 +2796,7 @@ internal class GroupChatRepository(
                         }
                     }.awaitAll()
                 }
-                overallSuccess = results.any { it }
+                succeededCount = results.count { it }
                 lastCompletionMs = System.currentTimeMillis()
                 firstCompletionMs = fanOutStartMs
             } else {
@@ -2760,7 +2814,8 @@ internal class GroupChatRepository(
                             TransportPacketType.VECTOR_GRAPHIC
                         } else {
                             TransportPacketType.SMALL_TEXT
-                        }
+                        },
+                        coding = cached.coding
                     )
                     val doneMs = System.currentTimeMillis()
                     if (firstCompletionMs == 0L) firstCompletionMs = doneMs
@@ -2777,14 +2832,17 @@ internal class GroupChatRepository(
                     )
                     if (success) {
                         ctx.decoyTargetPool.registerPopulatedTarget(cached.target)
-                        overallSuccess = true
+                        succeededCount++
                     }
                 }
             }
         }
 
-        if (overallSuccess) {
-            ctx.messageDao.updateStatus(msgId, "SENT_DHT")
+        when {
+            succeededCount == cachedFrames.size && succeededCount > 0 -> ctx.messageDao.updateStatus(msgId, "SENT_DHT")
+            succeededCount in 1 until cachedFrames.size -> ctx.messageDao.updateStatus(msgId, "PARTIALLY_PUBLISHED")
+        }
+        if (succeededCount > 0) {
             if (ctx.researchTelemetry?.isEnabled == true) {
                 val uniqueTargets = cachedFrames.map { CryptoUtils.toHex(it.target).take(8) }.distinct().size
                 val totalLatency = (lastCompletionMs - fanOutStartMs).coerceAtLeast(1L)
@@ -2801,7 +2859,7 @@ internal class GroupChatRepository(
                 )
             }
         }
-        overallSuccess
+        succeededCount > 0
     }
 
     /**
@@ -2913,7 +2971,7 @@ internal class GroupChatRepository(
                 ackNum = 0,
                 timestamp = now,
                 textContent = locText,
-                status = if (ctx.isStrictPoissonShaping()) "QUEUED_POISSON" else if (durable) "SENDING" else "SENT_DHT",
+                status = if (ctx.isStrictPoissonShaping()) "QUEUED_POISSON" else "SENDING",
                 senderMemberId = currentGroup.myMemberId,
                 senderName = "Me",
                 ephemeralTtlSeconds = ephemeralTtlSeconds,
@@ -2975,7 +3033,7 @@ internal class GroupChatRepository(
                 ackNum = 0,
                 timestamp = now,
                 textContent = docText,
-                status = if (ctx.isStrictPoissonShaping()) "QUEUED_POISSON" else if (durable) "SENDING" else "SENT_DHT",
+                status = if (ctx.isStrictPoissonShaping()) "QUEUED_POISSON" else "SENDING",
                 senderMemberId = currentGroup.myMemberId,
                 senderName = "Me",
                 ephemeralTtlSeconds = ephemeralTtlSeconds,
@@ -3046,6 +3104,7 @@ internal class GroupChatRepository(
                 if (durable) pendingRekey = rotateGroupSenderKeyStateLocked(group) else rotateGroupSenderKeyInternal(group)
             }
             val currentGroup = ctx.groupDao.getGroupById(groupId) ?: group
+            val coding = ctx.currentRecordCoding()
 
             val groupIdBytes = ctx.uuidStringToBytes(groupId)
             val myMemberIdBytes = ctx.uuidStringToBytes(currentGroup.myMemberId)
@@ -3063,7 +3122,7 @@ internal class GroupChatRepository(
                 timestamp = System.currentTimeMillis(),
                 voiceBytes = voiceBytes,
                 voiceDurationMs = durationMs,
-                status = if (ctx.isStrictPoissonShaping()) "QUEUED_POISSON" else if (durable) "SENDING" else "SENT_DHT",
+                status = if (ctx.isStrictPoissonShaping()) "QUEUED_POISSON" else "SENDING",
                 senderMemberId = currentGroup.myMemberId,
                 senderName = "Me",
                 ephemeralTtlSeconds = ephemeralTtlSeconds,
@@ -3103,10 +3162,10 @@ internal class GroupChatRepository(
 
                     val baseSlot = RatchetChain.deriveSlot(currentChainKey, currentCounter)
                     if (durable) derivedSlots.add(baseSlot)
-                    val targetSlots = if (shuffledMembers.isNotEmpty()) {
+                    val targetEntries = if (shuffledMembers.isNotEmpty()) {
                         shuffledMembers.map { member ->
                             val recipientMemberIdBytes = ctx.uuidStringToBytes(member.memberId)
-                            RatchetChain.deriveGroupRecipientSlot(
+                            member.memberId to RatchetChain.deriveGroupRecipientSlot(
                                 chainKey = currentChainKey,
                                 counter = currentCounter,
                                 groupId = groupIdBytes,
@@ -3115,9 +3174,9 @@ internal class GroupChatRepository(
                             )
                         }
                     } else {
-                        listOf(baseSlot)
+                        listOf(null to baseSlot)
                     }
-                    if (durable) derivedSlots.addAll(targetSlots)
+                    if (durable) derivedSlots.addAll(targetEntries.map { it.second })
 
                     val plaintext = try {
                         BinaryFrameCodec.encodeVoiceNote(
@@ -3144,7 +3203,7 @@ internal class GroupChatRepository(
                     currentChainKey = baseSlot.nextChainKey
 
                     try {
-                        for (slot in targetSlots) {
+                        for ((recipientMemberId, slot) in targetEntries) {
                             val frame = BinaryFrameCodec.packGroupAeadFrame(
                                 key = slot.msgKey,
                                 plaintext = plaintext,
@@ -3152,16 +3211,23 @@ internal class GroupChatRepository(
                                 groupId = groupIdBytes,
                                 senderMemberId = myMemberIdBytes
                             )
-                            cachedFrames.add(ChatRepository.CachedGroupOutboundFrame(
-                                slot.target, frame, slot.edPrivateKeySeed.copyOf(), System.currentTimeMillis()
-                            ))
+                            cachedFrames.add(
+                                ChatRepository.CachedGroupOutboundFrame(
+                                    target = slot.target,
+                                    frame = frame,
+                                    signingKey = slot.edPrivateKeySeed.copyOf(),
+                                    timestamp = System.currentTimeMillis(),
+                                    recipientMemberId = recipientMemberId,
+                                    coding = coding
+                                )
+                            )
                             if (!durable) pendingFrames.add(Triple(slot, frame, frameCounter))
                         }
                     } finally {
                         plaintext.fill(0)
                     }
                 }
-                reserveGroupMessage(currentGroup, message, currentCounter, currentChainKey, cachedFrames, outboxTag = "/voice")
+                reserveGroupMessage(currentGroup, message, currentCounter, currentChainKey, cachedFrames, outboxTag = "/voice", coding = coding)
             } finally {
                 if (durable) {
                     cachedFrames.forEach { it.signingKey.fill(0) }
@@ -3182,7 +3248,7 @@ internal class GroupChatRepository(
 
             if (ctx.isStrictPoissonShaping()) {
                 val framesRemaining = AtomicInteger(pendingFrames.size)
-                val anySuccess = AtomicBoolean(false)
+                val succeededFrames = AtomicInteger(0)
                 val outboundFrames = pendingFrames.map { (slot, frame, frameCounter) ->
                     OutboundPoissonFrame(
                         target = slot.target,
@@ -3198,23 +3264,27 @@ internal class GroupChatRepository(
                         transportPacketType = TransportPacketType.VOICE_NOTE_LPC10,
                         onSent = { success ->
                             if (success) {
-                                anySuccess.set(true)
+                                succeededFrames.incrementAndGet()
                                 ctx.decoyTargetPool.registerPopulatedTarget(slot.target)
                             }
-                            if (framesRemaining.decrementAndGet() == 0 && anySuccess.get()) {
-                                ctx.messageDao.updateStatus(msgId, "SENT_DHT")
+                            if (framesRemaining.decrementAndGet() == 0) {
+                                val done = succeededFrames.get()
+                                when {
+                                    done == pendingFrames.size && done > 0 -> ctx.messageDao.updateStatus(msgId, "SENT_DHT")
+                                    done in 1 until pendingFrames.size -> ctx.messageDao.updateStatus(msgId, "PARTIALLY_PUBLISHED")
+                                }
                             }
                         }
                     )
                 }
                 ctx.outboundPoissonQueue.enqueueInterleaved(
-                    ctx.expandCodedFramesForPoisson(outboundFrames),
+                    ctx.expandCodedFramesForPoisson(outboundFrames, coding = coding),
                     dummyFactory = { OutboundPoissonQueue.createDummyFrame() }
                 )
                 return@withLock true
             }
 
-            var overallSuccess = false
+            var succeededCount = 0
             for ((idx, entry) in pendingFrames.withIndex()) {
                 val (slot, frame, _) = entry
                 if (idx > 0 && !ctx.isFastTestMode) {
@@ -3227,18 +3297,20 @@ internal class GroupChatRepository(
                     seq = DhtClient.DEFAULT_MUTABLE_SEQ,
                     seed = slot.edPrivateKeySeed,
                     skipLocalStore = true,
+                    coding = coding,
                     packetType = TransportPacketType.VOICE_NOTE_LPC10
                 )
                 if (success) {
                     ctx.decoyTargetPool.registerPopulatedTarget(slot.target)
-                    overallSuccess = true
+                    succeededCount++
                 }
             }
 
-            if (overallSuccess) {
-                ctx.messageDao.updateStatus(msgId, "SENT_DHT")
+            when {
+                succeededCount == pendingFrames.size && succeededCount > 0 -> ctx.messageDao.updateStatus(msgId, "SENT_DHT")
+                succeededCount in 1 until pendingFrames.size -> ctx.messageDao.updateStatus(msgId, "PARTIALLY_PUBLISHED")
             }
-            overallSuccess
+            succeededCount > 0
         }
         pendingRekey?.let { rekey ->
             withContext(NonCancellable) {
@@ -3311,7 +3383,7 @@ internal class GroupChatRepository(
                 ackNum = 0,
                 timestamp = now,
                 textContent = "[Poll] $question",
-                status = if (ctx.isStrictPoissonShaping()) "QUEUED_POISSON" else if (durable) "SENDING" else "SENT_DHT",
+                status = if (ctx.isStrictPoissonShaping()) "QUEUED_POISSON" else "SENDING",
                 senderMemberId = currentGroup.myMemberId,
                 senderName = "Me",
                 pollId = pollIdStr
@@ -4100,10 +4172,10 @@ internal class GroupChatRepository(
             } else {
                 framesToRepublish
             }
-            val outboundFrames = shuffled.mapNotNull { item ->
+            val framesByCoding = shuffled.mapNotNull { item ->
                 val slotHex = CryptoUtils.toHex(item.target)
                 if (!ctx.queuedGroupFrameRepublishes.add(slotHex)) return@mapNotNull null
-                OutboundPoissonFrame(
+                item.coding to OutboundPoissonFrame(
                     target = item.target,
                     payload = item.frame,
                     seq = DhtClient.DEFAULT_MUTABLE_SEQ,
@@ -4122,13 +4194,16 @@ internal class GroupChatRepository(
                     }
                 )
             }
-            if (outboundFrames.isNotEmpty()) {
+            val expandedFrames = framesByCoding.groupBy({ it.first }, { it.second }).flatMap { (itemCoding, groupFrames) ->
+                ctx.expandCodedFramesForPoisson(groupFrames, coding = itemCoding)
+            }
+            if (expandedFrames.isNotEmpty()) {
                 ctx.outboundPoissonQueue.enqueueInterleaved(
-                    ctx.expandCodedFramesForPoisson(outboundFrames),
+                    expandedFrames,
                     dummyFactory = { OutboundPoissonQueue.createDummyFrame() }
                 )
             }
-            return@withContext outboundFrames.size
+            return@withContext framesByCoding.size
         }
 
         val republishCount = AtomicInteger(0)
@@ -4139,7 +4214,13 @@ internal class GroupChatRepository(
                     concurrencyLimit.withPermit {
                         val slotHex = CryptoUtils.toHex(item.target)
                         val remoteExisting = try {
-                            ctx.getCodedRecord(item.target, item.signingKey, skipLocalStore = true, minSeq = 0L)
+                            ctx.getCodedRecord(
+                                item.target,
+                                item.signingKey,
+                                skipLocalStore = true,
+                                minSeq = 0L,
+                                maxMissingProbesBeforeHit = maxOf(2, item.coding.totalShards - item.coding.dataShards)
+                            )
                         } catch (_: Exception) {
                             null
                         }
@@ -4161,7 +4242,8 @@ internal class GroupChatRepository(
                         val ok = ctx.pollingCoordinator.putGroupFrameWithRetries(
                             target = item.target,
                             frame = item.frame,
-                            signingKey = item.signingKey
+                            signingKey = item.signingKey,
+                            coding = item.coding
                         )
                         if (ok) {
                             item.lastRepublishAt = now
@@ -4564,5 +4646,96 @@ internal class GroupChatRepository(
                 }
             } catch (_: Exception) {}
         }
+    }
+
+    /** Returns per-recipient publication and delivery confirmation rows for outgoing group `messageId`. */
+    suspend fun getGroupRecipientDeliveries(messageId: Long): List<GroupRecipientDeliveryEntity> = withContext(Dispatchers.IO) {
+        ctx.database?.groupRecipientDeliveryDao()?.getForMessage(messageId) ?: emptyList()
+    }
+
+    /**
+     * Marks `recipientMemberId` as confirmed `DELIVERED` for `messageId`, removes that recipient's
+     * outbox records, and promotes the parent message to `DELIVERED` only when every recipient confirms.
+     */
+    suspend fun confirmGroupRecipientDelivery(
+        messageId: Long,
+        recipientMemberId: String,
+        confirmedAtMs: Long = System.currentTimeMillis()
+    ): Boolean = withContext(Dispatchers.IO) {
+        val db = ctx.database ?: return@withContext false
+        val deliveryDao = db.groupRecipientDeliveryDao()
+        val outboxDao = db.dhtOutboxDao()
+        var allDelivered = false
+        db.withTransaction {
+            deliveryDao.markRecipientDelivered(messageId, recipientMemberId, confirmedAtMs)
+            outboxDao.deleteForMessageRecipient(messageId, recipientMemberId)
+            val total = deliveryDao.countForMessage(messageId)
+            val undelivered = deliveryDao.countUndeliveredForMessage(messageId)
+            if (total > 0 && undelivered == 0) {
+                outboxDao.markGroupDelivered(messageId)
+                allDelivered = true
+            }
+        }
+        allDelivered
+    }
+
+    /**
+     * Checks unconfirmed published group recipients for Ed25519-signed post-receipt tombstones
+     * (`seq > shardRow.seq` with modified payload) across all logical frames for each recipient.
+     */
+    suspend fun checkGroupRecipientDeliveries(groupId: String): Int = withContext(Dispatchers.IO) {
+        val db = ctx.database ?: return@withContext 0
+        val deliveryDao = db.groupRecipientDeliveryDao()
+        val outboxDao = db.dhtOutboxDao()
+        val unconfirmed = deliveryDao.getUnconfirmedPublishedForGroup(groupId)
+        if (unconfirmed.isEmpty()) return@withContext 0
+        var confirmedCount = 0
+        val now = System.currentTimeMillis()
+        for (row in unconfirmed) {
+            val outboxRows = outboxDao.getOutboxRecordsForMessageRecipient(row.messageId, row.recipientMemberId)
+            if (outboxRows.isEmpty()) continue
+            val recipientConfirmed = try {
+                val byLogicalFrame = outboxRows.groupBy { it.id.replace(SHARD_SUFFIX_REGEX, "") }
+                byLogicalFrame.values.all { shardRows ->
+                    var frameConfirmed = false
+                    for (shardRow in shardRows) {
+                        val item = try {
+                            ctx.dhtLeafNode.getMutable(
+                                target = shardRow.target,
+                                skipLocalStore = true,
+                                minSeq = shardRow.seq
+                            )
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            null
+                        } ?: continue
+                        if (item.seq > shardRow.seq &&
+                            !item.v.contentEquals(shardRow.value.raw) &&
+                            item.k.contentEquals(shardRow.publicKey) &&
+                            item.sig.size == 64 &&
+                            Ed25519Engine.verify(
+                                item.k,
+                                Bencode.encodeBep44SignData(item.v, item.seq, item.salt),
+                                item.sig
+                            )
+                        ) {
+                            val slotHex = CryptoUtils.toHex(shardRow.target)
+                            ctx.targetLastSeenSeq[slotHex] = maxOf(ctx.targetLastSeenSeq[slotHex] ?: 0L, item.seq)
+                            frameConfirmed = true
+                            break
+                        }
+                    }
+                    frameConfirmed
+                }
+            } finally {
+                outboxRows.forEach { it.value.zeroSensitiveMemory() }
+            }
+            if (recipientConfirmed) {
+                confirmGroupRecipientDelivery(row.messageId, row.recipientMemberId, now)
+                confirmedCount++
+            }
+        }
+        confirmedCount
     }
 }

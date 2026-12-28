@@ -236,84 +236,84 @@
         <error line="44" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
     </file>
     <file name="src/main/java/org/pqchat/dht/data/db/AppDatabase.kt">
-        <error line="80" column="21" severity="error" message="Property name should start with a lowercase letter and use camel case" source="standard:property-naming" />
-        <error line="95" column="28" severity="error" message="Missing newline after &quot;(&quot;" source="standard:wrapping" />
-        <error line="104" column="32" severity="error" message="Missing newline before &quot;)&quot;" source="standard:wrapping" />
-        <error line="115" column="28" severity="error" message="Missing newline after &quot;(&quot;" source="standard:wrapping" />
-        <error line="126" column="32" severity="error" message="Missing newline before &quot;)&quot;" source="standard:wrapping" />
-        <error line="160" column="48" severity="error" message="Redundant curly braces" source="standard:string-template" />
-        <error line="193" column="49" severity="error" message="Redundant curly braces" source="standard:string-template" />
-        <error line="216" column="28" severity="error" message="Missing newline after &quot;(&quot;" source="standard:wrapping" />
-        <error line="232" column="32" severity="error" message="Missing newline before &quot;)&quot;" source="standard:wrapping" />
-        <error line="241" column="28" severity="error" message="Missing newline after &quot;(&quot;" source="standard:wrapping" />
-        <error line="253" column="32" severity="error" message="Missing newline before &quot;)&quot;" source="standard:wrapping" />
-        <error line="254" column="28" severity="error" message="Missing newline after &quot;(&quot;" source="standard:wrapping" />
-        <error line="268" column="32" severity="error" message="Missing newline before &quot;)&quot;" source="standard:wrapping" />
-        <error line="293" column="46" severity="error" message="Missing newline after &apos;{&apos;" source="standard:statement-wrapping" />
-        <error line="293" column="61" severity="error" message="Missing newline before &apos;}&apos;" source="standard:statement-wrapping" />
-        <error line="296" column="46" severity="error" message="Missing newline after &apos;{&apos;" source="standard:statement-wrapping" />
-        <error line="296" column="60" severity="error" message="Missing newline before &apos;}&apos;" source="standard:statement-wrapping" />
-        <error line="323" column="46" severity="error" message="Missing newline after &apos;{&apos;" source="standard:statement-wrapping" />
-        <error line="323" column="56" severity="error" message="Missing newline before &apos;}&apos;" source="standard:statement-wrapping" />
-        <error line="344" column="46" severity="error" message="Redundant curly braces" source="standard:string-template" />
-        <error line="348" column="46" severity="error" message="Missing newline after &apos;{&apos;" source="standard:statement-wrapping" />
-        <error line="348" column="55" severity="error" message="Missing newline before &apos;}&apos;" source="standard:statement-wrapping" />
-        <error line="382" column="50" severity="error" message="Missing newline after &apos;{&apos;" source="standard:statement-wrapping" />
-        <error line="382" column="65" severity="error" message="Missing newline before &apos;}&apos;" source="standard:statement-wrapping" />
-        <error line="384" column="28" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
-        <error line="389" column="50" severity="error" message="Missing newline after &apos;{&apos;" source="standard:statement-wrapping" />
-        <error line="389" column="64" severity="error" message="Missing newline before &apos;}&apos;" source="standard:statement-wrapping" />
-        <error line="391" column="28" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
-        <error line="396" column="50" severity="error" message="Missing newline after &apos;{&apos;" source="standard:statement-wrapping" />
-        <error line="396" column="67" severity="error" message="Missing newline before &apos;}&apos;" source="standard:statement-wrapping" />
-        <error line="398" column="28" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
-        <error line="403" column="50" severity="error" message="Missing newline after &apos;{&apos;" source="standard:statement-wrapping" />
-        <error line="403" column="64" severity="error" message="Missing newline before &apos;}&apos;" source="standard:statement-wrapping" />
-        <error line="405" column="28" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
+        <error line="84" column="21" severity="error" message="Property name should start with a lowercase letter and use camel case" source="standard:property-naming" />
+        <error line="99" column="28" severity="error" message="Missing newline after &quot;(&quot;" source="standard:wrapping" />
+        <error line="108" column="32" severity="error" message="Missing newline before &quot;)&quot;" source="standard:wrapping" />
+        <error line="119" column="28" severity="error" message="Missing newline after &quot;(&quot;" source="standard:wrapping" />
+        <error line="130" column="32" severity="error" message="Missing newline before &quot;)&quot;" source="standard:wrapping" />
+        <error line="164" column="48" severity="error" message="Redundant curly braces" source="standard:string-template" />
+        <error line="197" column="49" severity="error" message="Redundant curly braces" source="standard:string-template" />
+        <error line="220" column="28" severity="error" message="Missing newline after &quot;(&quot;" source="standard:wrapping" />
+        <error line="236" column="32" severity="error" message="Missing newline before &quot;)&quot;" source="standard:wrapping" />
+        <error line="245" column="28" severity="error" message="Missing newline after &quot;(&quot;" source="standard:wrapping" />
+        <error line="257" column="32" severity="error" message="Missing newline before &quot;)&quot;" source="standard:wrapping" />
+        <error line="258" column="28" severity="error" message="Missing newline after &quot;(&quot;" source="standard:wrapping" />
+        <error line="272" column="32" severity="error" message="Missing newline before &quot;)&quot;" source="standard:wrapping" />
+        <error line="297" column="46" severity="error" message="Missing newline after &apos;{&apos;" source="standard:statement-wrapping" />
+        <error line="297" column="61" severity="error" message="Missing newline before &apos;}&apos;" source="standard:statement-wrapping" />
+        <error line="300" column="46" severity="error" message="Missing newline after &apos;{&apos;" source="standard:statement-wrapping" />
+        <error line="300" column="60" severity="error" message="Missing newline before &apos;}&apos;" source="standard:statement-wrapping" />
+        <error line="327" column="46" severity="error" message="Missing newline after &apos;{&apos;" source="standard:statement-wrapping" />
+        <error line="327" column="56" severity="error" message="Missing newline before &apos;}&apos;" source="standard:statement-wrapping" />
+        <error line="348" column="46" severity="error" message="Redundant curly braces" source="standard:string-template" />
+        <error line="352" column="46" severity="error" message="Missing newline after &apos;{&apos;" source="standard:statement-wrapping" />
+        <error line="352" column="55" severity="error" message="Missing newline before &apos;}&apos;" source="standard:statement-wrapping" />
+        <error line="386" column="50" severity="error" message="Missing newline after &apos;{&apos;" source="standard:statement-wrapping" />
+        <error line="386" column="65" severity="error" message="Missing newline before &apos;}&apos;" source="standard:statement-wrapping" />
+        <error line="388" column="28" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
+        <error line="393" column="50" severity="error" message="Missing newline after &apos;{&apos;" source="standard:statement-wrapping" />
+        <error line="393" column="64" severity="error" message="Missing newline before &apos;}&apos;" source="standard:statement-wrapping" />
+        <error line="395" column="28" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
+        <error line="400" column="50" severity="error" message="Missing newline after &apos;{&apos;" source="standard:statement-wrapping" />
+        <error line="400" column="67" severity="error" message="Missing newline before &apos;}&apos;" source="standard:statement-wrapping" />
+        <error line="402" column="28" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
+        <error line="407" column="50" severity="error" message="Missing newline after &apos;{&apos;" source="standard:statement-wrapping" />
+        <error line="407" column="64" severity="error" message="Missing newline before &apos;}&apos;" source="standard:statement-wrapping" />
         <error line="409" column="28" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
         <error line="413" column="28" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
-        <error line="430" column="48" severity="error" message="Redundant curly braces" source="standard:string-template" />
-        <error line="434" column="46" severity="error" message="Missing newline after &apos;{&apos;" source="standard:statement-wrapping" />
-        <error line="434" column="56" severity="error" message="Missing newline before &apos;}&apos;" source="standard:statement-wrapping" />
-        <error line="437" column="46" severity="error" message="Missing newline after &apos;{&apos;" source="standard:statement-wrapping" />
-        <error line="437" column="56" severity="error" message="Missing newline before &apos;}&apos;" source="standard:statement-wrapping" />
-        <error line="458" column="46" severity="error" message="Missing newline after &apos;{&apos;" source="standard:statement-wrapping" />
-        <error line="458" column="55" severity="error" message="Missing newline before &apos;}&apos;" source="standard:statement-wrapping" />
-        <error line="476" column="49" severity="error" message="Redundant curly braces" source="standard:string-template" />
-        <error line="480" column="46" severity="error" message="Missing newline after &apos;{&apos;" source="standard:statement-wrapping" />
-        <error line="480" column="54" severity="error" message="Missing newline before &apos;}&apos;" source="standard:statement-wrapping" />
-        <error line="501" column="46" severity="error" message="Missing newline after &apos;{&apos;" source="standard:statement-wrapping" />
-        <error line="501" column="56" severity="error" message="Missing newline before &apos;}&apos;" source="standard:statement-wrapping" />
-        <error line="504" column="46" severity="error" message="Missing newline after &apos;{&apos;" source="standard:statement-wrapping" />
-        <error line="504" column="56" severity="error" message="Missing newline before &apos;}&apos;" source="standard:statement-wrapping" />
-        <error line="538" column="28" severity="error" message="Missing newline after &quot;(&quot;" source="standard:wrapping" />
-        <error line="562" column="32" severity="error" message="Missing newline before &quot;)&quot;" source="standard:wrapping" />
-        <error line="566" column="47" severity="error" message="Missing newline after &quot;(&quot;" source="standard:wrapping" />
-        <error line="572" column="32" severity="error" message="Missing newline before &quot;)&quot;" source="standard:wrapping" />
-        <error line="622" column="32" severity="error" message="Missing newline after &quot;(&quot;" source="standard:wrapping" />
-        <error line="629" column="38" severity="error" message="Missing newline after &quot;,&quot;" source="standard:wrapping" />
-        <error line="634" column="21" severity="error" message="Missing newline before &quot;)&quot;" source="standard:wrapping" />
-        <error line="671" column="49" severity="error" message="Redundant curly braces" source="standard:string-template" />
-        <error line="705" column="28" severity="error" message="Missing newline after &quot;(&quot;" source="standard:wrapping" />
-        <error line="718" column="32" severity="error" message="Missing newline before &quot;)&quot;" source="standard:wrapping" />
-        <error line="720" column="28" severity="error" message="Missing newline after &quot;(&quot;" source="standard:wrapping" />
-        <error line="729" column="32" severity="error" message="Missing newline before &quot;)&quot;" source="standard:wrapping" />
-        <error line="739" column="100" severity="error" message="Function body should be replaced with body expression" source="standard:function-expression-body" />
-        <error line="772" column="28" severity="error" message="Missing newline after &quot;(&quot;" source="standard:wrapping" />
-        <error line="781" column="32" severity="error" message="Missing newline before &quot;)&quot;" source="standard:wrapping" />
-        <error line="830" column="28" severity="error" message="Missing newline after &quot;(&quot;" source="standard:wrapping" />
-        <error line="837" column="32" severity="error" message="Missing newline before &quot;)&quot;" source="standard:wrapping" />
-        <error line="840" column="28" severity="error" message="Missing newline after &quot;(&quot;" source="standard:wrapping" />
-        <error line="845" column="32" severity="error" message="Missing newline before &quot;)&quot;" source="standard:wrapping" />
-        <error line="862" column="28" severity="error" message="Missing newline after &quot;(&quot;" source="standard:wrapping" />
-        <error line="868" column="32" severity="error" message="Missing newline before &quot;)&quot;" source="standard:wrapping" />
-        <error line="875" column="56" severity="error" message="Function body should be replaced with body expression" source="standard:function-expression-body" />
+        <error line="417" column="28" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
+        <error line="434" column="48" severity="error" message="Redundant curly braces" source="standard:string-template" />
+        <error line="438" column="46" severity="error" message="Missing newline after &apos;{&apos;" source="standard:statement-wrapping" />
+        <error line="438" column="56" severity="error" message="Missing newline before &apos;}&apos;" source="standard:statement-wrapping" />
+        <error line="441" column="46" severity="error" message="Missing newline after &apos;{&apos;" source="standard:statement-wrapping" />
+        <error line="441" column="56" severity="error" message="Missing newline before &apos;}&apos;" source="standard:statement-wrapping" />
+        <error line="462" column="46" severity="error" message="Missing newline after &apos;{&apos;" source="standard:statement-wrapping" />
+        <error line="462" column="55" severity="error" message="Missing newline before &apos;}&apos;" source="standard:statement-wrapping" />
+        <error line="480" column="49" severity="error" message="Redundant curly braces" source="standard:string-template" />
+        <error line="484" column="46" severity="error" message="Missing newline after &apos;{&apos;" source="standard:statement-wrapping" />
+        <error line="484" column="54" severity="error" message="Missing newline before &apos;}&apos;" source="standard:statement-wrapping" />
+        <error line="505" column="46" severity="error" message="Missing newline after &apos;{&apos;" source="standard:statement-wrapping" />
+        <error line="505" column="56" severity="error" message="Missing newline before &apos;}&apos;" source="standard:statement-wrapping" />
+        <error line="508" column="46" severity="error" message="Missing newline after &apos;{&apos;" source="standard:statement-wrapping" />
+        <error line="508" column="56" severity="error" message="Missing newline before &apos;}&apos;" source="standard:statement-wrapping" />
+        <error line="542" column="28" severity="error" message="Missing newline after &quot;(&quot;" source="standard:wrapping" />
+        <error line="566" column="32" severity="error" message="Missing newline before &quot;)&quot;" source="standard:wrapping" />
+        <error line="570" column="47" severity="error" message="Missing newline after &quot;(&quot;" source="standard:wrapping" />
+        <error line="576" column="32" severity="error" message="Missing newline before &quot;)&quot;" source="standard:wrapping" />
+        <error line="626" column="32" severity="error" message="Missing newline after &quot;(&quot;" source="standard:wrapping" />
+        <error line="633" column="38" severity="error" message="Missing newline after &quot;,&quot;" source="standard:wrapping" />
+        <error line="638" column="21" severity="error" message="Missing newline before &quot;)&quot;" source="standard:wrapping" />
+        <error line="675" column="49" severity="error" message="Redundant curly braces" source="standard:string-template" />
+        <error line="709" column="28" severity="error" message="Missing newline after &quot;(&quot;" source="standard:wrapping" />
+        <error line="722" column="32" severity="error" message="Missing newline before &quot;)&quot;" source="standard:wrapping" />
+        <error line="724" column="28" severity="error" message="Missing newline after &quot;(&quot;" source="standard:wrapping" />
+        <error line="733" column="32" severity="error" message="Missing newline before &quot;)&quot;" source="standard:wrapping" />
+        <error line="743" column="100" severity="error" message="Function body should be replaced with body expression" source="standard:function-expression-body" />
+        <error line="776" column="28" severity="error" message="Missing newline after &quot;(&quot;" source="standard:wrapping" />
+        <error line="785" column="32" severity="error" message="Missing newline before &quot;)&quot;" source="standard:wrapping" />
+        <error line="834" column="28" severity="error" message="Missing newline after &quot;(&quot;" source="standard:wrapping" />
+        <error line="841" column="32" severity="error" message="Missing newline before &quot;)&quot;" source="standard:wrapping" />
+        <error line="844" column="28" severity="error" message="Missing newline after &quot;(&quot;" source="standard:wrapping" />
+        <error line="849" column="32" severity="error" message="Missing newline before &quot;)&quot;" source="standard:wrapping" />
+        <error line="866" column="28" severity="error" message="Missing newline after &quot;(&quot;" source="standard:wrapping" />
+        <error line="872" column="32" severity="error" message="Missing newline before &quot;)&quot;" source="standard:wrapping" />
+        <error line="906" column="56" severity="error" message="Function body should be replaced with body expression" source="standard:function-expression-body" />
     </file>
     <file name="src/main/java/org/pqchat/dht/data/db/DhtOutbox.kt">
-        <error line="113" column="12" severity="error" message="Missing newline after &quot;(&quot;" source="standard:wrapping" />
-        <error line="133" column="7" severity="error" message="Missing newline before &quot;)&quot;" source="standard:wrapping" />
-        <error line="137" column="12" severity="error" message="Missing newline after &quot;(&quot;" source="standard:wrapping" />
-        <error line="140" column="7" severity="error" message="Missing newline before &quot;)&quot;" source="standard:wrapping" />
+        <error line="138" column="12" severity="error" message="Missing newline after &quot;(&quot;" source="standard:wrapping" />
+        <error line="158" column="7" severity="error" message="Missing newline before &quot;)&quot;" source="standard:wrapping" />
+        <error line="162" column="12" severity="error" message="Missing newline after &quot;(&quot;" source="standard:wrapping" />
+        <error line="165" column="7" severity="error" message="Missing newline before &quot;)&quot;" source="standard:wrapping" />
     </file>
     <file name="src/main/java/org/pqchat/dht/data/db/DirectSignatureKey.kt">
         <error line="21" column="20" severity="error" message="Missing newline after &quot;[&quot;" source="standard:wrapping" />
@@ -477,59 +477,57 @@
         <error line="296" column="49" severity="error" message="Missing newline before &apos;}&apos;" source="standard:statement-wrapping" />
         <error line="318" column="96" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
         <error line="411" column="9" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="470" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="472" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
         <error line="474" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
         <error line="476" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="483" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="484" column="59" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
-        <error line="486" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="487" column="81" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
-        <error line="489" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="490" column="79" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
-        <error line="492" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="494" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="478" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="480" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="487" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="488" column="59" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
+        <error line="490" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="491" column="81" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
+        <error line="493" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="494" column="79" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
         <error line="496" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
         <error line="498" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
         <error line="500" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
         <error line="502" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
         <error line="504" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
         <error line="506" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="507" column="109" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
-        <error line="509" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="510" column="72" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
-        <error line="517" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="525" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="534" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="542" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="543" column="74" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
-        <error line="550" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="551" column="141" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
-        <error line="553" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="555" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="563" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="564" column="104" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
-        <error line="566" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="567" column="114" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
-        <error line="569" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="579" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="580" column="138" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
-        <error line="582" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="590" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="591" column="114" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
-        <error line="593" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="595" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="508" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="510" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="511" column="109" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
+        <error line="513" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="514" column="72" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
+        <error line="521" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="529" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="538" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="546" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="547" column="74" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
+        <error line="554" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="555" column="141" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
+        <error line="557" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="559" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="567" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="568" column="104" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
+        <error line="570" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="571" column="114" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
+        <error line="573" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="583" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="584" column="138" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
+        <error line="586" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="594" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="595" column="114" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
         <error line="597" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="600" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="602" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="599" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="601" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
         <error line="604" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="605" column="149" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
-        <error line="607" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="609" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="606" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="608" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="609" column="149" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
         <error line="611" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
         <error line="613" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="620" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="622" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="615" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="617" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
         <error line="624" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
         <error line="626" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
         <error line="628" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
@@ -537,77 +535,79 @@
         <error line="632" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
         <error line="634" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
         <error line="636" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="637" column="95" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
-        <error line="639" column="86" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
-        <error line="641" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="661" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="667" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="668" column="106" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
-        <error line="670" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="671" column="105" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
-        <error line="673" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="674" column="110" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
-        <error line="676" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="677" column="107" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
-        <error line="679" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="684" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="685" column="121" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
-        <error line="687" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="688" column="120" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
-        <error line="690" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="698" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="699" column="107" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
-        <error line="701" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="702" column="117" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
-        <error line="704" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="714" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="715" column="141" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
-        <error line="717" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="725" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="733" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="742" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="743" column="150" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
-        <error line="745" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="746" column="96" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
-        <error line="748" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="749" column="75" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
-        <error line="751" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="753" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="638" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="640" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="641" column="95" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
+        <error line="643" column="86" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
+        <error line="645" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="665" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="671" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="672" column="106" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
+        <error line="674" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="675" column="105" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
+        <error line="677" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="678" column="110" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
+        <error line="680" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="681" column="107" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
+        <error line="683" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="688" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="689" column="121" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
+        <error line="691" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="692" column="120" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
+        <error line="694" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="702" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="703" column="107" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
+        <error line="705" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="706" column="117" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
+        <error line="708" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="718" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="719" column="141" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
+        <error line="721" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="729" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="737" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="746" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="747" column="150" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
+        <error line="749" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="750" column="96" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
+        <error line="752" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="753" column="75" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
         <error line="755" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="760" column="13" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
-        <error line="762" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="764" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="757" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="759" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="764" column="13" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
         <error line="766" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="773" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="774" column="126" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
-        <error line="778" column="94" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
-        <error line="780" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="782" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="783" column="85" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
-        <error line="785" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="787" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="789" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="791" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="792" column="79" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
-        <error line="794" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="796" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="797" column="81" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
+        <error line="768" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="770" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="783" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="784" column="126" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
+        <error line="788" column="94" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
+        <error line="790" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="792" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="793" column="85" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
+        <error line="795" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="797" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
         <error line="799" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="800" column="112" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
-        <error line="802" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="807" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="801" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="802" column="79" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
+        <error line="804" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="806" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="807" column="81" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
         <error line="809" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="810" column="104" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
+        <error line="810" column="112" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
         <error line="812" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="814" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="816" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="829" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="836" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="838" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="862" column="9" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="864" column="9" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="866" column="9" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="868" column="9" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="817" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="819" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="820" column="104" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
+        <error line="822" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="824" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="826" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="839" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="846" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="848" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="872" column="9" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="874" column="9" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="876" column="9" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="878" column="9" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
     </file>
     <file name="src/main/java/org/pqchat/dht/data/repository/CodedAttachmentReceiver.kt">
         <error line="3" column="1" severity="error" message="Imports must be ordered in lexicographic order without any empty lines in-between" source="standard:import-ordering" />
@@ -651,75 +651,55 @@
     </file>
     <file name="src/main/java/org/pqchat/dht/data/repository/GroupChatRepository.kt">
         <error line="3" column="1" severity="error" message="Imports must be ordered in lexicographic order without any empty lines in-between" source="standard:import-ordering" />
-        <error line="90" column="75" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
-        <error line="313" column="54" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
-        <error line="317" column="78" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
-        <error line="331" column="57" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
-        <error line="335" column="71" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
-        <error line="339" column="72" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
-        <error line="546" column="16" severity="error" message="Function body should be replaced with body expression" source="standard:function-expression-body" />
-        <error line="917" column="64" severity="error" message="Redundant curly braces" source="standard:string-template" />
-        <error line="949" column="16" severity="error" message="Function body should be replaced with body expression" source="standard:function-expression-body" />
-        <error line="1158" column="16" severity="error" message="Function body should be replaced with body expression" source="standard:function-expression-body" />
-        <error line="1627" column="66" severity="error" message="Redundant curly braces" source="standard:string-template" />
-        <error line="1740" column="63" severity="error" message="Redundant curly braces" source="standard:string-template" />
-        <error line="1759" column="107" severity="error" message="Redundant curly braces" source="standard:string-template" />
-        <error line="1773" column="67" severity="error" message="Redundant curly braces" source="standard:string-template" />
-        <error line="1794" column="67" severity="error" message="Redundant curly braces" source="standard:string-template" />
-        <error line="1871" column="68" severity="error" message="Redundant curly braces" source="standard:string-template" />
-        <error line="1904" column="84" severity="error" message="Redundant curly braces" source="standard:string-template" />
-        <error line="1909" column="114" severity="error" message="Redundant curly braces" source="standard:string-template" />
-        <error line="1913" column="84" severity="error" message="Redundant curly braces" source="standard:string-template" />
-        <error line="1913" column="143" severity="error" message="Redundant curly braces" source="standard:string-template" />
-        <error line="1928" column="59" severity="error" message="Redundant curly braces" source="standard:string-template" />
-        <error line="1940" column="1" severity="error" message="Unexpected indentation (24) (should be 28)" source="standard:indent" />
-        <error line="1979" column="84" severity="error" message="Redundant curly braces" source="standard:string-template" />
-        <error line="1984" column="114" severity="error" message="Redundant curly braces" source="standard:string-template" />
-        <error line="1988" column="84" severity="error" message="Redundant curly braces" source="standard:string-template" />
-        <error line="1988" column="143" severity="error" message="Redundant curly braces" source="standard:string-template" />
-        <error line="2037" column="74" severity="error" message="Redundant curly braces" source="standard:string-template" />
-        <error line="2055" column="59" severity="error" message="Redundant curly braces" source="standard:string-template" />
-        <error line="2075" column="110" severity="error" message="Redundant curly braces" source="standard:string-template" />
-        <error line="2090" column="68" severity="error" message="Redundant curly braces" source="standard:string-template" />
-        <error line="2105" column="68" severity="error" message="Redundant curly braces" source="standard:string-template" />
-        <error line="2213" column="51" severity="error" message="Missing newline after &quot;(&quot;" source="standard:wrapping" />
-        <error line="2226" column="17" severity="error" message="Missing newline before &quot;)&quot;" source="standard:wrapping" />
-        <error line="2446" column="28" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
-        <error line="2596" column="95" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
-        <error line="2596" column="110" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
-        <error line="2625" column="38" severity="error" message="Missing newline after &quot;(&quot;" source="standard:wrapping" />
-        <error line="2626" column="38" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="2626" column="45" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="2626" column="77" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="2627" column="21" severity="error" message="Missing newline before &quot;)&quot;" source="standard:wrapping" />
-        <error line="2793" column="24" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
-        <error line="2916" column="95" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
-        <error line="2916" column="110" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
-        <error line="2978" column="95" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
-        <error line="2978" column="110" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
-        <error line="3066" column="95" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
-        <error line="3066" column="110" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
-        <error line="3155" column="46" severity="error" message="Missing newline after &quot;(&quot;" source="standard:wrapping" />
-        <error line="3156" column="46" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="3156" column="53" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="3156" column="85" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="3157" column="29" severity="error" message="Missing newline before &quot;)&quot;" source="standard:wrapping" />
-        <error line="3314" column="95" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
-        <error line="3314" column="110" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
-        <error line="3689" column="82" severity="error" message="Redundant curly braces" source="standard:string-template" />
-        <error line="4538" column="50" severity="error" message="Redundant curly braces" source="standard:string-template" />
+        <error line="95" column="75" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
+        <error line="318" column="54" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
+        <error line="322" column="78" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
+        <error line="336" column="57" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
+        <error line="340" column="71" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
+        <error line="344" column="72" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
+        <error line="551" column="16" severity="error" message="Function body should be replaced with body expression" source="standard:function-expression-body" />
+        <error line="922" column="64" severity="error" message="Redundant curly braces" source="standard:string-template" />
+        <error line="954" column="16" severity="error" message="Function body should be replaced with body expression" source="standard:function-expression-body" />
+        <error line="1163" column="16" severity="error" message="Function body should be replaced with body expression" source="standard:function-expression-body" />
+        <error line="1632" column="66" severity="error" message="Redundant curly braces" source="standard:string-template" />
+        <error line="1745" column="63" severity="error" message="Redundant curly braces" source="standard:string-template" />
+        <error line="1764" column="107" severity="error" message="Redundant curly braces" source="standard:string-template" />
+        <error line="1778" column="67" severity="error" message="Redundant curly braces" source="standard:string-template" />
+        <error line="1799" column="67" severity="error" message="Redundant curly braces" source="standard:string-template" />
+        <error line="1876" column="68" severity="error" message="Redundant curly braces" source="standard:string-template" />
+        <error line="1909" column="84" severity="error" message="Redundant curly braces" source="standard:string-template" />
+        <error line="1914" column="114" severity="error" message="Redundant curly braces" source="standard:string-template" />
+        <error line="1918" column="84" severity="error" message="Redundant curly braces" source="standard:string-template" />
+        <error line="1918" column="143" severity="error" message="Redundant curly braces" source="standard:string-template" />
+        <error line="1933" column="59" severity="error" message="Redundant curly braces" source="standard:string-template" />
+        <error line="1945" column="1" severity="error" message="Unexpected indentation (24) (should be 28)" source="standard:indent" />
+        <error line="1984" column="84" severity="error" message="Redundant curly braces" source="standard:string-template" />
+        <error line="1989" column="114" severity="error" message="Redundant curly braces" source="standard:string-template" />
+        <error line="1993" column="84" severity="error" message="Redundant curly braces" source="standard:string-template" />
+        <error line="1993" column="143" severity="error" message="Redundant curly braces" source="standard:string-template" />
+        <error line="2042" column="74" severity="error" message="Redundant curly braces" source="standard:string-template" />
+        <error line="2060" column="59" severity="error" message="Redundant curly braces" source="standard:string-template" />
+        <error line="2080" column="110" severity="error" message="Redundant curly braces" source="standard:string-template" />
+        <error line="2095" column="68" severity="error" message="Redundant curly braces" source="standard:string-template" />
+        <error line="2110" column="68" severity="error" message="Redundant curly braces" source="standard:string-template" />
+        <error line="2219" column="51" severity="error" message="Missing newline after &quot;(&quot;" source="standard:wrapping" />
+        <error line="2234" column="17" severity="error" message="Missing newline before &quot;)&quot;" source="standard:wrapping" />
+        <error line="2480" column="28" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
+        <error line="2851" column="24" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
+        <error line="3761" column="82" severity="error" message="Redundant curly braces" source="standard:string-template" />
+        <error line="4620" column="50" severity="error" message="Redundant curly braces" source="standard:string-template" />
     </file>
     <file name="src/main/java/org/pqchat/dht/data/repository/HandshakeRepository.kt">
         <error line="38" column="58" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
-        <error line="348" column="1" severity="error" message="Unexpected blank line(s) before &quot;}&quot;" source="standard:no-blank-line-before-rbrace" />
-        <error line="416" column="44" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="416" column="70" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="416" column="103" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="849" column="33" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="849" column="44" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="849" column="72" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="849" column="79" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="849" column="98" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="357" column="1" severity="error" message="Unexpected blank line(s) before &quot;}&quot;" source="standard:no-blank-line-before-rbrace" />
+        <error line="426" column="44" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="426" column="70" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="426" column="103" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="862" column="33" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="862" column="44" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="862" column="72" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="862" column="79" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="862" column="98" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
     </file>
     <file name="src/main/java/org/pqchat/dht/data/repository/MediaTransferRepository.kt">
         <error line="3" column="1" severity="error" message="Imports must be ordered in lexicographic order without any empty lines in-between" source="standard:import-ordering" />
@@ -1252,18 +1232,18 @@
         <error line="183" column="22" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
         <error line="183" column="52" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
         <error line="184" column="58" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="356" column="110" severity="error" message="Function body should be replaced with body expression" source="standard:function-expression-body" />
-        <error line="359" column="29" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="359" column="36" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="359" column="46" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="359" column="57" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="359" column="90" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="417" column="22" severity="error" message="Missing newline after &apos;{&apos;" source="standard:statement-wrapping" />
-        <error line="417" column="66" severity="error" message="Missing newline before &apos;}&apos;" source="standard:statement-wrapping" />
-        <error line="417" column="78" severity="error" message="Missing newline after &apos;{&apos;" source="standard:statement-wrapping" />
-        <error line="417" column="96" severity="error" message="Missing newline before &apos;}&apos;" source="standard:statement-wrapping" />
-        <error line="420" column="94" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
-        <error line="423" column="87" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
+        <error line="389" column="110" severity="error" message="Function body should be replaced with body expression" source="standard:function-expression-body" />
+        <error line="392" column="29" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="392" column="36" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="392" column="46" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="392" column="57" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="392" column="90" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="450" column="22" severity="error" message="Missing newline after &apos;{&apos;" source="standard:statement-wrapping" />
+        <error line="450" column="66" severity="error" message="Missing newline before &apos;}&apos;" source="standard:statement-wrapping" />
+        <error line="450" column="78" severity="error" message="Missing newline after &apos;{&apos;" source="standard:statement-wrapping" />
+        <error line="450" column="96" severity="error" message="Missing newline before &apos;}&apos;" source="standard:statement-wrapping" />
+        <error line="453" column="94" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
+        <error line="456" column="87" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
     </file>
     <file name="src/main/java/org/pqchat/dht/research/ExactTransportMetrics.kt">
         <error line="10" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
@@ -2027,14 +2007,14 @@
         <error line="1992" column="62" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
         <error line="2023" column="79" severity="error" message="Redundant curly braces" source="standard:string-template" />
         <error line="2345" column="32" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
-        <error line="2938" column="25" severity="error" message="Redundant curly braces" source="standard:string-template" />
-        <error line="3010" column="58" severity="error" message="Redundant curly braces" source="standard:string-template" />
-        <error line="3019" column="45" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
-        <error line="3020" column="34" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
-        <error line="3120" column="56" severity="error" message="Redundant curly braces" source="standard:string-template" />
-        <error line="3140" column="37" severity="error" message="Redundant curly braces" source="standard:string-template" />
-        <error line="3239" column="45" severity="error" message="Redundant curly braces" source="standard:string-template" />
-        <error line="3478" column="1" severity="error" message="Needless blank line(s)" source="standard:no-consecutive-blank-lines" />
+        <error line="2943" column="25" severity="error" message="Redundant curly braces" source="standard:string-template" />
+        <error line="3015" column="58" severity="error" message="Redundant curly braces" source="standard:string-template" />
+        <error line="3024" column="45" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
+        <error line="3025" column="34" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
+        <error line="3125" column="56" severity="error" message="Redundant curly braces" source="standard:string-template" />
+        <error line="3145" column="37" severity="error" message="Redundant curly braces" source="standard:string-template" />
+        <error line="3244" column="45" severity="error" message="Redundant curly braces" source="standard:string-template" />
+        <error line="3483" column="1" severity="error" message="Needless blank line(s)" source="standard:no-consecutive-blank-lines" />
     </file>
     <file name="src/main/java/org/pqchat/dht/ui/screens/ContactListScreen.kt">
         <error line="3" column="1" severity="error" message="Imports must be ordered in lexicographic order without any empty lines in-between" source="standard:import-ordering" />

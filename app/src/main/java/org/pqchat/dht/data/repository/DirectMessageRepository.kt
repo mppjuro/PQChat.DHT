@@ -3110,8 +3110,9 @@ internal class DirectMessageRepository(
         database: AppDatabase?
     ): List<DhtOutboxRecord>? {
         val message = ctx.messageDao.getMessageById(messageId) ?: return null
-        val records = createExpiryWrites(message)
         val dao = database?.dhtOutboxDao()
+        val minTotalShards = dao?.getMaxTotalShardsForMessage(messageId) ?: 1
+        val records = createExpiryWrites(message, minTotalShards)
         dao?.deleteForMessage(messageId)
         if (records.isNotEmpty()) dao?.insertAll(records)
 
@@ -3127,12 +3128,12 @@ internal class DirectMessageRepository(
         return records
     }
 
-    private fun createExpiryWrites(message: MessageEntity): List<DhtOutboxRecord> = buildList {
+    private fun createExpiryWrites(message: MessageEntity, minTotalShards: Int = 1): List<DhtOutboxRecord> = buildList {
         val now = System.currentTimeMillis()
         val slotTarget = message.slotTarget
         val slotSeed = message.rawSlotEdSeed
         if (slotTarget != null && slotSeed != null) {
-            addExpiryWrite(slotTarget, slotSeed.copyOf(), DhtClient.DEFAULT_MUTABLE_SEQ + 1L, now)
+            addExpiryWrite(slotTarget, slotSeed.copyOf(), DhtClient.DEFAULT_MUTABLE_SEQ + 1L, now, minTotalShards)
         }
 
         val ackKey = message.rawAckRatchetKey
@@ -3141,12 +3142,22 @@ internal class DirectMessageRepository(
             val ackTarget = message.ackTarget ?: CoverAckProtocol.computeAckTarget(ackKey, ackId)
             val ackSeed = CoverAckProtocol.deriveAckSeed(ackKey, ackId)
             // Read receipts already use the first increment of the ACK slot sequence.
-            addExpiryWrite(ackTarget, ackSeed, DhtClient.DEFAULT_MUTABLE_SEQ + 2L, now)
+            addExpiryWrite(ackTarget, ackSeed, DhtClient.DEFAULT_MUTABLE_SEQ + 2L, now, minTotalShards)
         }
     }
 
-    private fun MutableList<DhtOutboxRecord>.addExpiryWrite(target: ByteArray, seed: ByteArray, seq: Long, now: Long) {
-        val totalShards = ctx.currentRecordCoding().totalShards
+    private fun MutableList<DhtOutboxRecord>.addExpiryWrite(
+        target: ByteArray,
+        seed: ByteArray,
+        seq: Long,
+        now: Long,
+        minTotalShards: Int = 1
+    ) {
+        val totalShards = maxOf(
+            ctx.currentRecordCoding().totalShards,
+            minTotalShards,
+            ctx.wholeRecordShardCache.knownTotalShards(target) ?: 1
+        ).coerceAtMost(WholeRecordCoding.MAX_SHARDS)
         val shards = try {
             WholeRecordCoding.tombstones(target, seed, seq, totalShards)
         } catch (_: IllegalArgumentException) {

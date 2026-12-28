@@ -2,6 +2,7 @@ package org.pqchat.dht.data.db
 
 import androidx.room.Dao
 import androidx.room.Entity
+import androidx.room.ForeignKey
 import androidx.room.Index
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
@@ -37,7 +38,15 @@ data class DhtOutboxRecord(
     /** Epoch millisecond expiration deadline after which the record is purged. */
     val deadline: Long,
     /** Remaining transmission attempts allowed before the record is discarded. */
-    val remainingAttempts: Int
+    val remainingAttempts: Int,
+    /** Minimum shards `k` required before the logical frame is considered published. */
+    val requiredShards: Int = 1,
+    /** Total shards `n` encoded for this logical frame. */
+    val totalShards: Int = 1,
+    /** Epoch millisecond timestamp of the first successful PUT for this physical record, or `0`. */
+    val publishedAt: Long = 0L,
+    /** Optional group recipient member UUID associated with this outbound frame. */
+    val recipientId: String? = null
 ) {
     init {
         require(value.raw.size == BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES)
@@ -65,15 +74,31 @@ data class DhtOutboxRecord(
             packetClass: String,
             nextAttemptAt: Long,
             deadline: Long,
-            remainingAttempts: Int = 1
+            remainingAttempts: Int = 1,
+            requiredShards: Int = 1,
+            totalShards: Int = 1,
+            recipientId: String? = null
         ): DhtOutboxRecord {
             val pair = Ed25519Engine.generateKeyPairFromSeed(seed)
             pair.seed.fill(0)
             require(Ed25519Engine.computeTarget(pair.publicKey).contentEquals(target))
             val signature = Ed25519Engine.sign(seed, Bencode.encodeBep44SignData(value, seq, null))
             return DhtOutboxRecord(
-                id, messageId, target, EncryptedBlob(value, "dht_outbox", id, "value"),
-                seq, pair.publicKey, signature, packetClass, nextAttemptAt, deadline, remainingAttempts
+                id = id,
+                messageId = messageId,
+                target = target,
+                value = EncryptedBlob(value, "dht_outbox", id, "value"),
+                seq = seq,
+                publicKey = pair.publicKey,
+                signature = signature,
+                packetClass = packetClass,
+                nextAttemptAt = nextAttemptAt,
+                deadline = deadline,
+                remainingAttempts = remainingAttempts,
+                requiredShards = requiredShards,
+                totalShards = totalShards,
+                publishedAt = 0L,
+                recipientId = recipientId
             )
         }
     }
@@ -152,9 +177,37 @@ interface DhtOutboxDao {
     @Query("UPDATE dht_outbox SET nextAttemptAt = :now WHERE id = :id AND nextAttemptAt = 9223372036854775807")
     suspend fun activateFallbackIfDormant(id: String, now: Long)
 
-    /** Marks a group message row `id` in `messages` as `SENT_DHT` if still in `SENDING` or `QUEUED_POISSON`. */
-    @Query("UPDATE messages SET status = 'SENT_DHT' WHERE id = :id AND status IN ('SENDING', 'QUEUED_POISSON')")
+    /** Records the first successful publish timestamp for outbox row `id`. */
+    @Query("UPDATE dht_outbox SET publishedAt = CASE WHEN publishedAt = 0 THEN :now ELSE publishedAt END WHERE id = :id")
+    suspend fun markPublished(id: String, now: Long)
+
+    /** Returns RS threshold/progress metadata for all `group-data/` records of `messageId`. */
+    @Query("SELECT id, recipientId, requiredShards, totalShards, publishedAt FROM dht_outbox WHERE messageId = :messageId AND id LIKE 'group-data/%'")
+    suspend fun getGroupPublishProgressForMessage(messageId: Long): List<GroupOutboxProgressRow>
+
+    /** Returns the maximum configured `totalShards` across outbox records for `messageId`. */
+    @Query("SELECT MAX(totalShards) FROM dht_outbox WHERE messageId = :messageId")
+    suspend fun getMaxTotalShardsForMessage(messageId: Long): Int?
+
+    /** Returns outbox records belonging to a specific `(messageId, recipientId)` pair. */
+    @Query("SELECT * FROM dht_outbox WHERE messageId = :messageId AND recipientId = :recipientId ORDER BY id ASC")
+    suspend fun getOutboxRecordsForMessageRecipient(messageId: Long, recipientId: String): List<DhtOutboxRecord>
+
+    /** Deletes outbox records belonging to a specific `(messageId, recipientId)` pair. */
+    @Query("DELETE FROM dht_outbox WHERE messageId = :messageId AND recipientId = :recipientId")
+    suspend fun deleteForMessageRecipient(messageId: Long, recipientId: String)
+
+    /** Marks a group message row `id` as `PARTIALLY_PUBLISHED` if still sending or queued. */
+    @Query("UPDATE messages SET status = 'PARTIALLY_PUBLISHED' WHERE id = :id AND status IN ('SENDING', 'QUEUED_POISSON')")
+    suspend fun markGroupPartiallyPublished(id: Long)
+
+    /** Marks a group message row `id` in `messages` as `SENT_DHT` if still sending, queued, or partially published. */
+    @Query("UPDATE messages SET status = 'SENT_DHT' WHERE id = :id AND status IN ('SENDING', 'QUEUED_POISSON', 'PARTIALLY_PUBLISHED')")
     suspend fun markGroupPublished(id: Long)
+
+    /** Marks a group message row `id` as `DELIVERED` once every recipient confirms receipt. */
+    @Query("UPDATE messages SET status = 'DELIVERED' WHERE id = :id AND status IN ('SENDING', 'QUEUED_POISSON', 'PARTIALLY_PUBLISHED', 'SENT_DHT')")
+    suspend fun markGroupDelivered(id: Long)
 
     /** Deletes the outbox record with `id`. */
     @Query("DELETE FROM dht_outbox WHERE id = :id")
@@ -167,6 +220,94 @@ interface DhtOutboxDao {
     /** Removes outbox records whose `deadline` has passed or whose `remainingAttempts` is exhausted at `now`. */
     @Query("DELETE FROM dht_outbox WHERE deadline <= :now OR remainingAttempts <= 0")
     suspend fun purgeUnavailable(now: Long)
+}
+
+/** Lightweight projection of group outbox publication progress for threshold evaluation. */
+data class GroupOutboxProgressRow(
+    /** Outbox row ID (including `/s<index>` shard suffix when RS-coded). */
+    val id: String,
+    /** Group recipient member UUID, or `null` if self/untargeted. */
+    val recipientId: String?,
+    /** Minimum shards `k` required before the logical frame is considered published. */
+    val requiredShards: Int,
+    /** Total shards `n` encoded for this logical frame. */
+    val totalShards: Int,
+    /** Epoch millisecond timestamp of the first successful PUT, or `0`. */
+    val publishedAt: Long
+)
+
+/**
+ * Tracks publication (`publishStatus`) separately from peer-confirmed receipt (`deliveryStatus`)
+ * for each recipient of an outgoing group message.
+ */
+@Entity(
+    tableName = "group_recipient_deliveries",
+    primaryKeys = ["messageId", "recipientMemberId"],
+    indices = [Index("groupId"), Index("messageId")],
+    foreignKeys = [
+        ForeignKey(
+            entity = MessageEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["messageId"],
+            onDelete = ForeignKey.CASCADE
+        )
+    ]
+)
+data class GroupRecipientDeliveryEntity(
+    /** Foreign key referencing `messages.id`. */
+    val messageId: Long,
+    /** UUID of the owning group chat. */
+    val groupId: String,
+    /** UUID of the target group recipient member. */
+    val recipientMemberId: String,
+    /** Publication state (`PENDING` or `SENT_DHT`). */
+    val publishStatus: String = "PENDING",
+    /** Delivery confirmation state (`UNCONFIRMED` or `DELIVERED`). */
+    val deliveryStatus: String = "UNCONFIRMED",
+    /** Epoch millisecond timestamp when all logical frames for this recipient reached threshold `k`. */
+    val publishedAt: Long = 0L,
+    /** Epoch millisecond timestamp when recipient receipt was confirmed via signed tombstone. */
+    val confirmedAt: Long = 0L
+)
+
+/** Room DAO for managing per-recipient group publication and delivery status rows. */
+@Dao
+interface GroupRecipientDeliveryDao {
+    /** Inserts initial pending delivery rows, ignoring conflicts for idempotency. */
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertAll(rows: List<GroupRecipientDeliveryEntity>)
+
+    /** Returns all recipient tracking rows for `messageId`. */
+    @Query("SELECT * FROM group_recipient_deliveries WHERE messageId = :messageId ORDER BY recipientMemberId ASC")
+    suspend fun getForMessage(messageId: Long): List<GroupRecipientDeliveryEntity>
+
+    /** Returns rows for `groupId` that have met publish threshold `k` but lack recipient confirmation. */
+    @Query("SELECT * FROM group_recipient_deliveries WHERE groupId = :groupId AND publishStatus = 'SENT_DHT' AND deliveryStatus = 'UNCONFIRMED'")
+    suspend fun getUnconfirmedPublishedForGroup(groupId: String): List<GroupRecipientDeliveryEntity>
+
+    /** Marks a recipient's frames as published (`SENT_DHT`) without modifying `deliveryStatus`. */
+    @Query(
+        "UPDATE group_recipient_deliveries SET publishStatus = 'SENT_DHT', " +
+            "publishedAt = CASE WHEN publishedAt = 0 THEN :now ELSE publishedAt END " +
+            "WHERE messageId = :messageId AND recipientMemberId = :recipientMemberId"
+    )
+    suspend fun markRecipientPublished(messageId: Long, recipientMemberId: String, now: Long)
+
+    /** Marks a recipient as confirmed `DELIVERED`. */
+    @Query(
+        "UPDATE group_recipient_deliveries SET deliveryStatus = 'DELIVERED', " +
+            "confirmedAt = CASE WHEN confirmedAt = 0 THEN :now ELSE confirmedAt END " +
+            "WHERE messageId = :messageId AND recipientMemberId = :recipientMemberId"
+    )
+    suspend fun markRecipientDelivered(messageId: Long, recipientMemberId: String, now: Long)
+
+    /** Counts total recipient tracking rows for `messageId`. */
+    @Query("SELECT COUNT(*) FROM group_recipient_deliveries WHERE messageId = :messageId")
+    suspend fun countForMessage(messageId: Long): Int
+
+    /** Counts recipient tracking rows for `messageId` that are not yet `DELIVERED`. */
+    @Query("SELECT COUNT(*) FROM group_recipient_deliveries WHERE messageId = :messageId AND deliveryStatus != 'DELIVERED'")
+    suspend fun countUndeliveredForMessage(messageId: Long): Int
 }
 
 /**

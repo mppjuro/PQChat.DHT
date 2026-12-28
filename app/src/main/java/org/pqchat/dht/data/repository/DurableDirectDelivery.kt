@@ -73,7 +73,7 @@ internal class DurableDirectDelivery(private val ctx: ChatRepositoryContext) {
             val isVector = VectorSketchCodec.isVectorSketchWireText(text)
             val baseId = if (isVector) "direct-message/$contactId/$seq/vector" else "direct-message/$contactId/$seq"
             if (signed && existing != null) database.dhtOutboxDao().deleteForMessage(id)
-            val effectiveCoding = if (signed) AttachmentCoding.OFF else ctx.currentRecordCoding()
+            val effectiveCoding = ctx.currentRecordCoding()
             val deadlineMs = minOf(expiresAt ?: Long.MAX_VALUE, now + DELIVERY_WINDOW_MS)
             val recordsToInsert = ctx.buildCodedOutboxRecords(
                 baseId = baseId,

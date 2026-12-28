@@ -1822,9 +1822,10 @@ class ChatViewModel @JvmOverloads constructor(
                         dht = transportClient,
                         baseTarget = aliceInit.target0,
                         baseSeed = target0Seed,
-                        discoveryEnabled = coding != AttachmentCoding.OFF,
+                        discoveryEnabled = true,
                         timeoutMs = getTimeout,
-                        packetType = org.pqchat.dht.network.transport.TransportPacketType.HANDSHAKE
+                        packetType = org.pqchat.dht.network.transport.TransportPacketType.HANDSHAKE,
+                        maxMissingProbesBeforeHit = maxOf(2, coding.totalShards - coding.dataShards)
                     )
                     if (record == null && attempts >= 2) {
                         val fb1 = fallbackSlots.getOrNull(0)
@@ -1833,9 +1834,10 @@ class ChatViewModel @JvmOverloads constructor(
                                 dht = transportClient,
                                 baseTarget = fb1.target,
                                 baseSeed = fb1.edPrivateKeySeed,
-                                discoveryEnabled = coding != AttachmentCoding.OFF,
+                                discoveryEnabled = true,
                                 timeoutMs = getTimeout,
-                                packetType = org.pqchat.dht.network.transport.TransportPacketType.HANDSHAKE
+                                packetType = org.pqchat.dht.network.transport.TransportPacketType.HANDSHAKE,
+                                maxMissingProbesBeforeHit = maxOf(2, coding.totalShards - coding.dataShards)
                             )
                             if (record != null) matchedTarget = fb1.target
                         }
@@ -1847,9 +1849,10 @@ class ChatViewModel @JvmOverloads constructor(
                                 dht = transportClient,
                                 baseTarget = fb2.target,
                                 baseSeed = fb2.edPrivateKeySeed,
-                                discoveryEnabled = coding != AttachmentCoding.OFF,
+                                discoveryEnabled = true,
                                 timeoutMs = getTimeout,
-                                packetType = org.pqchat.dht.network.transport.TransportPacketType.HANDSHAKE
+                                packetType = org.pqchat.dht.network.transport.TransportPacketType.HANDSHAKE,
+                                maxMissingProbesBeforeHit = maxOf(2, coding.totalShards - coding.dataShards)
                             )
                             if (record != null) matchedTarget = fb2.target
                         }
@@ -2275,9 +2278,10 @@ class ChatViewModel @JvmOverloads constructor(
             dht = transportClient,
             baseTarget = target,
             baseSeed = seed,
-            discoveryEnabled = coding != AttachmentCoding.OFF,
+            discoveryEnabled = true,
             timeoutMs = verifyTimeoutMs,
-            packetType = org.pqchat.dht.network.transport.TransportPacketType.HANDSHAKE
+            packetType = org.pqchat.dht.network.transport.TransportPacketType.HANDSHAKE,
+            maxMissingProbesBeforeHit = maxOf(2, coding.totalShards - coding.dataShards)
         )
         if (verified == null && retryDelayMs > 0L) {
             delay(retryDelayMs)
@@ -2288,9 +2292,10 @@ class ChatViewModel @JvmOverloads constructor(
                 dht = transportClient,
                 baseTarget = target,
                 baseSeed = seed,
-                discoveryEnabled = coding != AttachmentCoding.OFF,
+                discoveryEnabled = true,
                 timeoutMs = verifyTimeoutMs,
-                packetType = org.pqchat.dht.network.transport.TransportPacketType.HANDSHAKE
+                packetType = org.pqchat.dht.network.transport.TransportPacketType.HANDSHAKE,
+                maxMissingProbesBeforeHit = maxOf(2, coding.totalShards - coding.dataShards)
             )
         }
 

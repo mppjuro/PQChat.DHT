@@ -2454,10 +2454,14 @@ fun MessageBubble(
 
                     val isExpired = message.status == "EXPIRED_OFFLINE" || message.status == "EXPIRED_DHT"
                     val isQueuedPoisson = message.status == "QUEUED_POISSON"
+                    val isPartiallyPublished = message.status == "PARTIALLY_PUBLISHED"
+                    val isSentDht = message.status == "SENT_DHT"
                     val isRead = message.status == "READ"
                     val statusText = when {
                         isExpired -> "Expired in DHT"
                         isQueuedPoisson -> "Queued in Poisson shaper"
+                        isPartiallyPublished -> "Partially published"
+                        isSentDht -> "Published to DHT"
                         isRead -> "Read"
                         else -> message.status
                     }
@@ -2465,6 +2469,7 @@ fun MessageBubble(
                         isRead || message.status == "CONFIRMED_DHT" -> ElectricGreen
                         message.status in listOf("DELIVERED", "SENT_DHT", "PENDING_DELIVERY") -> appColors.primary
                         isQueuedPoisson -> NeonCyan
+                        isPartiallyPublished -> AmberWarning
                         isExpired -> Color(0xFFFF5252)
                         else -> AmberWarning
                     }

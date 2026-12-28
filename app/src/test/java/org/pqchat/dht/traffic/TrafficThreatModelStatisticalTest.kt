@@ -533,6 +533,7 @@ class TrafficThreatModelStatisticalTest {
             dhtLeafNode = fakeDht,
             pendingAckQueue = ackQueue,
             outboundPoissonQueue = outboundQueue,
+            blindRepublishPool = BlindRepublishPool(),
             isStrictPoissonShapingEnabled = true
         ))
 

@@ -89,7 +89,120 @@ class WholeRecordCodingTest {
             assertArrayEquals(ciphertext, protected.v)
             assertNull(protected.originalItem)
             assertTrue(protected.usedParity)
-            assertEquals(2 + WholeRecordCoding.MAX_SHARDS, dht.getCalls.get())
+            assertEquals(2 + 5, dht.getCalls.get())
+        }
+    }
+
+    @Test
+    fun `staged discovery uses minimal GETs across profiles and respects maxMissingProbesBeforeHit`() = runBlocking {
+        FakeDht().use { dht ->
+            dht.start()
+
+            // 2/3 missing shard 0 -> root miss + wave1 (1, 2) = 3 GETs.
+            val seed23 = Random(101).nextBytes(32)
+            val base23 = Ed25519Engine.computeTarget(Ed25519Engine.generateKeyPairFromSeed(seed23).publicKey)
+            assertTrue(WholeRecordCoding.put(dht, ciphertext, base23, seed23, 1L, 2, 3))
+            dht.storage.remove(CryptoUtils.toHex(base23))
+            val before23 = dht.getCalls.get()
+            val rec23 = checkNotNull(WholeRecordCoding.get(dht, base23, seed23, true, 1_000, maxMissingProbesBeforeHit = 2))
+            assertArrayEquals(ciphertext, rec23.v)
+            assertTrue(rec23.usedParity)
+            assertEquals(3, dht.getCalls.get() - before23)
+
+            // 3/4 missing shard 0 -> root miss + wave1 (1, 2) + remaining (3) = 4 GETs.
+            val seed34 = Random(102).nextBytes(32)
+            val base34 = Ed25519Engine.computeTarget(Ed25519Engine.generateKeyPairFromSeed(seed34).publicKey)
+            assertTrue(WholeRecordCoding.put(dht, ciphertext, base34, seed34, 1L, 3, 4))
+            dht.storage.remove(CryptoUtils.toHex(base34))
+            val before34 = dht.getCalls.get()
+            val rec34 = checkNotNull(WholeRecordCoding.get(dht, base34, seed34, true, 1_000, maxMissingProbesBeforeHit = 2))
+            assertArrayEquals(ciphertext, rec34.v)
+            assertTrue(rec34.usedParity)
+            assertEquals(4, dht.getCalls.get() - before34)
+
+            // 3/5 intact -> root (0) + systematic (1, 2) = 3 GETs (never fetches parity 3, 4).
+            val seed35 = Random(103).nextBytes(32)
+            val base35 = Ed25519Engine.computeTarget(Ed25519Engine.generateKeyPairFromSeed(seed35).publicKey)
+            assertTrue(WholeRecordCoding.put(dht, ciphertext, base35, seed35, 1L, 3, 5))
+            val before35 = dht.getCalls.get()
+            val rec35 = checkNotNull(WholeRecordCoding.get(dht, base35, seed35, true, 1_000))
+            assertArrayEquals(ciphertext, rec35.v)
+            assertFalse(rec35.usedParity)
+            assertEquals(3, dht.getCalls.get() - before35)
+
+            // Empty slot with maxMissingProbesBeforeHit = 2 -> root + wave1 (1, 2) = 3 GETs.
+            val seedEmpty = Random(104).nextBytes(32)
+            val baseEmpty = Ed25519Engine.computeTarget(Ed25519Engine.generateKeyPairFromSeed(seedEmpty).publicKey)
+            val beforeEmpty = dht.getCalls.get()
+            assertNull(WholeRecordCoding.get(dht, baseEmpty, seedEmpty, true, 1_000, maxMissingProbesBeforeHit = 2))
+            assertEquals(3, dht.getCalls.get() - beforeEmpty)
+
+            // Custom 2/8 missing shards 0..5 -> recovers via wave 2 when maxMissingProbesBeforeHit = 7.
+            val seed28 = Random(105).nextBytes(32)
+            val base28 = Ed25519Engine.computeTarget(Ed25519Engine.generateKeyPairFromSeed(seed28).publicKey)
+            assertTrue(WholeRecordCoding.put(dht, ciphertext, base28, seed28, 1L, 2, 8))
+            for (idx in 0..5) {
+                dht.storage.remove(CryptoUtils.toHex(WholeRecordCoding.target(base28, seed28, idx)))
+            }
+            val rec28 = checkNotNull(WholeRecordCoding.get(dht, base28, seed28, true, 1_000, maxMissingProbesBeforeHit = 7))
+            assertArrayEquals(ciphertext, rec28.v)
+            assertTrue(rec28.usedParity)
+        }
+    }
+
+    @Test
+    fun `shard cache assembles incrementally, suppresses completed seq, rotates on miss, and clears safely`() {
+        val cache = WholeRecordShardCache()
+        val writesSeq1 = WholeRecordCoding.encode(ciphertext, base, secret, 1L, 2, 3)
+        val writesSeq2 = WholeRecordCoding.encode(Random(77).nextBytes(900), base, secret, 2L, 2, 3)
+        try {
+            cache.recordBaseMiss(base)
+            // Peeking nextProbePlan repeatedly without recordShardMiss must not advance blindProbeCursor.
+            val planPeek1 = cache.nextProbePlan(base, org.pqchat.dht.data.settings.AttachmentCoding.OFF, includeBlindDiscovery = true)
+            val planPeek2 = cache.nextProbePlan(base, org.pqchat.dht.data.settings.AttachmentCoding.OFF, includeBlindDiscovery = true)
+            assertEquals(listOf(1), planPeek1.indices)
+            assertEquals(listOf(1), planPeek2.indices)
+            assertFalse(planPeek1.isKnownCoded)
+
+            cache.recordShardMiss(base, 1)
+            assertEquals(listOf(2), cache.nextProbePlan(base, org.pqchat.dht.data.settings.AttachmentCoding.OFF, true).indices)
+            // Unmatched shard miss does not skip ahead.
+            cache.recordShardMiss(base, 1)
+            assertEquals(listOf(2), cache.nextProbePlan(base, org.pqchat.dht.data.settings.AttachmentCoding.OFF, true).indices)
+
+            // Rotate through 7 and wrap back to 1.
+            for (idx in 2..7) {
+                cache.recordShardMiss(base, idx)
+            }
+            assertEquals(listOf(1), cache.nextProbePlan(base, org.pqchat.dht.data.settings.AttachmentCoding.OFF, true).indices)
+
+            // Incremental partial -> ready recovery without shard 0.
+            val p1 = cache.ingestShard(base, secret, 1, writesSeq1[1].target, signed(writesSeq1[1]))
+            assertTrue(p1 is WholeRecordShardCache.IngestResult.Partial)
+            val knownPlan = cache.nextProbePlan(base, org.pqchat.dht.data.settings.AttachmentCoding.OFF, false)
+            assertTrue(knownPlan.isKnownCoded)
+            assertEquals(listOf(2), knownPlan.indices)
+            assertEquals(3, cache.knownTotalShards(base))
+
+            val ready = cache.ingestShard(base, secret, 2, writesSeq1[2].target, signed(writesSeq1[2]))
+            assertTrue(ready is WholeRecordShardCache.IngestResult.Ready)
+            assertArrayEquals(ciphertext, (ready as WholeRecordShardCache.IngestResult.Ready).item.v)
+            assertTrue(ready.isCoded)
+            assertTrue(ready.usedParity)
+
+            // Completed seq=1 shard is suppressed; newer seq=2 shard is accepted.
+            assertSame(
+                WholeRecordShardCache.IngestResult.AlreadyCompleted,
+                cache.ingestShard(base, secret, 1, writesSeq1[1].target, signed(writesSeq1[1]))
+            )
+            val seq2Partial = cache.ingestShard(base, secret, 1, writesSeq2[1].target, signed(writesSeq2[1]))
+            assertTrue(seq2Partial is WholeRecordShardCache.IngestResult.Partial)
+
+            cache.clearAll()
+            assertNull(cache.knownTotalShards(base))
+            assertTrue(cache.nextProbePlan(base, org.pqchat.dht.data.settings.AttachmentCoding.OFF, true).indices.isEmpty())
+        } finally {
+            (writesSeq1 + writesSeq2).forEach { it.close() }
         }
     }
 

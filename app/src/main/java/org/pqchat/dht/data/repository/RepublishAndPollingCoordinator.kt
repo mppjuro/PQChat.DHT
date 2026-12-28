@@ -25,6 +25,7 @@ import org.pqchat.dht.crypto.Ed25519Engine
 import org.pqchat.dht.data.db.GroupMemberEntity
 import org.pqchat.dht.data.db.MessageEntity
 import org.pqchat.dht.data.db.SkippedKeyEntity
+import org.pqchat.dht.data.settings.AttachmentCoding
 import org.pqchat.dht.debug.MessageDebugLogger
 import org.pqchat.dht.dht.leaf.DhtClient
 import org.pqchat.dht.dht.leaf.DhtLeafNode
@@ -38,6 +39,8 @@ import org.pqchat.dht.protocol.CoverAckProtocol
 import org.pqchat.dht.protocol.LocationPinData
 import org.pqchat.dht.protocol.RatchetChain
 import org.pqchat.dht.protocol.SlidingWindowBitmap
+import org.pqchat.dht.protocol.WholeRecordCoding
+import org.pqchat.dht.protocol.WholeRecordShardCache
 import org.pqchat.dht.research.PacketRole
 import org.pqchat.dht.traffic.PacketClass
 import org.pqchat.dht.traffic.PollingWorker
@@ -196,7 +199,8 @@ internal class RepublishAndPollingCoordinator(
         target: ByteArray,
         frame: ByteArray,
         signingKey: ByteArray,
-        packetType: TransportPacketType = TransportPacketType.SMALL_TEXT
+        packetType: TransportPacketType = TransportPacketType.SMALL_TEXT,
+        coding: AttachmentCoding = ctx.currentRecordCoding()
     ): Boolean {
         val attempts = if (ctx.isFastTestMode) 5 else ChatRepository.GROUP_PUT_MAX_ATTEMPTS
         repeat(attempts) { attempt ->
@@ -206,6 +210,7 @@ internal class RepublishAndPollingCoordinator(
                     seq = DhtClient.DEFAULT_MUTABLE_SEQ,
                     seed = signingKey,
                     skipLocalStore = true,
+                    coding = coding,
                     packetType = packetType
                 )
             ) {
@@ -326,8 +331,10 @@ internal class RepublishAndPollingCoordinator(
     }
 
     private suspend fun markOutgoingMessageDeliveredAndTombstone(msg: MessageEntity) {
+        val outboxDao = ctx.database?.dhtOutboxDao()
+        val minTotalShards = outboxDao?.getMaxTotalShardsForMessage(msg.id) ?: 1
         ctx.messageDao.updateStatus(msg.id, "DELIVERED")
-        ctx.database?.dhtOutboxDao()?.deleteForMessage(msg.id)
+        outboxDao?.deleteForMessage(msg.id)
         if (ctx.database == null) {
             ctx.outboundPoissonQueue.removeForMessageId(msg.id)
         }
@@ -347,7 +354,8 @@ internal class RepublishAndPollingCoordinator(
                     seq = DhtClient.DEFAULT_MUTABLE_SEQ + 1,
                     seed = slotEdSeed,
                     skipLocalStore = true,
-                    recordTelemetry = true
+                    recordTelemetry = true,
+                    minTotalShards = minTotalShards
                 )
             } catch (_: Exception) {}
         }
@@ -362,9 +370,11 @@ internal class RepublishAndPollingCoordinator(
         val primaryRead = parsedAck.isSeqRead(msg.seqNum)
 
         if (wasUndelivered) {
+            val outboxDao = ctx.database?.dhtOutboxDao()
+            val minTotalShards = outboxDao?.getMaxTotalShardsForMessage(msg.id) ?: 1
             val targetStatus = if (primaryRead) "READ" else "DELIVERED"
             ctx.messageDao.updateStatus(msg.id, targetStatus)
-            ctx.database?.dhtOutboxDao()?.deleteForMessage(msg.id)
+            outboxDao?.deleteForMessage(msg.id)
             if (ctx.database == null) {
                 ctx.outboundPoissonQueue.removeForMessageId(msg.id)
             }
@@ -384,7 +394,8 @@ internal class RepublishAndPollingCoordinator(
                         seq = DhtClient.DEFAULT_MUTABLE_SEQ + 1,
                         seed = slotEdSeed,
                         skipLocalStore = true,
-                        recordTelemetry = true
+                        recordTelemetry = true,
+                        minTotalShards = minTotalShards
                     )
                 } catch (_: Exception) {}
             }
@@ -780,6 +791,23 @@ internal class RepublishAndPollingCoordinator(
         override suspend fun execute(item: DhtLeafNode.MutableItem?): Boolean = item != null && ctx.codedAttachmentReceiver.acceptProbe(contactId, probe, item) != CodedAttachmentReceiver.Result.NONE
     }
 
+    private inner class WholeRecordShardPollTask(
+        val baseTask: PollTask,
+        val shardIndex: Int,
+        override val target: ByteArray,
+        val baseSeedCopy: ByteArray,
+        val isKnownCoded: Boolean
+    ) : PollTask {
+        override val isSelf: Boolean get() = baseTask.isSelf
+        override val seqNum: Long get() = baseTask.seqNum
+        override val entityId: String get() = baseTask.entityId
+        override val isFocused: Boolean get() = baseTask.isFocused
+        override val packetType: TransportPacketType get() = baseTask.packetType
+        override val priorityWeight: Double get() = if (isKnownCoded) 14.0 else 2.0
+
+        override suspend fun execute(item: DhtLeafNode.MutableItem?): Boolean = false
+    }
+
     private inner class LegacyAttachmentPollTask(
         override val entityId: String,
         private val probe: MediaTransferRepository.LegacyChunkProbe,
@@ -853,7 +881,6 @@ internal class RepublishAndPollingCoordinator(
                     consecutiveEmptyPollsByContact.remove(contactId)
                     ctx.directMessageRepo.drainOutboxInternal(contactId, force = true)
                     ctx.groupChatRepo.drainDeferredGroupControlsInternal(contactId)
-                    ctx.directMessageRepo.triggerLookaheadWindowAsync(contactId)
                     true
                 }
             }
@@ -896,7 +923,6 @@ internal class RepublishAndPollingCoordinator(
                         consecutiveEmptyPollsByContact.remove(contactId)
                         ctx.directMessageRepo.drainOutboxInternal(contactId, force = true)
                         ctx.groupChatRepo.drainDeferredGroupControlsInternal(contactId)
-                        ctx.directMessageRepo.triggerLookaheadWindowAsync(contactId)
                         true
                     }
                 }
@@ -1636,15 +1662,17 @@ internal class RepublishAndPollingCoordinator(
                 val bgQuota = batchSize - focusQuota
 
                 val focusedCurrent = focusedPool.filter {
-                    (it is ContactSlotPollTask && it.lookaheadDistance == 0) ||
+                    (it is WholeRecordShardPollTask && it.isKnownCoded) ||
+                        (it is ContactSlotPollTask && it.lookaheadDistance == 0) ||
                         (it is GroupMemberSlotPollTask && it.lookaheadDistance == 0) ||
                         (it is SkippedKeyPollTask)
                 }.sortedBy {
                     when (it) {
-                        is GroupMemberSlotPollTask -> 0
-                        is ContactSlotPollTask -> 1
-                        is SkippedKeyPollTask -> 2
-                        else -> 3
+                        is WholeRecordShardPollTask -> 0
+                        is GroupMemberSlotPollTask -> 1
+                        is ContactSlotPollTask -> 2
+                        is SkippedKeyPollTask -> 3
+                        else -> 4
                     }
                 }
                 val result = mutableListOf<PollTask>()
@@ -1665,7 +1693,8 @@ internal class RepublishAndPollingCoordinator(
                 }
 
                 val bgCurrent = backgroundPool.filter {
-                    (it is ContactSlotPollTask && it.lookaheadDistance == 0) ||
+                    (it is WholeRecordShardPollTask && it.isKnownCoded) ||
+                        (it is ContactSlotPollTask && it.lookaheadDistance == 0) ||
                         (it is GroupMemberSlotPollTask && it.lookaheadDistance == 0) ||
                         (it is SkippedKeyPollTask)
                 }
@@ -1684,15 +1713,17 @@ internal class RepublishAndPollingCoordinator(
                 return result.take(batchSize)
             } else if (focusedPool.isNotEmpty()) {
                 val focusedCurrent = focusedPool.filter {
-                    (it is ContactSlotPollTask && it.lookaheadDistance == 0) ||
+                    (it is WholeRecordShardPollTask && it.isKnownCoded) ||
+                        (it is ContactSlotPollTask && it.lookaheadDistance == 0) ||
                         (it is GroupMemberSlotPollTask && it.lookaheadDistance == 0) ||
                         (it is SkippedKeyPollTask)
                 }.sortedBy {
                     when (it) {
-                        is GroupMemberSlotPollTask -> 0
-                        is ContactSlotPollTask -> 1
-                        is SkippedKeyPollTask -> 2
-                        else -> 3
+                        is WholeRecordShardPollTask -> 0
+                        is GroupMemberSlotPollTask -> 1
+                        is ContactSlotPollTask -> 2
+                        is SkippedKeyPollTask -> 3
+                        else -> 4
                     }
                 }
                 val result = mutableListOf<PollTask>()
@@ -1710,7 +1741,8 @@ internal class RepublishAndPollingCoordinator(
                 }
             } else {
                 val bgCurrent = backgroundPool.filter {
-                    (it is ContactSlotPollTask && it.lookaheadDistance == 0) ||
+                    (it is WholeRecordShardPollTask && it.isKnownCoded) ||
+                        (it is ContactSlotPollTask && it.lookaheadDistance == 0) ||
                         (it is GroupMemberSlotPollTask && it.lookaheadDistance == 0) ||
                         (it is SkippedKeyPollTask)
                 }
@@ -1730,7 +1762,8 @@ internal class RepublishAndPollingCoordinator(
             }
         } else {
             val currentTasks = candidates.filter {
-                (it is ContactSlotPollTask && it.lookaheadDistance == 0) ||
+                (it is WholeRecordShardPollTask && it.isKnownCoded) ||
+                    (it is ContactSlotPollTask && it.lookaheadDistance == 0) ||
                     (it is GroupMemberSlotPollTask && it.lookaheadDistance == 0) ||
                     (it is SkippedKeyPollTask)
             }
@@ -1835,10 +1868,7 @@ internal class RepublishAndPollingCoordinator(
                     )
                 )
 
-                if (!isSelf &&
-                    (consecutiveEmptyPollsByContact[contact.id] ?: 0) >= 1 &&
-                    ctx.currentRecordCoding() == org.pqchat.dht.data.settings.AttachmentCoding.OFF
-                ) {
+                if (!isSelf && (consecutiveEmptyPollsByContact[contact.id] ?: 0) >= 1) {
                     val fb1 = org.pqchat.dht.protocol.FallbackSlotDerivation.deriveFallbackSlot(
                         baseTarget = currentSlot.target,
                         baseEdSeed = currentSlot.edPrivateKeySeed,
@@ -2004,6 +2034,44 @@ internal class RepublishAndPollingCoordinator(
                 )
             }
 
+            // Schedule single-GET RS alias shard probes without exceeding batchSize.
+            val receiverCoding = ctx.currentRecordCoding()
+            val shardTasks = mutableListOf<WholeRecordShardPollTask>()
+            for (baseTask in tasks) {
+                if (baseTask is DirectFallbackPollTask) continue
+                val includeBlindDiscovery = when (baseTask) {
+                    is ContactSlotPollTask -> baseTask.lookaheadDistance == 0
+                    is GroupMemberSlotPollTask -> baseTask.lookaheadDistance == 0
+                    is SkippedKeyPollTask, is PendingAckPollTask, is PendingGroupControlAckPollTask -> true
+                    else -> false
+                }
+                val seed = baseTask.deriveSigningSeed() ?: continue
+                try {
+                    if (seed.size != 32) continue
+                    val plan = ctx.wholeRecordShardCache.nextProbePlan(
+                        baseTarget = baseTask.target,
+                        receiverCoding = receiverCoding,
+                        includeBlindDiscovery = includeBlindDiscovery
+                    )
+                    for (shardIdx in plan.indices) {
+                        if (shardIdx == 0) continue // base task already queries index 0
+                        val shardTarget = WholeRecordCoding.target(baseTask.target, seed, shardIdx)
+                        shardTasks.add(
+                            WholeRecordShardPollTask(
+                                baseTask = baseTask,
+                                shardIndex = shardIdx,
+                                target = shardTarget,
+                                baseSeedCopy = seed.copyOf(),
+                                isKnownCoded = plan.isKnownCoded
+                            )
+                        )
+                    }
+                } finally {
+                    seed.fill(0)
+                }
+            }
+            tasks.addAll(shardTasks)
+
             val attachmentQuota = minOf(attachmentTasks.size, attachmentBudget)
             val sampledTasks = sampleWeightedFairStratified(tasks, batchSize - attachmentQuota, focusContactId).toMutableList()
             sampledTasks += sampleWeightedFairStratified(attachmentTasks, attachmentQuota, focusContactId)
@@ -2043,6 +2111,9 @@ internal class RepublishAndPollingCoordinator(
                 if (t is DirectFallbackPollTask && t !in finalTasks) {
                     t.fallbackSeed.fill(0)
                 }
+                if (t is WholeRecordShardPollTask && t !in finalTasks) {
+                    t.baseSeedCopy.fill(0)
+                }
             }
 
             var anyReceived = false
@@ -2072,13 +2143,11 @@ internal class RepublishAndPollingCoordinator(
                             val tStart = System.currentTimeMillis()
                             val taskTargetHex = CryptoUtils.toHex(task.target)
                             val minExpectedSeq = ctx.targetLastSeenSeq[taskTargetHex] ?: -1L
-                            val seed = task.deriveSigningSeed()
                             val dht = ctx.dhtLeafNode
                             val item = try {
                                 withTimeoutOrNull(taskTimeout) {
-                                    if (seed != null && seed.size == 32) {
-                                        ctx.getCodedRecord(task.target, seed, skipLocalStore = task.isSelf, minSeq = minExpectedSeq)
-                                    } else if (dht is DualStackDhtClient) {
+                                    // Strict 1 physical GET per task preserves constant N_poll = 8 under every RS config.
+                                    if (dht is DualStackDhtClient) {
                                         dht.getMutableForPacketType(
                                             task.target,
                                             skipLocalStore = task.isSelf,
@@ -2091,8 +2160,6 @@ internal class RepublishAndPollingCoordinator(
                                 }
                             } catch (_: Exception) {
                                 null
-                            } finally {
-                                seed?.fill(0)
                             }
                             val rttMs = System.currentTimeMillis() - tStart
                             if (item != null) {
@@ -2124,15 +2191,102 @@ internal class RepublishAndPollingCoordinator(
             )
             for ((_, task, item) in orderedResults) {
                 try {
-                    if (task is ContactSlotPollTask && task.lookaheadDistance == 0 && item == null) {
-                        consecutiveEmptyPollsByContact.merge(task.contactId, 1, Int::plus)
-                    }
-                    val taskTargetHex = CryptoUtils.toHex(task.target)
-                    if (task.execute(item)) {
-                        if (item != null) {
-                            ctx.targetLastSeenSeq[taskTargetHex] = maxOf(ctx.targetLastSeenSeq[taskTargetHex] ?: 0L, item.seq)
+                    if (task is WholeRecordShardPollTask) {
+                        try {
+                            if (item != null) {
+                                when (
+                                    val res = ctx.wholeRecordShardCache.ingestShard(
+                                        baseTarget = task.baseTask.target,
+                                        baseSeed = task.baseSeedCopy,
+                                        shardIndex = task.shardIndex,
+                                        physicalTarget = task.target,
+                                        item = item
+                                    )
+                                ) {
+                                    is WholeRecordShardCache.IngestResult.Ready -> {
+                                        if (res.isCoded) {
+                                            ctx.researchTelemetry?.recordAttachmentRecovery(
+                                                res.dataShards,
+                                                res.totalShards,
+                                                res.receivedShards,
+                                                res.usedParity
+                                            )
+                                        }
+                                        val baseHex = CryptoUtils.toHex(task.baseTask.target)
+                                        if (task.baseTask.execute(res.item)) {
+                                            ctx.targetLastSeenSeq[baseHex] = maxOf(ctx.targetLastSeenSeq[baseHex] ?: 0L, res.item.seq)
+                                            anyReceived = true
+                                        }
+                                    }
+
+                                    WholeRecordShardCache.IngestResult.NotCoded -> {
+                                        ctx.wholeRecordShardCache.recordShardMiss(task.baseTask.target, task.shardIndex)
+                                        harvestUndecryptableItem(task.target, item)
+                                    }
+
+                                    is WholeRecordShardCache.IngestResult.Partial,
+                                    WholeRecordShardCache.IngestResult.AlreadyCompleted -> Unit
+                                }
+                            } else {
+                                ctx.wholeRecordShardCache.recordShardMiss(task.baseTask.target, task.shardIndex)
+                            }
+                        } finally {
+                            task.baseSeedCopy.fill(0)
                         }
-                        anyReceived = true
+                    } else if (task is ContactSlotPollTask ||
+                        task is GroupMemberSlotPollTask ||
+                        task is SkippedKeyPollTask ||
+                        task is PendingAckPollTask ||
+                        task is PendingGroupControlAckPollTask
+                    ) {
+                        if (item == null) {
+                            ctx.wholeRecordShardCache.recordBaseMiss(task.target)
+                            if (task is ContactSlotPollTask && task.lookaheadDistance == 0) {
+                                consecutiveEmptyPollsByContact.merge(task.contactId, 1, Int::plus)
+                            }
+                            task.execute(null)
+                        } else {
+                            val seed = task.deriveSigningSeed()
+                            val ingestResult = if (seed != null && seed.size == 32) {
+                                try {
+                                    ctx.wholeRecordShardCache.ingestBase(task.target, seed, item)
+                                } finally {
+                                    seed.fill(0)
+                                }
+                            } else {
+                                seed?.fill(0)
+                                WholeRecordShardCache.IngestResult.Ready(item = item, isCoded = false)
+                            }
+                            when (ingestResult) {
+                                is WholeRecordShardCache.IngestResult.Ready -> {
+                                    if (ingestResult.isCoded) {
+                                        ctx.researchTelemetry?.recordAttachmentRecovery(
+                                            ingestResult.dataShards,
+                                            ingestResult.totalShards,
+                                            ingestResult.receivedShards,
+                                            ingestResult.usedParity
+                                        )
+                                    }
+                                    val taskTargetHex = CryptoUtils.toHex(task.target)
+                                    if (task.execute(ingestResult.item)) {
+                                        ctx.targetLastSeenSeq[taskTargetHex] = maxOf(ctx.targetLastSeenSeq[taskTargetHex] ?: 0L, ingestResult.item.seq)
+                                        anyReceived = true
+                                    }
+                                }
+
+                                is WholeRecordShardCache.IngestResult.Partial,
+                                WholeRecordShardCache.IngestResult.AlreadyCompleted,
+                                WholeRecordShardCache.IngestResult.NotCoded -> Unit
+                            }
+                        }
+                    } else {
+                        val taskTargetHex = CryptoUtils.toHex(task.target)
+                        if (task.execute(item)) {
+                            if (item != null) {
+                                ctx.targetLastSeenSeq[taskTargetHex] = maxOf(ctx.targetLastSeenSeq[taskTargetHex] ?: 0L, item.seq)
+                            }
+                            anyReceived = true
+                        }
                     }
                 } catch (_: Exception) {}
             }

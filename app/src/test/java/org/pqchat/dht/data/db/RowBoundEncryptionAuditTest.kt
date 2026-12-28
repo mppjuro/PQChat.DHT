@@ -82,6 +82,7 @@ class RowBoundEncryptionAuditTest {
             "polls",
             "poll_votes",
             "dht_outbox",
+            "group_recipient_deliveries",
             "attachment_budgets",
             "restored_peers",
             "direct_signature_keys"
@@ -168,7 +169,7 @@ class RowBoundEncryptionAuditTest {
             GroupMemberEntity::class.java to setOf("groupId", "memberId", "contactId", "counterIn", "receivedBitmapBase", "receivedBitmap", "joinedAt", "isActive"),
             PollEntity::class.java to setOf("pollId", "groupId", "isMultiChoice", "expirationTimestamp", "createdAt", "isClosed"),
             PollVoteEntity::class.java to setOf("pollId", "memberId"),
-            DhtOutboxRecord::class.java to setOf("id", "messageId", "target", "seq", "publicKey", "signature", "packetClass", "nextAttemptAt", "deadline", "remainingAttempts"),
+            DhtOutboxRecord::class.java to setOf("id", "messageId", "target", "seq", "publicKey", "signature", "packetClass", "nextAttemptAt", "deadline", "remainingAttempts", "requiredShards", "totalShards", "publishedAt", "recipientId"),
             RestoredPeer::class.java to setOf("backupContactId"),
             DirectSignatureKey::class.java to setOf("contactId", "inbound")
         )
@@ -751,7 +752,8 @@ class RowBoundEncryptionAuditTest {
                     AppDatabase.MIGRATION_18_19,
                     MigrationResyncKeys,
                     AppDatabase.MIGRATION_20_21,
-                    AppDatabase.MIGRATION_21_22
+                    AppDatabase.MIGRATION_21_22,
+                    AppDatabase.MIGRATION_22_23
                 )
                 .allowMainThreadQueries()
                 .build()
@@ -767,6 +769,152 @@ class RowBoundEncryptionAuditTest {
                 assertEquals("Bob", votes[0].rawMemberName)
                 assertEquals(2, votes[0].rawSelectedBitmask)
                 assertEquals(1794000123456L, votes[0].rawVoteTimestamp)
+            } finally {
+                migratedDb.close()
+            }
+        } finally {
+            migDbFile.delete()
+            File("${migDbFile.absolutePath}-wal").delete()
+            File("${migDbFile.absolutePath}-shm").delete()
+        }
+    }
+
+    @Test
+    fun testRealSqliteMigration22To23AddsOutboxThresholdColumnsAndGroupRecipientDeliveries(): Unit = runBlocking {
+        val context = RuntimeEnvironment.getApplication()
+        val migDbFile = File(context.cacheDir, "mig_22_23_${System.nanoTime()}.db")
+        try {
+            val helper: SupportSQLiteOpenHelper = FrameworkSQLiteOpenHelperFactory().create(
+                SupportSQLiteOpenHelper.Configuration.builder(context)
+                    .name(migDbFile.absolutePath)
+                    .callback(object : SupportSQLiteOpenHelper.Callback(22) {
+                        override fun onCreate(db: SupportSQLiteDatabase) {
+                            db.execSQL("""
+                                CREATE TABLE IF NOT EXISTS contacts (
+                                    id TEXT NOT NULL PRIMARY KEY, name TEXT NOT NULL,
+                                    chainKeyOut BLOB NOT NULL, chainKeyIn BLOB NOT NULL,
+                                    counterOut INTEGER NOT NULL, counterIn INTEGER NOT NULL,
+                                    rekeyEpoch INTEGER NOT NULL, receivedBitmapBase INTEGER NOT NULL,
+                                    receivedBitmap BLOB NOT NULL, lastActive INTEGER NOT NULL,
+                                    isInitiator INTEGER NOT NULL, sas TEXT NOT NULL,
+                                    fingerprint TEXT NOT NULL, isVerified INTEGER NOT NULL,
+                                    resyncRootKeyOut BLOB, resyncRootKeyIn BLOB
+                                )
+                            """.trimIndent())
+                            db.execSQL("""
+                                CREATE TABLE IF NOT EXISTS messages (
+                                    id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, contactId TEXT NOT NULL,
+                                    isOutgoing INTEGER NOT NULL, seqEpoch INTEGER NOT NULL,
+                                    seqNum INTEGER NOT NULL, ackNum INTEGER NOT NULL,
+                                    timestamp INTEGER NOT NULL, textContent TEXT, imageBytes BLOB,
+                                    status TEXT NOT NULL, retryCount INTEGER NOT NULL,
+                                    lastAttemptTimestamp INTEGER NOT NULL, ackTarget BLOB,
+                                    ackRatchetKey BLOB, slotTarget BLOB, slotEdSeed BLOB,
+                                    senderMemberId TEXT, senderName TEXT,
+                                    ephemeralTtlSeconds TEXT NOT NULL, expiresAtTimestamp TEXT,
+                                    reaction TEXT, voiceBytes BLOB, voiceDurationMs INTEGER NOT NULL,
+                                    pollId TEXT, replyToSeqEpoch TEXT, replyToSeqNum TEXT,
+                                    sqiSignRequested INTEGER NOT NULL DEFAULT 0, sqiSignVerified INTEGER NOT NULL DEFAULT 0
+                                )
+                            """.trimIndent())
+                            db.execSQL("CREATE INDEX IF NOT EXISTS index_messages_contactId_seqEpoch_seqNum ON messages (contactId, seqEpoch, seqNum)")
+                            db.execSQL("CREATE INDEX IF NOT EXISTS index_messages_timestamp ON messages (timestamp)")
+                            db.execSQL("CREATE INDEX IF NOT EXISTS index_messages_expiresAtTimestamp ON messages (expiresAtTimestamp)")
+                            db.execSQL("CREATE TABLE IF NOT EXISTS chunks (transferId TEXT NOT NULL, chunkIndex INTEGER NOT NULL, totalChunks INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (transferId, chunkIndex))")
+                            db.execSQL("CREATE TABLE IF NOT EXISTS pending_chunk_transfers (transferId TEXT NOT NULL PRIMARY KEY, contactId TEXT NOT NULL, seqNum INTEGER NOT NULL, totalChunks INTEGER NOT NULL, missingIndices TEXT NOT NULL, baseEdSeed BLOB NOT NULL, baseMsgKey BLOB NOT NULL, direction TEXT NOT NULL, isSelf INTEGER NOT NULL, ackNum INTEGER NOT NULL, timestampUTC INTEGER NOT NULL, createdAt INTEGER NOT NULL, expiresAt INTEGER NOT NULL)")
+                            db.execSQL("CREATE INDEX IF NOT EXISTS index_pending_chunk_transfers_contactId ON pending_chunk_transfers (contactId)")
+                            db.execSQL("CREATE INDEX IF NOT EXISTS index_pending_chunk_transfers_expiresAt ON pending_chunk_transfers (expiresAt)")
+                            db.execSQL("CREATE TABLE IF NOT EXISTS dht_node_cache (ip TEXT NOT NULL, port INTEGER NOT NULL, lastSeen INTEGER NOT NULL, rttMs INTEGER NOT NULL, nodeIdHex TEXT, PRIMARY KEY (ip, port))")
+                            db.execSQL("CREATE INDEX IF NOT EXISTS index_dht_node_cache_rttMs ON dht_node_cache (rttMs)")
+                            db.execSQL("CREATE INDEX IF NOT EXISTS index_dht_node_cache_lastSeen ON dht_node_cache (lastSeen)")
+                            db.execSQL("CREATE TABLE IF NOT EXISTS pending_rekey_offers (contactId TEXT NOT NULL PRIMARY KEY, epoch INTEGER NOT NULL, skNew BLOB NOT NULL, pkNew BLOB NOT NULL, offerSeqNum INTEGER NOT NULL, createdAt INTEGER NOT NULL)")
+                            db.execSQL("CREATE TABLE IF NOT EXISTS skipped_keys (contactId TEXT NOT NULL, slotIndex INTEGER NOT NULL, msgKey BLOB NOT NULL, target BLOB NOT NULL, edPrivateKeySeed BLOB NOT NULL, createdAt INTEGER NOT NULL, expiresAt INTEGER NOT NULL, PRIMARY KEY (contactId, slotIndex))")
+                            db.execSQL("CREATE INDEX IF NOT EXISTS index_skipped_keys_expiresAt ON skipped_keys (expiresAt)")
+                            db.execSQL("CREATE TABLE IF NOT EXISTS groups (groupId TEXT NOT NULL PRIMARY KEY, groupName TEXT NOT NULL, myMemberId TEXT NOT NULL, myChainKeyOut BLOB NOT NULL, myCounterOut INTEGER NOT NULL, groupEpoch INTEGER NOT NULL, createdAt INTEGER NOT NULL, lastActive INTEGER NOT NULL, isActive INTEGER NOT NULL)")
+                            db.execSQL("CREATE TABLE IF NOT EXISTS group_members (groupId TEXT NOT NULL, memberId TEXT NOT NULL, contactId TEXT, memberName TEXT NOT NULL, chainKeyIn BLOB NOT NULL, counterIn INTEGER NOT NULL, receivedBitmapBase INTEGER NOT NULL, receivedBitmap BLOB NOT NULL, joinedAt INTEGER NOT NULL, isActive INTEGER NOT NULL, PRIMARY KEY (groupId, memberId))")
+                            db.execSQL("CREATE INDEX IF NOT EXISTS index_group_members_groupId ON group_members (groupId)")
+                            db.execSQL("CREATE INDEX IF NOT EXISTS index_group_members_contactId ON group_members (contactId)")
+                            db.execSQL("CREATE TABLE IF NOT EXISTS polls (pollId TEXT NOT NULL PRIMARY KEY, groupId TEXT NOT NULL, creatorMemberId TEXT NOT NULL, creatorName TEXT NOT NULL, question TEXT NOT NULL, optionsJson TEXT NOT NULL, isMultiChoice INTEGER NOT NULL, expirationTimestamp INTEGER NOT NULL, createdAt INTEGER NOT NULL, isClosed INTEGER NOT NULL)")
+                            db.execSQL("CREATE INDEX IF NOT EXISTS index_polls_groupId ON polls (groupId)")
+                            db.execSQL("CREATE TABLE IF NOT EXISTS poll_votes (pollId TEXT NOT NULL, memberId TEXT NOT NULL, memberName TEXT NOT NULL, selectedBitmask TEXT NOT NULL, voteTimestamp TEXT NOT NULL, PRIMARY KEY (pollId, memberId))")
+                            db.execSQL("CREATE INDEX IF NOT EXISTS index_poll_votes_pollId ON poll_votes (pollId)")
+                            db.execSQL("""
+                                CREATE TABLE IF NOT EXISTS dht_outbox (
+                                    id TEXT NOT NULL PRIMARY KEY, messageId INTEGER,
+                                    target BLOB NOT NULL, value BLOB NOT NULL,
+                                    seq INTEGER NOT NULL, publicKey BLOB NOT NULL,
+                                    signature BLOB NOT NULL, packetClass TEXT NOT NULL,
+                                    nextAttemptAt INTEGER NOT NULL, deadline INTEGER NOT NULL,
+                                    remainingAttempts INTEGER NOT NULL
+                                )
+                            """.trimIndent())
+                            db.execSQL("CREATE INDEX IF NOT EXISTS index_dht_outbox_messageId ON dht_outbox (messageId)")
+                            db.execSQL("CREATE INDEX IF NOT EXISTS index_dht_outbox_nextAttemptAt ON dht_outbox (nextAttemptAt)")
+                            db.execSQL("CREATE TABLE IF NOT EXISTS attachment_budgets (id TEXT NOT NULL PRIMARY KEY, contactId TEXT NOT NULL, outgoing INTEGER NOT NULL, records INTEGER NOT NULL, expiresAt INTEGER NOT NULL)")
+                            db.execSQL("CREATE INDEX IF NOT EXISTS index_attachment_budgets_contactId_outgoing_expiresAt ON attachment_budgets (contactId, outgoing, expiresAt)")
+                            db.execSQL("CREATE TABLE IF NOT EXISTS restored_peers (backupContactId TEXT NOT NULL PRIMARY KEY, name TEXT NOT NULL)")
+                            db.execSQL("CREATE TABLE IF NOT EXISTS direct_signature_keys (contactId TEXT NOT NULL, inbound INTEGER NOT NULL, keyBytes BLOB NOT NULL, PRIMARY KEY (contactId, inbound), FOREIGN KEY(contactId) REFERENCES contacts(id) ON UPDATE NO ACTION ON DELETE CASCADE)")
+
+                            val encryptedValue = EncryptedBlob(ByteArray(900) { 0x42 }, "dht_outbox", "legacy/outbox/0", "value")
+                            val blobBytes = checkNotNull(KeystoreConverters().toDatabaseBlob(encryptedValue))
+                            db.execSQL(
+                                "INSERT INTO dht_outbox VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                                arrayOf<Any?>(
+                                    "legacy/outbox/0", null, ByteArray(20), blobBytes,
+                                    1L, ByteArray(32), ByteArray(64), "GROUP_MESSAGE",
+                                    1000L, Long.MAX_VALUE, 3
+                                )
+                            )
+                        }
+
+                        override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) {}
+                    })
+                    .build()
+            )
+            helper.writableDatabase.close()
+            helper.close()
+
+            val migratedDb = Room.databaseBuilder(context, AppDatabase::class.java, migDbFile.absolutePath)
+                .addMigrations(AppDatabase.MIGRATION_22_23)
+                .allowMainThreadQueries()
+                .build()
+            try {
+                val outboxRow = migratedDb.dhtOutboxDao().getDue(2000L, 10).single()
+                assertEquals("legacy/outbox/0", outboxRow.id)
+                assertEquals(1, outboxRow.requiredShards)
+                assertEquals(1, outboxRow.totalShards)
+                assertEquals(0L, outboxRow.publishedAt)
+                assertNull(outboxRow.recipientId)
+
+                val msgId = migratedDb.messageDao().insertMessage(
+                    MessageEntity(
+                        contactId = "g1",
+                        isOutgoing = true,
+                        seqEpoch = 0,
+                        seqNum = 0,
+                        ackNum = 0,
+                        timestamp = 1000L,
+                        textContent = "Group msg",
+                        status = "SENDING"
+                    )
+                )
+                migratedDb.groupRecipientDeliveryDao().insertAll(
+                    listOf(
+                        GroupRecipientDeliveryEntity(
+                            messageId = msgId,
+                            groupId = "g1",
+                            recipientMemberId = "member-1"
+                        )
+                    )
+                )
+                val rows = migratedDb.groupRecipientDeliveryDao().getForMessage(msgId)
+                assertEquals(1, rows.size)
+                assertEquals("PENDING", rows[0].publishStatus)
+                assertEquals("UNCONFIRMED", rows[0].deliveryStatus)
+
+                // Verify foreign key ON DELETE CASCADE cleans up delivery tracking rows.
+                migratedDb.openHelper.writableDatabase.execSQL("DELETE FROM messages WHERE id = ?", arrayOf(msgId))
+                assertTrue(migratedDb.groupRecipientDeliveryDao().getForMessage(msgId).isEmpty())
             } finally {
                 migratedDb.close()
             }

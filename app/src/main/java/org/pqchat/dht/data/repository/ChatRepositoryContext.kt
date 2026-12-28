@@ -48,6 +48,7 @@ import org.pqchat.dht.protocol.CoverAckProtocol
 import org.pqchat.dht.protocol.KeyRevocationManager
 import org.pqchat.dht.protocol.RatchetChain
 import org.pqchat.dht.protocol.WholeRecordCoding
+import org.pqchat.dht.protocol.WholeRecordShardCache
 import org.pqchat.dht.research.PacketRole
 import org.pqchat.dht.research.ResearchTelemetryManager
 import org.pqchat.dht.traffic.BlindRepublishPool
@@ -126,6 +127,9 @@ internal class ChatRepositoryContext(
 
     /** Helper persisting outgoing direct texts and incoming text/ACK writes transactionally. */
     val durableDirectDelivery = DurableDirectDelivery(this)
+
+    /** Incremental single-GET RS shard assembler preserving N_poll = 8 across poll cycles. */
+    val wholeRecordShardCache = WholeRecordShardCache()
 
     /** Receiver probing and recovering erasure-coded attachment shards during polling. */
     val codedAttachmentReceiver = CodedAttachmentReceiver(this)
@@ -494,17 +498,22 @@ internal class ChatRepositoryContext(
         skipLocalStore: Boolean = true,
         coding: AttachmentCoding = currentRecordCoding(),
         packetType: TransportPacketType = TransportPacketType.SMALL_TEXT
-    ): Boolean = WholeRecordCoding.put(
-        dht = dhtLeafNode,
-        frame = frame,
-        baseTarget = target,
-        baseSeed = seed,
-        seq = seq,
-        dataShards = coding.dataShards,
-        totalShards = coding.totalShards,
-        skipLocalStore = skipLocalStore,
-        packetType = packetType
-    )
+    ): Boolean {
+        if (coding.totalShards > 1) {
+            wholeRecordShardCache.rememberTotalShards(target, coding.totalShards)
+        }
+        return WholeRecordCoding.put(
+            dht = dhtLeafNode,
+            frame = frame,
+            baseTarget = target,
+            baseSeed = seed,
+            seq = seq,
+            dataShards = coding.dataShards,
+            totalShards = coding.totalShards,
+            skipLocalStore = skipLocalStore,
+            packetType = packetType
+        )
+    }
 
     /**
      * Overwrites `target` (and all derived shard targets when erasure coding is active) with
@@ -516,11 +525,17 @@ internal class ChatRepositoryContext(
         seed: ByteArray,
         skipLocalStore: Boolean = true,
         coding: AttachmentCoding = currentRecordCoding(),
-        recordTelemetry: Boolean = false
+        recordTelemetry: Boolean = false,
+        minTotalShards: Int = 1
     ): Boolean {
+        val effectiveTotalShards = maxOf(
+            coding.totalShards,
+            minTotalShards,
+            wholeRecordShardCache.knownTotalShards(target) ?: 1
+        ).coerceAtMost(WholeRecordCoding.MAX_SHARDS)
         if (isStrictPoissonShaping()) {
             val now = System.currentTimeMillis()
-            val shards = WholeRecordCoding.tombstones(target, seed, seq, coding.totalShards)
+            val shards = WholeRecordCoding.tombstones(target, seed, seq, effectiveTotalShards)
             return try {
                 val db = database
                 if (db != null) {
@@ -583,7 +598,7 @@ internal class ChatRepositoryContext(
                 shards.forEach { it.close() }
             }
         }
-        val ok = if (coding.totalShards == 1) {
+        val ok = if (effectiveTotalShards == 1) {
             dhtLeafNode.putMutable(
                 target = target,
                 v = BinaryFrameCodec.createTombstonePayload(),
@@ -593,7 +608,7 @@ internal class ChatRepositoryContext(
                 skipLocalStore = skipLocalStore
             )
         } else {
-            val shards = WholeRecordCoding.tombstones(target, seed, seq, coding.totalShards)
+            val shards = WholeRecordCoding.tombstones(target, seed, seq, effectiveTotalShards)
             try {
                 coroutineScope {
                     shards.map { shard ->
@@ -640,8 +655,9 @@ internal class ChatRepositoryContext(
         skipLocalStore: Boolean = true,
         timeoutMs: Long = DhtLeafNode.FAST_GET_TIMEOUT_MS,
         minSeq: Long = -1L,
-        discoveryEnabled: Boolean = isRecordCodingEnabled(),
-        packetType: TransportPacketType = TransportPacketType.SMALL_TEXT
+        discoveryEnabled: Boolean = true,
+        packetType: TransportPacketType = TransportPacketType.SMALL_TEXT,
+        maxMissingProbesBeforeHit: Int = maxOf(2, currentRecordCoding().totalShards - currentRecordCoding().dataShards)
     ): DhtLeafNode.MutableItem? {
         val record = WholeRecordCoding.get(
             dht = dhtLeafNode,
@@ -651,9 +667,14 @@ internal class ChatRepositoryContext(
             timeoutMs = timeoutMs,
             minSeq = minSeq,
             skipLocalStore = skipLocalStore,
-            packetType = packetType
+            packetType = packetType,
+            maxMissingProbesBeforeHit = maxMissingProbesBeforeHit
         ) ?: return null
-        record.originalItem?.let { return it }
+        record.originalItem?.let {
+            wholeRecordShardCache.clearTarget(target)
+            return it
+        }
+        wholeRecordShardCache.markRecovered(target, record.seq, record.totalShards)
         researchTelemetry?.recordAttachmentRecovery(
             record.dataShards,
             record.totalShards,
@@ -688,8 +709,12 @@ internal class ChatRepositoryContext(
         nextAttemptAt: Long,
         deadline: Long,
         remainingAttempts: Int = 1,
-        coding: AttachmentCoding = currentRecordCoding()
+        coding: AttachmentCoding = currentRecordCoding(),
+        recipientId: String? = null
     ): List<DhtOutboxRecord> {
+        if (coding.totalShards > 1) {
+            wholeRecordShardCache.rememberTotalShards(target, coding.totalShards)
+        }
         val shards = WholeRecordCoding.encode(
             frame = frame,
             baseTarget = target,
@@ -711,7 +736,10 @@ internal class ChatRepositoryContext(
                     packetClass = packetClass,
                     nextAttemptAt = nextAttemptAt,
                     deadline = deadline,
-                    remainingAttempts = remainingAttempts
+                    remainingAttempts = remainingAttempts,
+                    requiredShards = coding.dataShards,
+                    totalShards = coding.totalShards,
+                    recipientId = recipientId
                 )
             }
         } finally {
@@ -970,6 +998,7 @@ internal class ChatRepositoryContext(
         pendingPostUnlockGroupLeaveRotations.clear()
         broadcastedGroupSenderKeyEpochs.clear()
         groupMemberLastRekeyEpoch.clear()
+        wholeRecordShardCache.clearAll()
     }
 
     /** Zeroes sensitive in-memory key caches, clears deferred queues, and cancels `repositoryScope`. */
@@ -1011,7 +1040,9 @@ internal class ChatRepositoryContext(
         /** 900-byte AEAD-encrypted Type `0x03` rekey offer frame. */
         val frame: ByteArray,
         /** 32-byte ephemeral Ed25519 signing seed for the rekey offer slot. */
-        val edSeed: ByteArray
+        val edSeed: ByteArray,
+        /** Whole-record Reed-Solomon profile captured when the rekey offer was encoded. */
+        val coding: AttachmentCoding = AttachmentCoding.OFF
     )
 
     /** Group control action deferred until an in-flight 1-on-1 PQC rekey completes for the recipient. */

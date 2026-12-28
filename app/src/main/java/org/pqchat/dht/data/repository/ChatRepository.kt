@@ -462,7 +462,11 @@ class ChatRepository(
         /** Initial publish timestamp in epoch milliseconds. */
         val timestamp: Long,
         /** Timestamp in epoch milliseconds of the most recent republish attempt. */
-        @Volatile var lastRepublishAt: Long = timestamp
+        @Volatile var lastRepublishAt: Long = timestamp,
+        /** Optional target group recipient member UUID for publish/delivery tracking. */
+        val recipientMemberId: String? = null,
+        /** Whole-record Reed-Solomon profile captured when this frame was constructed. */
+        val coding: org.pqchat.dht.data.settings.AttachmentCoding = org.pqchat.dht.data.settings.AttachmentCoding.OFF
     )
 
     /** Returns `true` when strict Poisson outbound traffic shaping is currently active. */
@@ -765,6 +769,12 @@ class ChatRepository(
     suspend fun pollAllGroupsIncoming(): List<Boolean> = groupChatRepo.pollAllGroupsIncoming()
     /** Broadcasts our current sender key and epoch for `groupId` to active members. */
     suspend fun broadcastMyGroupSenderKey(groupId: String) = groupChatRepo.broadcastMyGroupSenderKey(groupId)
+
+    /** Returns per-recipient publication and delivery confirmation rows for group message `messageId`. */
+    suspend fun getGroupRecipientDeliveries(messageId: Long): List<org.pqchat.dht.data.db.GroupRecipientDeliveryEntity> = groupChatRepo.getGroupRecipientDeliveries(messageId)
+
+    /** Checks signed post-receipt tombstones to confirm per-recipient deliveries for `groupId`. */
+    suspend fun checkGroupRecipientDeliveries(groupId: String): Int = groupChatRepo.checkGroupRecipientDeliveries(groupId)
 
     // Republish, cover-traffic, & polling coordinator delegates
 

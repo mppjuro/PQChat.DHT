@@ -151,12 +151,14 @@ internal class HandshakeRepository(
             frame = offerFrame
         )
 
+        val initialCoding = ctx.currentRecordCoding()
         val isSelf = contact.id == ChatRepository.SELF_CONTACT_ID
         if (ctx.isStrictPoissonShaping()) {
             val offerFrameRecord = ChatRepositoryContext.PendingRekeyOfferFrame(
                 target = nextTarget,
                 frame = offerFrame,
-                edSeed = slot.edPrivateKeySeed.copyOf()
+                edSeed = slot.edPrivateKeySeed.copyOf(),
+                coding = initialCoding
             )
             ctx.pendingRekeyOfferFrames.put(contact.id, offerFrameRecord)?.edSeed?.fill(0)
             ctx.contactDao.updateOutgoingState(
@@ -173,6 +175,7 @@ internal class HandshakeRepository(
                 seqNum = contact.counterOut,
                 contactId = contact.id,
                 packetClass = PacketClass.URGENT_CONTROL,
+                coding = initialCoding,
                 transportPacketType = TransportPacketType.HANDSHAKE,
                 onSent = { success ->
                     if (success) {
@@ -198,6 +201,7 @@ internal class HandshakeRepository(
                         seq = DhtClient.DEFAULT_MUTABLE_SEQ,
                         seed = slot.edPrivateKeySeed,
                         skipLocalStore = true,
+                        coding = initialCoding,
                         packetType = TransportPacketType.HANDSHAKE
                     )
                 } ?: false
@@ -210,7 +214,8 @@ internal class HandshakeRepository(
                 val offerFrameRecord = ChatRepositoryContext.PendingRekeyOfferFrame(
                     target = nextTarget,
                     frame = offerFrame,
-                    edSeed = slot.edPrivateKeySeed.copyOf()
+                    edSeed = slot.edPrivateKeySeed.copyOf(),
+                    coding = initialCoding
                 )
                 ctx.pendingRekeyOfferFrames.put(contact.id, offerFrameRecord)?.edSeed?.fill(0)
                 ctx.contactDao.updateOutgoingState(
@@ -239,6 +244,7 @@ internal class HandshakeRepository(
                             seq = DhtClient.DEFAULT_MUTABLE_SEQ,
                             seed = edSeedCopy,
                             skipLocalStore = true,
+                            coding = initialCoding,
                             packetType = TransportPacketType.HANDSHAKE
                         )
                     }
@@ -278,6 +284,7 @@ internal class HandshakeRepository(
             direction = currentContact.outboundDirection
         )
 
+        val initialCoding = ctx.currentRecordCoding()
         var chainToWipe: ByteArray? = null
         val putOk = try {
             val rekeyedChainIn = RatchetChain.injectRekeySecret(slot.nextChainKey, ssRekey).also { chainToWipe = it }
@@ -304,6 +311,7 @@ internal class HandshakeRepository(
                         seqNum = currentContact.counterOut,
                         contactId = contactId,
                         packetClass = PacketClass.URGENT_CONTROL,
+                        coding = initialCoding,
                         transportPacketType = TransportPacketType.HANDSHAKE,
                         onSent = { success ->
                             if (success) {
@@ -325,6 +333,7 @@ internal class HandshakeRepository(
                                 seq = DhtClient.DEFAULT_MUTABLE_SEQ,
                                 seed = outSlot.edPrivateKeySeed,
                                 skipLocalStore = true,
+                                coding = initialCoding,
                                 packetType = TransportPacketType.HANDSHAKE
                             )
                         } ?: false
@@ -361,6 +370,7 @@ internal class HandshakeRepository(
                                     seq = DhtClient.DEFAULT_MUTABLE_SEQ,
                                     seed = edSeedCopy,
                                     skipLocalStore = true,
+                                    coding = initialCoding,
                                     packetType = TransportPacketType.HANDSHAKE
                                 )
                             }
@@ -468,6 +478,7 @@ internal class HandshakeRepository(
                                     skipLocalStore = contactId == ChatRepository.SELF_CONTACT_ID,
                                     contactId = contactId,
                                     packetClass = PacketClass.URGENT_CONTROL,
+                                    coding = offer.coding,
                                     transportPacketType = TransportPacketType.HANDSHAKE,
                                     beforeSend = { ctx.pendingRekeyOfferDao.getPendingOffer(contactId) != null },
                                     onSent = { ctx.queuedRekeyOfferContacts.remove(contactId) }
@@ -479,7 +490,9 @@ internal class HandshakeRepository(
                                 frame = offer.frame,
                                 seq = DhtClient.DEFAULT_MUTABLE_SEQ,
                                 seed = offer.edSeed,
-                                skipLocalStore = contactId == ChatRepository.SELF_CONTACT_ID
+                                skipLocalStore = contactId == ChatRepository.SELF_CONTACT_ID,
+                                coding = offer.coding,
+                                packetType = TransportPacketType.HANDSHAKE
                             )
                         }
                     } catch (_: Exception) {

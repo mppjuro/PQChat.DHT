@@ -106,7 +106,8 @@ internal class DhtOutboxPublisher(private val ctx: ChatRepositoryContext) {
                                 return
                             }
                             val groupData = record.id.startsWith("group-data/")
-                            if (groupData) record.messageId?.let { dao.markGroupPublished(it) }
+                            dao.markPublished(record.id, now)
+                            if (groupData) record.messageId?.let { updateGroupPublishStatus(dao, it, now) }
                             val isWeakLivePut = putMetrics.isLiveNetwork &&
                                 putMetrics.putNodesSucceeded < MIN_HEALTHY_LIVE_PUT_ACKS
                             if (groupData || record.id.startsWith("direct-message/")) {
@@ -234,8 +235,49 @@ internal class DhtOutboxPublisher(private val ctx: ChatRepositoryContext) {
         }
     }
 
+    private suspend fun updateGroupPublishStatus(
+        dao: DhtOutboxDao,
+        messageId: Long,
+        now: Long
+    ) {
+        val progress = dao.getGroupPublishProgressForMessage(messageId)
+        if (progress.isEmpty()) return
+        val byLogicalFrame = progress.groupBy { it.id.replace(SHARD_SUFFIX_REGEX, "") }
+        val totalFrames = byLogicalFrame.size
+        var publishedFrames = 0
+        val recipientFrameResults = HashMap<String, MutableList<Boolean>>()
+        for ((_, rows) in byLogicalFrame) {
+            val required = rows.maxOf { it.requiredShards }.coerceAtLeast(1)
+            val publishedCount = rows.count { it.publishedAt > 0L }
+            val framePublished = publishedCount >= required
+            if (framePublished) publishedFrames++
+            val recipientId = rows.firstOrNull { it.recipientId != null }?.recipientId
+            if (recipientId != null) {
+                recipientFrameResults.getOrPut(recipientId) { mutableListOf() }.add(framePublished)
+            }
+        }
+        val deliveryDao = ctx.database?.groupRecipientDeliveryDao()
+        if (deliveryDao != null) {
+            for ((recipientId, results) in recipientFrameResults) {
+                if (results.isNotEmpty() && results.all { it }) {
+                    deliveryDao.markRecipientPublished(messageId, recipientId, now)
+                }
+            }
+        }
+        val hasUnreachedOtherRecipient = deliveryDao?.getForMessage(messageId)?.any { row ->
+            row.publishStatus != "SENT_DHT" &&
+                row.deliveryStatus != "DELIVERED" &&
+                !recipientFrameResults.containsKey(row.recipientMemberId)
+        } == true
+        when {
+            publishedFrames == totalFrames && totalFrames > 0 && !hasUnreachedOtherRecipient -> dao.markGroupPublished(messageId)
+            publishedFrames > 0 -> dao.markGroupPartiallyPublished(messageId)
+        }
+    }
+
     /** Batching, concurrency, retry backoff, and refresh interval constants for outbox publishing. */
     companion object {
+        private val SHARD_SUFFIX_REGEX = Regex("/s\\d+$")
         private const val MAX_PER_PASS = 128
         private const val MAX_DIRECT_RECORDS_PER_WORKER = 128
         private const val DIRECT_SEND_CONCURRENCY = 6
