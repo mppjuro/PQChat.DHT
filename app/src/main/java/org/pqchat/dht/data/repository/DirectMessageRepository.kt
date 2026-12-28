@@ -1928,12 +1928,19 @@ internal class DirectMessageRepository(
             contact = ctx.contactDao.getContactById(contactId) ?: return true
         }
 
+        val receiverCodingEnabled = ctx.isRecordCodingEnabled()
         while (true) {
             val currentSlot = RatchetChain.deriveSlot(contact.chainKeyIn, contact.counterIn)
             val currentTargetHex = CryptoUtils.toHex(currentSlot.target)
             val minExpectedSeq = ctx.targetLastSeenSeq[currentTargetHex] ?: -1L
             val tStart = System.currentTimeMillis()
-            var item = ctx.getCodedRecord(currentSlot.target, currentSlot.edPrivateKeySeed, skipLocalStore = isSelf, minSeq = minExpectedSeq)
+            var item = ctx.getCodedRecord(
+                currentSlot.target,
+                currentSlot.edPrivateKeySeed,
+                skipLocalStore = isSelf,
+                minSeq = minExpectedSeq,
+                discoveryEnabled = receiverCodingEnabled
+            )
             val rttMs = System.currentTimeMillis() - tStart
             if (item != null) {
                 ctx.researchTelemetry?.recordPacketEvent(
@@ -1954,8 +1961,24 @@ internal class DirectMessageRepository(
             var initialFrameMsg: BinaryFrameCodec.FrameMessage? = null
 
             if (item == null) {
-                val probeResults = coroutineScope {
-                    (0..1).map { probeIdx ->
+                val (aliasItem, aliasRttMs, probeResults) = coroutineScope {
+                    val codedAliasDeferred = if (!receiverCodingEnabled) {
+                        async {
+                            val tAliasStart = System.currentTimeMillis()
+                            val found = ctx.getCodedRecord(
+                                currentSlot.target,
+                                currentSlot.edPrivateKeySeed,
+                                skipLocalStore = isSelf,
+                                minSeq = minExpectedSeq,
+                                discoveryEnabled = true,
+                                skipBase = true
+                            )
+                            found to (System.currentTimeMillis() - tAliasStart)
+                        }
+                    } else {
+                        null
+                    }
+                    val chunkDeferreds = (0..1).map { probeIdx ->
                         async {
                             val chunkTarget = ChunkingEngine.deriveChunkTarget(currentSlot.edPrivateKeySeed, probeIdx)
                             val tChunkStart = System.currentTimeMillis()
@@ -2000,15 +2023,32 @@ internal class DirectMessageRepository(
                             }
                             null
                         }
-                    }.awaitAll()
+                    }
+                    val aliasResult = codedAliasDeferred?.await()
+                    Triple(aliasResult?.first, aliasResult?.second ?: 0L, chunkDeferreds.awaitAll())
                 }
-                val matchedProbe = probeResults.filterNotNull().minByOrNull { it.first }
-                if (matchedProbe != null) {
-                    initialChunkIndex = matchedProbe.first
-                    item = matchedProbe.second
-                    initialFrameMsg = matchedProbe.third
-                    initialChunkPayload = matchedProbe.third.payload as BinaryFrameCodec.DecodedPayload.ChunkData
-                    isChunkTransfer = true
+                if (aliasItem != null) {
+                    item = aliasItem
+                    ctx.researchTelemetry?.recordPacketEvent(
+                        role = PacketRole.PACKET_RECEIVED,
+                        target = currentSlot.target,
+                        seqNum = contact.counterIn.toLong(),
+                        payloadBytes = aliasItem.v.size,
+                        rttMs = aliasRttMs,
+                        nodesQueried = aliasItem.nodesQueried.takeIf { it > 0 } ?: ctx.dhtLeafNode.lastNodesQueried,
+                        nodesResponded = aliasItem.nodesResponded.takeIf { it > 0 } ?: ctx.dhtLeafNode.lastNodesResponded,
+                        lookupHops = aliasItem.lookupHops.takeIf { it > 0 } ?: ctx.dhtLeafNode.lastLookupHops,
+                        success = true
+                    )
+                } else {
+                    val matchedProbe = probeResults.filterNotNull().minByOrNull { it.first }
+                    if (matchedProbe != null) {
+                        initialChunkIndex = matchedProbe.first
+                        item = matchedProbe.second
+                        initialFrameMsg = matchedProbe.third
+                        initialChunkPayload = matchedProbe.third.payload as BinaryFrameCodec.DecodedPayload.ChunkData
+                        isChunkTransfer = true
+                    }
                 }
             }
 
@@ -2133,7 +2173,13 @@ internal class DirectMessageRepository(
                 val slot = lookaheadSlots[idx]
                 val slotHex = CryptoUtils.toHex(slot.target)
                 val minExpectedSeq = ctx.targetLastSeenSeq[slotHex] ?: -1L
-                val item = ctx.getCodedRecord(slot.target, slot.edPrivateKeySeed, skipLocalStore = isSelf, minSeq = minExpectedSeq) ?: continue
+                val item = ctx.getCodedRecord(
+                    slot.target,
+                    slot.edPrivateKeySeed,
+                    skipLocalStore = isSelf,
+                    minSeq = minExpectedSeq,
+                    discoveryEnabled = ctx.isRecordCodingEnabled()
+                ) ?: continue
                 if (org.pqchat.dht.crypto.KeystoreCrypto.isMasterKeyWiped()) return
 
                 if (slot.counter > currentContact.counterIn) {

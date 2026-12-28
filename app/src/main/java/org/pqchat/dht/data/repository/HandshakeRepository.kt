@@ -652,7 +652,12 @@ internal class HandshakeRepository(
             if (ctx.database != null) root.fill(0)
         }
         try {
-            val item = ctx.getCodedRecord(resyncSlot.target, resyncSlot.edPrivateKeySeed, skipLocalStore = false) ?: return false
+            val item = ctx.getCodedRecord(
+                resyncSlot.target,
+                resyncSlot.edPrivateKeySeed,
+                skipLocalStore = false,
+                discoveryEnabled = ctx.isRecordCodingEnabled()
+            ) ?: return false
             val frameMsg = try {
                 BinaryFrameCodec.unpackAeadFrame(
                     key = resyncSlot.msgKey,

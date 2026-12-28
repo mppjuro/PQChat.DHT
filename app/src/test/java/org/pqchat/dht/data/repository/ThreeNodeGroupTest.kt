@@ -2240,7 +2240,20 @@ class ThreeNodeGroupTest {
         val dhtNode = FakeDht(minDelayMs = 0L, maxDelayMs = 0L)
         dhtNode.start()
         var countedPutCalls = 0
+        val countedGetCalls = java.util.concurrent.atomic.AtomicInteger(0)
         val countingAliceDht = object : org.pqchat.dht.dht.leaf.DhtClient by dhtNode {
+            override suspend fun getMutable(
+                target: ByteArray,
+                salt: ByteArray?,
+                skipLocalStore: Boolean,
+                timeoutMs: Long,
+                probeAllReplicas: Boolean,
+                minSeq: Long
+            ): org.pqchat.dht.dht.leaf.DhtLeafNode.MutableItem? {
+                countedGetCalls.incrementAndGet()
+                return dhtNode.getMutable(target, salt, skipLocalStore, timeoutMs, probeAllReplicas, minSeq)
+            }
+
             override suspend fun putMutable(
                 target: ByteArray,
                 v: ByteArray,
@@ -2277,12 +2290,14 @@ class ThreeNodeGroupTest {
             dhtNode.storage.remove(evictedKey)
 
             countedPutCalls = 0
+            countedGetCalls.set(0)
             val republished = alice.repo.republishRecentGroupMessages(
                 groupId = groupId,
                 force = false,
                 currentTimeMs = System.currentTimeMillis() + 15_000L
             )
             assertEquals("Unforced republish must skip intact slot and only republish evicted slot", 1, republished)
+            assertEquals("OFF republish checks must issue exactly 1 GET per frame (no 3x shard discovery)", 2, countedGetCalls.get())
             assertEquals("Only evicted slot should trigger putMutable", 1, countedPutCalls)
             assertNotNull("Intact slot must remain stored", dhtNode.storage[intactKey])
             assertNotNull("Evicted slot must be restored on DHT", dhtNode.storage[evictedKey])

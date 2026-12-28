@@ -248,14 +248,25 @@ internal class RepublishAndPollingCoordinator(
 
         var acksFound = 0
         val checkBatch = targets.takeLast(3)
-        for (record in checkBatch) {
-            val isSelf = record.contactId == ChatRepository.SELF_CONTACT_ID
-            val ackSeed = CoverAckProtocol.deriveAckSeed(record.ackRatchetKey, "${record.seqNum}")
-            val ackItem = try {
-                ctx.getCodedRecord(record.targetAck, ackSeed, skipLocalStore = isSelf)
-            } finally {
-                ackSeed.fill(0)
-            } ?: continue
+        val liveTimeoutMs = if (ctx.isLiveMainlineDht) 15_000L else 60_000L
+        val fetched = coroutineScope {
+            checkBatch.map { record ->
+                async {
+                    val isSelf = record.contactId == ChatRepository.SELF_CONTACT_ID
+                    val ackSeed = CoverAckProtocol.deriveAckSeed(record.ackRatchetKey, "${record.seqNum}")
+                    val ackItem = try {
+                        withTimeoutOrNull(liveTimeoutMs) {
+                            ctx.getCodedRecord(record.targetAck, ackSeed, skipLocalStore = isSelf)
+                        }
+                    } finally {
+                        ackSeed.fill(0)
+                    }
+                    record to ackItem
+                }
+            }.awaitAll()
+        }
+        for ((record, ackItem) in fetched) {
+            if (ackItem == null) continue
             val isValid = CoverAckProtocol.verifyAckPayload(
                 ratchetKey = record.ackRatchetKey,
                 frame = ackItem.v,
@@ -304,22 +315,36 @@ internal class RepublishAndPollingCoordinator(
         val awaitingRead = candidates.filter { it.status == "DELIVERED" }.takeLast(2)
         val checkBatch = (pendingDelivery + awaitingRead).distinctBy { it.id }
 
-        for (msg in checkBatch) {
-            val targetAck = msg.ackTarget ?: continue
-            val ratchetKey = msg.ackRatchetKey?.raw ?: continue
-            val msgIdStr = "${msg.seqNum}"
-            val isSelf = msg.contactId == ChatRepository.SELF_CONTACT_ID
+        val liveTimeoutMs = if (ctx.isLiveMainlineDht) 15_000L else 60_000L
+        val semaphore = Semaphore(3)
+        val fetched = coroutineScope {
+            checkBatch.map { msg ->
+                async {
+                    val targetAck = msg.ackTarget ?: return@async null
+                    val ratchetKey = msg.ackRatchetKey?.raw ?: return@async null
+                    val msgIdStr = "${msg.seqNum}"
+                    val isSelf = msg.contactId == ChatRepository.SELF_CONTACT_ID
+                    val ackItem = semaphore.withPermit {
+                        val ackSeed = CoverAckProtocol.deriveAckSeed(ratchetKey, msgIdStr)
+                        try {
+                            withTimeoutOrNull(liveTimeoutMs) {
+                                ctx.getCodedRecord(targetAck, ackSeed, skipLocalStore = isSelf)
+                            }
+                        } finally {
+                            ackSeed.fill(0)
+                        }
+                    } ?: return@async null
+                    Triple(msg, ratchetKey, ackItem)
+                }
+            }.awaitAll()
+        }
 
-            val ackSeed = CoverAckProtocol.deriveAckSeed(ratchetKey, msgIdStr)
-            val ackItem = try {
-                ctx.getCodedRecord(targetAck, ackSeed, skipLocalStore = isSelf)
-            } finally {
-                ackSeed.fill(0)
-            } ?: continue
+        for (entry in fetched) {
+            val (msg, ratchetKey, ackItem) = entry ?: continue
             val parsedAck = CoverAckProtocol.parseAckPayload(
                 ratchetKey = ratchetKey,
                 frame = ackItem.v,
-                expectedMessageId = msgIdStr,
+                expectedMessageId = "${msg.seqNum}",
                 expectedSeqNum = msg.seqNum
             ) ?: continue
 

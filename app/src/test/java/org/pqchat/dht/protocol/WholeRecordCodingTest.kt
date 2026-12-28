@@ -151,6 +151,74 @@ class WholeRecordCodingTest {
     }
 
     @Test
+    fun `skipBase never queries shard zero and recovers 2-of-3 and 3-of-5 from alias shards only`() = runBlocking {
+        FakeDht().use { fakeDht ->
+            fakeDht.start()
+            val queriedTargets = java.util.Collections.synchronizedList(mutableListOf<String>())
+            val trackingDht = object : org.pqchat.dht.dht.leaf.DhtClient by fakeDht {
+                override suspend fun getMutable(
+                    target: ByteArray,
+                    salt: ByteArray?,
+                    skipLocalStore: Boolean,
+                    timeoutMs: Long,
+                    probeAllReplicas: Boolean,
+                    minSeq: Long
+                ): DhtLeafNode.MutableItem? {
+                    queriedTargets.add(CryptoUtils.toHex(target))
+                    return fakeDht.getMutable(target, salt, skipLocalStore, timeoutMs, probeAllReplicas, minSeq)
+                }
+            }
+
+            // 2/3 with shard 0 removed -> wave1 (1, 2) only = 2 GETs, never queries baseTarget.
+            val seed23 = Random(201).nextBytes(32)
+            val base23 = Ed25519Engine.computeTarget(Ed25519Engine.generateKeyPairFromSeed(seed23).publicKey)
+            val base23Hex = CryptoUtils.toHex(base23)
+            assertTrue(WholeRecordCoding.put(fakeDht, ciphertext, base23, seed23, 1L, 2, 3))
+            fakeDht.storage.remove(base23Hex)
+            queriedTargets.clear()
+            val rec23 = checkNotNull(
+                WholeRecordCoding.get(
+                    dht = trackingDht,
+                    baseTarget = base23,
+                    baseSeed = seed23,
+                    discoveryEnabled = true,
+                    timeoutMs = 1_000L,
+                    maxMissingProbesBeforeHit = 2,
+                    skipBase = true
+                )
+            )
+            assertArrayEquals(ciphertext, rec23.v)
+            assertTrue(rec23.usedParity)
+            assertFalse("skipBase must not query shard 0", queriedTargets.contains(base23Hex))
+            assertEquals(2, queriedTargets.size)
+
+            // 3/5 with shards 0 and 1 removed -> wave1 (1, 2) + remaining (3, 4) = 4 GETs, never queries baseTarget.
+            val seed35 = Random(202).nextBytes(32)
+            val base35 = Ed25519Engine.computeTarget(Ed25519Engine.generateKeyPairFromSeed(seed35).publicKey)
+            val base35Hex = CryptoUtils.toHex(base35)
+            assertTrue(WholeRecordCoding.put(fakeDht, ciphertext, base35, seed35, 1L, 3, 5))
+            fakeDht.storage.remove(base35Hex)
+            fakeDht.storage.remove(CryptoUtils.toHex(WholeRecordCoding.target(base35, seed35, 1)))
+            queriedTargets.clear()
+            val rec35 = checkNotNull(
+                WholeRecordCoding.get(
+                    dht = trackingDht,
+                    baseTarget = base35,
+                    baseSeed = seed35,
+                    discoveryEnabled = true,
+                    timeoutMs = 1_000L,
+                    maxMissingProbesBeforeHit = 2,
+                    skipBase = true
+                )
+            )
+            assertArrayEquals(ciphertext, rec35.v)
+            assertTrue(rec35.usedParity)
+            assertFalse("skipBase must not query shard 0", queriedTargets.contains(base35Hex))
+            assertEquals(4, queriedTargets.size)
+        }
+    }
+
+    @Test
     fun `shard cache assembles incrementally, suppresses completed seq, rotates on miss, and clears safely`() {
         val cache = WholeRecordShardCache()
         val writesSeq1 = WholeRecordCoding.encode(ciphertext, base, secret, 1L, 2, 3)

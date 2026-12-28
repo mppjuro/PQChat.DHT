@@ -657,7 +657,8 @@ internal class ChatRepositoryContext(
         minSeq: Long = -1L,
         discoveryEnabled: Boolean = true,
         packetType: TransportPacketType = TransportPacketType.SMALL_TEXT,
-        maxMissingProbesBeforeHit: Int = maxOf(2, currentRecordCoding().totalShards - currentRecordCoding().dataShards)
+        maxMissingProbesBeforeHit: Int = maxOf(2, currentRecordCoding().totalShards - currentRecordCoding().dataShards),
+        skipBase: Boolean = false
     ): DhtLeafNode.MutableItem? {
         val record = WholeRecordCoding.get(
             dht = dhtLeafNode,
@@ -668,7 +669,8 @@ internal class ChatRepositoryContext(
             minSeq = minSeq,
             skipLocalStore = skipLocalStore,
             packetType = packetType,
-            maxMissingProbesBeforeHit = maxMissingProbesBeforeHit
+            maxMissingProbesBeforeHit = maxMissingProbesBeforeHit,
+            skipBase = skipBase
         ) ?: return null
         record.originalItem?.let {
             wholeRecordShardCache.clearTarget(target)

@@ -274,11 +274,14 @@ object WholeRecordCoding {
         minSeq: Long = -1L,
         skipLocalStore: Boolean = true,
         packetType: TransportPacketType = TransportPacketType.SMALL_TEXT,
-        maxMissingProbesBeforeHit: Int = MAX_SHARDS - 1
+        maxMissingProbesBeforeHit: Int = MAX_SHARDS - 1,
+        skipBase: Boolean = false
     ): LogicalRecord? {
         validateAddress(baseTarget, baseSeed)
         if (dht.torTransportMode == TorTransportMode.BLOCKED_ERROR) return null
-        val original = if (dht is DualStackDhtClient) {
+        val original = if (skipBase) {
+            null
+        } else if (dht is DualStackDhtClient) {
             dht.getMutableForPacketType(baseTarget, skipLocalStore = skipLocalStore, timeoutMs = timeoutMs, minSeq = minSeq, packetType = packetType)
         } else {
             dht.getMutable(baseTarget, skipLocalStore = skipLocalStore, timeoutMs = timeoutMs, minSeq = minSeq)

@@ -4219,7 +4219,12 @@ internal class GroupChatRepository(
                                 item.signingKey,
                                 skipLocalStore = true,
                                 minSeq = 0L,
-                                maxMissingProbesBeforeHit = maxOf(2, item.coding.totalShards - item.coding.dataShards)
+                                discoveryEnabled = item.coding != AttachmentCoding.OFF,
+                                maxMissingProbesBeforeHit = if (item.coding != AttachmentCoding.OFF) {
+                                    maxOf(2, item.coding.totalShards - item.coding.dataShards)
+                                } else {
+                                    0
+                                }
                             )
                         } catch (_: Exception) {
                             null
@@ -4417,6 +4422,8 @@ internal class GroupChatRepository(
         var curMember = member
         var consecutive = 0
         var staleRetries = 0
+        val receiverCodingEnabled = ctx.isRecordCodingEnabled()
+        val liveProbeTimeoutMs = if (ctx.isLiveMainlineDht) 15_000L else 60_000L
         while (consecutive < 64) {
             val stateSnapshot = ctx.getGroupMemberStateLock(groupId).withLock {
                 val refreshed = ctx.groupMemberDao?.getMember(groupId, curMember.memberId) ?: return@withLock null
@@ -4436,61 +4443,121 @@ internal class GroupChatRepository(
             val expectedEpoch = stateSnapshot.second
             val capturedCounter = curMember.counterIn
             val expectedChainKey = curMember.rawChainKeyIn.copyOf()
-
-            val memberIdBytes = ctx.uuidStringToBytes(curMember.memberId)
-            val individualSlot = RatchetChain.deriveGroupRecipientSlot(
-                chainKey = expectedChainKey,
-                counter = capturedCounter,
-                groupId = groupIdBytes,
-                senderMemberId = memberIdBytes,
-                recipientMemberId = myMemberIdBytes
-            )
-
-            val slotHex = CryptoUtils.toHex(individualSlot.target)
-            val minExpectedSeq = ctx.targetLastSeenSeq[slotHex] ?: -1L
-            val item = ctx.getCodedRecord(individualSlot.target, individualSlot.edPrivateKeySeed, skipLocalStore = false, minSeq = minExpectedSeq)
-            if (item == null) {
-                individualSlot.clearGroupSlot()
-                val curBitmap = SlidingWindowBitmap(curMember.receivedBitmapBase, 1024, curMember.receivedBitmap)
-                val lookaheadSlots = RatchetChain.computeGroupLookaheadSlots(
-                    startChainKey = expectedChainKey,
-                    startCounter = capturedCounter,
+            var individualSlot: RatchetChain.SlotParameters? = null
+            try {
+                val memberIdBytes = ctx.uuidStringToBytes(curMember.memberId)
+                val slot = RatchetChain.deriveGroupRecipientSlot(
+                    chainKey = expectedChainKey,
+                    counter = capturedCounter,
                     groupId = groupIdBytes,
                     senderMemberId = memberIdBytes,
-                    recipientMemberId = myMemberIdBytes,
-                    windowSize = GROUP_POLL_LOOKAHEAD_WINDOW
-                ).drop(1)
-                val pendingLookahead = lookaheadSlots.filter { !curBitmap.isReceived(it.counter) }
-                if (pendingLookahead.isNotEmpty()) {
+                    recipientMemberId = myMemberIdBytes
+                ).also { individualSlot = it }
+
+                val slotHex = CryptoUtils.toHex(slot.target)
+                val minExpectedSeq = ctx.targetLastSeenSeq[slotHex] ?: -1L
+                val item = ctx.getCodedRecord(
+                    slot.target,
+                    slot.edPrivateKeySeed,
+                    skipLocalStore = false,
+                    minSeq = minExpectedSeq,
+                    discoveryEnabled = receiverCodingEnabled
+                )
+                if (item == null) {
+                    val curBitmap = SlidingWindowBitmap(curMember.receivedBitmapBase, 1024, curMember.receivedBitmap)
+                    val lookaheadSlots = RatchetChain.computeGroupLookaheadSlots(
+                        startChainKey = expectedChainKey,
+                        startCounter = capturedCounter,
+                        groupId = groupIdBytes,
+                        senderMemberId = memberIdBytes,
+                        recipientMemberId = myMemberIdBytes,
+                        windowSize = GROUP_POLL_LOOKAHEAD_WINDOW
+                    ).drop(1)
+                    val pendingLookahead = lookaheadSlots.filter { !curBitmap.isReceived(it.counter) }
                     try {
-                        val lookaheadHits = coroutineScope {
-                            pendingLookahead.map { laSlot ->
+                        val (aliasItem, lookaheadHits) = coroutineScope {
+                            val baseAliasDeferred = if (!receiverCodingEnabled) {
                                 async {
-                                    val laHex = CryptoUtils.toHex(laSlot.target)
-                                    val laMinSeq = ctx.targetLastSeenSeq[laHex] ?: -1L
-                                    val laItem = ctx.getCodedRecord(
-                                        laSlot.target,
-                                        laSlot.edPrivateKeySeed,
-                                        skipLocalStore = false,
-                                        minSeq = laMinSeq
-                                    )
+                                    withTimeoutOrNull(liveProbeTimeoutMs) {
+                                        ctx.getCodedRecord(
+                                            slot.target,
+                                            slot.edPrivateKeySeed,
+                                            skipLocalStore = false,
+                                            minSeq = minExpectedSeq,
+                                            discoveryEnabled = true,
+                                            skipBase = true
+                                        )
+                                    }
+                                }
+                            } else {
+                                null
+                            }
+                            val lookaheadDeferreds = pendingLookahead.map { laSlot ->
+                                async {
+                                    val laItem = withTimeoutOrNull(liveProbeTimeoutMs) {
+                                        val laHex = CryptoUtils.toHex(laSlot.target)
+                                        val laMinSeq = ctx.targetLastSeenSeq[laHex] ?: -1L
+                                        ctx.getCodedRecord(
+                                            laSlot.target,
+                                            laSlot.edPrivateKeySeed,
+                                            skipLocalStore = false,
+                                            minSeq = laMinSeq,
+                                            discoveryEnabled = receiverCodingEnabled
+                                        )
+                                    }
                                     laSlot to laItem
                                 }
-                            }.awaitAll()
+                            }
+                            baseAliasDeferred?.await() to lookaheadDeferreds.awaitAll()
                         }
-                        for ((laSlot, laItem) in lookaheadHits.sortedBy { it.first.counter }) {
-                            if (laItem == null) continue
+
+                        var aliasStepStatus: GroupSlotStepStatus? = null
+                        if (aliasItem != null) {
                             val (status, updatedMember) = ingestGroupSlotItem(
                                 groupId = groupId,
                                 groupIdBytes = groupIdBytes,
                                 memberId = curMember.memberId,
                                 memberIdBytes = memberIdBytes,
-                                capturedCounter = curMember.counterIn,
+                                capturedCounter = capturedCounter,
                                 expectedEpoch = expectedEpoch,
-                                expectedChainKey = curMember.rawChainKeyIn.copyOf(),
-                                slot = laSlot,
-                                item = laItem
+                                expectedChainKey = expectedChainKey,
+                                slot = slot,
+                                item = aliasItem
                             )
+                            aliasStepStatus = status
+                            if (status == GroupSlotStepStatus.STALE_RETRY) {
+                                val nextMember = updatedMember ?: break
+                                if (!nextMember.isActive || nextMember.rawChainKeyIn.all { b -> b == 0.toByte() }) {
+                                    break
+                                }
+                                curMember = nextMember
+                                if (++staleRetries > 5) break
+                                continue
+                            }
+                            if (status == GroupSlotStepStatus.PROCESSED) {
+                                curMember = updatedMember ?: curMember
+                                anyReceived = true
+                            }
+                        }
+
+                        for ((laSlot, laItem) in lookaheadHits.sortedBy { it.first.counter }) {
+                            if (laItem == null || laSlot.counter < curMember.counterIn) continue
+                            val laExpectedChainKey = curMember.rawChainKeyIn.copyOf()
+                            val (status, updatedMember) = try {
+                                ingestGroupSlotItem(
+                                    groupId = groupId,
+                                    groupIdBytes = groupIdBytes,
+                                    memberId = curMember.memberId,
+                                    memberIdBytes = memberIdBytes,
+                                    capturedCounter = curMember.counterIn,
+                                    expectedEpoch = expectedEpoch,
+                                    expectedChainKey = laExpectedChainKey,
+                                    slot = laSlot,
+                                    item = laItem
+                                )
+                            } finally {
+                                laExpectedChainKey.fill(0)
+                            }
                             if (status == GroupSlotStepStatus.PROCESSED) {
                                 anyReceived = true
                                 if (updatedMember != null) {
@@ -4498,17 +4565,19 @@ internal class GroupChatRepository(
                                 }
                             }
                         }
+
+                        if (aliasStepStatus == GroupSlotStepStatus.PROCESSED) {
+                            staleRetries = 0
+                            consecutive++
+                            continue
+                        }
+                        break
                     } finally {
                         lookaheadSlots.forEach { it.clearGroupSlot() }
                     }
-                } else {
-                    lookaheadSlots.forEach { it.clearGroupSlot() }
                 }
-                break
-            }
 
-            val (stepStatus, updatedMemberAfterStep) = try {
-                ingestGroupSlotItem(
+                val (stepStatus, updatedMemberAfterStep) = ingestGroupSlotItem(
                     groupId = groupId,
                     groupIdBytes = groupIdBytes,
                     memberId = curMember.memberId,
@@ -4516,30 +4585,31 @@ internal class GroupChatRepository(
                     capturedCounter = capturedCounter,
                     expectedEpoch = expectedEpoch,
                     expectedChainKey = expectedChainKey,
-                    slot = individualSlot,
+                    slot = slot,
                     item = item
                 )
-            } finally {
-                individualSlot.clearGroupSlot()
-            }
 
-            if (stepStatus == GroupSlotStepStatus.STALE_RETRY) {
-                val nextMember = updatedMemberAfterStep ?: break
-                if (!nextMember.isActive || nextMember.rawChainKeyIn.all { b -> b == 0.toByte() }) {
+                if (stepStatus == GroupSlotStepStatus.STALE_RETRY) {
+                    val nextMember = updatedMemberAfterStep ?: break
+                    if (!nextMember.isActive || nextMember.rawChainKeyIn.all { b -> b == 0.toByte() }) {
+                        break
+                    }
+                    curMember = nextMember
+                    if (++staleRetries > 5) break
+                    continue
+                }
+                if (stepStatus == GroupSlotStepStatus.FAILED) {
                     break
                 }
-                curMember = nextMember
-                if (++staleRetries > 5) break
-                continue
-            }
-            if (stepStatus == GroupSlotStepStatus.FAILED) {
-                break
-            }
 
-            curMember = updatedMemberAfterStep ?: curMember
-            anyReceived = true
-            staleRetries = 0
-            consecutive++
+                curMember = updatedMemberAfterStep ?: curMember
+                anyReceived = true
+                staleRetries = 0
+                consecutive++
+            } finally {
+                individualSlot?.clearGroupSlot()
+                expectedChainKey.fill(0)
+            }
         }
         return anyReceived
     }
@@ -4551,7 +4621,13 @@ internal class GroupChatRepository(
             contactIds.map { cId ->
                 async {
                     try {
-                        ctx.directMessageRepo.pollContactIncoming(cId)
+                        if (ctx.isLiveMainlineDht) {
+                            withTimeoutOrNull(20_000L) {
+                                ctx.directMessageRepo.pollContactIncoming(cId)
+                            }
+                        } else {
+                            ctx.directMessageRepo.pollContactIncoming(cId)
+                        }
                     } catch (_: Exception) {}
                 }
             }.awaitAll()

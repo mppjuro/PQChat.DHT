@@ -624,6 +624,69 @@ class ReedSolomonInteropAndGroupThresholdTest {
         }
     }
 
+    @Test
+    fun `group polling bounds OFF lookahead GETs and recovers missing-shard-0 plus lookahead in one poll`() = runBlocking {
+        // 1) Empty 2-remote-member group on OFF receiver: 1 base + 2 skipBase aliases + 6 lookahead (0..6 drop 1) = 9 GETs/member (18 total, down from 42).
+        clearDhtStorage()
+        val groupId = UUID.randomUUID().toString()
+        val aliceMemberId = UUID.randomUUID().toString()
+        val bobMemberId = UUID.randomUUID().toString()
+        val charlieMemberId = UUID.randomUUID().toString()
+        val aliceChain = CryptoUtils.secureRandomBytes(64)
+        val bobChain = CryptoUtils.secureRandomBytes(64)
+        val charlieChain = CryptoUtils.secureRandomBytes(64)
+
+        val alice = openInMemoryPeer(AttachmentCoding.OFF)
+        alice.db.groupDao().insertOrUpdate(GroupEntity(groupId, "Bounded Poll", aliceMemberId, aliceChain.copyOf(), 0, 1L))
+        alice.db.groupMemberDao().insertOrUpdate(GroupMemberEntity(groupId, bobMemberId, memberName = "Bob", chainKeyIn = bobChain.copyOf(), counterIn = 0))
+        alice.db.groupMemberDao().insertOrUpdate(GroupMemberEntity(groupId, charlieMemberId, memberName = "Charlie", chainKeyIn = charlieChain.copyOf(), counterIn = 0))
+
+        val beforeEmptyPoll = dht.getCalls.get()
+        assertFalse(alice.repo.pollGroupIncoming(groupId))
+        val emptyPollGets = dht.getCalls.get() - beforeEmptyPoll
+        assertEquals(
+            "Expected 18 GETs (1 base + 2 aliases + 6 lookahead per member) for 2 empty remote members on OFF receiver",
+            18,
+            emptyPollGets
+        )
+
+        // 2) Single pollGroupIncoming on OFF receiver recovers RS 3/5 msg 0 (missing shards 0..1) AND OFF lookahead msg 1.
+        clearDhtStorage()
+        val group2Id = UUID.randomUUID().toString()
+        val g2Bytes = uuidBytes(group2Id)
+        val a2Id = UUID.randomUUID().toString()
+        val b2Id = UUID.randomUUID().toString()
+        val a2Chain = CryptoUtils.secureRandomBytes(64)
+        val b2Chain = CryptoUtils.secureRandomBytes(64)
+
+        val receiver = openInMemoryPeer(AttachmentCoding.OFF)
+        val sender = openInMemoryPeer(AttachmentCoding.THREE_OF_FIVE)
+        receiver.db.groupDao().insertOrUpdate(GroupEntity(group2Id, "Parallel Wave 2", a2Id, a2Chain.copyOf(), 0, 1L))
+        receiver.db.groupMemberDao().insertOrUpdate(GroupMemberEntity(group2Id, b2Id, memberName = "Sender", chainKeyIn = b2Chain.copyOf(), counterIn = 0))
+        sender.db.groupDao().insertOrUpdate(GroupEntity(group2Id, "Parallel Wave 2", b2Id, b2Chain.copyOf(), 0, 1L))
+        sender.db.groupMemberDao().insertOrUpdate(GroupMemberEntity(group2Id, a2Id, memberName = "Receiver", chainKeyIn = a2Chain.copyOf(), counterIn = 0))
+
+        val slot0 = RatchetChain.deriveGroupRecipientSlot(b2Chain, 0, g2Bytes, uuidBytes(b2Id), uuidBytes(a2Id))
+        try {
+            assertTrue(sender.repo.sendGroupMessage(group2Id, "RS 3/5 slot 0"))
+            sender.repo.publishPendingDhtWrites()
+            dropShards(slot0.target, slot0.edPrivateKeySeed, 0..1)
+
+            sender.settings.setAttachmentCoding(AttachmentCoding.OFF)
+            assertTrue(sender.repo.sendGroupMessage(group2Id, "OFF lookahead slot 1"))
+            sender.repo.publishPendingDhtWrites()
+
+            assertTrue(receiver.repo.pollGroupIncoming(group2Id))
+            val received = receiver.db.messageDao().getMessagesForContactFlow(group2Id).first().map { it.rawTextContent }
+            assertTrue("Expected slot 0 RS 3/5 message, got $received", received.contains("RS 3/5 slot 0"))
+            assertTrue("Expected slot 1 OFF lookahead message, got $received", received.contains("OFF lookahead slot 1"))
+        } finally {
+            slot0.msgKey.fill(0)
+            slot0.edPrivateKeySeed.fill(0)
+            slot0.nextChainKey.fill(0)
+        }
+    }
+
     private fun variance(values: List<Int>): Double {
         val mean = values.average()
         return values.sumOf { (it - mean).pow(2) } / values.size
