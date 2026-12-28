@@ -694,6 +694,7 @@ open class DhtLeafNode(
     override val totalBytesSent: Long get() = transport.totalBytesSent
     override val totalBytesReceived: Long get() = transport.totalBytesReceived
     override val lastOperationMetrics: DhtOpMetrics get() = bep44Storage.lastOperationMetrics.get()
+    override fun lastPutMetricsForTarget(target: ByteArray): DhtOpMetrics = bep44Storage.lastPutMetricsForTarget(target)
     override val torTransportMode: TorTransportMode get() = transport.torTransportMode
     override val torDiagnosticMessage: String? get() = transport.torDiagnosticMessage
     override val isTorRoutingActive: Boolean get() = transport.isTorRoutingActive

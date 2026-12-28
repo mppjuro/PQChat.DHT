@@ -13,6 +13,7 @@ import org.pqchat.dht.dht.leaf.DhtLeafNode
 import org.pqchat.dht.dht.leaf.DhtOpMetrics
 import org.pqchat.dht.dht.leaf.TorProxyConfig
 import org.pqchat.dht.dht.leaf.TorTransportMode
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
@@ -50,6 +51,8 @@ class DualStackDhtClient(
 
         /** Minimum interval in milliseconds between recovery probes to a degraded backend. */
         const val DEFAULT_PRIMARY_PROBE_INTERVAL_MS = 60_000L
+
+        private const val MAX_RECENT_PUT_METRICS = 64
     }
 
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
@@ -107,6 +110,15 @@ class DualStackDhtClient(
     val lastSendResult: StateFlow<TransportSendResult?> = _lastSendResult.asStateFlow()
 
     private val _lastOperationMetrics = AtomicReference(DhtOpMetrics())
+    private val recentPutMetrics = ConcurrentHashMap<String, DhtOpMetrics>()
+
+    private fun recordPutMetrics(target: ByteArray, metrics: DhtOpMetrics) {
+        val hex = CryptoUtils.toHex(target)
+        if (recentPutMetrics.size >= MAX_RECENT_PUT_METRICS && !recentPutMetrics.containsKey(hex)) {
+            recentPutMetrics.clear()
+        }
+        recentPutMetrics[hex] = metrics
+    }
 
     @Volatile
     private var torConfig: TorProxyConfig? = null
@@ -121,6 +133,8 @@ class DualStackDhtClient(
 
     override val lastOperationMetrics: DhtOpMetrics
         get() = _lastOperationMetrics.get()
+
+    override fun lastPutMetricsForTarget(target: ByteArray): DhtOpMetrics = recentPutMetrics[CryptoUtils.toHex(target)] ?: _lastOperationMetrics.get()
 
     override val totalGetCalls: Long
         get() = primaryDht.totalGetCalls + secondaryLibp2p.totalGetCalls
@@ -1139,12 +1153,14 @@ class DualStackDhtClient(
             val t0 = clockProvider()
             val (ok, err) = putUnitWithTimeout(client, unit, skipLocalStore, timeoutPerFrameMs)
             val rtt = (clockProvider() - t0).coerceAtLeast(0L)
-            val metrics = if (err != null && client.lastOperationMetrics.dhtError == null) {
-                client.lastOperationMetrics.copy(dhtError = err)
+            val clientMetrics = client.lastPutMetricsForTarget(unit.target)
+            val metrics = if (err != null && clientMetrics.dhtError == null) {
+                clientMetrics.copy(dhtError = err)
             } else {
-                client.lastOperationMetrics
+                clientMetrics
             }
             _lastOperationMetrics.set(metrics)
+            recordPutMetrics(unit.target, metrics)
             emitSample(
                 backend = backend,
                 mode = mode,
@@ -1197,6 +1213,7 @@ class DualStackDhtClient(
                 val err = e.message ?: "Direct libp2p stream failed"
                 val metrics = DhtOpMetrics(dhtError = err)
                 _lastOperationMetrics.set(metrics)
+                frames.forEach { recordPutMetrics(it.target, metrics) }
                 emitSample(
                     backend = TransportBackend.LIBP2P_KADEMLIA,
                     mode = mode,
@@ -1219,6 +1236,7 @@ class DualStackDhtClient(
             val rtt = (clockProvider() - t0).coerceAtLeast(0L)
             val metrics = libp2p.lastOperationMetrics
             _lastOperationMetrics.set(metrics)
+            frames.forEach { recordPutMetrics(it.target, metrics) }
             emitSample(
                 backend = TransportBackend.LIBP2P_KADEMLIA,
                 mode = mode,
@@ -1379,6 +1397,7 @@ class DualStackDhtClient(
                 mode = mode,
                 packetType = packetType,
                 operation = "PUT",
+                target = unit.target,
                 targetPrefix = targetPrefix,
                 seq = unit.seq,
                 payloadBytes = unit.payload.size,
@@ -1802,6 +1821,7 @@ class DualStackDhtClient(
         mode: TransportMode,
         packetType: TransportPacketType,
         operation: String,
+        target: ByteArray,
         targetPrefix: String,
         seq: Long,
         payloadBytes: Int,
@@ -1813,13 +1833,13 @@ class DualStackDhtClient(
             val s0 = clockProvider()
             val ok = try { putPrimary() } catch (_: Exception) { false }
             val dt = (clockProvider() - s0).coerceAtLeast(0L)
-            Triple(ok, dt, primaryDht.lastOperationMetrics)
+            Triple(ok, dt, primaryDht.lastPutMetricsForTarget(target))
         }
         val sDef = scope.async {
             val s0 = clockProvider()
             val ok = try { putSecondary() } catch (_: Exception) { false }
             val dt = (clockProvider() - s0).coerceAtLeast(0L)
-            Triple(ok, dt, secondaryLibp2p.lastOperationMetrics)
+            Triple(ok, dt, secondaryLibp2p.lastPutMetricsForTarget(target))
         }
 
         // Wait for the first result, then give the peer backend a brief bounded grace window
@@ -1856,10 +1876,10 @@ class DualStackDhtClient(
 
         val pOk = pRes?.first == true
         val pRtt = pRes?.second ?: 0L
-        val pMetrics = pRes?.third ?: primaryDht.lastOperationMetrics
+        val pMetrics = pRes?.third ?: primaryDht.lastPutMetricsForTarget(target)
         val sOk = sRes?.first == true
         val sRtt = sRes?.second ?: 0L
-        val sMetrics = sRes?.third ?: secondaryLibp2p.lastOperationMetrics
+        val sMetrics = sRes?.third ?: secondaryLibp2p.lastPutMetricsForTarget(target)
 
         val winner: TransportBackend? = when {
             pOk && sOk -> if (pRtt <= sRtt) TransportBackend.MAINLINE_BEP44 else TransportBackend.LIBP2P_KADEMLIA
@@ -1878,24 +1898,26 @@ class DualStackDhtClient(
         when (winner) {
             TransportBackend.MAINLINE_BEP44 -> {
                 _lastOperationMetrics.set(pMetrics)
+                recordPutMetrics(target, pMetrics)
                 lastSuccessfulBackend = TransportBackend.MAINLINE_BEP44
                 _activeBackend.value = TransportBackend.MAINLINE_BEP44
             }
 
             TransportBackend.LIBP2P_KADEMLIA -> {
                 _lastOperationMetrics.set(sMetrics)
+                recordPutMetrics(target, sMetrics)
                 lastSuccessfulBackend = TransportBackend.LIBP2P_KADEMLIA
                 _activeBackend.value = TransportBackend.LIBP2P_KADEMLIA
             }
 
             null -> {
                 val combinedErr = listOfNotNull(pMetrics.dhtError, sMetrics.dhtError).distinct().joinToString("; ").ifBlank { null }
-                _lastOperationMetrics.set(
-                    pMetrics.copy(
-                        nodesQueried = pMetrics.nodesQueried + sMetrics.nodesQueried,
-                        dhtError = combinedErr
-                    )
+                val combinedMetrics = pMetrics.copy(
+                    nodesQueried = pMetrics.nodesQueried + sMetrics.nodesQueried,
+                    dhtError = combinedErr
                 )
+                _lastOperationMetrics.set(combinedMetrics)
+                recordPutMetrics(target, combinedMetrics)
             }
         }
         val total = pOk || sOk

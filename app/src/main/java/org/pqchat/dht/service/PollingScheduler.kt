@@ -35,9 +35,29 @@ class PollingScheduler(
 ) {
     private val schedulerScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
+    private val outboxPumpInFlight = AtomicBoolean(false)
+
+    private fun pumpNonStrictOutboxAsync() {
+        if (repository.isStrictPoissonShaping() || org.pqchat.dht.crypto.KeystoreCrypto.isMasterKeyWiped()) return
+        if (!outboxPumpInFlight.compareAndSet(false, true)) return
+        schedulerScope.launch {
+            try {
+                if (!repository.isStrictPoissonShaping()) {
+                    repository.publishPendingDhtWrites()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+            } finally {
+                outboxPumpInFlight.set(false)
+            }
+        }
+    }
+
     /** Adaptive polling state machine and interval controller managed by this scheduler. */
     val pollingManager: AdaptivePollingManager = AdaptivePollingManager(
         onPollRequested = { contactId ->
+            pumpNonStrictOutboxAsync()
             repository.checkAndTriggerDeadManSwitch()
             repository.pollConstantBatch(
                 focusContactId = contactId,

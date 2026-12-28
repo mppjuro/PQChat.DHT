@@ -95,6 +95,9 @@ interface DhtClient {
      */
     val lastOperationMetrics: DhtOpMetrics get() = DhtOpMetrics()
 
+    /** Returns the most recent PUT operation metrics recorded for [target], or [lastOperationMetrics] if untracked. */
+    fun lastPutMetricsForTarget(target: ByteArray): DhtOpMetrics = lastOperationMetrics
+
     /** Number of nodes queried in the most recent DHT operation. */
     val lastNodesQueried: Int get() = lastOperationMetrics.nodesQueried
 

@@ -87,24 +87,44 @@ internal class DhtOutboxPublisher(private val ctx: ChatRepositoryContext) {
                             )
                         }
                         suspend fun finalizeRecord() {
+                            val now = System.currentTimeMillis()
+                            val isPrimaryDirectMessage = record.id.startsWith("direct-message/") &&
+                                !record.id.contains("/fallback-") &&
+                                !record.id.contains("/s")
+                            val putMetrics = ctx.dhtLeafNode.lastPutMetricsForTarget(record.target)
                             if (!sent) {
                                 if (record.id.startsWith("out/") && record.id.endsWith("/0")) {
                                     // Spend the reserved second attempt soon after an initial failure.
-                                    dao.defer(record.id.removeSuffix("/0") + "/1",
-                                        System.currentTimeMillis() + retryGapMs)
-                                } else if (record.id.startsWith("direct-message/") &&
-                                    !record.id.contains("/fallback-") &&
-                                    !record.id.contains("/s")
-                                ) {
+                                    dao.defer(
+                                        record.id.removeSuffix("/0") + "/1",
+                                        now + retryGapMs
+                                    )
+                                } else if (isPrimaryDirectMessage) {
                                     // Activate dormant disjoint-bucket fallback slot immediately on primary PUT failure.
-                                    dao.defer("${record.id}/fallback-1", System.currentTimeMillis())
+                                    dao.activateFallbackIfDormant("${record.id}/fallback-1", now)
                                 }
                                 return
                             }
                             val groupData = record.id.startsWith("group-data/")
                             if (groupData) record.messageId?.let { dao.markGroupPublished(it) }
+                            val isWeakLivePut = putMetrics.isLiveNetwork &&
+                                putMetrics.putNodesSucceeded < MIN_HEALTHY_LIVE_PUT_ACKS
                             if (groupData || record.id.startsWith("direct-message/")) {
-                                dao.defer(record.id, System.currentTimeMillis() + MESSAGE_REFRESH_MS)
+                                val nextRefreshMs = when {
+                                    isWeakLivePut -> {
+                                        if (isPrimaryDirectMessage) {
+                                            dao.activateFallbackIfDormant("${record.id}/fallback-1", now)
+                                        }
+                                        if (ctx.isFastTestMode) FAST_RETRY_GAP_MS else WEAK_PUT_RETRY_GAP_MS
+                                    }
+
+                                    !ctx.isStrictPoissonShaping() &&
+                                        putMetrics.isLiveNetwork &&
+                                        record.remainingAttempts >= INITIAL_OUTBOX_ATTEMPTS -> INITIAL_LIVE_REFRESH_MS
+
+                                    else -> MESSAGE_REFRESH_MS
+                                }
+                                dao.defer(record.id, now + nextRefreshMs)
                             } else {
                                 dao.delete(record.id)
                             }
@@ -221,6 +241,10 @@ internal class DhtOutboxPublisher(private val ctx: ChatRepositoryContext) {
         private const val DIRECT_SEND_CONCURRENCY = 6
         private const val RETRY_GAP_MS = 15_000L
         private const val FAST_RETRY_GAP_MS = 2_000L
+        private const val WEAK_PUT_RETRY_GAP_MS = 25_000L
+        private const val INITIAL_LIVE_REFRESH_MS = 45_000L
+        private const val MIN_HEALTHY_LIVE_PUT_ACKS = 3
+        private const val INITIAL_OUTBOX_ATTEMPTS = 256
         private const val MESSAGE_REFRESH_MS = 90 * 60 * 1000L
     }
 }

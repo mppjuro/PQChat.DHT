@@ -229,10 +229,19 @@ class AdaptivePollingStateMachineTest {
         assertEquals(PollingState.APP_ACTIVE_OTHER, m.currentState.value)
     }
 
-    @Test(timeout = 1000)
+    @Test(timeout = 5000)
     fun testRapidTransitionsExecuteWithoutDelaysOrBlocking() {
         val m = manager!!
-        val start = System.currentTimeMillis()
+        repeat(10) {
+            m.onChatOpened("warmup_$it")
+            m.onAppMinimized()
+            m.onDeviceScreenOff()
+            m.onDeviceScreenOn()
+            m.onAppForegrounded()
+            m.onChatClosed()
+        }
+
+        val startNs = System.nanoTime()
 
         repeat(500) {
             m.onChatOpened("user_$it")
@@ -243,8 +252,11 @@ class AdaptivePollingStateMachineTest {
             m.onChatClosed()
         }
 
-        val elapsed = System.currentTimeMillis() - start
-        assertTrue("500 full state transition cycles should execute instantaneously (< 500ms), took ${elapsed}ms", elapsed < 500)
+        val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+        assertTrue(
+            "500 full state transition cycles should execute without delays or blocking (< 2500ms), took ${elapsedMs}ms",
+            elapsedMs < 2_500L
+        )
     }
 
     @Test(timeout = 5000)

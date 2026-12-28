@@ -51,6 +51,18 @@ class Bep44MutableStorage(
 
     private val penalizedPutPeers = ConcurrentHashMap<InetSocketAddress, Long>()
 
+    private val recentPutMetrics = ConcurrentHashMap<String, DhtOpMetrics>()
+
+    /** Returns the most recent PUT metrics recorded for [target], or [lastOperationMetrics] if untracked. */
+    fun lastPutMetricsForTarget(target: ByteArray): DhtOpMetrics = recentPutMetrics[CryptoUtils.toHex(target)] ?: lastOperationMetrics.get()
+
+    private fun recordPutMetrics(targetHex: String, metrics: DhtOpMetrics) {
+        if (recentPutMetrics.size >= MAX_RECENT_PUT_METRICS && !recentPutMetrics.containsKey(targetHex)) {
+            recentPutMetrics.clear()
+        }
+        recentPutMetrics[targetHex] = metrics
+    }
+
     internal fun penalizePutPeer(address: InetSocketAddress, nowMs: Long = System.currentTimeMillis()) {
         if (penalizedPutPeers.size >= MAX_PENALIZED_PUT_PEERS) {
             val cutoff = nowMs - PUT_PEER_PENALTY_TTL_MS
@@ -1362,7 +1374,7 @@ class Bep44MutableStorage(
                 }.joinAll()
             }
 
-            if (putAcks.get() < 2) {
+            if (putAcks.get() < 3) {
                 val nowRetryMs = System.currentTimeMillis()
                 val supplementalPeers = peersWithToken
                     .filter { it.address !in attemptedAddresses && !isPutPeerPenalized(it.address, nowRetryMs) }
@@ -1396,6 +1408,7 @@ class Bep44MutableStorage(
             isLiveNetwork = isLiveNetwork
         )
         lastOperationMetrics.set(finalMetrics)
+        recordPutMetrics(targetHex, finalMetrics)
         if (putSuccess) {
             lastDhtError.set(null)
         } else if (finalMetrics.dhtError != null) {
@@ -1422,6 +1435,7 @@ class Bep44MutableStorage(
     companion object {
         internal const val PUT_PEER_PENALTY_TTL_MS = 5 * 60_000L
         private const val MAX_PENALIZED_PUT_PEERS = 512
+        private const val MAX_RECENT_PUT_METRICS = 64
         internal const val LIVE_HOP_CONCURRENCY = 16
         internal const val LIVE_GET_HOP_MAX_WAIT_MS = 1650L
         internal const val LIVE_PUT_TOKEN_QUERY_TIMEOUT_MS = 2000L

@@ -36,6 +36,7 @@ import org.pqchat.dht.protocol.AttachmentCodingPlan
 import org.pqchat.dht.protocol.ChunkingEngine
 import org.pqchat.dht.protocol.CoverAckProtocol
 import org.pqchat.dht.protocol.RatchetChain
+import org.pqchat.dht.service.PollingScheduler
 import org.pqchat.dht.ui.util.BatteryOptimizationHelper
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
@@ -756,6 +757,34 @@ class StrictPoissonEnforcementTest {
             }
         } finally {
             chunk0Key.fill(0)
+        }
+    }
+
+    @Test
+    fun `PollingScheduler poll cycle emits zero outbox writes under strict Poisson`() = runBlocking {
+        val rec = RecordingDhtClient(fakeDht)
+        val (_, db) = openDb("poll-sched-strict")
+        val ackQueue = PendingAckQueue()
+        val outQueue = OutboundPoissonQueue()
+        val settings = AppSettingsManager().apply { setStrictPoissonShapingEnabled(true) }
+        val repo = openRepo(db, rec, ackQueue, outQueue, strict = true, settingsManager = settings)
+        val aToB = CryptoUtils.secureRandomBytes(64)
+        val bToA = CryptoUtils.secureRandomBytes(64)
+        repo.addContact(ContactEntity("bob", "Peer B", aToB, bToA, 0, 0, isInitiator = true, isVerified = true))
+
+        assertTrue(repo.sendTextMessage("bob", "Must wait for Poisson tick"))
+        val scheduler = PollingScheduler(
+            context = null,
+            repository = repo,
+            dhtLeafNode = rec,
+            settingsManager = settings
+        )
+        try {
+            scheduler.onAppForegrounded()
+            delay(150L)
+            assertEquals("PollingScheduler must emit zero DHT writes under strict Poisson", 0, rec.writeCount)
+        } finally {
+            scheduler.stop()
         }
     }
 }

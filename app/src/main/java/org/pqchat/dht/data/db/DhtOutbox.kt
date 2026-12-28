@@ -148,6 +148,10 @@ interface DhtOutboxDao {
     @Query("UPDATE dht_outbox SET nextAttemptAt = MAX(nextAttemptAt, :nextAttemptAt) WHERE id LIKE :idPrefix")
     suspend fun deferByIdPrefix(idPrefix: String, nextAttemptAt: Long)
 
+    /** Activates a dormant fallback outbox record (`nextAttemptAt = Long.MAX_VALUE`) so it is published at `now`. */
+    @Query("UPDATE dht_outbox SET nextAttemptAt = :now WHERE id = :id AND nextAttemptAt = 9223372036854775807")
+    suspend fun activateFallbackIfDormant(id: String, now: Long)
+
     /** Marks a group message row `id` in `messages` as `SENT_DHT` if still in `SENDING` or `QUEUED_POISSON`. */
     @Query("UPDATE messages SET status = 'SENT_DHT' WHERE id = :id AND status IN ('SENDING', 'QUEUED_POISSON')")
     suspend fun markGroupPublished(id: Long)

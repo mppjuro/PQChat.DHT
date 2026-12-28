@@ -34,6 +34,7 @@ import org.pqchat.dht.data.settings.AttachmentCoding
 import org.pqchat.dht.dht.bencode.Bencode
 import org.pqchat.dht.dht.FakeDht
 import org.pqchat.dht.dht.leaf.DhtClient
+import org.pqchat.dht.dht.leaf.DhtOpMetrics
 import org.pqchat.dht.traffic.PacketClass
 import org.pqchat.dht.traffic.PoissonTrafficGenerator
 import org.robolectric.RobolectricTestRunner
@@ -667,5 +668,179 @@ class DirectDhtOutboxRestartTest {
         assertTrue(received.sqiSignVerified)
         assertEquals(0, received.seqNum)
         assertEquals(1, bob.repository.getContact("alice")?.counterIn)
+    }
+
+    private data class OutboxRowSnapshot(
+        val id: String,
+        val targetHex: String,
+        val nextAttemptAt: Long,
+        val remainingAttempts: Int
+    )
+
+    private fun readOutboxRows(db: AppDatabase): List<OutboxRowSnapshot> =
+        db.openHelper.readableDatabase.query(
+            SimpleSQLiteQuery("SELECT id, target, nextAttemptAt, remainingAttempts FROM dht_outbox ORDER BY id")
+        ).use { cursor ->
+            buildList {
+                while (cursor.moveToNext()) {
+                    add(
+                        OutboxRowSnapshot(
+                            id = cursor.getString(0),
+                            targetHex = CryptoUtils.toHex(cursor.getBlob(1)),
+                            nextAttemptAt = cursor.getLong(2),
+                            remainingAttempts = cursor.getInt(3)
+                        )
+                    )
+                }
+            }
+        }
+
+    @Test
+    fun `weak live PUT activates disjoint fallback immediately and schedules short retry`() = runBlocking {
+        val dbName = "weak-live-put-${UUID.randomUUID()}.db"
+        val db = Room.databaseBuilder(context, AppDatabase::class.java, dbName).build()
+        val putTargets = Collections.synchronizedList(mutableListOf<String>())
+        val liveTransport = object : DhtClient by dht {
+            private val perTarget = java.util.concurrent.ConcurrentHashMap<String, DhtOpMetrics>()
+            override fun lastPutMetricsForTarget(target: ByteArray): DhtOpMetrics =
+                perTarget[CryptoUtils.toHex(target)] ?: dht.lastOperationMetrics
+
+            override suspend fun putMutablePreSigned(
+                target: ByteArray,
+                v: ByteArray,
+                seq: Long,
+                salt: ByteArray?,
+                pk: ByteArray,
+                sig: ByteArray,
+                skipLocalStore: Boolean
+            ): Boolean {
+                val hex = CryptoUtils.toHex(target)
+                putTargets.add(hex)
+                perTarget[hex] = DhtOpMetrics(
+                    nodesQueried = 64,
+                    nodesResponded = 14,
+                    lookupHops = 6,
+                    tokensReceived = 14,
+                    putNodesAttempted = 14,
+                    putNodesSucceeded = 2,
+                    isLiveNetwork = true
+                )
+                return dht.putMutablePreSigned(target, v, seq, salt, pk, sig, skipLocalStore)
+            }
+        }
+        val repo = ChatRepository(db, liveTransport, isStrictPoissonShapingEnabled = false).apply {
+            enableDecoyGets = false
+            researchTelemetryProvider = { null }
+            delayedPutMaxMs = 0L
+            decoyPutSlotsCount = 0
+        }
+        try {
+            val aToB = Random(91).nextBytes(64)
+            val bToA = Random(92).nextBytes(64)
+            repo.addContact(ContactEntity("bob", "Peer B", aToB, bToA, 0, 0, isInitiator = true, isVerified = true))
+
+            val beforeSend = System.currentTimeMillis()
+            assertTrue(repo.sendTextMessage("bob", "Weak live replica test"))
+            delay(150L)
+
+            val rows = readOutboxRows(db)
+            val primary = rows.single { it.id == "direct-message/bob/0" }
+            val fallback = rows.single { it.id == "direct-message/bob/0/fallback-1" }
+
+            assertTrue(
+                "Both primary and disjoint fallback-1 slots must be published in the same pass",
+                putTargets.contains(primary.targetHex) &&
+                    putTargets.contains(fallback.targetHex)
+            )
+            assertNotEquals(primary.targetHex, fallback.targetHex)
+            assertTrue(
+                "Weak live PUT must schedule a short retry (<= 30s), not 90m; got ${primary.nextAttemptAt - beforeSend}ms",
+                primary.nextAttemptAt <= beforeSend + 30_000L
+            )
+        } finally {
+            repo.closeAndJoin()
+            db.close()
+            context.deleteDatabase(dbName)
+        }
+    }
+
+    @Test
+    fun `healthy initial live PUT skips fallback and schedules single early refresh before 90m`() = runBlocking {
+        val dbName = "healthy-live-put-${UUID.randomUUID()}.db"
+        val db = Room.databaseBuilder(context, AppDatabase::class.java, dbName).build()
+        val putTargets = Collections.synchronizedList(mutableListOf<String>())
+        val liveTransport = object : DhtClient by dht {
+            private val perTarget = java.util.concurrent.ConcurrentHashMap<String, DhtOpMetrics>()
+            override fun lastPutMetricsForTarget(target: ByteArray): DhtOpMetrics =
+                perTarget[CryptoUtils.toHex(target)] ?: dht.lastOperationMetrics
+
+            override suspend fun putMutablePreSigned(
+                target: ByteArray,
+                v: ByteArray,
+                seq: Long,
+                salt: ByteArray?,
+                pk: ByteArray,
+                sig: ByteArray,
+                skipLocalStore: Boolean
+            ): Boolean {
+                val hex = CryptoUtils.toHex(target)
+                putTargets.add(hex)
+                perTarget[hex] = DhtOpMetrics(
+                    nodesQueried = 64,
+                    nodesResponded = 18,
+                    lookupHops = 5,
+                    tokensReceived = 16,
+                    putNodesAttempted = 14,
+                    putNodesSucceeded = 6,
+                    isLiveNetwork = true
+                )
+                return dht.putMutablePreSigned(target, v, seq, salt, pk, sig, skipLocalStore)
+            }
+        }
+        val repo = ChatRepository(db, liveTransport, isStrictPoissonShapingEnabled = false).apply {
+            enableDecoyGets = false
+            researchTelemetryProvider = { null }
+            delayedPutMaxMs = 0L
+            decoyPutSlotsCount = 0
+        }
+        try {
+            val aToB = Random(93).nextBytes(64)
+            val bToA = Random(94).nextBytes(64)
+            repo.addContact(ContactEntity("bob", "Peer B", aToB, bToA, 0, 0, isInitiator = true, isVerified = true))
+
+            val t1 = System.currentTimeMillis()
+            assertTrue(repo.sendTextMessage("bob", "Healthy live replica test"))
+            delay(150L)
+
+            val allRows = readOutboxRows(db)
+            val primaryAfterFirst = allRows.single { it.id == "direct-message/bob/0" }
+            val fallbackAfterFirst = allRows.single { it.id == "direct-message/bob/0/fallback-1" }
+            assertEquals(1, putTargets.size)
+            assertEquals(primaryAfterFirst.targetHex, putTargets.single())
+            assertEquals("Dormant fallback-1 must remain unactivated on healthy PUT", Long.MAX_VALUE, fallbackAfterFirst.nextAttemptAt)
+            assertEquals(255, primaryAfterFirst.remainingAttempts)
+            assertTrue(
+                "First healthy non-strict live PUT should schedule ~45s early refresh; got ${primaryAfterFirst.nextAttemptAt - t1}ms",
+                primaryAfterFirst.nextAttemptAt in (t1 + 35_000L)..(t1 + 60_000L)
+            )
+
+            // Trigger second publish -> should transition to 90m refresh interval
+            val t2 = System.currentTimeMillis()
+            db.openHelper.writableDatabase.execSQL(
+                "UPDATE dht_outbox SET nextAttemptAt = 0 WHERE id = 'direct-message/bob/0'"
+            )
+            repo.publishPendingDhtWrites()
+            val primaryAfterSecond = readOutboxRows(db)
+                .single { it.id == "direct-message/bob/0" }
+            assertEquals(254, primaryAfterSecond.remainingAttempts)
+            assertTrue(
+                "Second healthy live PUT should schedule ~90m refresh; got ${primaryAfterSecond.nextAttemptAt - t2}ms",
+                primaryAfterSecond.nextAttemptAt >= t2 + 85 * 60 * 1000L
+            )
+        } finally {
+            repo.closeAndJoin()
+            db.close()
+            context.deleteDatabase(dbName)
+        }
     }
 }

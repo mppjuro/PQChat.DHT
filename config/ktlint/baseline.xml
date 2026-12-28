@@ -648,10 +648,6 @@
         <error line="3" column="1" severity="error" message="Imports must be ordered in lexicographic order without any empty lines in-between" source="standard:import-ordering" />
         <error line="66" column="20" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
         <error line="68" column="42" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
-        <error line="93" column="47" severity="error" message="Missing newline after &quot;(&quot;" source="standard:wrapping" />
-        <error line="93" column="47" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="94" column="79" severity="error" message="Missing newline before &quot;)&quot;" source="standard:wrapping" />
-        <error line="94" column="80" severity="error" message="Missing newline before &quot;)&quot;" source="standard:argument-list-wrapping" />
     </file>
     <file name="src/main/java/org/pqchat/dht/data/repository/GroupChatRepository.kt">
         <error line="3" column="1" severity="error" message="Imports must be ordered in lexicographic order without any empty lines in-between" source="standard:import-ordering" />
@@ -870,18 +866,18 @@
     </file>
     <file name="src/main/java/org/pqchat/dht/dht/leaf/Bep44MutableStorage.kt">
         <error line="3" column="1" severity="error" message="Imports must be ordered in lexicographic order without any empty lines in-between" source="standard:import-ordering" />
-        <error line="556" column="94" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
-        <error line="556" column="125" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
-        <error line="938" column="76" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
-        <error line="938" column="84" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
-        <error line="1307" column="25" severity="error" message="Missing newline after &quot;(&quot;" source="standard:wrapping" />
-        <error line="1308" column="135" severity="error" message="Missing newline before &quot;)&quot;" source="standard:wrapping" />
+        <error line="568" column="94" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
+        <error line="568" column="125" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
+        <error line="950" column="76" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
+        <error line="950" column="84" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
+        <error line="1319" column="25" severity="error" message="Missing newline after &quot;(&quot;" source="standard:wrapping" />
+        <error line="1320" column="135" severity="error" message="Missing newline before &quot;)&quot;" source="standard:wrapping" />
     </file>
     <file name="src/main/java/org/pqchat/dht/dht/leaf/DhtClient.kt">
         <error line="32" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
         <error line="34" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
         <error line="36" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="287" column="1" severity="error" message="Needless blank line(s)" source="standard:no-consecutive-blank-lines" />
+        <error line="290" column="1" severity="error" message="Needless blank line(s)" source="standard:no-consecutive-blank-lines" />
     </file>
     <file name="src/main/java/org/pqchat/dht/dht/leaf/DhtLeafNode.kt">
         <error line="3" column="1" severity="error" message="Imports must be ordered in lexicographic order without any empty lines in-between" source="standard:import-ordering" />
@@ -900,11 +896,11 @@
         <error line="264" column="60" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
         <error line="268" column="72" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
         <error line="445" column="108" severity="error" message="Function body should be replaced with body expression" source="standard:function-expression-body" />
-        <error line="716" column="81" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
-        <error line="719" column="96" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
-        <error line="802" column="115" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
-        <error line="833" column="110" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
-        <error line="882" column="84" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
+        <error line="717" column="81" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
+        <error line="720" column="96" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
+        <error line="803" column="115" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
+        <error line="834" column="110" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
+        <error line="883" column="84" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
     </file>
     <file name="src/main/java/org/pqchat/dht/dht/leaf/KademliaRoutingTable.kt">
         <error line="3" column="1" severity="error" message="Imports must be ordered in lexicographic order without any empty lines in-between" source="standard:import-ordering" />
@@ -1014,87 +1010,87 @@
     </file>
     <file name="src/main/java/org/pqchat/dht/network/transport/DualStackDhtClient.kt">
         <error line="3" column="1" severity="error" message="Imports must be ordered in lexicographic order without any empty lines in-between" source="standard:import-ordering" />
-        <error line="68" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="72" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="78" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="106" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
-        <error line="182" column="89" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
-        <error line="243" column="74" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
-        <error line="243" column="85" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
-        <error line="920" column="29" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="920" column="63" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="920" column="77" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="920" column="94" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="1022" column="44" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
-        <error line="1022" column="77" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
-        <error line="1066" column="42" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
-        <error line="1067" column="18" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
-        <error line="1090" column="34" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="1090" column="48" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="1090" column="58" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="1090" column="69" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="1090" column="85" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="1090" column="101" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="1388" column="42" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="1388" column="56" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="1388" column="66" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="1388" column="77" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="1388" column="95" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="1392" column="42" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="1392" column="56" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="1392" column="66" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="1392" column="77" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="1392" column="93" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="1392" column="109" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="1399" column="42" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="1399" column="56" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="1399" column="66" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="1399" column="77" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="1399" column="95" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="1403" column="42" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="1403" column="56" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="1403" column="66" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="1403" column="77" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="1403" column="93" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="1403" column="109" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="1525" column="25" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="1525" column="58" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="1525" column="72" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="1525" column="89" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="1725" column="25" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="1725" column="59" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="1725" column="73" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="1725" column="90" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="1814" column="28" severity="error" message="Missing newline after &apos;{&apos;" source="standard:statement-wrapping" />
-        <error line="1814" column="41" severity="error" message="Missing newline before &apos;}&apos;" source="standard:statement-wrapping" />
-        <error line="1814" column="66" severity="error" message="Missing newline after &apos;{&apos;" source="standard:statement-wrapping" />
-        <error line="1814" column="72" severity="error" message="Missing newline before &apos;}&apos;" source="standard:statement-wrapping" />
-        <error line="1820" column="28" severity="error" message="Missing newline after &apos;{&apos;" source="standard:statement-wrapping" />
-        <error line="1820" column="43" severity="error" message="Missing newline before &apos;}&apos;" source="standard:statement-wrapping" />
-        <error line="1820" column="68" severity="error" message="Missing newline after &apos;{&apos;" source="standard:statement-wrapping" />
-        <error line="1820" column="74" severity="error" message="Missing newline before &apos;}&apos;" source="standard:statement-wrapping" />
-        <error line="1964" column="33" severity="error" message="Missing newline after &apos;{&apos;" source="standard:statement-wrapping" />
-        <error line="1964" column="110" severity="error" message="Missing newline before &apos;}&apos;" source="standard:statement-wrapping" />
-        <error line="1964" column="135" severity="error" message="Missing newline after &apos;{&apos;" source="standard:statement-wrapping" />
-        <error line="1964" column="140" severity="error" message="Missing newline before &apos;}&apos;" source="standard:statement-wrapping" />
-        <error line="1969" column="33" severity="error" message="Missing newline after &apos;{&apos;" source="standard:statement-wrapping" />
-        <error line="1969" column="115" severity="error" message="Missing newline before &apos;}&apos;" source="standard:statement-wrapping" />
-        <error line="1969" column="140" severity="error" message="Missing newline after &apos;{&apos;" source="standard:statement-wrapping" />
-        <error line="1969" column="145" severity="error" message="Missing newline before &apos;}&apos;" source="standard:statement-wrapping" />
-        <error line="1983" column="55" severity="error" message="Missing newline after &apos;{&apos;" source="standard:statement-wrapping" />
-        <error line="1983" column="91" severity="error" message="Missing newline after &apos;;&apos;" source="standard:statement-wrapping" />
-        <error line="1983" column="97" severity="error" message="Missing newline before &apos;}&apos;" source="standard:statement-wrapping" />
-        <error line="1984" column="54" severity="error" message="Missing newline after &apos;{&apos;" source="standard:statement-wrapping" />
-        <error line="1984" column="90" severity="error" message="Missing newline after &apos;;&apos;" source="standard:statement-wrapping" />
-        <error line="1984" column="96" severity="error" message="Missing newline before &apos;}&apos;" source="standard:statement-wrapping" />
-        <error line="1985" column="27" severity="error" message="Missing newline after &apos;{&apos;" source="standard:statement-wrapping" />
-        <error line="1985" column="63" severity="error" message="Missing newline after &apos;;&apos;" source="standard:statement-wrapping" />
-        <error line="1985" column="69" severity="error" message="Missing newline before &apos;}&apos;" source="standard:statement-wrapping" />
-        <error line="2232" column="50" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
-        <error line="2235" column="51" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
-        <error line="2276" column="25" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="2276" column="31" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="2276" column="35" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="71" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="75" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="81" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="109" column="5" severity="error" message="Declarations and declarations with comments should have an empty space between." source="standard:spacing-between-declarations-with-comments" />
+        <error line="196" column="89" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
+        <error line="257" column="74" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
+        <error line="257" column="85" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
+        <error line="934" column="29" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="934" column="63" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="934" column="77" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="934" column="94" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="1036" column="44" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
+        <error line="1036" column="77" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
+        <error line="1080" column="42" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
+        <error line="1081" column="18" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
+        <error line="1104" column="34" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="1104" column="48" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="1104" column="58" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="1104" column="69" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="1104" column="85" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="1104" column="101" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="1407" column="42" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="1407" column="56" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="1407" column="66" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="1407" column="77" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="1407" column="95" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="1411" column="42" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="1411" column="56" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="1411" column="66" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="1411" column="77" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="1411" column="93" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="1411" column="109" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="1418" column="42" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="1418" column="56" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="1418" column="66" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="1418" column="77" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="1418" column="95" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="1422" column="42" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="1422" column="56" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="1422" column="66" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="1422" column="77" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="1422" column="93" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="1422" column="109" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="1544" column="25" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="1544" column="58" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="1544" column="72" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="1544" column="89" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="1744" column="25" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="1744" column="59" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="1744" column="73" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="1744" column="90" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="1834" column="28" severity="error" message="Missing newline after &apos;{&apos;" source="standard:statement-wrapping" />
+        <error line="1834" column="41" severity="error" message="Missing newline before &apos;}&apos;" source="standard:statement-wrapping" />
+        <error line="1834" column="66" severity="error" message="Missing newline after &apos;{&apos;" source="standard:statement-wrapping" />
+        <error line="1834" column="72" severity="error" message="Missing newline before &apos;}&apos;" source="standard:statement-wrapping" />
+        <error line="1840" column="28" severity="error" message="Missing newline after &apos;{&apos;" source="standard:statement-wrapping" />
+        <error line="1840" column="43" severity="error" message="Missing newline before &apos;}&apos;" source="standard:statement-wrapping" />
+        <error line="1840" column="68" severity="error" message="Missing newline after &apos;{&apos;" source="standard:statement-wrapping" />
+        <error line="1840" column="74" severity="error" message="Missing newline before &apos;}&apos;" source="standard:statement-wrapping" />
+        <error line="1986" column="33" severity="error" message="Missing newline after &apos;{&apos;" source="standard:statement-wrapping" />
+        <error line="1986" column="110" severity="error" message="Missing newline before &apos;}&apos;" source="standard:statement-wrapping" />
+        <error line="1986" column="135" severity="error" message="Missing newline after &apos;{&apos;" source="standard:statement-wrapping" />
+        <error line="1986" column="140" severity="error" message="Missing newline before &apos;}&apos;" source="standard:statement-wrapping" />
+        <error line="1991" column="33" severity="error" message="Missing newline after &apos;{&apos;" source="standard:statement-wrapping" />
+        <error line="1991" column="115" severity="error" message="Missing newline before &apos;}&apos;" source="standard:statement-wrapping" />
+        <error line="1991" column="140" severity="error" message="Missing newline after &apos;{&apos;" source="standard:statement-wrapping" />
+        <error line="1991" column="145" severity="error" message="Missing newline before &apos;}&apos;" source="standard:statement-wrapping" />
+        <error line="2005" column="55" severity="error" message="Missing newline after &apos;{&apos;" source="standard:statement-wrapping" />
+        <error line="2005" column="91" severity="error" message="Missing newline after &apos;;&apos;" source="standard:statement-wrapping" />
+        <error line="2005" column="97" severity="error" message="Missing newline before &apos;}&apos;" source="standard:statement-wrapping" />
+        <error line="2006" column="54" severity="error" message="Missing newline after &apos;{&apos;" source="standard:statement-wrapping" />
+        <error line="2006" column="90" severity="error" message="Missing newline after &apos;;&apos;" source="standard:statement-wrapping" />
+        <error line="2006" column="96" severity="error" message="Missing newline before &apos;}&apos;" source="standard:statement-wrapping" />
+        <error line="2007" column="27" severity="error" message="Missing newline after &apos;{&apos;" source="standard:statement-wrapping" />
+        <error line="2007" column="63" severity="error" message="Missing newline after &apos;;&apos;" source="standard:statement-wrapping" />
+        <error line="2007" column="69" severity="error" message="Missing newline before &apos;}&apos;" source="standard:statement-wrapping" />
+        <error line="2254" column="50" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
+        <error line="2257" column="51" severity="error" message="First line of body expression fits on same line as function signature" source="standard:function-signature" />
+        <error line="2298" column="25" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="2298" column="31" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="2298" column="35" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
     </file>
     <file name="src/main/java/org/pqchat/dht/network/transport/Libp2pKademliaTransport.kt">
         <error line="3" column="1" severity="error" message="Imports must be ordered in lexicographic order without any empty lines in-between" source="standard:import-ordering" />
