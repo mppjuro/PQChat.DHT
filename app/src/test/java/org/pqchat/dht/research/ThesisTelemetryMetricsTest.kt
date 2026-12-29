@@ -328,6 +328,7 @@ class ThesisTelemetryMetricsTest {
 
     @Test
     fun `test automatic CSV rotation, chunked ZIP splitting under 550 KB, and Firestore multi-part sync`() = runBlocking {
+        settingsManager.setOfflineExperimentEnabled(true)
         settingsManager.setAnonymousStatsEnabled(true)
 
         val syncedDocIds = mutableListOf<String>()
@@ -339,7 +340,9 @@ class ThesisTelemetryMetricsTest {
             customAuthChecker = { true },
             customDocumentWriter = { docId, docData ->
                 val (valid, err) = FirebaseResearchSync.validatePayloadWithReason(docData)
-                assertTrue("Chunk document $docId must satisfy firestore.rules: $err", valid)
+                assertTrue("Remote document $docId must satisfy firestore.rules: $err", valid)
+                val (privacyOk, privacyErr) = FirebaseResearchSync.validateRemoteAggregatePrivacy(docData)
+                assertTrue("Remote document $docId must satisfy privacy guard: $privacyErr", privacyOk)
                 syncedDocIds.add(docId)
                 syncedPayloads.add(docData)
                 true
@@ -384,7 +387,7 @@ class ThesisTelemetryMetricsTest {
             rotated.all { manifest.fileChecksums.containsKey(it.name) }
         )
 
-        // 2. Build chunked ZIP bundles strictly <= chunkLimitBytes
+        // 2. Build local offline chunked ZIP bundles strictly <= chunkLimitBytes
         val chunkZips = manager.buildChunkedResearchBundles(maxChunkBytes = chunkLimitBytes)
         assertTrue("Expected multiple ZIP chunks (>1), got ${chunkZips.size}", chunkZips.size > 1)
 
@@ -413,31 +416,28 @@ class ThesisTelemetryMetricsTest {
         assertEquals(chunkZips.size, sawChunkManifestCount)
         assertEquals("All 220 packet events must survive rotation and chunking without loss", 220, reconstructedPacketRows.size)
 
-        // 3. Verify computeChunkedSessionPayloads never returns OMITTED_EXCEEDS_600KB and syncs all parts
+        // 3. Verify standard remote upload emits 1 aggregate-only document without raw CSV ZIPs
         val payloads = manager.computeChunkedSessionPayloads(maxChunkBytes = chunkLimitBytes)
-        assertEquals(chunkZips.size, payloads.size)
-        for ((idx, pair) in payloads.withIndex()) {
-            val metrics = pair.second
-            assertEquals("CHUNKED_ZIP_BASE64", metrics["bundleZipStatus"])
-            assertNotEquals("OMITTED_EXCEEDS_600KB", metrics["bundleZipBase64"])
-            assertEquals(idx + 1, metrics["bundleChunkIndex"])
-            assertEquals(payloads.size, metrics["bundleTotalChunks"])
-            val decoded = Base64.getDecoder().decode(metrics["bundleZipBase64"] as String)
-            assertTrue(decoded.size.toLong() <= chunkLimitBytes)
-        }
+        assertEquals(1, payloads.size)
+        val metrics = payloads.first().second
+        assertEquals("AGGREGATE_ONLY", metrics["bundleZipStatus"])
+        assertEquals("", metrics["bundleZipBase64"])
+        assertEquals(0L, (metrics["bundleZipSizeBytes"] as Number).toLong())
+        assertEquals(1, metrics["bundleTotalChunks"])
+        assertEquals(220, metrics["totalEvents"])
 
-        // Verify forceFirebaseSync uploads all chunk parts cleanly
-        val syncOk = customSync.syncResearchSessionChunks(manager.sessionId, payloads, isManual = true)
-        assertTrue("Multi-chunk Firestore sync must succeed", syncOk)
-        assertEquals(payloads.size, syncedDocIds.size)
-        assertEquals(manager.sessionId, syncedDocIds[0])
-        assertTrue(syncedDocIds[1].endsWith("_part2_of_${payloads.size}"))
+        val remoteSessionId = payloads.first().first["sessionId"] as String
+        val syncOk = customSync.syncResearchSessionChunks(remoteSessionId, payloads, isManual = true)
+        assertTrue("Aggregate-only Firestore sync must succeed", syncOk)
+        assertEquals(1, syncedDocIds.size)
+        assertEquals(remoteSessionId, syncedDocIds[0])
 
         manager.stop()
     }
 
     @Test
     fun `test 550 KB default chunk cap splits real oversized bundle for Firestore`() {
+        settingsManager.setOfflineExperimentEnabled(true)
         settingsManager.setAnonymousStatsEnabled(true)
         val manager = ResearchTelemetryManager(
             context = appContext,
@@ -472,20 +472,23 @@ class ThesisTelemetryMetricsTest {
             )
         }
 
+        // Standard remote upload payload remains aggregate-only and never embeds the raw 12,000-row CSV
         val payloads = manager.computeChunkedSessionPayloads()
-        assertEquals(chunks.size, payloads.size)
-        for ((_, metrics) in payloads) {
-            val doc = mapOf(
-                "sessionId" to manager.sessionId,
-                "timestamp" to 1_750_000_000_001L,
-                "deviceInfo" to payloads[0].first,
-                "metrics" to metrics,
-                "schemaVersion" to FirebaseResearchSync.EXPECTED_SCHEMA_VERSION
-            )
-            val (valid, err) = FirebaseResearchSync.validatePayloadWithReason(doc)
-            assertTrue("550 KB chunk payload must satisfy firestore.rules: $err", valid)
-            assertNotEquals("OMITTED_EXCEEDS_600KB", metrics["bundleZipBase64"])
-        }
+        assertEquals(1, payloads.size)
+        val (deviceInfo, metrics) = payloads.first()
+        val remoteSessionId = deviceInfo["sessionId"] as String
+        val doc = mapOf(
+            "sessionId" to remoteSessionId,
+            "timestamp" to FirebaseResearchSync.coarseHourBucketMs(1_750_000_000_001L),
+            "deviceInfo" to deviceInfo,
+            "metrics" to metrics,
+            "schemaVersion" to FirebaseResearchSync.EXPECTED_SCHEMA_VERSION
+        )
+        val (valid, err) = FirebaseResearchSync.validatePayloadWithReason(doc)
+        assertTrue("Aggregate-only payload must satisfy firestore.rules: $err", valid)
+        assertTrue(FirebaseResearchSync.validateRemoteAggregatePrivacy(doc).first)
+        assertEquals("AGGREGATE_ONLY", metrics["bundleZipStatus"])
+        assertEquals("", metrics["bundleZipBase64"])
 
         manager.stop()
     }

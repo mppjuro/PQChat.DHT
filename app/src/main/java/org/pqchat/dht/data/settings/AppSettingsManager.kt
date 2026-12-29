@@ -347,7 +347,41 @@ class AppSettingsManager(
     /** Whether duress mode has been activated in the current session. */
     val isDuressActive: StateFlow<Boolean> = _isDuressActive.asStateFlow()
 
-    // Master's thesis anonymous research telemetry — 3 independent consents, ALL default FALSE
+    // Master's thesis anonymous research telemetry — 4 independent consents, ALL default FALSE
+
+    /** Synchronous listener notified whenever any of the 4 independent research consents changes. */
+    fun interface ResearchConsentListener {
+        /** Called synchronously after a research consent flag is persisted and updated in memory. */
+        fun onResearchConsentsChanged(
+            localEnabled: Boolean,
+            activeProbesEnabled: Boolean,
+            offlineExperimentEnabled: Boolean,
+            remoteUploadEnabled: Boolean
+        )
+    }
+
+    private val researchConsentListeners = java.util.concurrent.CopyOnWriteArrayList<ResearchConsentListener>()
+
+    /** Registers a synchronous [ResearchConsentListener] for immediate consent-transition handling. */
+    fun addResearchConsentListener(listener: ResearchConsentListener) {
+        researchConsentListeners.addIfAbsent(listener)
+    }
+
+    /** Unregisters a previously registered [ResearchConsentListener]. */
+    fun removeResearchConsentListener(listener: ResearchConsentListener) {
+        researchConsentListeners.remove(listener)
+    }
+
+    private fun notifyResearchConsentListeners() {
+        val local = _localResearchEnabled.value
+        val probes = _activeProbesEnabled.value
+        val offline = _offlineExperimentEnabled.value
+        val remote = _isAnonymousStatsEnabled.value
+        for (listener in researchConsentListeners) {
+            listener.onResearchConsentsChanged(local, probes, offline, remote)
+        }
+    }
+
     // 1. Remote upload consent (optional receiver such as Firebase)
     private val _isAnonymousStatsEnabled = MutableStateFlow(
         prefs?.getBoolean(KEY_ANONYMOUS_STATS, false) ?: false
@@ -384,18 +418,21 @@ class AppSettingsManager(
     fun setLocalResearchEnabled(enabled: Boolean) {
         prefs?.edit()?.putBoolean(KEY_LOCAL_RESEARCH, enabled)?.apply()
         _localResearchEnabled.value = enabled
+        notifyResearchConsentListeners()
     }
 
     /** Enables or disables periodic active DHT retention probes. */
     fun setActiveProbesEnabled(enabled: Boolean) {
         prefs?.edit()?.putBoolean(KEY_ACTIVE_PROBES, enabled)?.apply()
         _activeProbesEnabled.value = enabled
+        notifyResearchConsentListeners()
     }
 
     /** Enables or disables closed-group offline experiment telemetry. */
     fun setOfflineExperimentEnabled(enabled: Boolean) {
         prefs?.edit()?.putBoolean(KEY_OFFLINE_EXPERIMENT, enabled)?.apply()
         _offlineExperimentEnabled.value = enabled
+        notifyResearchConsentListeners()
     }
 
     /** Sets the local trace retention duration in milliseconds, clamped to `1h..30d`. */
@@ -980,6 +1017,7 @@ class AppSettingsManager(
     fun setAnonymousStatsEnabled(enabled: Boolean) {
         prefs?.edit()?.putBoolean(KEY_ANONYMOUS_STATS, enabled)?.apply()
         _isAnonymousStatsEnabled.value = enabled
+        notifyResearchConsentListeners()
     }
 
     /** Sets and persists the active DHT retention probe interval in `millis`. */

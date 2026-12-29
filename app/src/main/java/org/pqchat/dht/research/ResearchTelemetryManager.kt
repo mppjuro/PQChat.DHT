@@ -126,8 +126,21 @@ class ResearchTelemetryManager(
         }
     }
 
-    /** Ephemeral 12-character anonymous identifier generated for the current telemetry session. */
+    /** Ephemeral 12-character anonymous identifier generated for offline experiment bundles. */
     val sessionId: String = UUID.randomUUID().toString().take(12)
+
+    private val _remoteSessionId = AtomicReference(UUID.randomUUID().toString().take(12))
+
+    /** Ephemeral 12-character identifier rotated whenever remote upload consent transitions. */
+    val remoteSessionId: String
+        get() = _remoteSessionId.get()
+
+    private val remoteConsentEpoch = AtomicLong(0L)
+    private val activeProbeSamplesRecorded = AtomicInteger(0)
+
+    /** Total number of active DHT retention probe samples observed while [isActiveProbesEnabled] was true. */
+    val activeProbeSamplesCount: Int
+        get() = activeProbeSamplesRecorded.get()
 
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
@@ -187,48 +200,6 @@ class ResearchTelemetryManager(
     /** Observable status string describing the remote telemetry synchronization state. */
     val syncStatus: StateFlow<String> = firebaseSync.syncStatus
 
-    // In-flight message tracking for republish end-to-end analysis
-    private val inFlightRepublishes = ConcurrentHashMap<String, InFlightTracker>()
-
-    // In-memory aggregates for Firestore batch metric synchronization
-    private val rttSamples = ConcurrentLinkedQueue<Long>()
-    private val aliveTtlCount = AtomicInteger(0)
-    private val expiredTtlCount = AtomicInteger(0)
-    private val deliveredAckCount = AtomicInteger(0)
-    private val directDeliveredWithoutTrackerCount = AtomicInteger(0)
-    private val totalDeliveredLatencyMs = AtomicLong(0L)
-
-    // Traffic shaping & anonymity tracking
-    private val lastOutboundPacketTimestampMs = AtomicLong(0L)
-    private val outboundIntervalsMs = ConcurrentLinkedQueue<Long>()
-    private val configuredLambdaSamples = ConcurrentLinkedQueue<Double>()
-    private val realMsgCount = AtomicInteger(0)
-    private val coverDummyCount = AtomicInteger(0)
-    private val blindRepublishCount = AtomicInteger(0)
-    private val decoyGetCount = AtomicInteger(0)
-    private val tombstoneCount = AtomicInteger(0)
-    private val totalOutboundPackets = AtomicInteger(0)
-
-    // Target ID prefix frequency distribution for Shannon entropy (256 bins for byte 0 + 16 hex nibble bins)
-    private val targetPrefixByteCounts = java.util.concurrent.atomic.AtomicIntegerArray(256)
-    private val totalTargetPrefixSamples = AtomicInteger(0)
-    private val targetNibbleCounts = java.util.concurrent.atomic.AtomicIntegerArray(16)
-    private val totalTargetNibbleSamples = AtomicInteger(0)
-    private val uniqueTargetPrefixes = ConcurrentHashMap.newKeySet<String>()
-
-    // Ed25519 signature & response validation stats
-    private val totalEd25519Queries = AtomicInteger(0)
-    private val totalEd25519NodesQueried = AtomicInteger(0)
-    private val totalEd25519NodesValid = AtomicInteger(0)
-
-    // Physical network RTT distributions
-    private val networkRttMap = ConcurrentHashMap<String, ConcurrentLinkedQueue<Long>>()
-
-    // Chunk resumption telemetry
-    private val chunkTransfersTotal = AtomicInteger(0)
-    private val chunkTransfersResumed = AtomicInteger(0)
-    private val chunkTransfersSuccessful = AtomicInteger(0)
-
     // Group chat & masking metrics
     private data class GroupMaskingRecord(
         val groupSizeM: Int,
@@ -239,52 +210,6 @@ class ResearchTelemetryManager(
         val coverPaddingRatio: Double,
         val maskingCoefficient: Double
     )
-
-    private val groupLatencyBySize = ConcurrentHashMap<Int, ConcurrentLinkedQueue<Long>>()
-    private val groupDeliverySkews = ConcurrentLinkedQueue<Long>()
-    private val groupMaskingRecords = ConcurrentLinkedQueue<GroupMaskingRecord>()
-    private val keyRotationConvergenceList = ConcurrentLinkedQueue<Long>()
-    private val totalGroupMessagesTracked = AtomicInteger(0)
-    private val totalKeyRotationsTracked = AtomicInteger(0)
-
-    // Historical retention samples cache for survival curves
-    private val ttlSamplesHistory = ConcurrentLinkedQueue<TtlSampleEvent>()
-
-    // Hardware battery current samples fallback when AndroidResourceProfiler has < 2 snapshots
-    private val packetBatteryCurrentSamples = ConcurrentLinkedQueue<Pair<Long, Long>>()
-
-    // Adversarial & Anomaly Counters
-    private val badEd25519SigCount = AtomicInteger(0)
-    private val badAeadTagCount = AtomicInteger(0)
-    private val seqRollbackCount = AtomicInteger(0)
-    private val slidingWindowDuplicateCount = AtomicInteger(0)
-    private val blockedTorColdStartLeaksCount = AtomicInteger(0)
-    private val otherAnomalyCount = AtomicInteger(0)
-
-    // Traffic interval scheduling and wake-up jitter
-    private val theoreticalDelaysMs = ConcurrentLinkedQueue<Long>()
-    private val actualTrafficDelaysMs = ConcurrentLinkedQueue<Long>()
-    private val wakeUpJittersMs = ConcurrentLinkedQueue<Long>()
-    private val packetRoleCounts = ConcurrentHashMap<String, AtomicInteger>()
-
-    // DHT Retention & Kademlia Convergence
-    private val putLatencySamples = ConcurrentLinkedQueue<Long>()
-    private val getLatencySamples = ConcurrentLinkedQueue<Long>()
-    private val queriedNodesList = ConcurrentLinkedQueue<Int>()
-    private val totalKrpcTimeouts = AtomicInteger(0)
-    private val totalDhtOps = AtomicInteger(0)
-    private val totalPreWarmingHits = AtomicInteger(0)
-    private val totalPreWarmingAttempts = AtomicInteger(0)
-    private val totalFastTerminatedOps = AtomicInteger(0)
-    private val subnet24Counts = ConcurrentHashMap<String, AtomicInteger>()
-    private val totalSubnetSamples = AtomicInteger(0)
-
-    // End-to-End Delivery & Rekeying
-    private val deliveryLatencyByLifecycleMap = ConcurrentHashMap<String, ConcurrentLinkedQueue<Long>>()
-    private val deliveryLatencyByTransportMap = ConcurrentHashMap<String, ConcurrentLinkedQueue<Long>>()
-    private val coverAckLatencyByLifecycleMap = ConcurrentHashMap<String, ConcurrentLinkedQueue<Long>>()
-    private val pqcRekeyDurationsMs = ConcurrentLinkedQueue<Long>()
-    private val groupRotationDurationsMs = ConcurrentLinkedQueue<Long>()
 
     private data class InFlightTracker(
         val messagePrefix: String,
@@ -321,15 +246,232 @@ class ResearchTelemetryManager(
         val errorBreakdown = ConcurrentHashMap<String, AtomicInteger>()
     }
 
-    private val transportAccumulators = ConcurrentHashMap<String, PerTransportAccumulator>().apply {
-        put("MAINLINE_BEP44", PerTransportAccumulator("MAINLINE_BEP44"))
-        put("LIBP2P_KADEMLIA", PerTransportAccumulator("LIBP2P_KADEMLIA"))
+    private class TelemetryMetricsState(
+        val isRemoteAggregateOnly: Boolean,
+        initialTransportMode: String
+    ) {
+        @Volatile
+        var hashSalt: ByteArray = CryptoUtils.secureRandomBytes(16)
+
+        val eventsCount = AtomicInteger(0)
+        val firstSendCount = AtomicInteger(0)
+        val ownRepublishCount = AtomicInteger(0)
+        val crowdRepublishCount = AtomicInteger(0)
+        val packetsReceivedCount = AtomicInteger(0)
+        val ttlSamplesCount = AtomicInteger(0)
+
+        val inFlightRepublishes = ConcurrentHashMap<String, InFlightTracker>()
+        val rttSamples = ConcurrentLinkedQueue<Long>()
+        val aliveTtlCount = AtomicInteger(0)
+        val expiredTtlCount = AtomicInteger(0)
+        val deliveredAckCount = AtomicInteger(0)
+        val directDeliveredWithoutTrackerCount = AtomicInteger(0)
+        val totalDeliveredLatencyMs = AtomicLong(0L)
+
+        val lastOutboundPacketTimestampMs = AtomicLong(0L)
+        val outboundIntervalsMs = ConcurrentLinkedQueue<Long>()
+        val configuredLambdaSamples = ConcurrentLinkedQueue<Double>()
+        val realMsgCount = AtomicInteger(0)
+        val coverDummyCount = AtomicInteger(0)
+        val blindRepublishCount = AtomicInteger(0)
+        val decoyGetCount = AtomicInteger(0)
+        val tombstoneCount = AtomicInteger(0)
+        val totalOutboundPackets = AtomicInteger(0)
+
+        val targetPrefixByteCounts = java.util.concurrent.atomic.AtomicIntegerArray(256)
+        val totalTargetPrefixSamples = AtomicInteger(0)
+        val targetNibbleCounts = java.util.concurrent.atomic.AtomicIntegerArray(16)
+        val totalTargetNibbleSamples = AtomicInteger(0)
+        val uniqueTargetPrefixes: MutableSet<String> = ConcurrentHashMap.newKeySet<String>()
+
+        val totalEd25519Queries = AtomicInteger(0)
+        val totalEd25519NodesQueried = AtomicInteger(0)
+        val totalEd25519NodesValid = AtomicInteger(0)
+
+        val networkRttMap = ConcurrentHashMap<String, ConcurrentLinkedQueue<Long>>()
+
+        val chunkTransfersTotal = AtomicInteger(0)
+        val chunkTransfersResumed = AtomicInteger(0)
+        val chunkTransfersSuccessful = AtomicInteger(0)
+
+        val groupLatencyBySize = ConcurrentHashMap<Int, ConcurrentLinkedQueue<Long>>()
+        val groupDeliverySkews = ConcurrentLinkedQueue<Long>()
+        val groupMaskingRecords = ConcurrentLinkedQueue<GroupMaskingRecord>()
+        val keyRotationConvergenceList = ConcurrentLinkedQueue<Long>()
+        val totalGroupMessagesTracked = AtomicInteger(0)
+        val totalKeyRotationsTracked = AtomicInteger(0)
+
+        val ttlSamplesHistory = ConcurrentLinkedQueue<TtlSampleEvent>()
+        val packetBatteryCurrentSamples = ConcurrentLinkedQueue<Pair<Long, Long>>()
+
+        val badEd25519SigCount = AtomicInteger(0)
+        val badAeadTagCount = AtomicInteger(0)
+        val seqRollbackCount = AtomicInteger(0)
+        val slidingWindowDuplicateCount = AtomicInteger(0)
+        val blockedTorColdStartLeaksCount = AtomicInteger(0)
+        val otherAnomalyCount = AtomicInteger(0)
+
+        val theoreticalDelaysMs = ConcurrentLinkedQueue<Long>()
+        val actualTrafficDelaysMs = ConcurrentLinkedQueue<Long>()
+        val wakeUpJittersMs = ConcurrentLinkedQueue<Long>()
+        val packetRoleCounts = ConcurrentHashMap<String, AtomicInteger>()
+
+        val putLatencySamples = ConcurrentLinkedQueue<Long>()
+        val getLatencySamples = ConcurrentLinkedQueue<Long>()
+        val queriedNodesList = ConcurrentLinkedQueue<Int>()
+        val totalKrpcTimeouts = AtomicInteger(0)
+        val totalDhtOps = AtomicInteger(0)
+        val totalPreWarmingHits = AtomicInteger(0)
+        val totalPreWarmingAttempts = AtomicInteger(0)
+        val totalFastTerminatedOps = AtomicInteger(0)
+        val subnet24Counts = ConcurrentHashMap<String, AtomicInteger>()
+        val totalSubnetSamples = AtomicInteger(0)
+
+        val deliveryLatencyByLifecycleMap = ConcurrentHashMap<String, ConcurrentLinkedQueue<Long>>()
+        val deliveryLatencyByTransportMap = ConcurrentHashMap<String, ConcurrentLinkedQueue<Long>>()
+        val coverAckLatencyByLifecycleMap = ConcurrentHashMap<String, ConcurrentLinkedQueue<Long>>()
+        val pqcRekeyDurationsMs = ConcurrentLinkedQueue<Long>()
+        val groupRotationDurationsMs = ConcurrentLinkedQueue<Long>()
+
+        val transportAccumulators = ConcurrentHashMap<String, PerTransportAccumulator>().apply {
+            put("MAINLINE_BEP44", PerTransportAccumulator("MAINLINE_BEP44"))
+            put("LIBP2P_KADEMLIA", PerTransportAccumulator("LIBP2P_KADEMLIA"))
+        }
+        val lastObservedTransportMode = AtomicReference(initialTransportMode)
+        val transportRecoveryCount = AtomicInteger(0)
+        val offlineDurationsMs = ConcurrentLinkedQueue<Long>()
+
+        fun correlationKey(rawPrefix: String): String {
+            val normalized = rawPrefix.lowercase(java.util.Locale.US)
+            if (!isRemoteAggregateOnly) return normalized
+            return hashWithSalt(normalized.toByteArray(Charsets.UTF_8)).take(16)
+        }
+
+        fun entropyBytes(rawTarget: ByteArray): ByteArray {
+            if (!isRemoteAggregateOnly) return rawTarget
+            val salted = ByteArray(hashSalt.size + rawTarget.size)
+            System.arraycopy(hashSalt, 0, salted, 0, hashSalt.size)
+            System.arraycopy(rawTarget, 0, salted, hashSalt.size, rawTarget.size)
+            return CryptoUtils.sha256(salted)
+        }
+
+        private fun hashWithSalt(input: ByteArray): String {
+            val salted = ByteArray(hashSalt.size + input.size)
+            System.arraycopy(hashSalt, 0, salted, 0, hashSalt.size)
+            System.arraycopy(input, 0, salted, hashSalt.size, input.size)
+            return CryptoUtils.toHex(CryptoUtils.sha256(salted))
+        }
+
+        fun reset(defaultTransportMode: String) {
+            hashSalt = CryptoUtils.secureRandomBytes(16)
+            eventsCount.set(0)
+            firstSendCount.set(0)
+            ownRepublishCount.set(0)
+            crowdRepublishCount.set(0)
+            packetsReceivedCount.set(0)
+            ttlSamplesCount.set(0)
+            inFlightRepublishes.clear()
+            rttSamples.clear()
+            aliveTtlCount.set(0)
+            expiredTtlCount.set(0)
+            deliveredAckCount.set(0)
+            directDeliveredWithoutTrackerCount.set(0)
+            totalDeliveredLatencyMs.set(0L)
+            lastOutboundPacketTimestampMs.set(0L)
+            outboundIntervalsMs.clear()
+            configuredLambdaSamples.clear()
+            realMsgCount.set(0)
+            coverDummyCount.set(0)
+            blindRepublishCount.set(0)
+            decoyGetCount.set(0)
+            tombstoneCount.set(0)
+            totalOutboundPackets.set(0)
+            for (i in 0 until 256) targetPrefixByteCounts.set(i, 0)
+            totalTargetPrefixSamples.set(0)
+            for (i in 0 until 16) targetNibbleCounts.set(i, 0)
+            totalTargetNibbleSamples.set(0)
+            uniqueTargetPrefixes.clear()
+            totalEd25519Queries.set(0)
+            totalEd25519NodesQueried.set(0)
+            totalEd25519NodesValid.set(0)
+            networkRttMap.clear()
+            chunkTransfersTotal.set(0)
+            chunkTransfersResumed.set(0)
+            chunkTransfersSuccessful.set(0)
+            groupLatencyBySize.clear()
+            groupDeliverySkews.clear()
+            groupMaskingRecords.clear()
+            keyRotationConvergenceList.clear()
+            totalGroupMessagesTracked.set(0)
+            totalKeyRotationsTracked.set(0)
+            ttlSamplesHistory.clear()
+            packetBatteryCurrentSamples.clear()
+            badEd25519SigCount.set(0)
+            badAeadTagCount.set(0)
+            seqRollbackCount.set(0)
+            slidingWindowDuplicateCount.set(0)
+            blockedTorColdStartLeaksCount.set(0)
+            otherAnomalyCount.set(0)
+            theoreticalDelaysMs.clear()
+            actualTrafficDelaysMs.clear()
+            wakeUpJittersMs.clear()
+            packetRoleCounts.clear()
+            putLatencySamples.clear()
+            getLatencySamples.clear()
+            queriedNodesList.clear()
+            totalKrpcTimeouts.set(0)
+            totalDhtOps.set(0)
+            totalPreWarmingHits.set(0)
+            totalPreWarmingAttempts.set(0)
+            totalFastTerminatedOps.set(0)
+            subnet24Counts.clear()
+            totalSubnetSamples.set(0)
+            deliveryLatencyByLifecycleMap.clear()
+            deliveryLatencyByTransportMap.clear()
+            coverAckLatencyByLifecycleMap.clear()
+            pqcRekeyDurationsMs.clear()
+            groupRotationDurationsMs.clear()
+            transportAccumulators.clear()
+            transportAccumulators["MAINLINE_BEP44"] = PerTransportAccumulator("MAINLINE_BEP44")
+            transportAccumulators["LIBP2P_KADEMLIA"] = PerTransportAccumulator("LIBP2P_KADEMLIA")
+            lastObservedTransportMode.set(defaultTransportMode)
+            transportRecoveryCount.set(0)
+            offlineDurationsMs.clear()
+        }
     }
-    private val lastObservedTransportMode = AtomicReference(
-        settingsManager?.transportMode?.value?.name ?: "AUTO_FALLBACK"
-    )
-    private val transportRecoveryCount = AtomicInteger(0)
+
+    private fun defaultTransportModeName(): String = settingsManager?.transportMode?.value?.name ?: "AUTO_FALLBACK"
+
+    // Strictly isolated per-consent telemetry stores (zero cross-channel data mixing)
+    private val localPassiveState = TelemetryMetricsState(isRemoteAggregateOnly = false, defaultTransportModeName())
+    private val offlineExperimentState = TelemetryMetricsState(isRemoteAggregateOnly = false, defaultTransportModeName())
+    private val remoteAggregateState = TelemetryMetricsState(isRemoteAggregateOnly = true, defaultTransportModeName())
+
     private val libp2pCorrelationLogs = ConcurrentLinkedQueue<Libp2pCorrelationLogEntry>()
+
+    private fun activeStatsState(): TelemetryMetricsState = when {
+        isOfflineExperimentEnabled -> offlineExperimentState
+        isRemoteUploadEnabled -> remoteAggregateState
+        isLocalMeasurementEnabled -> localPassiveState
+        else -> offlineExperimentState
+    }
+
+    private fun privacyExportState(): TelemetryMetricsState = when {
+        isLocalMeasurementEnabled -> localPassiveState
+        isRemoteUploadEnabled -> remoteAggregateState
+        else -> offlineExperimentState
+    }
+
+    private fun refreshLiveCounters() {
+        val state = activeStatsState()
+        _eventsCount.value = state.eventsCount.get()
+        _firstSendCount.value = state.firstSendCount.get()
+        _ownRepublishCount.value = state.ownRepublishCount.get()
+        _crowdRepublishCount.value = state.crowdRepublishCount.get()
+        _packetsReceivedCount.value = state.packetsReceivedCount.get()
+        _ttlSamplesCount.value = state.ttlSamplesCount.get()
+        refreshLiveTransportFlows(state)
+    }
 
     private val telemetryDir: File by lazy {
         val base = baseDir
@@ -366,6 +508,9 @@ class ResearchTelemetryManager(
     private val exactMetricsDir by lazy {
         File(baseDir ?: context?.noBackupFilesDir ?: telemetryDir, "exact_research")
     }
+    private val localStore by lazy {
+        LocalEncryptedResearchStore(File(baseDir ?: requireNotNull(context).noBackupFilesDir, "local_research"))
+    }
     private val exactMetricsFile by lazy { File(exactMetricsDir, "research_exact_transport_v1.csv") }
     private val exactLock = Any()
     private val exactTotals = LinkedHashMap<String, TransportMeasurementTotals>()
@@ -390,7 +535,46 @@ class ResearchTelemetryManager(
     } else null
 
     private val activeUploadJob = AtomicReference<Job?>(null)
-    private val offlineDurationsMs = ConcurrentLinkedQueue<Long>()
+
+    @Volatile
+    private var prevActiveProbesEnabled: Boolean = settingsManager?.activeProbesEnabled?.value == true
+
+    @Volatile
+    private var prevRemoteUploadEnabled: Boolean = settingsManager?.isAnonymousStatsEnabled?.value == true
+
+    private val consentListener = AppSettingsManager.ResearchConsentListener { _, probesEnabled, _, remoteEnabled ->
+        handleConsentTransition(probesEnabled, remoteEnabled)
+    }
+
+    private fun handleConsentTransition(probesEnabled: Boolean, remoteEnabled: Boolean) {
+        if (probesEnabled != prevActiveProbesEnabled) {
+            prevActiveProbesEnabled = probesEnabled
+            if (probesEnabled) {
+                ttlSampler?.start { sessionId }
+            } else {
+                ttlSampler?.stop()
+            }
+        }
+        if (remoteEnabled != prevRemoteUploadEnabled) {
+            prevRemoteUploadEnabled = remoteEnabled
+            remoteConsentEpoch.incrementAndGet()
+            if (remoteEnabled) {
+                remoteAggregateState.reset(defaultTransportModeName())
+                _remoteSessionId.set(UUID.randomUUID().toString().take(12))
+                scope.launch {
+                    if (isRemoteUploadEnabled && firebaseSync.isConfigured()) {
+                        firebaseSync.ensureAuthenticated()
+                    }
+                }
+            } else {
+                cancelActiveUpload("Remote upload consent revoked")
+                remoteAggregateState.reset(defaultTransportModeName())
+                _remoteSessionId.set(UUID.randomUUID().toString().take(12))
+                (firebaseSync as? FirebaseResearchSync)?.resetAuthSession()
+            }
+        }
+        refreshLiveCounters()
+    }
 
     init {
         if (exactResearchBuild) {
@@ -398,22 +582,17 @@ class ResearchTelemetryManager(
                 for (signal in exactRowsReady) flushExactRows()
             }
         }
-        initCsvFiles()
         purgeExpiredLocalTraces()
 
-        // 1. Active DHT retention probes are gated strictly by activeProbesEnabled (default FALSE)
-        scope.launch {
-            settingsManager?.activeProbesEnabled?.collect { probesEnabled ->
-                if (probesEnabled) ttlSampler?.start { sessionId } else ttlSampler?.stop()
-            }
+        settingsManager?.addResearchConsentListener(consentListener)
+        // Apply persisted initial state without eagerly initializing Firebase or creating CSV files when all consents are OFF
+        if (prevActiveProbesEnabled) {
+            ttlSampler?.start { sessionId }
         }
-        // 2. Remote upload consent (default FALSE); revoking immediately cancels any active upload
-        scope.launch {
-            settingsManager?.isAnonymousStatsEnabled?.collect { uploadEnabled ->
-                if (uploadEnabled) {
-                    if (firebaseSync.isConfigured()) firebaseSync.ensureAuthenticated()
-                } else {
-                    cancelActiveUpload("Remote upload consent revoked")
+        if (prevRemoteUploadEnabled) {
+            scope.launch {
+                if (isRemoteUploadEnabled && firebaseSync.isConfigured()) {
+                    firebaseSync.ensureAuthenticated()
                 }
             }
         }
@@ -428,13 +607,17 @@ class ResearchTelemetryManager(
                 val isProfiling = resourceProfiler?.isProfiling?.value == true
                 if (isRemoteUploadEnabled && firebaseSync.isSafeToSync(isProfiling) && firebaseSync.isConfigured()) {
                     try {
+                        val capturedEpoch = remoteConsentEpoch.get()
+                        val uploadSessionId = remoteSessionId
                         val payloads = computeChunkedSessionPayloads()
-                        if (isRemoteUploadEnabled) {
+                        if (isRemoteUploadEnabled && remoteConsentEpoch.get() == capturedEpoch) {
                             firebaseSync.syncResearchSessionChunks(
-                                sessionId = sessionId,
+                                sessionId = uploadSessionId,
                                 payloads = payloads,
                                 isManual = false,
-                                isConsentStillValid = { isRemoteUploadEnabled }
+                                isConsentStillValid = {
+                                    isRemoteUploadEnabled && remoteConsentEpoch.get() == capturedEpoch
+                                }
                             )
                         }
                     } catch (_: Exception) {}
@@ -451,7 +634,7 @@ class ResearchTelemetryManager(
     val isOfflineExperimentEnabled: Boolean
         get() = settingsManager?.offlineExperimentEnabled?.value == true
 
-    /** True when full telemetry recording is active (offline closed-group experiment or optional remote upload). */
+    /** True when offline closed-group experiment or optional remote aggregate upload consent is active. */
     val isEnabled: Boolean
         get() = isOfflineExperimentEnabled || isRemoteUploadEnabled
 
@@ -539,7 +722,9 @@ class ResearchTelemetryManager(
     /** Records an offline/disconnected wait interval (ms) for coarse bucketed export. */
     fun recordOfflineDuration(durationMs: Long) {
         if (!isSamplingNetwork || durationMs < 0L) return
-        offlineDurationsMs.add(durationMs)
+        if (isLocalMeasurementEnabled) localPassiveState.offlineDurationsMs.add(durationMs)
+        if (isOfflineExperimentEnabled) offlineExperimentState.offlineDurationsMs.add(durationMs)
+        if (isRemoteUploadEnabled) remoteAggregateState.offlineDurationsMs.add(durationMs)
     }
 
     /** Cancels any in-flight remote telemetry upload immediately (e.g., on consent revocation). */
@@ -547,9 +732,56 @@ class ResearchTelemetryManager(
         activeUploadJob.getAndSet(null)?.cancel(CancellationException(reason))
     }
 
+    private fun resolveAllResearchStorageDirs(): List<File> {
+        val candidates = mutableListOf<File>()
+        val explicitBase = baseDir
+        if (explicitBase != null) {
+            val tel = File(explicitBase, "research_telemetry")
+            candidates.add(tel)
+            candidates.add(File(tel, "exports"))
+            candidates.add(File(explicitBase, "research_exports"))
+            candidates.add(File(explicitBase, "exact_research"))
+        } else if (context != null) {
+            context.getExternalFilesDir(null)?.let { ext ->
+                val tel = File(ext, "research_telemetry")
+                candidates.add(tel)
+                candidates.add(File(tel, "exports"))
+            }
+            context.filesDir?.let { internal ->
+                val tel = File(internal, "research_telemetry")
+                candidates.add(tel)
+                candidates.add(File(tel, "exports"))
+            }
+            context.cacheDir?.let { cache ->
+                candidates.add(File(cache, "research_exports"))
+            }
+            context.noBackupFilesDir?.let { nb ->
+                candidates.add(File(nb, "exact_research"))
+            }
+        } else {
+            val tmpTel = File(File(System.getProperty("java.io.tmpdir") ?: ".", "pqchat_research_telemetry"), "research_telemetry")
+            candidates.add(tmpTel)
+            candidates.add(File(tmpTel, "exports"))
+            candidates.add(File(tmpTel, "exact_research"))
+        }
+        return candidates.distinctBy { runCatching { it.canonicalPath }.getOrDefault(it.absolutePath) }
+    }
+
+    private fun isPurgeableResearchFile(f: File): Boolean {
+        if (!f.isFile) return false
+        val name = f.name
+        return f.extension.equals("csv", ignoreCase = true) ||
+            f.extension.equals("zip", ignoreCase = true) ||
+            name.endsWith(".zip.tmp", ignoreCase = true) ||
+            name == SESSION_MANIFEST_FILENAME ||
+            name == "chunk_manifest.json" ||
+            (name.startsWith("pqchat_privacy_export_") && name.endsWith(".json"))
+    }
+
     /**
-     * Purges raw local trace files older than the configured retention window
-     * (default 7 days) across both telemetryDir and LocalEncryptedResearchStore.
+     * Purges raw local trace files older than the configured retention window (default 7 days)
+     * across `getExternalFilesDir`, `filesDir`, `exports`, `cacheDir/research_exports`,
+     * `exact_research`, and [LocalEncryptedResearchStore] (including rotated CSVs, ZIPs, and manifests).
      */
     fun purgeExpiredLocalTraces(nowMs: Long = clockProvider()): Int {
         val retentionMs = settingsManager?.localTraceRetentionMs?.value
@@ -558,28 +790,83 @@ class ResearchTelemetryManager(
         val cutoffMs = nowMs - retentionMs
         var purged = 0
         synchronized(csvLock) {
-            val base = baseDir ?: context?.filesDir
-            if (base != null) {
-                val dir = File(base, "research_telemetry")
-                if (dir.exists()) {
-                    dir.listFiles { f -> f.isFile && f.extension.equals("csv", ignoreCase = true) }
-                        ?.forEach { file ->
-                            if (file.lastModified() in 1L..cutoffMs && file.delete()) {
-                                purged++
-                            }
+            for (dir in resolveAllResearchStorageDirs()) {
+                if (!dir.exists()) continue
+                dir.listFiles { f -> isPurgeableResearchFile(f) }
+                    ?.forEach { file ->
+                        if (file.lastModified() in 1L..cutoffMs && file.delete()) {
+                            purged++
                         }
-                }
+                    }
             }
-            exactMetricsDir.listFiles { f -> f.isFile && f.extension == "csv" }
-                ?.forEach { file ->
-                    if (file.lastModified() in 1L..cutoffMs && file.delete()) purged++
-                }
         }
-        val localDir = File(baseDir ?: context?.noBackupFilesDir ?: return purged, "local_research")
-        if (localDir.exists()) {
-            purged += localStore.purgeExpiredRawTraces(retentionMs, nowMs)
+        val localBase = baseDir ?: context?.noBackupFilesDir
+        if (localBase != null) {
+            val localDir = File(localBase, "local_research")
+            if (localDir.exists()) {
+                purged += localStore.purgeExpiredRawTraces(retentionMs, nowMs)
+            }
         }
         return purged
+    }
+
+    /** Deletes all offline experiment CSVs, rotated segments, ZIP archives, and manifests and resets offline state. */
+    fun purgeOfflineExperimentData(): Int {
+        var deleted = 0
+        synchronized(csvLock) {
+            for (dir in resolveAllResearchStorageDirs()) {
+                if (!dir.exists() || dir.name == "exact_research") continue
+                dir.listFiles { f -> isPurgeableResearchFile(f) }
+                    ?.forEach { file ->
+                        if (file.delete()) deleted++
+                    }
+            }
+        }
+        libp2pCorrelationLogs.clear()
+        offlineExperimentState.reset(defaultTransportModeName())
+        refreshLiveCounters()
+        return deleted
+    }
+
+    /** Deletes all local passive research store traces and exact lab measurement CSVs and resets local passive state. */
+    fun purgeLocalPassiveData(): Int {
+        var deleted = 0
+        val localBase = baseDir ?: context?.noBackupFilesDir
+        if (localBase != null) {
+            val localDir = File(localBase, "local_research")
+            if (localDir.exists()) {
+                deleted += localStore.clearAll()
+            }
+        }
+        synchronized(csvLock) {
+            if (exactMetricsDir.exists()) {
+                exactMetricsDir.listFiles { f -> isPurgeableResearchFile(f) }
+                    ?.forEach { file ->
+                        if (file.delete()) deleted++
+                    }
+            }
+        }
+        synchronized(exactLock) {
+            exactTotals.clear()
+            exactRows.clear()
+            pendingMediaFallbacks.clear()
+        }
+        localPassiveState.reset(defaultTransportModeName())
+        refreshLiveCounters()
+        return deleted
+    }
+
+    /** Cancels active uploads, rotates remote consent epoch, resets all in-memory states, and deletes all local research files. */
+    fun purgeAllResearchData(): Int {
+        remoteConsentEpoch.incrementAndGet()
+        cancelActiveUpload("All research data purged")
+        remoteAggregateState.reset(defaultTransportModeName())
+        _remoteSessionId.set(UUID.randomUUID().toString().take(12))
+        (firebaseSync as? FirebaseResearchSync)?.resetAuthSession()
+        activeProbeSamplesRecorded.set(0)
+        val deleted = purgeOfflineExperimentData() + purgeLocalPassiveData()
+        refreshLiveCounters()
+        return deleted
     }
 
     /**
@@ -587,39 +874,41 @@ class ResearchTelemetryManager(
      * delivery outcomes, resource costs, and coarse offline duration buckets.
      * Contains ZERO cross-device target/group prefixes and ZERO exact wall-clock timestamps.
      */
-    fun buildPrivacyPreservingExport(): PrivacyPreservingResearchExport {
-        val hw = computeHardwareStats()
+    fun buildPrivacyPreservingExport(): PrivacyPreservingResearchExport = buildPrivacyPreservingExport(privacyExportState())
+
+    private fun buildPrivacyPreservingExport(state: TelemetryMetricsState): PrivacyPreservingResearchExport {
+        val hw = computeHardwareStats(state)
         val retentionHours = (
             settingsManager?.localTraceRetentionMs?.value
                 ?: AppSettingsManager.DEFAULT_LOCAL_TRACE_RETENTION_MS
         ) / (60L * 60L * 1000L)
 
         val e2eLatencies = mutableListOf<Long>()
-        deliveryLatencyByLifecycleMap.values.forEach { q -> e2eLatencies.addAll(q) }
+        state.deliveryLatencyByLifecycleMap.values.forEach { q -> e2eLatencies.addAll(q) }
         if (e2eLatencies.isEmpty()) {
-            e2eLatencies.addAll(rttSamples)
+            e2eLatencies.addAll(state.rttSamples)
         }
 
-        val totalSent = firstSendCount.value
-        val delivered = deliveredAckCount.get() + directDeliveredWithoutTrackerCount.get()
-        val pending = inFlightRepublishes.size
+        val totalSent = state.firstSendCount.get()
+        val delivered = state.deliveredAckCount.get() + state.directDeliveredWithoutTrackerCount.get()
+        val pending = state.inFlightRepublishes.size
         val failed = (totalSent - delivered - pending).coerceAtLeast(0)
 
         return PrivacyPreservingResearchExport(
             schemaVersion = 2,
             exportCohortBucket = "local_aggregate_v2",
-            putLatencyHistogram = LatencyHistogram.fromSamplesMs(putLatencySamples),
-            getLatencyHistogram = LatencyHistogram.fromSamplesMs(getLatencySamples),
+            putLatencyHistogram = LatencyHistogram.fromSamplesMs(state.putLatencySamples),
+            getLatencyHistogram = LatencyHistogram.fromSamplesMs(state.getLatencySamples),
             e2eDeliveryLatencyHistogram = LatencyHistogram.fromSamplesMs(e2eLatencies),
             deliveryOutcomes = DeliveryOutcomeSummary(
                 totalSent = totalSent,
                 deliveredCount = delivered,
                 failedCount = failed,
                 pendingCount = pending,
-                ownRepublishCount = ownRepublishCount.value,
-                crowdRepublishCount = crowdRepublishCount.value,
-                ttlAliveCount = aliveTtlCount.get(),
-                ttlExpiredCount = expiredTtlCount.get()
+                ownRepublishCount = state.ownRepublishCount.get(),
+                crowdRepublishCount = state.crowdRepublishCount.get(),
+                ttlAliveCount = state.aliveTtlCount.get(),
+                ttlExpiredCount = state.expiredTtlCount.get()
             ),
             resourceCosts = ResourceCostSummary(
                 batteryDrainUahPerHour = hw.batteryDrainUahPerHour,
@@ -628,7 +917,7 @@ class ResearchTelemetryManager(
                 udpRxBytesPerHour = hw.udpRxBytesPerHour.toDouble(),
                 localTraceRetentionHours = retentionHours
             ),
-            offlineDurationHistogram = OfflineDurationHistogram.fromDurationsMs(offlineDurationsMs)
+            offlineDurationHistogram = OfflineDurationHistogram.fromDurationsMs(state.offlineDurationsMs)
         )
     }
 
@@ -647,9 +936,6 @@ class ResearchTelemetryManager(
         return outFile
     }
 
-    private val localStore by lazy {
-        LocalEncryptedResearchStore(File(baseDir ?: requireNotNull(context).noBackupFilesDir, "local_research"))
-    }
     /** Observable flag indicating whether a local encrypted-store CSV write failed. */
     val localWriteFailed get() = localStore.writeFailed
 
@@ -757,11 +1043,36 @@ class ResearchTelemetryManager(
         errorCode: String? = null,
         timestampEpochMs: Long = clockProvider()
     ) {
-        if (!isSamplingNetwork) return
+        val localOn = isLocalMeasurementEnabled
+        val probesOn = isActiveProbesEnabled
+        val offlineOn = isOfflineExperimentEnabled
+        val remoteOn = isRemoteUploadEnabled
+        if (!localOn && !probesOn && !offlineOn && !remoteOn) return
+
+        val now = timestampEpochMs
+        // Independent active DHT retention probes tracking (works even if all other 3 consents are OFF)
+        if (probesOn && target.isNotEmpty()) {
+            when (role) {
+                PacketRole.FIRST_SEND -> ttlSampler?.trackPacket(
+                    target = target,
+                    initialPutEpochMs = now,
+                    republishActive = true,
+                    republishMode = RepublishMode.OWN_REPUBLISH
+                )
+
+                PacketRole.CROWD_REPUBLISH -> ttlSampler?.trackPacket(
+                    target = target,
+                    initialPutEpochMs = now,
+                    republishActive = true,
+                    republishMode = RepublishMode.CROWD_REPUBLISH
+                )
+
+                else -> {}
+            }
+        }
+        if (!localOn && !offlineOn && !remoteOn) return
 
         val targetPrefix = CryptoUtils.toHex(target).take(8)
-        val now = timestampEpochMs
-
         val resolvedNetworkType = networkType ?: detectCurrentNetworkType()
         val resolvedPollingState = pollingState ?: (resourceProfiler?.getPollingState() ?: "UNKNOWN")
         val resolvedReplicationK = replicationK ?: (dhtClient?.replicationK ?: 8)
@@ -792,29 +1103,86 @@ class ResearchTelemetryManager(
             errorCode = errorCode
         )
 
-        if (localEnabled) {
+        if (localOn) {
             localStore.record(event)
-            if (isActiveProbesEnabled && !isEnabled && role == PacketRole.FIRST_SEND) {
-                ttlSampler?.trackPacket(target, now)
-            }
+            recordPacketEventIntoState(
+                state = localPassiveState,
+                role = role,
+                target = target,
+                targetPrefix = targetPrefix,
+                now = now,
+                rttMs = rttMs,
+                nodesQueried = nodesQueried,
+                nodesResponded = nodesResponded,
+                resolvedNetworkType = resolvedNetworkType,
+                resolvedPoissonLambda = resolvedPoissonLambda,
+                resolvedBatteryCurrentUa = resolvedBatteryCurrentUa
+            )
         }
-        if (!isEnabled) return
-
-        if (rttMs > 0L && rttSamples.size < 2000) {
-            rttSamples.add(rttMs)
+        if (offlineOn) {
+            recordPacketEventIntoState(
+                state = offlineExperimentState,
+                role = role,
+                target = target,
+                targetPrefix = targetPrefix,
+                now = now,
+                rttMs = rttMs,
+                nodesQueried = nodesQueried,
+                nodesResponded = nodesResponded,
+                resolvedNetworkType = resolvedNetworkType,
+                resolvedPoissonLambda = resolvedPoissonLambda,
+                resolvedBatteryCurrentUa = resolvedBatteryCurrentUa
+            )
+            appendCsvRow(
+                packetEventsCsvFile,
+                PacketTelemetryEvent.CSV_HEADER,
+                event.toCsvRow(),
+                alsoMaster = true,
+                masterRow = event.toMasterCsvRow()
+            )
         }
-
-        if (resolvedPoissonLambda > 0.0 && configuredLambdaSamples.size < 5000) {
-            configuredLambdaSamples.add(resolvedPoissonLambda)
+        if (remoteOn) {
+            recordPacketEventIntoState(
+                state = remoteAggregateState,
+                role = role,
+                target = target,
+                targetPrefix = targetPrefix,
+                now = now,
+                rttMs = rttMs,
+                nodesQueried = nodesQueried,
+                nodesResponded = nodesResponded,
+                resolvedNetworkType = resolvedNetworkType,
+                resolvedPoissonLambda = resolvedPoissonLambda,
+                resolvedBatteryCurrentUa = resolvedBatteryCurrentUa
+            )
         }
-        if (resolvedBatteryCurrentUa != 0L && packetBatteryCurrentSamples.size < 5000) {
-            packetBatteryCurrentSamples.add(now to resolvedBatteryCurrentUa)
+        refreshLiveCounters()
+    }
+
+    private fun recordPacketEventIntoState(
+        state: TelemetryMetricsState,
+        role: PacketRole,
+        target: ByteArray,
+        targetPrefix: String,
+        now: Long,
+        rttMs: Long,
+        nodesQueried: Int,
+        nodesResponded: Int,
+        resolvedNetworkType: String,
+        resolvedPoissonLambda: Double,
+        resolvedBatteryCurrentUa: Long
+    ) {
+        if (rttMs > 0L && state.rttSamples.size < 2000) {
+            state.rttSamples.add(rttMs)
         }
+        if (resolvedPoissonLambda > 0.0 && state.configuredLambdaSamples.size < 5000) {
+            state.configuredLambdaSamples.add(resolvedPoissonLambda)
+        }
+        if (resolvedBatteryCurrentUa != 0L && state.packetBatteryCurrentSamples.size < 5000) {
+            state.packetBatteryCurrentSamples.add(now to resolvedBatteryCurrentUa)
+        }
+        state.packetRoleCounts.computeIfAbsent(role.name) { AtomicInteger(0) }.incrementAndGet()
 
-        // Track distribution of all observed packet roles
-        packetRoleCounts.computeIfAbsent(role.name) { AtomicInteger(0) }.incrementAndGet()
-
-        // 1. Traffic Shaping & Anonymity Efficacy Tracking
         val isOutbound = role in setOf(
             PacketRole.FIRST_SEND,
             PacketRole.GROUP_FAN_OUT,
@@ -827,77 +1195,66 @@ class ResearchTelemetryManager(
             PacketRole.POLL_BATCH_DECOY,
             PacketRole.DECOY_GET
         )
-
         if (isOutbound) {
-            totalOutboundPackets.incrementAndGet()
+            state.totalOutboundPackets.incrementAndGet()
             when (role) {
-                PacketRole.FIRST_SEND, PacketRole.GROUP_FAN_OUT, PacketRole.POLL_BATCH_REAL -> realMsgCount.incrementAndGet()
-                PacketRole.COVER_DUMMY_SENT -> coverDummyCount.incrementAndGet()
-                PacketRole.CROWD_REPUBLISH -> blindRepublishCount.incrementAndGet()
-                PacketRole.DECOY_GET, PacketRole.POLL_BATCH_DECOY -> decoyGetCount.incrementAndGet()
-                PacketRole.TOMBSTONE_SENT -> tombstoneCount.incrementAndGet()
+                PacketRole.FIRST_SEND, PacketRole.GROUP_FAN_OUT, PacketRole.POLL_BATCH_REAL -> state.realMsgCount.incrementAndGet()
+                PacketRole.COVER_DUMMY_SENT -> state.coverDummyCount.incrementAndGet()
+                PacketRole.CROWD_REPUBLISH -> state.blindRepublishCount.incrementAndGet()
+                PacketRole.DECOY_GET, PacketRole.POLL_BATCH_DECOY -> state.decoyGetCount.incrementAndGet()
+                PacketRole.TOMBSTONE_SENT -> state.tombstoneCount.incrementAndGet()
                 else -> {}
             }
-            val prevOutbound = lastOutboundPacketTimestampMs.getAndSet(now)
+            val prevOutbound = state.lastOutboundPacketTimestampMs.getAndSet(now)
             if (prevOutbound > 0L && now >= prevOutbound) {
                 val interval = now - prevOutbound
-                if (outboundIntervalsMs.size < 10_000) {
-                    outboundIntervalsMs.add(interval)
+                if (state.outboundIntervalsMs.size < 10_000) {
+                    state.outboundIntervalsMs.add(interval)
                 }
             }
         }
 
-        // 2. Shannon Entropy of Target Prefixes (256 bins for byte 0 + 16 hex nibble bins)
         if (target.isNotEmpty()) {
-            val firstByte = target[0].toInt() and 0xFF
-            targetPrefixByteCounts.incrementAndGet(firstByte)
-            totalTargetPrefixSamples.incrementAndGet()
-            if (uniqueTargetPrefixes.size < 50_000) {
-                uniqueTargetPrefixes.add(targetPrefix)
+            val entropySrc = state.entropyBytes(target)
+            val entropyHex = CryptoUtils.toHex(entropySrc).take(8)
+            val firstByte = entropySrc[0].toInt() and 0xFF
+            state.targetPrefixByteCounts.incrementAndGet(firstByte)
+            state.totalTargetPrefixSamples.incrementAndGet()
+            if (state.uniqueTargetPrefixes.size < 50_000) {
+                state.uniqueTargetPrefixes.add(entropyHex)
             }
-            for (ch in targetPrefix) {
+            for (ch in entropyHex) {
                 val nibble = ch.digitToIntOrNull(16)
                 if (nibble != null) {
-                    targetNibbleCounts.incrementAndGet(nibble)
-                    totalTargetNibbleSamples.incrementAndGet()
+                    state.targetNibbleCounts.incrementAndGet(nibble)
+                    state.totalTargetNibbleSamples.incrementAndGet()
                 }
             }
         }
 
-        // 3. Node query tracking & Ed25519 signature validation
         if (nodesQueried > 0) {
-            totalEd25519Queries.incrementAndGet()
-            totalEd25519NodesQueried.addAndGet(nodesQueried)
-            totalEd25519NodesValid.addAndGet(nodesResponded.coerceAtLeast(0))
+            state.totalEd25519Queries.incrementAndGet()
+            state.totalEd25519NodesQueried.addAndGet(nodesQueried)
+            state.totalEd25519NodesValid.addAndGet(nodesResponded.coerceAtLeast(0))
         }
 
-        // 4. Physical network RTT distribution
         if (rttMs > 0L) {
-            val netList = networkRttMap.computeIfAbsent(resolvedNetworkType) { ConcurrentLinkedQueue() }
+            val netList = state.networkRttMap.computeIfAbsent(resolvedNetworkType) { ConcurrentLinkedQueue() }
             if (netList.size < 2000) {
                 netList.add(rttMs)
             }
         }
 
-        // Increment live UI counters
-        _eventsCount.value += 1
+        val corrKey = state.correlationKey(targetPrefix)
+        state.eventsCount.incrementAndGet()
         when (role) {
             PacketRole.FIRST_SEND -> {
-                _firstSendCount.value += 1
-                inFlightRepublishes[targetPrefix] = InFlightTracker(targetPrefix, now)
-                if (isActiveProbesEnabled) {
-                    ttlSampler?.trackPacket(
-                        target = target,
-                        initialPutEpochMs = now,
-                        republishActive = true,
-                        republishMode = RepublishMode.OWN_REPUBLISH
-                    )
-                }
+                state.firstSendCount.incrementAndGet()
+                state.inFlightRepublishes[corrKey] = InFlightTracker(corrKey, now)
             }
-
             PacketRole.OWN_REPUBLISH -> {
-                _ownRepublishCount.value += 1
-                val tracker = inFlightRepublishes[targetPrefix]
+                state.ownRepublishCount.incrementAndGet()
+                val tracker = state.inFlightRepublishes[corrKey]
                 if (tracker != null) {
                     val attempt = tracker.republishAttempts.incrementAndGet()
                     if (attempt == 1) {
@@ -905,31 +1262,15 @@ class ResearchTelemetryManager(
                     }
                 }
             }
-
             PacketRole.CROWD_REPUBLISH -> {
-                _crowdRepublishCount.value += 1
-                val tracker = inFlightRepublishes[targetPrefix]
-                if (tracker != null) {
-                    tracker.crowdRelayed = true
-                } else if (isActiveProbesEnabled) {
-                    ttlSampler?.trackPacket(
-                        target = target,
-                        initialPutEpochMs = now,
-                        republishActive = true,
-                        republishMode = RepublishMode.CROWD_REPUBLISH
-                    )
-                }
+                state.crowdRepublishCount.incrementAndGet()
+                state.inFlightRepublishes[corrKey]?.crowdRelayed = true
             }
-
             PacketRole.PACKET_RECEIVED -> {
-                _packetsReceivedCount.value += 1
+                state.packetsReceivedCount.incrementAndGet()
             }
-
             else -> {}
         }
-
-        // Append to local CSV files immediately with automatic rotation
-        appendCsvRow(packetEventsCsvFile, PacketTelemetryEvent.CSV_HEADER, event.toCsvRow(), alsoMaster = true, masterRow = event.toMasterCsvRow())
     }
 
     /**
@@ -956,11 +1297,17 @@ class ResearchTelemetryManager(
      */
     fun recordChunkTransfer(wasResumed: Boolean, wasSuccessful: Boolean) {
         if (!isEnabled) return
-        chunkTransfersTotal.incrementAndGet()
-        if (wasResumed) {
-            chunkTransfersResumed.incrementAndGet()
-            if (wasSuccessful) {
-                chunkTransfersSuccessful.incrementAndGet()
+        val targets = buildList {
+            if (isOfflineExperimentEnabled) add(offlineExperimentState)
+            if (isRemoteUploadEnabled) add(remoteAggregateState)
+        }
+        for (state in targets) {
+            state.chunkTransfersTotal.incrementAndGet()
+            if (wasResumed) {
+                state.chunkTransfersResumed.incrementAndGet()
+                if (wasSuccessful) {
+                    state.chunkTransfersSuccessful.incrementAndGet()
+                }
             }
         }
     }
@@ -977,12 +1324,10 @@ class ResearchTelemetryManager(
         uniqueTargetCount: Int = groupSizeM,
         interleavedCoverCount: Int = 0
     ) {
-        if (!isEnabled) return
-        totalGroupMessagesTracked.incrementAndGet()
-        groupLatencyBySize.computeIfAbsent(groupSizeM) { ConcurrentLinkedQueue() }.add(latencyMs)
-        if (fanOutSkewMs > 0L) {
-            groupDeliverySkews.add(fanOutSkewMs)
-        }
+        val offlineOn = isOfflineExperimentEnabled
+        val remoteOn = isRemoteUploadEnabled
+        if (!offlineOn && !remoteOn) return
+
         val prefix = CryptoUtils.toHex(groupId).take(8)
         val event = GroupTelemetryEvent(
             sessionId = sessionId,
@@ -1005,20 +1350,32 @@ class ResearchTelemetryManager(
         }
         val burstMasking = maxOf(coverRatio, temporalDispersion)
         val maskingCoeff = (decorrelation * (0.5 + 0.5 * burstMasking)).coerceIn(0.0, 1.0)
-        if (groupMaskingRecords.size < 5000) {
-            groupMaskingRecords.add(
-                GroupMaskingRecord(
-                    groupSizeM = groupSizeM,
-                    uniqueTargetCount = uniqueTargetCount,
-                    interleavedCoverCount = interleavedCoverCount,
-                    fanOutSkewMs = fanOutSkewMs,
-                    decorrelationScore = decorrelation,
-                    coverPaddingRatio = coverRatio,
-                    maskingCoefficient = maskingCoeff
-                )
-            )
+        val record = GroupMaskingRecord(
+            groupSizeM = groupSizeM,
+            uniqueTargetCount = uniqueTargetCount,
+            interleavedCoverCount = interleavedCoverCount,
+            fanOutSkewMs = fanOutSkewMs,
+            decorrelationScore = decorrelation,
+            coverPaddingRatio = coverRatio,
+            maskingCoefficient = maskingCoeff
+        )
+        fun apply(state: TelemetryMetricsState) {
+            state.totalGroupMessagesTracked.incrementAndGet()
+            state.groupLatencyBySize.computeIfAbsent(groupSizeM) { ConcurrentLinkedQueue() }.add(latencyMs)
+            if (fanOutSkewMs > 0L) {
+                state.groupDeliverySkews.add(fanOutSkewMs)
+            }
+            if (state.groupMaskingRecords.size < 5000) {
+                state.groupMaskingRecords.add(record)
+            }
         }
-        appendCsvRow(groupEventsCsvFile, GroupTelemetryEvent.CSV_HEADER, event.toCsvRow(), alsoMaster = true, masterRow = event.toMasterCsvRow())
+        if (offlineOn) {
+            apply(offlineExperimentState)
+            appendCsvRow(groupEventsCsvFile, GroupTelemetryEvent.CSV_HEADER, event.toCsvRow(), alsoMaster = true, masterRow = event.toMasterCsvRow())
+        }
+        if (remoteOn) {
+            apply(remoteAggregateState)
+        }
     }
 
     /**
@@ -1030,21 +1387,29 @@ class ResearchTelemetryManager(
         convergenceMs: Long,
         epoch: Long = 1L
     ) {
-        if (!isEnabled) return
-        totalKeyRotationsTracked.incrementAndGet()
-        keyRotationConvergenceList.add(convergenceMs)
-        val prefix = CryptoUtils.toHex(groupId).take(8)
-        val event = GroupTelemetryEvent(
-            sessionId = sessionId,
-            timestampEpochMs = clockProvider(),
-            eventType = "KEY_ROTATION",
-            groupIdPrefix = prefix,
-            groupSizeM = groupSizeM,
-            latencyMs = convergenceMs,
-            keyRotationConvergenceMs = convergenceMs,
-            epoch = epoch
-        )
-        appendCsvRow(groupEventsCsvFile, GroupTelemetryEvent.CSV_HEADER, event.toCsvRow(), alsoMaster = true, masterRow = event.toMasterCsvRow())
+        val offlineOn = isOfflineExperimentEnabled
+        val remoteOn = isRemoteUploadEnabled
+        if (!offlineOn && !remoteOn) return
+        if (offlineOn) {
+            offlineExperimentState.totalKeyRotationsTracked.incrementAndGet()
+            offlineExperimentState.keyRotationConvergenceList.add(convergenceMs)
+            val prefix = CryptoUtils.toHex(groupId).take(8)
+            val event = GroupTelemetryEvent(
+                sessionId = sessionId,
+                timestampEpochMs = clockProvider(),
+                eventType = "KEY_ROTATION",
+                groupIdPrefix = prefix,
+                groupSizeM = groupSizeM,
+                latencyMs = convergenceMs,
+                keyRotationConvergenceMs = convergenceMs,
+                epoch = epoch
+            )
+            appendCsvRow(groupEventsCsvFile, GroupTelemetryEvent.CSV_HEADER, event.toCsvRow(), alsoMaster = true, masterRow = event.toMasterCsvRow())
+        }
+        if (remoteOn) {
+            remoteAggregateState.totalKeyRotationsTracked.incrementAndGet()
+            remoteAggregateState.keyRotationConvergenceList.add(convergenceMs)
+        }
     }
 
     /**
@@ -1054,44 +1419,37 @@ class ResearchTelemetryManager(
         target: ByteArray,
         deliveredEpochMs: Long = clockProvider()
     ) {
-        recordDeliveryAckInternal(target, deliveredEpochMs)
+        val prefix = CryptoUtils.toHex(target).take(8)
+        if (isOfflineExperimentEnabled) {
+            recordDeliveryAckIntoState(offlineExperimentState, prefix, deliveredEpochMs, writeCsv = true)
+        }
+        if (isRemoteUploadEnabled) {
+            recordDeliveryAckIntoState(remoteAggregateState, prefix, deliveredEpochMs, writeCsv = false)
+        }
     }
 
-    private fun recordDeliveryAckInternal(
-        target: ByteArray,
-        deliveredEpochMs: Long = clockProvider()
+    private fun recordDeliveryAckIntoState(
+        state: TelemetryMetricsState,
+        rawPrefix: String,
+        deliveredEpochMs: Long,
+        writeCsv: Boolean
     ): Boolean {
-        if (!isEnabled) return false
-        val prefix = CryptoUtils.toHex(target).take(8)
-        val tracker = inFlightRepublishes.remove(prefix) ?: return false
+        val corrKey = state.correlationKey(rawPrefix)
+        val tracker = state.inFlightRepublishes.remove(corrKey) ?: return false
 
         val latency = (deliveredEpochMs - tracker.initialSentMs).coerceAtLeast(0L)
-        deliveredAckCount.incrementAndGet()
-        totalDeliveredLatencyMs.addAndGet(latency)
+        state.deliveredAckCount.incrementAndGet()
+        state.totalDeliveredLatencyMs.addAndGet(latency)
 
-        val summary = RepublishAnalysisSummary(
-            messagePrefix = prefix,
-            sessionId = sessionId,
-            initialSentEpochMs = tracker.initialSentMs,
-            deliveredEpochMs = deliveredEpochMs,
-            isDelivered = true,
-            totalRepublishes = tracker.republishAttempts.get(),
-            timeToFirstRepublishMs = tracker.timeToFirstRepublishMs,
-            endToEndDeliveryLatencyMs = latency,
-            crowdRelayed = tracker.crowdRelayed,
-            finalStatus = "DELIVERED"
-        )
-
-        appendCsvRow(republishSummaryCsvFile, RepublishAnalysisSummary.CSV_HEADER, summary.toCsvRow(), alsoMaster = true, masterRow = summary.toMasterCsvRow())
         val calEvent = TransportRepublishCalibrationEvent(
-            targetPrefix = prefix,
-            sessionId = sessionId,
+            targetPrefix = if (writeCsv) rawPrefix else "",
+            sessionId = if (writeCsv) sessionId else remoteSessionId,
             transportBackend = tracker.transportBackend,
             republishMode = if (tracker.crowdRelayed) RepublishMode.CROWD_REPUBLISH else RepublishMode.OWN_REPUBLISH,
             configuredRepublishIntervalMs = settingsManager?.intervalRepublishTier1?.value
                 ?: org.pqchat.dht.data.settings.DefaultRepublishConfig.TIER1_INTERVAL,
-            initialSentEpochMs = tracker.initialSentMs,
-            deliveredEpochMs = deliveredEpochMs,
+            initialSentEpochMs = if (writeCsv) tracker.initialSentMs else 0L,
+            deliveredEpochMs = if (writeCsv) deliveredEpochMs else -1L,
             isDelivered = true,
             totalRepublishes = tracker.republishAttempts.get(),
             e2eDeliveryLatencyMs = latency,
@@ -1099,14 +1457,39 @@ class ResearchTelemetryManager(
             replicationK = dhtClient?.replicationK ?: 8,
             finalStatus = "DELIVERED"
         )
-        recordTransportDeliveryMetricsInternal(calEvent)
+        if (writeCsv) {
+            val summary = RepublishAnalysisSummary(
+                messagePrefix = rawPrefix,
+                sessionId = sessionId,
+                initialSentEpochMs = tracker.initialSentMs,
+                deliveredEpochMs = deliveredEpochMs,
+                isDelivered = true,
+                totalRepublishes = tracker.republishAttempts.get(),
+                timeToFirstRepublishMs = tracker.timeToFirstRepublishMs,
+                endToEndDeliveryLatencyMs = latency,
+                crowdRelayed = tracker.crowdRelayed,
+                finalStatus = "DELIVERED"
+            )
+            appendCsvRow(republishSummaryCsvFile, RepublishAnalysisSummary.CSV_HEADER, summary.toCsvRow(), alsoMaster = true, masterRow = summary.toMasterCsvRow())
+        }
+        recordTransportDeliveryMetricsIntoState(state, calEvent, writeCsv = writeCsv)
         return true
     }
 
-    /** Enriches and records a historical DHT [TtlSampleEvent] to local storage, in-memory curves, and CSV logs. */
+    /** Enriches and records a historical DHT [TtlSampleEvent] strictly into consented isolated channels. */
     fun recordTtlSample(sample: TtlSampleEvent) {
-        if (localEnabled) localStore.record(sample)
-        if (!isEnabled) return
+        val localOn = isLocalMeasurementEnabled
+        val probesOn = isActiveProbesEnabled
+        val offlineOn = isOfflineExperimentEnabled
+        val remoteOn = isRemoteUploadEnabled
+        if (probesOn) {
+            activeProbeSamplesRecorded.incrementAndGet()
+        }
+        if (localOn) {
+            localStore.record(sample)
+        }
+        if (!localOn && !offlineOn && !remoteOn) return
+
         val enriched = if (sample.networkType == "UNKNOWN" || sample.pollingState == "UNKNOWN") {
             sample.copy(
                 networkType = if (sample.networkType == "UNKNOWN") detectCurrentNetworkType() else sample.networkType,
@@ -1119,15 +1502,38 @@ class ResearchTelemetryManager(
         } else {
             sample
         }
-        _ttlSamplesCount.value += 1
+
+        if (localOn) {
+            recordTtlSampleIntoState(localPassiveState, enriched, writeCsv = false)
+        }
+        if (offlineOn) {
+            recordTtlSampleIntoState(offlineExperimentState, enriched, writeCsv = true)
+        }
+        if (remoteOn) {
+            val sanitized = enriched.copy(
+                sampleId = "",
+                sessionId = remoteSessionId,
+                timestampEpochMs = 0L,
+                isoTimestamp = "",
+                targetPrefix = "",
+                initialPutEpochMs = 0L
+            )
+            recordTtlSampleIntoState(remoteAggregateState, sanitized, writeCsv = false)
+        }
+        refreshLiveCounters()
+    }
+
+    private fun recordTtlSampleIntoState(state: TelemetryMetricsState, enriched: TtlSampleEvent, writeCsv: Boolean) {
+        state.ttlSamplesCount.incrementAndGet()
         if (enriched.isAlive) {
-            aliveTtlCount.incrementAndGet()
+            state.aliveTtlCount.incrementAndGet()
         } else {
-            expiredTtlCount.incrementAndGet()
+            state.expiredTtlCount.incrementAndGet()
         }
-        if (ttlSamplesHistory.size < 10_000) {
-            ttlSamplesHistory.add(enriched)
+        if (state.ttlSamplesHistory.size < 10_000) {
+            state.ttlSamplesHistory.add(enriched)
         }
+        if (!writeCsv) return
         appendCsvRow(ttlSamplesCsvFile, TtlSampleEvent.CSV_HEADER, enriched.toCsvRow(), alsoMaster = true, masterRow = enriched.toMasterCsvRow())
         if (enriched.confirmedLifespanMinutes != null) {
             val cal = TransportRepublishCalibrationEvent(
@@ -1159,7 +1565,7 @@ class ResearchTelemetryManager(
 
     /**
      * Records a comparative transport operation sample (Mainline BEP-44 vs libp2p Kademlia)
-     * strictly gated behind [isEnabled] opt-in.
+     * strictly gated behind [isEnabled] opt-in and isolated per consent channel.
      */
     fun recordTransportOperation(
         sample: org.pqchat.dht.network.transport.TransportOperationSample
@@ -1179,10 +1585,27 @@ class ResearchTelemetryManager(
                 ))
             }
         }
-        if (!isEnabled) return
+        val offlineOn = isOfflineExperimentEnabled
+        val remoteOn = isRemoteUploadEnabled
+        if (!offlineOn && !remoteOn) return
+
+        if (offlineOn) {
+            recordTransportOperationIntoState(offlineExperimentState, sample, writeCsvAndLogs = true)
+        }
+        if (remoteOn) {
+            recordTransportOperationIntoState(remoteAggregateState, sample, writeCsvAndLogs = false)
+        }
+        refreshLiveCounters()
+    }
+
+    private fun recordTransportOperationIntoState(
+        state: TelemetryMetricsState,
+        sample: org.pqchat.dht.network.transport.TransportOperationSample,
+        writeCsvAndLogs: Boolean
+    ) {
         val backendName = sample.backend.wireName
-        lastObservedTransportMode.set(sample.configuredMode.name)
-        val acc = transportAccumulators.computeIfAbsent(backendName) { PerTransportAccumulator(backendName) }
+        state.lastObservedTransportMode.set(sample.configuredMode.name)
+        val acc = state.transportAccumulators.computeIfAbsent(backendName) { PerTransportAccumulator(backendName) }
 
         acc.totalOps.incrementAndGet()
         val opUpper = sample.operation.uppercase(java.util.Locale.US)
@@ -1192,14 +1615,12 @@ class ResearchTelemetryManager(
                 if (sample.success) acc.getSuccessOps.incrementAndGet()
                 if (sample.rttMs >= 0L && acc.getRttSamples.size < 5000) acc.getRttSamples.add(sample.rttMs)
             }
-
             opUpper.startsWith("REPUBLISH") || sample.republishAttempt > 0 -> {
                 acc.republishOps.incrementAndGet()
                 acc.putOps.incrementAndGet()
                 if (sample.success) acc.putSuccessOps.incrementAndGet()
                 if (sample.rttMs >= 0L && acc.putRttSamples.size < 5000) acc.putRttSamples.add(sample.rttMs)
             }
-
             else -> {
                 acc.putOps.incrementAndGet()
                 if (sample.success) acc.putSuccessOps.incrementAndGet()
@@ -1218,10 +1639,6 @@ class ResearchTelemetryManager(
         if (sample.wasFallback) {
             acc.fallbackTriggeredCount.incrementAndGet()
             if (sample.success) acc.fallbackSuccessCount.incrementAndGet()
-            if (sample.backend == org.pqchat.dht.network.transport.TransportBackend.LIBP2P_KADEMLIA) {
-                val ds = dhtClient as? org.pqchat.dht.network.transport.DualStackDhtClient
-                _transportFailoverCount.value = maxOf(ds?.failoverCount?.value ?: 0, acc.fallbackTriggeredCount.get())
-            }
         }
         if (sample.configuredMode == org.pqchat.dht.network.transport.TransportMode.DUAL_STACK_RACE) {
             acc.raceParticipatedCount.incrementAndGet()
@@ -1235,9 +1652,11 @@ class ResearchTelemetryManager(
         if (sample.lookupHops > 0 && acc.lookupHopsSamples.size < 5000) acc.lookupHopsSamples.add(sample.lookupHops)
 
         if (sample.success && (opUpper == "PUT" || opUpper == "PUT_PRESIGNED")) {
-            inFlightRepublishes[sample.targetPrefix]?.transportBackend = backendName
+            val corrKey = state.correlationKey(sample.targetPrefix)
+            state.inFlightRepublishes[corrKey]?.transportBackend = backendName
         }
 
+        if (!writeCsvAndLogs) return
         val netType = detectCurrentNetworkType()
         val pollState = resourceProfiler?.getPollingState() ?: "UNKNOWN"
         val k = dhtClient?.replicationK ?: 8
@@ -1307,7 +1726,6 @@ class ResearchTelemetryManager(
         while (libp2pCorrelationLogs.size > MAX_LIBP2P_CORRELATION_LOG_ENTRIES) {
             libp2pCorrelationLogs.poll()
         }
-        refreshLiveTransportFlows()
     }
 
     /**
@@ -1333,36 +1751,65 @@ class ResearchTelemetryManager(
                 durationNanos = java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(e2eLatencyMs)
             ))
         }
-        if (!isEnabled) return
+        val offlineOn = isOfflineExperimentEnabled
+        val remoteOn = isRemoteUploadEnabled
+        if (!offlineOn && !remoteOn) return
+
         val now = clockProvider()
         val prefix = CryptoUtils.toHex(target).take(8)
-        val cal = TransportRepublishCalibrationEvent(
-            targetPrefix = prefix,
-            sessionId = sessionId,
-            transportBackend = backend.wireName,
-            republishMode = republishMode,
-            configuredRepublishIntervalMs = configuredIntervalMs,
-            initialSentEpochMs = (now - e2eLatencyMs.coerceAtLeast(0L)).coerceAtLeast(0L),
-            deliveredEpochMs = if (delivered) now else -1L,
-            isDelivered = delivered,
-            totalRepublishes = republishCount,
-            e2eDeliveryLatencyMs = if (delivered) e2eLatencyMs.coerceAtLeast(0L) else 0L,
-            confirmedLifespanMinutes = confirmedLifespanMinutes,
-            finalKAlive = finalKAlive,
-            replicationK = dhtClient?.replicationK ?: 8,
-            finalStatus = finalStatus
-        )
-        recordTransportDeliveryMetricsInternal(cal)
+        if (offlineOn) {
+            val cal = TransportRepublishCalibrationEvent(
+                targetPrefix = prefix,
+                sessionId = sessionId,
+                transportBackend = backend.wireName,
+                republishMode = republishMode,
+                configuredRepublishIntervalMs = configuredIntervalMs,
+                initialSentEpochMs = (now - e2eLatencyMs.coerceAtLeast(0L)).coerceAtLeast(0L),
+                deliveredEpochMs = if (delivered) now else -1L,
+                isDelivered = delivered,
+                totalRepublishes = republishCount,
+                e2eDeliveryLatencyMs = if (delivered) e2eLatencyMs.coerceAtLeast(0L) else 0L,
+                confirmedLifespanMinutes = confirmedLifespanMinutes,
+                finalKAlive = finalKAlive,
+                replicationK = dhtClient?.replicationK ?: 8,
+                finalStatus = finalStatus
+            )
+            recordTransportDeliveryMetricsIntoState(offlineExperimentState, cal, writeCsv = true)
+        }
+        if (remoteOn) {
+            val cal = TransportRepublishCalibrationEvent(
+                targetPrefix = "",
+                sessionId = remoteSessionId,
+                transportBackend = backend.wireName,
+                republishMode = republishMode,
+                configuredRepublishIntervalMs = configuredIntervalMs,
+                initialSentEpochMs = 0L,
+                deliveredEpochMs = -1L,
+                isDelivered = delivered,
+                totalRepublishes = republishCount,
+                e2eDeliveryLatencyMs = if (delivered) e2eLatencyMs.coerceAtLeast(0L) else 0L,
+                confirmedLifespanMinutes = confirmedLifespanMinutes,
+                finalKAlive = finalKAlive,
+                replicationK = dhtClient?.replicationK ?: 8,
+                finalStatus = finalStatus
+            )
+            recordTransportDeliveryMetricsIntoState(remoteAggregateState, cal, writeCsv = false)
+        }
     }
 
     /** Increments the counter tracking recoveries back to the primary Mainline BEP-44 transport after failover. */
     fun recordTransportFailoverRecovery() {
         if (!isEnabled) return
-        transportRecoveryCount.incrementAndGet()
+        if (isOfflineExperimentEnabled) offlineExperimentState.transportRecoveryCount.incrementAndGet()
+        if (isRemoteUploadEnabled) remoteAggregateState.transportRecoveryCount.incrementAndGet()
     }
 
-    private fun recordTransportDeliveryMetricsInternal(cal: TransportRepublishCalibrationEvent) {
-        val acc = transportAccumulators.computeIfAbsent(cal.transportBackend) { PerTransportAccumulator(cal.transportBackend) }
+    private fun recordTransportDeliveryMetricsIntoState(
+        state: TelemetryMetricsState,
+        cal: TransportRepublishCalibrationEvent,
+        writeCsv: Boolean
+    ) {
+        val acc = state.transportAccumulators.computeIfAbsent(cal.transportBackend) { PerTransportAccumulator(cal.transportBackend) }
         acc.e2eDeliveryTotal.incrementAndGet()
         if (cal.isDelivered) {
             acc.e2eDeliverySuccess.incrementAndGet()
@@ -1373,22 +1820,24 @@ class ResearchTelemetryManager(
                 acc.deliveredRepublishCounts.add(cal.totalRepublishes)
             }
         }
-        appendCsvRow(
-            transportRepublishCalibrationCsvFile,
-            TransportRepublishCalibrationEvent.CSV_HEADER,
-            cal.toCsvRow()
-        )
+        if (writeCsv) {
+            appendCsvRow(
+                transportRepublishCalibrationCsvFile,
+                TransportRepublishCalibrationEvent.CSV_HEADER,
+                cal.toCsvRow()
+            )
+        }
     }
 
-    private fun refreshLiveTransportFlows() {
-        transportAccumulators["MAINLINE_BEP44"]?.let { m ->
+    private fun refreshLiveTransportFlows(state: TelemetryMetricsState = activeStatsState()) {
+        state.transportAccumulators["MAINLINE_BEP44"]?.let { m ->
             val total = m.totalOps.get()
             _mainlineOpsCount.value = total
             _mainlineSuccessRatePct.value = if (total > 0) (m.successfulOps.get().toDouble() / total * 100.0) else 0.0
             val rtts = m.putRttSamples.toList() + m.getRttSamples.toList()
             _mainlineAvgRttMs.value = if (rtts.isNotEmpty()) rtts.average() else 0.0
         }
-        transportAccumulators["LIBP2P_KADEMLIA"]?.let { l ->
+        state.transportAccumulators["LIBP2P_KADEMLIA"]?.let { l ->
             val total = l.totalOps.get()
             _libp2pOpsCount.value = total
             _libp2pSuccessRatePct.value = if (total > 0) (l.successfulOps.get().toDouble() / total * 100.0) else 0.0
@@ -1431,7 +1880,11 @@ class ResearchTelemetryManager(
         pollingState: String = resourceProfiler?.getPollingState() ?: "UNKNOWN",
         isScreenOn: Boolean = true
     ) {
-        if (!isSamplingNetwork) return
+        val localOn = isLocalMeasurementEnabled
+        val offlineOn = isOfflineExperimentEnabled
+        val remoteOn = isRemoteUploadEnabled
+        if (!localOn && !offlineOn && !remoteOn) return
+
         val event = TrafficIntervalEvent(
             sessionId = sessionId,
             timestampEpochMs = clockProvider(),
@@ -1443,17 +1896,27 @@ class ResearchTelemetryManager(
             pollingState = pollingState,
             isScreenOn = isScreenOn
         )
-        if (localEnabled) localStore.record(event)
-        if (!isEnabled) return
-        theoreticalDelaysMs.add(scheduledDelayMs)
-        if (actualDelayMs >= 0L && actualTrafficDelaysMs.size < 10_000) {
-            actualTrafficDelaysMs.add(actualDelayMs)
+        fun apply(state: TelemetryMetricsState) {
+            state.theoreticalDelaysMs.add(scheduledDelayMs)
+            if (actualDelayMs >= 0L && state.actualTrafficDelaysMs.size < 10_000) {
+                state.actualTrafficDelaysMs.add(actualDelayMs)
+            }
+            if (poissonLambda > 0.0 && state.configuredLambdaSamples.size < 5000) {
+                state.configuredLambdaSamples.add(poissonLambda)
+            }
+            state.wakeUpJittersMs.add(wakeUpJitterMs)
         }
-        if (poissonLambda > 0.0 && configuredLambdaSamples.size < 5000) {
-            configuredLambdaSamples.add(poissonLambda)
+        if (localOn) {
+            localStore.record(event)
+            apply(localPassiveState)
         }
-        wakeUpJittersMs.add(wakeUpJitterMs)
-        appendCsvRow(trafficIntervalsCsvFile, TrafficIntervalEvent.CSV_HEADER, event.toCsvRow())
+        if (offlineOn) {
+            apply(offlineExperimentState)
+            appendCsvRow(trafficIntervalsCsvFile, TrafficIntervalEvent.CSV_HEADER, event.toCsvRow())
+        }
+        if (remoteOn) {
+            apply(remoteAggregateState)
+        }
     }
 
     /**
@@ -1470,43 +1933,52 @@ class ResearchTelemetryManager(
         fastTerminated: Boolean = false,
         subnets24: List<String> = emptyList()
     ) {
-        if (!isEnabled) return
-        val targetPrefix = CryptoUtils.toHex(target).take(8)
-        if (operation.equals("PUT", ignoreCase = true)) {
-            if (rttMs > 0L) putLatencySamples.add(rttMs)
-        } else {
-            if (rttMs > 0L) getLatencySamples.add(rttMs)
-        }
-        if (nodesQueried > 0) {
-            queriedNodesList.add(nodesQueried)
-        }
-        totalKrpcTimeouts.addAndGet(timeouts)
-        totalDhtOps.incrementAndGet()
-        if (preWarmingHit) totalPreWarmingHits.incrementAndGet()
-        totalPreWarmingAttempts.incrementAndGet()
-        if (fastTerminated) totalFastTerminatedOps.incrementAndGet()
+        val offlineOn = isOfflineExperimentEnabled
+        val remoteOn = isRemoteUploadEnabled
+        if (!offlineOn && !remoteOn) return
 
-        for (subnet in subnets24) {
-            if (subnet.isNotBlank()) {
-                subnet24Counts.computeIfAbsent(subnet) { AtomicInteger(0) }.incrementAndGet()
-                totalSubnetSamples.incrementAndGet()
+        fun apply(state: TelemetryMetricsState) {
+            if (operation.equals("PUT", ignoreCase = true)) {
+                if (rttMs > 0L) state.putLatencySamples.add(rttMs)
+            } else {
+                if (rttMs > 0L) state.getLatencySamples.add(rttMs)
+            }
+            if (nodesQueried > 0) {
+                state.queriedNodesList.add(nodesQueried)
+            }
+            state.totalKrpcTimeouts.addAndGet(timeouts)
+            state.totalDhtOps.incrementAndGet()
+            if (preWarmingHit) state.totalPreWarmingHits.incrementAndGet()
+            state.totalPreWarmingAttempts.incrementAndGet()
+            if (fastTerminated) state.totalFastTerminatedOps.incrementAndGet()
+            for (subnet in subnets24) {
+                if (subnet.isNotBlank()) {
+                    state.subnet24Counts.computeIfAbsent(subnet) { AtomicInteger(0) }.incrementAndGet()
+                    state.totalSubnetSamples.incrementAndGet()
+                }
             }
         }
-
-        val event = DhtConvergenceEvent(
-            sessionId = sessionId,
-            timestampEpochMs = clockProvider(),
-            operation = operation,
-            targetPrefix = targetPrefix,
-            rttMs = rttMs,
-            nodesQueried = nodesQueried,
-            nodesResponded = nodesResponded,
-            timeouts = timeouts,
-            preWarmingHit = preWarmingHit,
-            fastTerminated = fastTerminated,
-            uniqueSubnets24Count = subnets24.distinct().size
-        )
-        appendCsvRow(kademliaConvergenceCsvFile, DhtConvergenceEvent.CSV_HEADER, event.toCsvRow())
+        if (offlineOn) {
+            apply(offlineExperimentState)
+            val targetPrefix = CryptoUtils.toHex(target).take(8)
+            val event = DhtConvergenceEvent(
+                sessionId = sessionId,
+                timestampEpochMs = clockProvider(),
+                operation = operation,
+                targetPrefix = targetPrefix,
+                rttMs = rttMs,
+                nodesQueried = nodesQueried,
+                nodesResponded = nodesResponded,
+                timeouts = timeouts,
+                preWarmingHit = preWarmingHit,
+                fastTerminated = fastTerminated,
+                uniqueSubnets24Count = subnets24.distinct().size
+            )
+            appendCsvRow(kademliaConvergenceCsvFile, DhtConvergenceEvent.CSV_HEADER, event.toCsvRow())
+        }
+        if (remoteOn) {
+            apply(remoteAggregateState)
+        }
     }
 
     /**
@@ -1518,11 +1990,24 @@ class ResearchTelemetryManager(
         lifecycleState: String = resourceProfiler?.getPollingState() ?: "UNKNOWN",
         networkType: String = detectCurrentNetworkType()
     ) {
-        if (!isEnabled) return
-        deliveryLatencyByLifecycleMap.computeIfAbsent(lifecycleState) { ConcurrentLinkedQueue() }.add(latencyMs)
-        deliveryLatencyByTransportMap.computeIfAbsent(networkType) { ConcurrentLinkedQueue() }.add(latencyMs)
-        if (!recordDeliveryAckInternal(target)) {
-            directDeliveredWithoutTrackerCount.incrementAndGet()
+        val offlineOn = isOfflineExperimentEnabled
+        val remoteOn = isRemoteUploadEnabled
+        if (!offlineOn && !remoteOn) return
+        val rawPrefix = CryptoUtils.toHex(target).take(8)
+        val now = clockProvider()
+        if (offlineOn) {
+            offlineExperimentState.deliveryLatencyByLifecycleMap.computeIfAbsent(lifecycleState) { ConcurrentLinkedQueue() }.add(latencyMs)
+            offlineExperimentState.deliveryLatencyByTransportMap.computeIfAbsent(networkType) { ConcurrentLinkedQueue() }.add(latencyMs)
+            if (!recordDeliveryAckIntoState(offlineExperimentState, rawPrefix, now, writeCsv = true)) {
+                offlineExperimentState.directDeliveredWithoutTrackerCount.incrementAndGet()
+            }
+        }
+        if (remoteOn) {
+            remoteAggregateState.deliveryLatencyByLifecycleMap.computeIfAbsent(lifecycleState) { ConcurrentLinkedQueue() }.add(latencyMs)
+            remoteAggregateState.deliveryLatencyByTransportMap.computeIfAbsent(networkType) { ConcurrentLinkedQueue() }.add(latencyMs)
+            if (!recordDeliveryAckIntoState(remoteAggregateState, rawPrefix, now, writeCsv = false)) {
+                remoteAggregateState.directDeliveredWithoutTrackerCount.incrementAndGet()
+            }
         }
     }
 
@@ -1535,7 +2020,12 @@ class ResearchTelemetryManager(
         lifecycleState: String = resourceProfiler?.getPollingState() ?: "UNKNOWN"
     ) {
         if (!isEnabled) return
-        coverAckLatencyByLifecycleMap.computeIfAbsent(lifecycleState) { ConcurrentLinkedQueue() }.add(latencyMs)
+        if (isOfflineExperimentEnabled) {
+            offlineExperimentState.coverAckLatencyByLifecycleMap.computeIfAbsent(lifecycleState) { ConcurrentLinkedQueue() }.add(latencyMs)
+        }
+        if (isRemoteUploadEnabled) {
+            remoteAggregateState.coverAckLatencyByLifecycleMap.computeIfAbsent(lifecycleState) { ConcurrentLinkedQueue() }.add(latencyMs)
+        }
         recordPacketEvent(
             role = PacketRole.COVER_ACK_RECEIVED,
             target = target,
@@ -1549,7 +2039,8 @@ class ResearchTelemetryManager(
      */
     fun recordPqcRekeyDuration(durationMs: Long) {
         if (!isEnabled) return
-        pqcRekeyDurationsMs.add(durationMs)
+        if (isOfflineExperimentEnabled) offlineExperimentState.pqcRekeyDurationsMs.add(durationMs)
+        if (isRemoteUploadEnabled) remoteAggregateState.pqcRekeyDurationsMs.add(durationMs)
     }
 
     /**
@@ -1557,7 +2048,8 @@ class ResearchTelemetryManager(
      */
     fun recordGroupKeyRotationDuration(durationMs: Long) {
         if (!isEnabled) return
-        groupRotationDurationsMs.add(durationMs)
+        if (isOfflineExperimentEnabled) offlineExperimentState.groupRotationDurationsMs.add(durationMs)
+        if (isRemoteUploadEnabled) remoteAggregateState.groupRotationDurationsMs.add(durationMs)
     }
 
     /**
@@ -1569,28 +2061,39 @@ class ResearchTelemetryManager(
         details: String = "",
         mitigated: Boolean = true
     ) {
-        if (!isEnabled) return
-        when (anomalyType.uppercase(java.util.Locale.US)) {
-            "BAD_ED25519_SIG", "INVALID_SIGNATURE", "BAD_SIGNATURE" -> badEd25519SigCount.incrementAndGet()
-            "BAD_AEAD_TAG", "AEAD_BAD_TAG", "INVALID_TAG" -> badAeadTagCount.incrementAndGet()
-            "SEQ_ROLLBACK", "SEQUENCE_ROLLBACK", "ROLLBACK_ATTEMPT", "TOMBSTONE_SLOT_DETECTED", "TOMBSTONE_DETECTED" -> seqRollbackCount.incrementAndGet()
-            "BITMAP_DUPLICATE", "SLIDING_WINDOW_DUPLICATE", "REPLAY_ATTACK", "REPLAY_ATTACK_ATTEMPT", "REPLAY_ATTEMPT" -> slidingWindowDuplicateCount.incrementAndGet()
-            "BLOCKED_TOR_LEAK", "TOR_COLD_START_LEAK", "IP_LEAK_PREVENTED" -> blockedTorColdStartLeaksCount.incrementAndGet()
-            else -> otherAnomalyCount.incrementAndGet()
+        val offlineOn = isOfflineExperimentEnabled
+        val remoteOn = isRemoteUploadEnabled
+        if (!offlineOn && !remoteOn) return
+        fun apply(state: TelemetryMetricsState) {
+            when (anomalyType.uppercase(java.util.Locale.US)) {
+                "BAD_ED25519_SIG", "INVALID_SIGNATURE", "BAD_SIGNATURE" -> state.badEd25519SigCount.incrementAndGet()
+                "BAD_AEAD_TAG", "AEAD_BAD_TAG", "INVALID_TAG" -> state.badAeadTagCount.incrementAndGet()
+                "SEQ_ROLLBACK", "SEQUENCE_ROLLBACK", "ROLLBACK_ATTEMPT", "TOMBSTONE_SLOT_DETECTED", "TOMBSTONE_DETECTED" -> state.seqRollbackCount.incrementAndGet()
+                "BITMAP_DUPLICATE", "SLIDING_WINDOW_DUPLICATE", "REPLAY_ATTACK", "REPLAY_ATTACK_ATTEMPT", "REPLAY_ATTEMPT" -> state.slidingWindowDuplicateCount.incrementAndGet()
+                "BLOCKED_TOR_LEAK", "TOR_COLD_START_LEAK", "IP_LEAK_PREVENTED" -> state.blockedTorColdStartLeaksCount.incrementAndGet()
+                else -> state.otherAnomalyCount.incrementAndGet()
+            }
         }
-        val targetPrefix = if (target != null && target.isNotEmpty()) CryptoUtils.toHex(target).take(8) else "00000000"
-        val event = AdversarialTelemetryEvent(
-            sessionId = sessionId,
-            timestampEpochMs = clockProvider(),
-            anomalyType = anomalyType,
-            targetPrefix = targetPrefix,
-            details = details,
-            mitigated = mitigated
-        )
-        appendCsvRow(adversarialEventsCsvFile, AdversarialTelemetryEvent.CSV_HEADER, event.toCsvRow())
+        if (offlineOn) {
+            apply(offlineExperimentState)
+            val targetPrefix = if (target != null && target.isNotEmpty()) CryptoUtils.toHex(target).take(8) else "00000000"
+            val event = AdversarialTelemetryEvent(
+                sessionId = sessionId,
+                timestampEpochMs = clockProvider(),
+                anomalyType = anomalyType,
+                targetPrefix = targetPrefix,
+                details = details,
+                mitigated = mitigated
+            )
+            appendCsvRow(adversarialEventsCsvFile, AdversarialTelemetryEvent.CSV_HEADER, event.toCsvRow())
+        }
+        if (remoteOn) {
+            apply(remoteAggregateState)
+        }
     }
 
     private fun rotateCsvIfNeededLocked(file: File, header: String, incomingRowBytes: Int) {
+        file.parentFile?.let { if (!it.exists()) it.mkdirs() }
         if (!file.exists()) {
             file.writeText(header + "\n", Charsets.UTF_8)
             return
@@ -1783,15 +2286,17 @@ class ResearchTelemetryManager(
     }
 
     /** Computes empirical Poisson traffic-shaping, goodness-of-fit, and target entropy statistics. */
-    fun computeTrafficShapingStats(): TrafficShapingStats {
-        val intervals = outboundIntervalsMs.toList().ifEmpty { actualTrafficDelaysMs.toList() }
+    fun computeTrafficShapingStats(): TrafficShapingStats = computeTrafficShapingStats(activeStatsState())
+
+    private fun computeTrafficShapingStats(state: TelemetryMetricsState): TrafficShapingStats {
+        val intervals = state.outboundIntervalsMs.toList().ifEmpty { state.actualTrafficDelaysMs.toList() }
         val count = intervals.size
-        val totalOut = totalOutboundPackets.get()
-        val realCount = realMsgCount.get()
-        val dummyCount = coverDummyCount.get()
-        val blindCount = blindRepublishCount.get()
-        val decoyCount = decoyGetCount.get()
-        val tombCount = tombstoneCount.get()
+        val totalOut = state.totalOutboundPackets.get()
+        val realCount = state.realMsgCount.get()
+        val dummyCount = state.coverDummyCount.get()
+        val blindCount = state.blindRepublishCount.get()
+        val decoyCount = state.decoyGetCount.get()
+        val tombCount = state.tombstoneCount.get()
 
         val realPct = if (totalOut > 0) (realCount.toDouble() / totalOut * 100.0) else 0.0
         val dummyPct = if (totalOut > 0) (dummyCount.toDouble() / totalOut * 100.0) else 0.0
@@ -1799,11 +2304,11 @@ class ResearchTelemetryManager(
         val decoyPct = if (totalOut > 0) (decoyCount.toDouble() / totalOut * 100.0) else 0.0
         val tombPct = if (totalOut > 0) (tombCount.toDouble() / totalOut * 100.0) else 0.0
 
-        val theoMeanMs = if (theoreticalDelaysMs.isNotEmpty()) theoreticalDelaysMs.average() else 0.0
-        val jitterMeanMs = if (wakeUpJittersMs.isNotEmpty()) wakeUpJittersMs.average() else 0.0
-        val jitterMaxMs = wakeUpJittersMs.maxOrNull() ?: 0L
+        val theoMeanMs = if (state.theoreticalDelaysMs.isNotEmpty()) state.theoreticalDelaysMs.average() else 0.0
+        val jitterMeanMs = if (state.wakeUpJittersMs.isNotEmpty()) state.wakeUpJittersMs.average() else 0.0
+        val jitterMaxMs = state.wakeUpJittersMs.maxOrNull() ?: 0L
 
-        val roleDist = packetRoleCounts.mapValues { it.value.get() }
+        val roleDist = state.packetRoleCounts.mapValues { it.value.get() }
         var shannonRoleEntropy = 0.0
         if (totalOut > 0) {
             for ((_, c) in roleDist) {
@@ -1815,11 +2320,11 @@ class ResearchTelemetryManager(
         }
 
         // Target Prefix Shannon Entropy (256-bin byte 0 and 16-bin nibble entropy)
-        val totalPrefixes = totalTargetPrefixSamples.get()
+        val totalPrefixes = state.totalTargetPrefixSamples.get()
         var entropyBits = 0.0
         if (totalPrefixes > 0) {
             for (i in 0 until 256) {
-                val c = targetPrefixByteCounts.get(i)
+                val c = state.targetPrefixByteCounts.get(i)
                 if (c > 0) {
                     val p = c.toDouble() / totalPrefixes
                     entropyBits -= p * (kotlin.math.ln(p) / kotlin.math.ln(2.0))
@@ -1828,11 +2333,11 @@ class ResearchTelemetryManager(
         }
         val entropyNormalized = (entropyBits / 8.0) * 100.0
 
-        val totalNibbles = totalTargetNibbleSamples.get()
+        val totalNibbles = state.totalTargetNibbleSamples.get()
         var nibbleEntropyBits = 0.0
         if (totalNibbles > 0) {
             for (i in 0 until 16) {
-                val c = targetNibbleCounts.get(i)
+                val c = state.targetNibbleCounts.get(i)
                 if (c > 0) {
                     val p = c.toDouble() / totalNibbles
                     nibbleEntropyBits -= p * (kotlin.math.ln(p) / kotlin.math.ln(2.0))
@@ -1840,7 +2345,7 @@ class ResearchTelemetryManager(
             }
         }
         val nibbleEntropyNormalized = (nibbleEntropyBits / 4.0) * 100.0
-        val uniquePrefixes = uniqueTargetPrefixes.size
+        val uniquePrefixes = state.uniqueTargetPrefixes.size
         val targetUniqueRatio = if (totalPrefixes > 0) uniquePrefixes.toDouble() / totalPrefixes.toDouble() else 0.0
 
         if (count == 0) {
@@ -1911,10 +2416,10 @@ class ResearchTelemetryManager(
 
         val ksPValue = computeKolmogorovSmirnovPValue(ksD, count)
         val klNats = computeExponentialKlDivergenceNats(intervalsSec)
-        val configuredLambda = if (configuredLambdaSamples.isNotEmpty()) {
-            configuredLambdaSamples.average().takeIf { it > 0.0 }
+        val configuredLambda = if (state.configuredLambdaSamples.isNotEmpty()) {
+            state.configuredLambdaSamples.average().takeIf { it > 0.0 }
         } else null
-        val klConfiguredNats = if (configuredLambda != null && theoreticalDelaysMs.isNotEmpty()) {
+        val klConfiguredNats = if (configuredLambda != null && state.theoreticalDelaysMs.isNotEmpty()) {
             computeExponentialKlDivergenceNats(intervalsSec, referenceLambda = configuredLambda)
         } else {
             klNats
@@ -1960,9 +2465,11 @@ class ResearchTelemetryManager(
     }
 
     /** Computes DHT PUT/GET latency percentiles, convergence averages, and retention curve statistics. */
-    fun computeDhtConvergenceStats(): DhtRetentionAndConvergenceStats {
-        val puts = putLatencySamples.toList().sorted()
-        val gets = getLatencySamples.toList().sorted()
+    fun computeDhtConvergenceStats(): DhtRetentionAndConvergenceStats = computeDhtConvergenceStats(activeStatsState())
+
+    private fun computeDhtConvergenceStats(state: TelemetryMetricsState): DhtRetentionAndConvergenceStats {
+        val puts = state.putLatencySamples.toList().sorted()
+        val gets = state.getLatencySamples.toList().sorted()
 
         fun percentiles(list: List<Long>): List<Long> {
             if (list.isEmpty()) return listOf(0L, 0L, 0L, 0L)
@@ -1977,31 +2484,31 @@ class ResearchTelemetryManager(
         val putPct = percentiles(puts)
         val getPct = percentiles(gets)
 
-        val queriedNodes = queriedNodesList.toList()
+        val queriedNodes = state.queriedNodesList.toList()
         val avgNodes = if (queriedNodes.isNotEmpty()) queriedNodes.average() else 0.0
-        val totalOps = totalDhtOps.get()
-        val timeouts = totalKrpcTimeouts.get()
+        val totalOps = state.totalDhtOps.get()
+        val timeouts = state.totalKrpcTimeouts.get()
         val timeoutRate = if (totalOps > 0) (timeouts.toDouble() / totalOps * 100.0) else 0.0
 
-        val ttlSamples = ttlSamplesHistory.toList()
+        val ttlSamples = state.ttlSamplesHistory.toList()
         val replicaSurvival = if (ttlSamples.isNotEmpty()) {
             ttlSamples.map { it.replicaSurvivalRatio }.average()
         } else {
-            val ttlAlive = aliveTtlCount.get()
-            val ttlTotal = ttlAlive + expiredTtlCount.get()
+            val ttlAlive = state.aliveTtlCount.get()
+            val ttlTotal = ttlAlive + state.expiredTtlCount.get()
             if (ttlTotal > 0) (ttlAlive.toDouble() / ttlTotal) else 0.0
         }
 
-        val preAttempts = totalPreWarmingAttempts.get()
-        val preHits = totalPreWarmingHits.get()
+        val preAttempts = state.totalPreWarmingAttempts.get()
+        val preHits = state.totalPreWarmingHits.get()
         val preWarmingHitRate = if (preAttempts > 0) (preHits.toDouble() / preAttempts * 100.0) else 0.0
 
-        val fastTermSavings = if (totalOps > 0) (totalFastTerminatedOps.get().toDouble() / totalOps * 100.0) else 0.0
+        val fastTermSavings = if (totalOps > 0) (state.totalFastTerminatedOps.get().toDouble() / totalOps * 100.0) else 0.0
 
-        val totalSubnets = totalSubnetSamples.get()
+        val totalSubnets = state.totalSubnetSamples.get()
         var subnetEntropy = 0.0
         if (totalSubnets > 0) {
-            for ((_, cnt) in subnet24Counts) {
+            for ((_, cnt) in state.subnet24Counts) {
                 val c = cnt.get()
                 if (c > 0) {
                     val p = c.toDouble() / totalSubnets
@@ -2010,8 +2517,8 @@ class ResearchTelemetryManager(
             }
         }
 
-        val decayCurve = computeRetentionCurveStats().map { it.toMap() }
-        val modeSurvival = computeReplicaSurvivalByMode().map { it.toMap() }
+        val decayCurve = computeRetentionCurveStats(state).map { it.toMap() }
+        val modeSurvival = computeReplicaSurvivalByMode(state).map { it.toMap() }
 
         return DhtRetentionAndConvergenceStats(
             putLatencyP50Ms = putPct[0],
@@ -2034,17 +2541,19 @@ class ResearchTelemetryManager(
     }
 
     /** Computes end-to-end delivery latency averages and PQC/group rekey duration metrics. */
-    fun computeE2eDeliveryStats(): EndToEndDeliveryAndRekeyStats {
+    fun computeE2eDeliveryStats(): EndToEndDeliveryAndRekeyStats = computeE2eDeliveryStats(activeStatsState())
+
+    private fun computeE2eDeliveryStats(state: TelemetryMetricsState): EndToEndDeliveryAndRekeyStats {
         val deliveryByLifecycle = mutableMapOf<String, Double>()
-        for ((state, samples) in deliveryLatencyByLifecycleMap) {
+        for ((lifecycle, samples) in state.deliveryLatencyByLifecycleMap) {
             val list = samples.toList()
             if (list.isNotEmpty()) {
-                deliveryByLifecycle[state] = list.average()
+                deliveryByLifecycle[lifecycle] = list.average()
             }
         }
 
         val deliveryByTransport = mutableMapOf<String, Double>()
-        for ((transport, samples) in deliveryLatencyByTransportMap) {
+        for ((transport, samples) in state.deliveryLatencyByTransportMap) {
             val list = samples.toList()
             if (list.isNotEmpty()) {
                 deliveryByTransport[transport] = list.average()
@@ -2052,17 +2561,17 @@ class ResearchTelemetryManager(
         }
 
         val coverAckByLifecycle = mutableMapOf<String, Double>()
-        for ((state, samples) in coverAckLatencyByLifecycleMap) {
+        for ((lifecycle, samples) in state.coverAckLatencyByLifecycleMap) {
             val list = samples.toList()
             if (list.isNotEmpty()) {
-                coverAckByLifecycle[state] = list.average()
+                coverAckByLifecycle[lifecycle] = list.average()
             }
         }
 
-        val pqcRekeys = pqcRekeyDurationsMs.toList()
+        val pqcRekeys = state.pqcRekeyDurationsMs.toList()
         val avgPqcRekey = if (pqcRekeys.isNotEmpty()) pqcRekeys.average() else 0.0
 
-        val groupRotations = groupRotationDurationsMs.toList()
+        val groupRotations = state.groupRotationDurationsMs.toList()
         val avgGroupRotation = if (groupRotations.isNotEmpty()) groupRotations.average() else 0.0
 
         return EndToEndDeliveryAndRekeyStats(
@@ -2077,13 +2586,15 @@ class ResearchTelemetryManager(
     }
 
     /** Computes aggregate counters of mitigated adversarial and protocol anomaly events. */
-    fun computeAdversarialStats(): AdversarialAnomalyStats {
-        val badSig = badEd25519SigCount.get()
-        val badTag = badAeadTagCount.get()
-        val seqRoll = seqRollbackCount.get()
-        val duplicates = slidingWindowDuplicateCount.get()
-        val torLeaks = blockedTorColdStartLeaksCount.get()
-        val other = otherAnomalyCount.get()
+    fun computeAdversarialStats(): AdversarialAnomalyStats = computeAdversarialStats(activeStatsState())
+
+    private fun computeAdversarialStats(state: TelemetryMetricsState): AdversarialAnomalyStats {
+        val badSig = state.badEd25519SigCount.get()
+        val badTag = state.badAeadTagCount.get()
+        val seqRoll = state.seqRollbackCount.get()
+        val duplicates = state.slidingWindowDuplicateCount.get()
+        val torLeaks = state.blockedTorColdStartLeaksCount.get()
+        val other = state.otherAnomalyCount.get()
         val total = badSig + badTag + seqRoll + duplicates + torLeaks + other
 
         return AdversarialAnomalyStats(
@@ -2097,7 +2608,9 @@ class ResearchTelemetryManager(
     }
 
     /** Computes battery drain, energy-per-message overhead, RAM PSS, and UDP byte rate statistics. */
-    fun computeHardwareStats(): HardwareBatteryStats {
+    fun computeHardwareStats(): HardwareBatteryStats = computeHardwareStats(activeStatsState())
+
+    private fun computeHardwareStats(state: TelemetryMetricsState): HardwareBatteryStats {
         val profiler = resourceProfiler
         val samples = profiler?.samples ?: emptyList()
 
@@ -2149,7 +2662,7 @@ class ResearchTelemetryManager(
                 )
             }
         } else {
-            val currentSamples = packetBatteryCurrentSamples.toList()
+            val currentSamples = state.packetBatteryCurrentSamples.toList()
             if (currentSamples.size >= 2) {
                 val minTs = currentSamples.minOf { it.first }
                 val maxTs = currentSamples.maxOf { it.first }
@@ -2163,8 +2676,8 @@ class ResearchTelemetryManager(
             }
         }
 
-        val deliveredRealCount = deliveredAckCount.get() + directDeliveredWithoutTrackerCount.get()
-        val sentRealCount = firstSendCount.value
+        val deliveredRealCount = state.deliveredAckCount.get() + state.directDeliveredWithoutTrackerCount.get()
+        val sentRealCount = state.firstSendCount.get()
         val energyPerDeliveredMsg = if (deliveredRealCount > 0) totalEnergyDrainUah / deliveredRealCount.toDouble() else 0.0
         val energyPerSentMsg = if (sentRealCount > 0) totalEnergyDrainUah / sentRealCount.toDouble() else 0.0
 
@@ -2195,9 +2708,11 @@ class ResearchTelemetryManager(
     }
 
     /** Computes min, average, and percentile RTT statistics partitioned by physical or tunnel network type. */
-    fun computeNetworkRttStats(): List<NetworkTypeRttStats> {
+    fun computeNetworkRttStats(): List<NetworkTypeRttStats> = computeNetworkRttStats(activeStatsState())
+
+    private fun computeNetworkRttStats(state: TelemetryMetricsState): List<NetworkTypeRttStats> {
         val result = mutableListOf<NetworkTypeRttStats>()
-        for ((netType, queue) in networkRttMap) {
+        for ((netType, queue) in state.networkRttMap) {
             val samples = queue.toList().sorted()
             if (samples.isEmpty()) continue
             val count = samples.size
@@ -2224,10 +2739,12 @@ class ResearchTelemetryManager(
     }
 
     /** Computes multi-chunk transfer resumption counts and success percentage. */
-    fun computeChunkResumptionStats(): ChunkResumptionStats {
-        val total = chunkTransfersTotal.get()
-        val resumed = chunkTransfersResumed.get()
-        val success = chunkTransfersSuccessful.get()
+    fun computeChunkResumptionStats(): ChunkResumptionStats = computeChunkResumptionStats(activeStatsState())
+
+    private fun computeChunkResumptionStats(state: TelemetryMetricsState): ChunkResumptionStats {
+        val total = state.chunkTransfersTotal.get()
+        val resumed = state.chunkTransfersResumed.get()
+        val success = state.chunkTransfersSuccessful.get()
         val rate = if (resumed > 0) (success.toDouble() / resumed * 100.0) else 0.0
         return ChunkResumptionStats(
             totalTransfers = total,
@@ -2238,22 +2755,24 @@ class ResearchTelemetryManager(
     }
 
     /** Computes group broadcast latency, fan-out skew, key rotation convergence, and recipient masking statistics. */
-    fun computeGroupChatStats(): GroupChatResearchStats {
+    fun computeGroupChatStats(): GroupChatResearchStats = computeGroupChatStats(activeStatsState())
+
+    private fun computeGroupChatStats(state: TelemetryMetricsState): GroupChatResearchStats {
         val latencyMap = mutableMapOf<String, Double>()
-        for ((size, latencies) in groupLatencyBySize) {
+        for ((size, latencies) in state.groupLatencyBySize) {
             val list = latencies.toList()
             if (list.isNotEmpty()) {
                 latencyMap["size_$size"] = list.average()
             }
         }
-        val skews = groupDeliverySkews.toList()
+        val skews = state.groupDeliverySkews.toList()
         val avgSkew = if (skews.isNotEmpty()) skews.average() else 0.0
         val maxSkew = if (skews.isNotEmpty()) skews.maxOrNull() ?: 0L else 0L
 
-        val rekeys = keyRotationConvergenceList.toList()
+        val rekeys = state.keyRotationConvergenceList.toList()
         val avgRekey = if (rekeys.isNotEmpty()) rekeys.average() else 0.0
 
-        val maskRecords = groupMaskingRecords.toList()
+        val maskRecords = state.groupMaskingRecords.toList()
         val avgDecorrelation = if (maskRecords.isNotEmpty()) maskRecords.map { it.decorrelationScore }.average() else 0.0
         val avgCoverRatio = if (maskRecords.isNotEmpty()) maskRecords.map { it.coverPaddingRatio }.average() else 0.0
         val avgMasking = if (maskRecords.isNotEmpty()) maskRecords.map { it.maskingCoefficient }.average() else 0.0
@@ -2264,8 +2783,8 @@ class ResearchTelemetryManager(
             avgFanOutDeliverySkewMs = avgSkew,
             maxFanOutDeliverySkewMs = maxSkew,
             avgKeyRotationConvergenceMs = avgRekey,
-            totalGroupMessagesTracked = totalGroupMessagesTracked.get(),
-            totalKeyRotationsTracked = totalKeyRotationsTracked.get(),
+            totalGroupMessagesTracked = state.totalGroupMessagesTracked.get(),
+            totalKeyRotationsTracked = state.totalKeyRotationsTracked.get(),
             recipientDecorrelationScore = avgDecorrelation,
             groupMaskingCoefficient = avgMasking,
             groupMaskingPercent = avgMasking * 100.0,
@@ -2306,8 +2825,10 @@ class ResearchTelemetryManager(
     }
 
     /** Computes empirical DHT retention survival points across standard time horizons with and without republishing. */
-    fun computeRetentionCurveStats(): List<RetentionSurvivalPoint> {
-        val samples = ttlSamplesHistory.toList()
+    fun computeRetentionCurveStats(): List<RetentionSurvivalPoint> = computeRetentionCurveStats(activeStatsState())
+
+    private fun computeRetentionCurveStats(state: TelemetryMetricsState): List<RetentionSurvivalPoint> {
+        val samples = state.ttlSamplesHistory.toList()
         val horizons = listOf(
             Pair("5m", 5.0 / 60.0),
             Pair("1h", 1.0),
@@ -2322,7 +2843,7 @@ class ResearchTelemetryManager(
             for (republish in listOf(false, true)) {
                 val matching = samples.filter { sample ->
                     sample.republishActive == republish &&
-                    kotlin.math.abs(sample.elapsedHours - targetHours) <= (targetHours * 0.40).coerceAtLeast(0.05)
+                        kotlin.math.abs(sample.elapsedHours - targetHours) <= (targetHours * 0.40).coerceAtLeast(0.05)
                 }
                 val total = matching.size
                 val alive = matching.count { it.isAlive }
@@ -2347,8 +2868,10 @@ class ResearchTelemetryManager(
      * (15m, 1h, 6h, 12h, 24h, 48h, 72h) partitioned into non-overlapping bins by [RepublishMode]:
      * NO_REPUBLISH, OWN_REPUBLISH, and CROWD_REPUBLISH.
      */
-    fun computeReplicaSurvivalByMode(): List<ReplicaSurvivalDistributionPoint> {
-        val samples = ttlSamplesHistory.toList()
+    fun computeReplicaSurvivalByMode(): List<ReplicaSurvivalDistributionPoint> = computeReplicaSurvivalByMode(activeStatsState())
+
+    private fun computeReplicaSurvivalByMode(state: TelemetryMetricsState): List<ReplicaSurvivalDistributionPoint> {
+        val samples = state.ttlSamplesHistory.toList()
         data class HorizonBin(val label: String, val targetHours: Double, val minHours: Double, val maxHours: Double)
         val horizons = listOf(
             HorizonBin("15m", 0.25, 0.0, 0.625),
@@ -2397,10 +2920,12 @@ class ResearchTelemetryManager(
     }
 
     /** Computes a summary map of queried DHT nodes versus valid Ed25519 mutable responses. */
-    fun computeEd25519SignatureStats(): Map<String, Any> {
-        val queries = totalEd25519Queries.get()
-        val nodesQueried = totalEd25519NodesQueried.get()
-        val nodesValid = totalEd25519NodesValid.get()
+    fun computeEd25519SignatureStats(): Map<String, Any> = computeEd25519SignatureStats(activeStatsState())
+
+    private fun computeEd25519SignatureStats(state: TelemetryMetricsState): Map<String, Any> {
+        val queries = state.totalEd25519Queries.get()
+        val nodesQueried = state.totalEd25519NodesQueried.get()
+        val nodesValid = state.totalEd25519NodesValid.get()
         val ratio = if (nodesQueried > 0) (nodesValid.toDouble() / nodesQueried * 100.0) else 0.0
         return mapOf(
             "totalQueries" to queries,
@@ -2411,8 +2936,10 @@ class ResearchTelemetryManager(
     }
 
     /** Computes summary RTT statistics (`count`, `minMs`, `maxMs`, `avgMs`, `p50Ms`, `p90Ms`, `p99Ms`) across recorded packet events. */
-    fun computeRttStats(): Map<String, Any> {
-        val rtts = rttSamples.toList().sorted()
+    fun computeRttStats(): Map<String, Any> = computeRttStats(activeStatsState())
+
+    private fun computeRttStats(state: TelemetryMetricsState): Map<String, Any> {
+        val rtts = state.rttSamples.toList().sorted()
         if (rtts.isEmpty()) {
             return mapOf(
                 "count" to 0,
@@ -2443,9 +2970,11 @@ class ResearchTelemetryManager(
     }
 
     /** Computes aggregate counts and overall survival percentage across recorded historical TTL probe samples. */
-    fun computeTtlStats(): Map<String, Any> {
-        val alive = aliveTtlCount.get()
-        val expired = expiredTtlCount.get()
+    fun computeTtlStats(): Map<String, Any> = computeTtlStats(activeStatsState())
+
+    private fun computeTtlStats(state: TelemetryMetricsState): Map<String, Any> {
+        val alive = state.aliveTtlCount.get()
+        val expired = state.expiredTtlCount.get()
         val total = alive + expired
         val rate = if (total > 0) (alive.toDouble() / total * 100.0) else 0.0
         return mapOf(
@@ -2457,18 +2986,20 @@ class ResearchTelemetryManager(
     }
 
     /** Computes message delivery confirmation rates, average delivery latency, and republish counts. */
-    fun computeRepublishStats(): Map<String, Any> {
-        val delivered = deliveredAckCount.get()
-        val firstSends = firstSendCount.value
+    fun computeRepublishStats(): Map<String, Any> = computeRepublishStats(activeStatsState())
+
+    private fun computeRepublishStats(state: TelemetryMetricsState): Map<String, Any> {
+        val delivered = state.deliveredAckCount.get()
+        val firstSends = state.firstSendCount.get()
         val rate = if (firstSends > 0) (delivered.toDouble() / firstSends * 100.0).coerceAtMost(100.0) else 0.0
-        val avgLatency = if (delivered > 0) (totalDeliveredLatencyMs.get().toDouble() / delivered) else 0.0
+        val avgLatency = if (delivered > 0) (state.totalDeliveredLatencyMs.get().toDouble() / delivered) else 0.0
         return mapOf(
             "trackedMessages" to firstSends,
             "deliveredCount" to delivered,
             "deliveryRatePercent" to rate,
             "avgLatencyMs" to avgLatency,
-            "ownRepublishes" to ownRepublishCount.value,
-            "crowdRelays" to crowdRepublishCount.value
+            "ownRepublishes" to state.ownRepublishCount.get(),
+            "crowdRelays" to state.crowdRepublishCount.get()
         )
     }
 
@@ -2506,8 +3037,11 @@ class ResearchTelemetryManager(
         return sorted[idx]
     }
 
-    private fun buildPerNetworkTransportStats(backendName: String): TransportPerNetworkStats {
-        val acc = transportAccumulators[backendName] ?: PerTransportAccumulator(backendName)
+    private fun buildPerNetworkTransportStats(
+        state: TelemetryMetricsState,
+        backendName: String
+    ): TransportPerNetworkStats {
+        val acc = state.transportAccumulators[backendName] ?: PerTransportAccumulator(backendName)
         val total = acc.totalOps.get()
         val puts = acc.putOps.get()
         val gets = acc.getOps.get()
@@ -2535,7 +3069,7 @@ class ResearchTelemetryManager(
         val nResp = acc.nodesRespondedSamples.toList()
         val hops = acc.lookupHopsSamples.toList()
 
-        val backendTtlSamples = ttlSamplesHistory.toList().filter { it.transportBackend == backendName }
+        val backendTtlSamples = state.ttlSamplesHistory.toList().filter { it.transportBackend == backendName }
         val ttlTotal = backendTtlSamples.size
         val ttlAlive = backendTtlSamples.count { it.isAlive }
         val ttlSurvivalPct = if (ttlTotal > 0) ttlAlive.toDouble() / ttlTotal * 100.0 else 0.0
@@ -2646,23 +3180,25 @@ class ResearchTelemetryManager(
      * including RTT percentiles, success/error rates, failover counts, and empirical optimal
      * republish intervals per network.
      */
-    fun computeTransportComparisonStats(): DualStackComparisonSummary {
+    fun computeTransportComparisonStats(): DualStackComparisonSummary = computeTransportComparisonStats(activeStatsState())
+
+    private fun computeTransportComparisonStats(state: TelemetryMetricsState): DualStackComparisonSummary {
         val ds = dhtClient as? org.pqchat.dht.network.transport.DualStackDhtClient
         val configuredMode = ds?.transportMode?.value?.name
             ?: settingsManager?.transportMode?.value?.name
-            ?: lastObservedTransportMode.get()
+            ?: state.lastObservedTransportMode.get()
 
-        val mainline = buildPerNetworkTransportStats("MAINLINE_BEP44")
-        val libp2p = buildPerNetworkTransportStats("LIBP2P_KADEMLIA")
+        val mainline = buildPerNetworkTransportStats(state, "MAINLINE_BEP44")
+        val libp2p = buildPerNetworkTransportStats(state, "LIBP2P_KADEMLIA")
 
-        val mainRaceCount = transportAccumulators["MAINLINE_BEP44"]?.raceParticipatedCount?.get() ?: 0
-        val libRaceCount = transportAccumulators["LIBP2P_KADEMLIA"]?.raceParticipatedCount?.get() ?: 0
+        val mainRaceCount = state.transportAccumulators["MAINLINE_BEP44"]?.raceParticipatedCount?.get() ?: 0
+        val libRaceCount = state.transportAccumulators["LIBP2P_KADEMLIA"]?.raceParticipatedCount?.get() ?: 0
         val totalRaces = maxOf(mainRaceCount, libRaceCount)
         val mainWinPct = if (totalRaces > 0) mainline.raceWinCount.toDouble() / totalRaces * 100.0 else 0.0
         val libWinPct = if (totalRaces > 0) libp2p.raceWinCount.toDouble() / totalRaces * 100.0 else 0.0
 
         val totalFailovers = maxOf(ds?.failoverCount?.value ?: 0, libp2p.fallbackTriggeredCount)
-        val totalRecoveries = maxOf(ds?.recoveryCount?.value ?: 0, transportRecoveryCount.get())
+        val totalRecoveries = maxOf(ds?.recoveryCount?.value ?: 0, state.transportRecoveryCount.get())
 
         val optimalRepublishRecommendation: Map<String, Any> = mapOf(
             "mainlineOptimalIntervalMinutes" to mainline.recommendedOptimalRepublishIntervalMinutes,
@@ -2690,124 +3226,121 @@ class ResearchTelemetryManager(
     }
 
     /**
-     * Prepares Firestore-compliant session payloads for all ZIP bundle chunks (<= 550 KB each),
-     * ensuring multi-day sessions are split across sequential documents without ever falling back to
-     * `OMITTED_EXCEEDS_600KB`.
+     * Prepares a Firestore-compliant aggregate-only remote session payload sourced EXCLUSIVELY from
+     * [remoteAggregateState]. Raw CSV archives, exact event timestamps, and DHT/group/message prefixes
+     * are strictly omitted from standard remote uploads so earlier offline experiments never leak.
      */
     fun computeChunkedSessionPayloads(
         maxChunkBytes: Long = maxChunkZipBytes,
         includeExactMeasurements: Boolean = false
     ): List<Pair<Map<String, Any>, Map<String, Any>>> {
-        val manifest = generateManifestData()
-        val chunkFiles = buildChunkedResearchBundles(maxChunkBytes = maxChunkBytes)
-        val totalChunks = chunkFiles.size.coerceAtLeast(1)
-        val bundleGroupId = "${sessionId}_${manifest.createdEpochMs}"
+        require(maxChunkBytes > 0L) { "maxChunkBytes must be positive" }
+        val state = remoteAggregateState
+        val activeRemoteSessionId = remoteSessionId
+        val coarseHourMs = FirebaseResearchSync.coarseHourBucketMs(clockProvider())
+        val bundleGroupId = "${activeRemoteSessionId}_$coarseHourMs"
+        val appVer = try {
+            BuildConfig.VERSION_NAME
+        } catch (_: Throwable) {
+            "1.0.0"
+        }
+        val verCode = try {
+            BuildConfig.VERSION_CODE
+        } catch (_: Throwable) {
+            1
+        }
+        val model = Build.MODEL ?: "GenericAndroid"
+        val sdkInt = Build.VERSION.SDK_INT
 
-        val deviceInfo: Map<String, Any> = mapOf(
-            "sessionId" to sessionId,
-            "deviceModel" to manifest.deviceModel,
-            "androidVersion" to manifest.androidVersion,
-            "appVersion" to manifest.appVersion,
-            "versionCode" to manifest.versionCode
+        val totalEvents = state.eventsCount.get()
+        val firstSends = state.firstSendCount.get()
+        val ownRepubs = state.ownRepublishCount.get()
+        val crowdRepubs = state.crowdRepublishCount.get()
+        val packetsRx = state.packetsReceivedCount.get()
+        val ttlCount = state.ttlSamplesCount.get()
+        val privacySummary = buildPrivacyPreservingExport(state)
+        val aggregateDigest = computeSha256(
+            "$activeRemoteSessionId|$coarseHourMs|$totalEvents|$firstSends|$ownRepubs|$crowdRepubs|$packetsRx|$ttlCount"
         )
 
-        val baseMetrics: Map<String, Any> = mapOf(
-            "totalEvents" to manifest.totalEvents,
-            "firstSendCount" to manifest.firstSendCount,
-            "ownRepublishCount" to manifest.ownRepublishCount,
-            "crowdRepublishCount" to manifest.crowdRepublishCount,
-            "packetsReceivedCount" to manifest.packetsReceivedCount,
-            "ttlSamplesCount" to manifest.ttlSamplesCount,
-            "rttStats" to computeRttStats(),
-            "ttlStats" to computeTtlStats(),
-            "republishStats" to computeRepublishStats(),
+        val deviceInfo: Map<String, Any> = mapOf(
+            "sessionId" to activeRemoteSessionId,
+            "deviceModel" to model,
+            "androidVersion" to sdkInt,
+            "appVersion" to appVer,
+            "versionCode" to verCode
+        )
+
+        val metrics: Map<String, Any> = mapOf(
+            "totalEvents" to totalEvents,
+            "firstSendCount" to firstSends,
+            "ownRepublishCount" to ownRepubs,
+            "crowdRepublishCount" to crowdRepubs,
+            "packetsReceivedCount" to packetsRx,
+            "ttlSamplesCount" to ttlCount,
+            "exportMode" to "AGGREGATE_ONLY",
+            "rttStats" to computeRttStats(state),
+            "ttlStats" to computeTtlStats(state),
+            "republishStats" to computeRepublishStats(state),
             "resourceStats" to computeResourceStats(),
-            "trafficShapingStats" to computeTrafficShapingStats().toMap(),
-            "networkRttStats" to computeNetworkRttStats().map { it.toMap() },
-            "chunkResumptionStats" to computeChunkResumptionStats().toMap(),
-            "groupChatStats" to computeGroupChatStats().toMap(),
-            "retentionCurveStats" to computeRetentionCurveStats().map { it.toMap() },
-            "replicaSurvivalByMode" to computeReplicaSurvivalByMode().map { it.toMap() },
-            "ed25519SignatureStats" to computeEd25519SignatureStats(),
-            "dhtRetentionAndConvergenceStats" to computeDhtConvergenceStats().toMap(),
-            "endToEndDeliveryAndRekeyStats" to computeE2eDeliveryStats().toMap(),
-            "adversarialAnomalyStats" to computeAdversarialStats().toMap(),
-            "hardwareBatteryStats" to computeHardwareStats().toMap(),
-            "transportComparisonStats" to computeTransportComparisonStats().toMap(),
-            "fileChecksums" to manifest.fileChecksums,
-            "manifestSha256" to manifest.manifestSha256
+            "trafficShapingStats" to computeTrafficShapingStats(state).toMap(),
+            "networkRttStats" to computeNetworkRttStats(state).map { it.toMap() },
+            "chunkResumptionStats" to computeChunkResumptionStats(state).toMap(),
+            "groupChatStats" to computeGroupChatStats(state).toMap(),
+            "retentionCurveStats" to computeRetentionCurveStats(state).map { it.toMap() },
+            "replicaSurvivalByMode" to computeReplicaSurvivalByMode(state).map { it.toMap() },
+            "ed25519SignatureStats" to computeEd25519SignatureStats(state),
+            "dhtRetentionAndConvergenceStats" to computeDhtConvergenceStats(state).toMap(),
+            "endToEndDeliveryAndRekeyStats" to computeE2eDeliveryStats(state).toMap(),
+            "adversarialAnomalyStats" to computeAdversarialStats(state).toMap(),
+            "hardwareBatteryStats" to computeHardwareStats(state).toMap(),
+            "transportComparisonStats" to computeTransportComparisonStats(state).toMap(),
+            "privacyPreservingSummary" to mapOf(
+                "schemaVersion" to privacySummary.schemaVersion,
+                "exportCohortBucket" to privacySummary.exportCohortBucket,
+                "putLatencyHistogram" to privacySummary.putLatencyHistogram.buckets,
+                "getLatencyHistogram" to privacySummary.getLatencyHistogram.buckets,
+                "e2eDeliveryLatencyHistogram" to privacySummary.e2eDeliveryLatencyHistogram.buckets,
+                "offlineDurationBuckets" to privacySummary.offlineDurationHistogram.buckets
+            ),
+            "fileChecksums" to emptyMap<String, String>(),
+            "manifestSha256" to aggregateDigest,
+            "bundleZipSizeBytes" to 0L,
+            "bundleZipStatus" to "AGGREGATE_ONLY",
+            "bundleZipBase64" to "",
+            "bundleChunkIndex" to 1,
+            "bundleTotalChunks" to 1,
+            "bundleGroupId" to bundleGroupId,
+            "bundleTotalZipBytes" to 0L
         ) + if (includeExactMeasurements) exactUploadMetrics() else emptyMap()
 
-        if (chunkFiles.isEmpty()) {
-            val emptyMetrics = baseMetrics + mapOf(
-                "bundleZipSizeBytes" to 0L,
-                "bundleZipStatus" to "EMPTY",
-                "bundleZipBase64" to "",
-                "bundleChunkIndex" to 1,
-                "bundleTotalChunks" to 1,
-                "bundleGroupId" to bundleGroupId
-            )
-            return listOf(Pair(deviceInfo, emptyMetrics))
-        }
+        val probeDoc = mapOf<String, Any?>(
+            "sessionId" to activeRemoteSessionId,
+            "timestamp" to coarseHourMs,
+            "deviceInfo" to deviceInfo,
+            "metrics" to metrics,
+            "schemaVersion" to FirebaseResearchSync.EXPECTED_SCHEMA_VERSION
+        )
+        val (privacyOk, privacyErr) = FirebaseResearchSync.validateRemoteAggregatePrivacy(probeDoc)
+        check(privacyOk) { "Remote aggregate privacy invariant violated: $privacyErr" }
 
-        val totalUnchunkedBytes = chunkFiles.sumOf { it.length() }
-        return chunkFiles.mapIndexed { idx, chunkFile ->
-            val chunkIndex = idx + 1
-            val zipSize = chunkFile.length()
-            val bytes = if (zipSize > 0L) chunkFile.readBytes() else ByteArray(0)
-            val bundleBase64 = if (bytes.isNotEmpty()) Base64.getEncoder().encodeToString(bytes) else ""
-            val status = when {
-                zipSize == 0L -> "EMPTY"
-                totalChunks == 1 -> "EMBEDDED_ZIP_BASE64"
-                else -> "CHUNKED_ZIP_BASE64"
-            }
-
-            // Include full aggregated metrics in chunk 1 (and compact summary + required counters in subsequent parts)
-            val chunkMetrics = if (chunkIndex == 1) {
-                baseMetrics + mapOf(
-                    "bundleZipSizeBytes" to zipSize,
-                    "bundleZipStatus" to status,
-                    "bundleZipBase64" to bundleBase64,
-                    "bundleChunkIndex" to chunkIndex,
-                    "bundleTotalChunks" to totalChunks,
-                    "bundleGroupId" to bundleGroupId,
-                    "bundleTotalZipBytes" to totalUnchunkedBytes
-                )
-            } else {
-                mapOf(
-                    "totalEvents" to manifest.totalEvents,
-                    "firstSendCount" to manifest.firstSendCount,
-                    "ownRepublishCount" to manifest.ownRepublishCount,
-                    "crowdRepublishCount" to manifest.crowdRepublishCount,
-                    "packetsReceivedCount" to manifest.packetsReceivedCount,
-                    "ttlSamplesCount" to manifest.ttlSamplesCount,
-                    "manifestSha256" to manifest.manifestSha256,
-                    "bundleZipSizeBytes" to zipSize,
-                    "bundleZipStatus" to status,
-                    "bundleZipBase64" to bundleBase64,
-                    "bundleChunkIndex" to chunkIndex,
-                    "bundleTotalChunks" to totalChunks,
-                    "bundleGroupId" to bundleGroupId,
-                    "bundleTotalZipBytes" to totalUnchunkedBytes
-                )
-            }
-            Pair(deviceInfo, chunkMetrics)
-        }
+        return listOf(Pair(deviceInfo, metrics))
     }
 
     /**
-     * Prepares device metadata and aggregated metrics conforming to `firestore.rules`.
-     * Uses chunked ZIP packaging (<= 550 KB) so payload Base64 is always embedded cleanly.
+     * Prepares device metadata and aggregate-only metrics conforming to `firestore.rules`
+     * and remote privacy invariants (zero raw CSVs, zero target prefixes, zero exact timestamps).
      */
     fun computeSessionPayload(): Pair<Map<String, Any>, Map<String, Any>> {
         return computeChunkedSessionPayloads().first()
     }
 
     /**
-     * Generates SessionManifest containing device specs, counters, and SHA-256 hashes of all CSV files
-     * (both active files and rotated segments).
+     * Generates SessionManifest for the local/offline experiment bundle containing device specs,
+     * offline counters, and SHA-256 hashes of all CSV files (both active files and rotated segments).
      */
     fun generateManifestData(): SessionManifest {
+        val state = offlineExperimentState
         val checksums = mutableMapOf<String, String>()
         synchronized(csvLock) {
             for (csvFile in getAllTelemetryCsvFiles()) {
@@ -2824,12 +3357,12 @@ class ResearchTelemetryManager(
             androidVersion = Build.VERSION.SDK_INT,
             createdEpochMs = now,
             isoCreatedAt = formatEpochIso(now),
-            totalEvents = eventsCount.value,
-            firstSendCount = firstSendCount.value,
-            ownRepublishCount = ownRepublishCount.value,
-            crowdRepublishCount = crowdRepublishCount.value,
-            packetsReceivedCount = packetsReceivedCount.value,
-            ttlSamplesCount = ttlSamplesCount.value,
+            totalEvents = state.eventsCount.get(),
+            firstSendCount = state.firstSendCount.get(),
+            ownRepublishCount = state.ownRepublishCount.get(),
+            crowdRepublishCount = state.crowdRepublishCount.get(),
+            packetsReceivedCount = state.packetsReceivedCount.get(),
+            ttlSamplesCount = state.ttlSamplesCount.get(),
             fileChecksums = checksums
         )
         manifest.manifestSha256 = computeSha256(manifest.toJsonString())
@@ -3203,8 +3736,13 @@ class ResearchTelemetryManager(
             val totalBytes = coreStatuses.sumOf { it.sizeBytes } +
                 transportStatuses.sumOf { it.sizeBytes } +
                 rotated.sumOf { it.length() }
-            val ttlStats = computeTtlStats()
+            val offlineState = offlineExperimentState
+            val ttlStats = computeTtlStats(offlineState)
             val survivalRate = (ttlStats["survivalRatePercent"] as? Number)?.toDouble() ?: 0.0
+            val mainlineOps = offlineState.transportAccumulators["MAINLINE_BEP44"]?.totalOps?.get() ?: 0
+            val libp2pAcc = offlineState.transportAccumulators["LIBP2P_KADEMLIA"]
+            val libp2pOps = libp2pAcc?.totalOps?.get() ?: 0
+            val failovers = maxOf((dhtClient as? org.pqchat.dht.network.transport.DualStackDhtClient)?.failoverCount?.value ?: 0, libp2pAcc?.fallbackTriggeredCount?.get() ?: 0)
             ResearchExportSummary(
                 sessionId = sessionId,
                 archiveFilename = BLINDED_EXPERIMENT_ZIP_FILENAME,
@@ -3212,13 +3750,13 @@ class ResearchTelemetryManager(
                 transportCsvFiles = transportStatuses,
                 rotatedCsvCount = rotated.size,
                 totalCsvBytes = totalBytes,
-                totalEvents = eventsCount.value,
-                ttlSamplesCount = ttlSamplesCount.value,
+                totalEvents = offlineState.eventsCount.get(),
+                ttlSamplesCount = offlineState.ttlSamplesCount.get(),
                 ttlSurvivalRatePercent = survivalRate,
-                mainlineOpsCount = mainlineOpsCount.value,
-                libp2pOpsCount = libp2pOpsCount.value,
+                mainlineOpsCount = mainlineOps,
+                libp2pOpsCount = libp2pOps,
                 libp2pCorrelationEntriesCount = libp2pCorrelationLogs.size,
-                transportFailoverCount = transportFailoverCount.value,
+                transportFailoverCount = failovers,
                 isOfflineExperimentEnabled = isOfflineExperimentEnabled,
                 isActiveProbesEnabled = isActiveProbesEnabled,
                 isRemoteUploadEnabled = isRemoteUploadEnabled
@@ -3228,6 +3766,7 @@ class ResearchTelemetryManager(
 
     /** Builds deterministic JSON for DHT retention statistics and survival curves. */
     fun buildDhtRetentionStatsJson(): String {
+        val state = offlineExperimentState
         val now = clockProvider()
         val payload = linkedMapOf<String, Any?>(
             "schemaVersion" to 2,
@@ -3235,18 +3774,19 @@ class ResearchTelemetryManager(
             "generatedEpochMs" to now,
             "isoGeneratedAt" to formatEpochIso(now),
             "offlineOnly" to !isRemoteUploadEnabled,
-            "ttlSummary" to computeTtlStats(),
-            "republishSummary" to computeRepublishStats(),
-            "dhtRetentionAndConvergence" to computeDhtConvergenceStats().toMap(),
-            "retentionCurve" to computeRetentionCurveStats().map { it.toMap() },
-            "replicaSurvivalByMode" to computeReplicaSurvivalByMode().map { it.toMap() },
-            "ed25519SignatureStats" to computeEd25519SignatureStats()
+            "ttlSummary" to computeTtlStats(state),
+            "republishSummary" to computeRepublishStats(state),
+            "dhtRetentionAndConvergence" to computeDhtConvergenceStats(state).toMap(),
+            "retentionCurve" to computeRetentionCurveStats(state).map { it.toMap() },
+            "replicaSurvivalByMode" to computeReplicaSurvivalByMode(state).map { it.toMap() },
+            "ed25519SignatureStats" to computeEd25519SignatureStats(state)
         )
         return toJsonString(payload, indent = 0)
     }
 
     /** Builds deterministic JSON for Mainline BEP-44 vs libp2p correlation logs and comparison stats. */
     fun buildLibp2pCorrelationLogsJson(): String {
+        val state = offlineExperimentState
         val now = clockProvider()
         val entries = libp2pCorrelationLogs.toList()
         val payload = linkedMapOf<String, Any?>(
@@ -3255,7 +3795,7 @@ class ResearchTelemetryManager(
             "generatedEpochMs" to now,
             "isoGeneratedAt" to formatEpochIso(now),
             "offlineOnly" to !isRemoteUploadEnabled,
-            "transportComparison" to computeTransportComparisonStats().toMap(),
+            "transportComparison" to computeTransportComparisonStats(state).toMap(),
             "correlationEntriesCount" to entries.size,
             "correlationLogs" to entries.map { it.toMap() }
         )
@@ -3306,6 +3846,7 @@ class ResearchTelemetryManager(
             entryChecksums[name] = computeSha256(data)
         }
 
+        val offlineState = offlineExperimentState
         val now = clockProvider()
         val manifest = SessionManifest(
             sessionId = sessionId,
@@ -3315,12 +3856,12 @@ class ResearchTelemetryManager(
             androidVersion = Build.VERSION.SDK_INT,
             createdEpochMs = now,
             isoCreatedAt = formatEpochIso(now),
-            totalEvents = eventsCount.value,
-            firstSendCount = firstSendCount.value,
-            ownRepublishCount = ownRepublishCount.value,
-            crowdRepublishCount = crowdRepublishCount.value,
-            packetsReceivedCount = packetsReceivedCount.value,
-            ttlSamplesCount = ttlSamplesCount.value,
+            totalEvents = offlineState.eventsCount.get(),
+            firstSendCount = offlineState.firstSendCount.get(),
+            ownRepublishCount = offlineState.ownRepublishCount.get(),
+            crowdRepublishCount = offlineState.crowdRepublishCount.get(),
+            packetsReceivedCount = offlineState.packetsReceivedCount.get(),
+            ttlSamplesCount = offlineState.ttlSamplesCount.get(),
             fileChecksums = entryChecksums
         )
         manifest.manifestSha256 = computeSha256(manifest.toJsonString())
@@ -3502,26 +4043,28 @@ class ResearchTelemetryManager(
     }
 
     /**
-     * Manually triggers an immediate batch synchronization to the optional remote receiver
-     * (e.g. Google Cloud Firestore on Firebase Spark free tier).
-     * Automatically splits large multi-day sessions into <= 550 KB chunks.
+     * Manually triggers an immediate batch synchronization of aggregate-only telemetry to the
+     * optional remote receiver (e.g. Google Cloud Firestore on Firebase Spark free tier).
      * Strictly requires explicit remote upload consent (isRemoteUploadEnabled == true)
-     * and aborts immediately if consent is revoked mid-upload.
+     * and aborts immediately if consent is revoked or toggled mid-upload.
      */
     suspend fun forceFirebaseSync(): Boolean = withContext(Dispatchers.IO) {
         if (!isRemoteUploadEnabled) return@withContext false
+        val capturedEpoch = remoteConsentEpoch.get()
+        val uploadSessionId = remoteSessionId
         val currentJob = coroutineContext[Job]
         activeUploadJob.set(currentJob)
         try {
             val payloads = computeChunkedSessionPayloads(includeExactMeasurements = true)
-            if (!isRemoteUploadEnabled) return@withContext false
+            if (!isRemoteUploadEnabled || remoteConsentEpoch.get() != capturedEpoch) return@withContext false
             firebaseSync.syncResearchSessionChunks(
-                sessionId = sessionId,
+                sessionId = uploadSessionId,
                 payloads = payloads,
                 isManual = true,
                 isConsentStillValid = {
-                    isRemoteUploadEnabled && (payloads.none { TransportMeasurement.FIREBASE_KEY in it.second } ||
-                        isExactMeasurementEnabled)
+                    isRemoteUploadEnabled &&
+                        remoteConsentEpoch.get() == capturedEpoch &&
+                        (payloads.none { TransportMeasurement.FIREBASE_KEY in it.second } || isExactMeasurementEnabled)
                 }
             )
         } finally {
@@ -3529,8 +4072,9 @@ class ResearchTelemetryManager(
         }
     }
 
-    /** Cancels background telemetry coroutines and stops the TTL sampler and remote sync receiver. */
+    /** Cancels background telemetry coroutines, unregisters consent listeners, and stops the TTL sampler and remote sync receiver. */
     fun stop() {
+        settingsManager?.removeResearchConsentListener(consentListener)
         exactRowsReady.close()
         flushExactRows()
         scope.cancel()

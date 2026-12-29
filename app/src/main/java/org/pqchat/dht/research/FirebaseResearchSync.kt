@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.tasks.await
 import org.pqchat.dht.BuildConfig
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Handles batch synchronization of academic research telemetry to Google Cloud Firestore (Firebase Spark free tier).
@@ -21,14 +22,15 @@ import java.util.concurrent.atomic.AtomicBoolean
  * Design Principles:
  * 1. Cloud Firestore Only: No Cloud Storage dependency (zero costs, Spark-plan compliant).
  * 2. Local-First Batch Archiving: Never polls or writes individual events over cellular radio.
- *    Telemetry is aggregated locally in CSV files.
- * 3. Compact JSON & GZIP Batch Payloads: Writes at most 1 aggregate document per session directly
- *    to collection `research_sessions/{sessionId}`, strictly respecting the 1 MB Firestore limit.
+ *    Telemetry is aggregated locally in memory; raw CSV archives are excluded from standard remote uploads.
+ * 3. Compact Aggregate Payloads: Writes coarse statistical aggregates to `research_sessions/{sessionId}`,
+ *    strictly respecting the 1 MB Firestore limit and hour-bucketed timestamps.
  * 4. Strict Security & Validation: Matches `firestore.rules` create-only policy (requires non-null auth,
- *    `timestamp`, `deviceInfo`, and `metrics` map).
+ *    `timestamp`, `deviceInfo`, and `metrics` map) and enforces privacy-preserving aggregate checks.
  * 5. Rate-limited & Wi-Fi only: Automatic sync occurs at most once every 30 minutes (±5 minutes jitter) and strictly on Wi-Fi.
  *    Manual sync can be triggered at any time by the user.
- * 6. Pre-flight Validation: Validates payloads locally against `firestore.rules` schema constraints before transmission.
+ * 6. Lazy SDK Initialization: Never calls `FirebaseApp.initializeApp` until remote upload consent is granted
+ *    and authentication or upload actually executes.
  * 7. Safe No-Op Fallback: If Firebase is not configured (missing google-services.json and BuildConfig
  *    keys), all operations gracefully complete as no-op without throwing exceptions.
  */
@@ -55,6 +57,7 @@ class FirebaseResearchSync(
     private var lastAutoSyncTimestamp = 0L
     @Volatile
     private var hasSynced = false
+    private val uploadSeq = AtomicLong(0L)
     private val syncedSessionIds = LinkedHashSet<String>()
     private val stateLock = Any()
 
@@ -68,6 +71,7 @@ class FirebaseResearchSync(
             val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             synchronized(stateLock) {
                 lastAutoSyncTimestamp = prefs.getLong(KEY_LAST_AUTO_SYNC_MS, 0L).coerceAtLeast(0L)
+                uploadSeq.set(prefs.getLong(KEY_UPLOAD_SEQ, 0L).coerceAtLeast(0L))
                 val storedIds = prefs.getStringSet(KEY_SYNCED_SESSION_IDS, emptySet()).orEmpty()
                 syncedSessionIds.clear()
                 storedIds.take(MAX_STORED_SESSION_IDS).forEach { id ->
@@ -94,9 +98,19 @@ class FirebaseResearchSync(
                 val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 prefs.edit()
                     .putLong(KEY_LAST_AUTO_SYNC_MS, lastAutoSyncTimestamp)
+                    .putLong(KEY_UPLOAD_SEQ, uploadSeq.get())
                     .putStringSet(KEY_SYNCED_SESSION_IDS, LinkedHashSet(syncedSessionIds))
                     .apply()
             } catch (_: Throwable) {}
+        }
+    }
+
+    private fun allocateBaseDocId(sessionId: String): String = synchronized(stateLock) {
+        if (!hasSynced && !hasSessionSynced(sessionId)) {
+            sessionId
+        } else {
+            val seq = uploadSeq.incrementAndGet()
+            "${sessionId}_b$seq"
         }
     }
 
@@ -108,6 +122,70 @@ class FirebaseResearchSync(
 
     /** Returns true if [sessionId] has already been synchronized to Firestore. */
     fun hasSessionSynced(sessionId: String): Boolean = synchronized(stateLock) { syncedSessionIds.contains(sessionId) }
+
+    /** Resets the in-memory remote auth state when remote upload consent is revoked. */
+    fun resetAuthSession() {
+        isAuthenticated = false
+        isAuthenticating.set(false)
+        _syncStatus.value = "Remote upload disabled"
+    }
+
+    /** Returns true only if the Firebase SDK has actually been initialized or authenticated. */
+    fun isSdkInitialized(): Boolean {
+        if (isAuthenticated) return true
+        val ctx = context ?: return false
+        return try {
+            FirebaseApp.getApps(ctx).isNotEmpty()
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /**
+     * Checks whether Firebase configuration is present WITHOUT calling `FirebaseApp.initializeApp`
+     * or `FirebaseApp.getInstance()`, preserving strict zero-initialization before user consent.
+     */
+    private fun hasStaticFirebaseConfig(): Boolean {
+        if (firestoreProvider != null || authProvider != null || customDocumentWriter != null) {
+            return true
+        }
+        val projectId = try {
+            BuildConfig.FIREBASE_PROJECT_ID
+        } catch (_: Throwable) {
+            ""
+        }
+        val appId = try {
+            BuildConfig.FIREBASE_APP_ID
+        } catch (_: Throwable) {
+            ""
+        }
+        val apiKey = try {
+            BuildConfig.FIREBASE_API_KEY
+        } catch (_: Throwable) {
+            ""
+        }
+        if (projectId.isNotBlank() && appId.isNotBlank() && apiKey.isNotBlank()) {
+            return true
+        }
+        val ctx = context ?: return false
+        val resourceOptions = try {
+            FirebaseOptions.fromResource(ctx)
+        } catch (_: Throwable) {
+            null
+        }
+        if (resourceOptions != null &&
+            !resourceOptions.projectId.isNullOrBlank() &&
+            resourceOptions.applicationId.isNotBlank() &&
+            resourceOptions.apiKey.isNotBlank()
+        ) {
+            return true
+        }
+        return try {
+            FirebaseApp.getApps(ctx).isNotEmpty()
+        } catch (_: Throwable) {
+            false
+        }
+    }
 
     private fun tryInitializeFirebase(): Boolean {
         val ctx = context ?: return false
@@ -139,32 +217,34 @@ class FirebaseResearchSync(
         return false
     }
 
-    /** Returns true if Firebase or custom test hooks are configured for synchronization. */
+    private fun ensureFirebaseInitialized(): Boolean {
+        if (context == null) {
+            return try {
+                FirebaseApp.getInstance()
+                true
+            } catch (_: Exception) {
+                false
+            }
+        }
+        return tryInitializeFirebase()
+    }
+
+    /** Returns true if Firebase or custom test hooks are configured without initializing the SDK. */
     override fun isConfigured(): Boolean = isFirebaseConfigured()
 
-    /** Checks whether FirebaseApp or injected test providers are initialized and ready for Firestore writes. */
-    fun isFirebaseConfigured(): Boolean {
-        if (firestoreProvider != null || authProvider != null || customDocumentWriter != null) {
-            return true
-        }
-        return try {
-            FirebaseApp.getInstance()
-            true
-        } catch (_: Exception) {
-            tryInitializeFirebase()
-        }
-    }
+    /** Checks whether Firebase configuration or injected test providers are available without initializing the SDK. */
+    fun isFirebaseConfigured(): Boolean = hasStaticFirebaseConfig()
 
     private fun getFirestore(): FirebaseFirestore? {
         if (firestoreProvider != null) return firestoreProvider.invoke()
-        return if (isFirebaseConfigured()) {
+        return if (hasStaticFirebaseConfig() && ensureFirebaseInitialized()) {
             try { FirebaseFirestore.getInstance() } catch (_: Exception) { null }
         } else null
     }
 
     private fun getAuth(): FirebaseAuth? {
         if (authProvider != null) return authProvider.invoke()
-        return if (isFirebaseConfigured()) {
+        return if (hasStaticFirebaseConfig() && ensureFirebaseInitialized()) {
             try { FirebaseAuth.getInstance() } catch (_: Exception) { null }
         } else null
     }
@@ -230,6 +310,9 @@ class FirebaseResearchSync(
         const val PREFS_NAME = "pqchat_firebase_research_sync"
         /** SharedPreferences key storing the last automatic sync epoch timestamp in milliseconds. */
         const val KEY_LAST_AUTO_SYNC_MS = "last_auto_sync_ms"
+
+        /** SharedPreferences key storing the monotonic non-timestamped upload batch counter. */
+        const val KEY_UPLOAD_SEQ = "upload_seq"
         /** SharedPreferences key storing the bounded set of previously uploaded session IDs. */
         const val KEY_SYNCED_SESSION_IDS = "synced_session_ids"
         /** Maximum number of uploaded session IDs retained in SharedPreferences. */
@@ -267,6 +350,76 @@ class FirebaseResearchSync(
             "packetsReceivedCount",
             "ttlSamplesCount"
         )
+        private val FORBIDDEN_REMOTE_KEYS = setOf(
+            "targetPrefix",
+            "target_prefix",
+            "groupIdPrefix",
+            "group_id_prefix",
+            "groupId",
+            "group_id",
+            "messagePrefix",
+            "message_prefix",
+            "timestampEpochMs",
+            "timestamp_epoch_ms",
+            "isoTimestamp",
+            "iso_timestamp",
+            "isoCreatedAt",
+            "createdEpochMs"
+        )
+        private val EXACT_TIME_REGEX = Regex("(?<!\\d)\\d{2}:\\d{2}:\\d{2}(?!\\d)")
+
+        /** Truncates an epoch millisecond timestamp to its coarse UTC hour bucket while staying above [MIN_VALID_TIMESTAMP_MS]. */
+        fun coarseHourBucketMs(epochMs: Long): Long = ((epochMs / 3_600_000L) * 3_600_000L).coerceAtLeast(MIN_VALID_TIMESTAMP_MS + 1L)
+
+        /**
+         * Verifies that a remote aggregate upload contains NO raw CSV ZIP bundles, NO DHT/group/message
+         * prefixes, NO exact event timestamps, and NO `HH:mm:ss` wall-clock strings.
+         */
+        fun validateRemoteAggregatePrivacy(documentData: Map<String, Any?>): Pair<Boolean, String?> {
+            val metrics = documentData["metrics"] as? Map<*, *>
+                ?: return false to "metrics must be a Map"
+            val rawBase64 = metrics["bundleZipBase64"] as? String
+            if (!rawBase64.isNullOrEmpty()) {
+                return false to "Raw CSV ZIP bundles are prohibited in standard remote aggregate uploads"
+            }
+            val zipSize = asIntegralLong(metrics["bundleZipSizeBytes"]) ?: 0L
+            if (zipSize > 0L) {
+                return false to "Non-zero bundleZipSizeBytes ($zipSize) is prohibited in standard remote aggregate uploads"
+            }
+            val fileChecksums = metrics["fileChecksums"] as? Map<*, *>
+            if (fileChecksums != null && fileChecksums.isNotEmpty()) {
+                return false to "Raw file checksum maps are prohibited in standard remote aggregate uploads"
+            }
+            fun scan(node: Any?, path: String): String? {
+                when (node) {
+                    is Map<*, *> -> {
+                        for ((k, v) in node) {
+                            val keyName = k?.toString() ?: continue
+                            if (keyName in FORBIDDEN_REMOTE_KEYS) {
+                                return "Forbidden linkable or exact-timestamp key '$path.$keyName' in remote aggregate payload"
+                            }
+                            scan(v, "$path.$keyName")?.let { return it }
+                        }
+                    }
+
+                    is Iterable<*> -> {
+                        node.forEachIndexed { idx, item ->
+                            scan(item, "$path[$idx]")?.let { return it }
+                        }
+                    }
+
+                    is String -> {
+                        if (EXACT_TIME_REGEX.containsMatchIn(node)) {
+                            return "Exact wall-clock timestamp detected at '$path' in remote aggregate payload"
+                        }
+                    }
+                }
+                return null
+            }
+            scan(documentData["deviceInfo"], "deviceInfo")?.let { return false to it }
+            scan(metrics, "metrics")?.let { return false to it }
+            return true to null
+        }
 
         private fun asIntegralLong(value: Any?): Long? = when (value) {
             is Long -> value
@@ -446,9 +599,10 @@ class FirebaseResearchSync(
             }
         }
 
+        val coarseTimestamp = coarseHourBucketMs(now)
         val documentData = mapOf(
             "sessionId" to sessionId,
-            "timestamp" to now,
+            "timestamp" to coarseTimestamp,
             "deviceInfo" to deviceInfo,
             "metrics" to metrics,
             "schemaVersion" to EXPECTED_SCHEMA_VERSION
@@ -460,11 +614,17 @@ class FirebaseResearchSync(
             return@withContext false
         }
 
+        val (isPrivacySafe, privacyError) = validateRemoteAggregatePrivacy(documentData)
+        if (!isPrivacySafe) {
+            _syncStatus.value = "Privacy guard rejected payload: $privacyError"
+            return@withContext false
+        }
+
         if (!isConsentStillValid() || !ensureAuthenticated() || !isConsentStillValid()) {
             return@withContext false
         }
 
-        val docId = if (!hasSynced && !hasSessionSynced(sessionId)) sessionId else "${sessionId}_${now}"
+        val docId = allocateBaseDocId(sessionId)
         _syncStatus.value = "Saving metrics to Cloud Firestore..."
         val ok = writeFirestoreDocument(docId, sessionId, documentData)
         if (ok) {
@@ -475,9 +635,8 @@ class FirebaseResearchSync(
     }
 
     /**
-     * Synchronizes a multi-part chunked research session (each ZIP chunk <= 550 KB)
-     * across sequential `research_sessions` documents so multi-day sessions never hit
-     * Firestore's 1 MB document size limit.
+     * Synchronizes a multi-part remote research session across sequential `research_sessions` documents,
+     * enforcing coarse hour-bucketed timestamps and aggregate-only privacy validation before upload.
      */
     override suspend fun syncResearchSessionChunks(
         sessionId: String,
@@ -523,12 +682,12 @@ class FirebaseResearchSync(
             }
         }
 
+        val coarseTimestamp = coarseHourBucketMs(now)
         // Pre-flight validate every chunk document before transmitting any part
         val preparedDocs = payloads.mapIndexed { idx, (deviceInfo, metrics) ->
-            val chunkTs = now + idx
             val docData = mapOf(
                 "sessionId" to sessionId,
-                "timestamp" to chunkTs,
+                "timestamp" to coarseTimestamp,
                 "deviceInfo" to deviceInfo,
                 "metrics" to metrics,
                 "schemaVersion" to EXPECTED_SCHEMA_VERSION
@@ -536,6 +695,11 @@ class FirebaseResearchSync(
             val (isValid, validationError) = validatePayloadWithReason(docData)
             if (!isValid) {
                 _syncStatus.value = "Chunk ${idx + 1} payload validation failed: $validationError"
+                return@withContext false
+            }
+            val (isPrivacySafe, privacyError) = validateRemoteAggregatePrivacy(docData)
+            if (!isPrivacySafe) {
+                _syncStatus.value = "Chunk ${idx + 1} privacy guard rejected payload: $privacyError"
                 return@withContext false
             }
             docData
@@ -549,7 +713,7 @@ class FirebaseResearchSync(
             return@withContext false
         }
 
-        val baseDocId = if (!hasSynced && !hasSessionSynced(sessionId)) sessionId else "${sessionId}_${now}"
+        val baseDocId = allocateBaseDocId(sessionId)
         val total = preparedDocs.size
         for ((idx, docData) in preparedDocs.withIndex()) {
             if (!isConsentStillValid()) {
@@ -601,7 +765,7 @@ class FirebaseResearchSync(
                     .set(documentData)
                     .await()
             } catch (_: Exception) {
-                val fallbackId = "${fallbackPrefix}_${clockProvider()}"
+                val fallbackId = "${fallbackPrefix}_r${uploadSeq.incrementAndGet()}"
                 firestore.collection("research_sessions")
                     .document(fallbackId)
                     .set(documentData)

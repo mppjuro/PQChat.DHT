@@ -158,6 +158,7 @@ class DualStackNightlyBenchmarkTest {
         val clockOffsetMs = AtomicLong(0L)
         val benchClock = { System.currentTimeMillis() + clockOffsetMs.get() }
         val settings = AppSettingsManager().apply {
+            setOfflineExperimentEnabled(true)
             setAnonymousStatsEnabled(true)
             setTransportMode(TransportMode.MAINLINE_BEP44_ONLY)
         }

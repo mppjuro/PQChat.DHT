@@ -153,7 +153,7 @@ class ResearchTelemetryManagerTest {
             settingsManager.setLocalResearchEnabled(false)
             record()
             assertFalse(manager.forceFirebaseSync())
-            assertEquals(1, manager.packetEventsCsvFile.readLines().size)
+            assertTrue(!manager.packetEventsCsvFile.exists() || manager.packetEventsCsvFile.readLines().size <= 1)
             val archive = store.export(tempDir, password)
             net.lingala.zip4j.ZipFile(archive, password).use { zip ->
                 assertEquals(2, zip.fileHeaders.size)
@@ -320,7 +320,7 @@ class ResearchTelemetryManagerTest {
 
     @Test
     fun `test compressed research bundle generation and manifest sha256 checksums`() = runBlocking {
-        settingsManager.setAnonymousStatsEnabled(true)
+        settingsManager.setOfflineExperimentEnabled(true)
         val manager = ResearchTelemetryManager(
             settingsManager = settingsManager,
             dhtClient = mockDhtClient,
@@ -429,6 +429,7 @@ class ResearchTelemetryManagerTest {
         )
 
         val target = CryptoUtils.secureRandomBytes(20)
+        val targetPrefix = CryptoUtils.toHex(target).take(8)
         manager.recordPacketEvent(
             role = PacketRole.FIRST_SEND,
             target = target,
@@ -443,12 +444,10 @@ class ResearchTelemetryManagerTest {
 
         val (deviceInfo, metrics) = manager.computeSessionPayload()
 
-        // 1. Validate firestore.rules requirements:
-        // - request.resource.data.keys().hasAll(['timestamp', 'deviceInfo', 'metrics'])
-        // - request.resource.data.metrics is map
+        // 1. Validate firestore.rules requirements
         assertNotNull("deviceInfo must not be null", deviceInfo)
         assertNotNull("metrics must not be null", metrics)
-        assertTrue("deviceInfo must contain sessionId", deviceInfo.containsKey("sessionId"))
+        assertEquals(manager.remoteSessionId, deviceInfo["sessionId"])
         assertTrue("deviceInfo must contain deviceModel", deviceInfo.containsKey("deviceModel"))
         assertTrue("deviceInfo must contain appVersion", deviceInfo.containsKey("appVersion"))
 
@@ -468,22 +467,27 @@ class ResearchTelemetryManagerTest {
         val republishStats = metrics["republishStats"] as Map<*, *>
         assertEquals(1, republishStats["deliveredCount"])
 
-        // 2. Validate embedded Base64 ZIP payload
-        val bundleBase64 = metrics["bundleZipBase64"] as String
-        assertTrue("Base64 string must not be empty", bundleBase64.isNotBlank())
-        val decodedBytes = java.util.Base64.getDecoder().decode(bundleBase64)
-        assertTrue("Decoded bytes must have ZIP magic header", decodedBytes.size > 4)
-        assertEquals(0x50.toByte(), decodedBytes[0]) // 'P'
-        assertEquals(0x4B.toByte(), decodedBytes[1]) // 'K'
+        // 2. Validate aggregate-only privacy contract (no raw CSV ZIP, no target prefixes)
+        assertEquals("AGGREGATE_ONLY", metrics["bundleZipStatus"])
+        assertEquals("", metrics["bundleZipBase64"])
+        assertEquals(0L, (metrics["bundleZipSizeBytes"] as Number).toLong())
+        assertTrue((metrics["fileChecksums"] as Map<*, *>).isEmpty())
+        assertFalse(metrics.toString().contains(targetPrefix, ignoreCase = true))
 
-        // Verify total payload size is far below the 1 MB Firestore limit
-        val estimatedPayloadSize = bundleBase64.length + 2048
-        assertTrue("Payload size must be strictly under 1 MB limit", estimatedPayloadSize < 1024 * 1024)
+        val doc = mapOf(
+            "sessionId" to manager.remoteSessionId,
+            "timestamp" to FirebaseResearchSync.coarseHourBucketMs(System.currentTimeMillis()),
+            "deviceInfo" to deviceInfo,
+            "metrics" to metrics,
+            "schemaVersion" to FirebaseResearchSync.EXPECTED_SCHEMA_VERSION
+        )
+        assertTrue(FirebaseResearchSync.validatePayloadWithReason(doc).first)
+        assertTrue(FirebaseResearchSync.validateRemoteAggregatePrivacy(doc).first)
     }
 
     @Test
     fun `test enrichment with AndroidResourceProfiler and dhtClient metrics`() = runBlocking {
-        settingsManager.setAnonymousStatsEnabled(true)
+        settingsManager.setOfflineExperimentEnabled(true)
         val profiler = org.pqchat.dht.debug.AndroidResourceProfiler(
             context = null,
             dhtClient = mockDhtClient,
@@ -530,6 +534,7 @@ class ResearchTelemetryManagerTest {
 
     @Test
     fun `test zero sensitive data in all telemetry bundles and payloads`() = runBlocking {
+        settingsManager.setOfflineExperimentEnabled(true)
         settingsManager.setAnonymousStatsEnabled(true)
         val manager = ResearchTelemetryManager(
             settingsManager = settingsManager,
@@ -710,6 +715,7 @@ class ResearchTelemetryManagerTest {
 
     @Test
     fun `test traffic intervals, wake-up jitter and Kolmogorov-Smirnov p-value`() = runBlocking {
+        settingsManager.setOfflineExperimentEnabled(true)
         settingsManager.setAnonymousStatsEnabled(true)
         val manager = ResearchTelemetryManager(
             settingsManager = settingsManager,
@@ -834,6 +840,7 @@ class ResearchTelemetryManagerTest {
 
     @Test
     fun `test adversarial anomaly mitigation tracking`() = runBlocking {
+        settingsManager.setOfflineExperimentEnabled(true)
         settingsManager.setAnonymousStatsEnabled(true)
         val manager = ResearchTelemetryManager(
             settingsManager = settingsManager,

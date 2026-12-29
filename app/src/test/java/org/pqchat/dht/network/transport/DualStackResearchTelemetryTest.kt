@@ -121,8 +121,8 @@ class DualStackResearchTelemetryTest {
             assertEquals(0, mgr.eventsCount.value)
             assertEquals(0, mgr.computeTransportComparisonStats().mainlineBep44.totalOps)
             assertEquals(0, mgr.computeTransportComparisonStats().libp2pKademlia.totalOps)
-            assertTrue(mgr.transportComparisonCsvFile.readLines().size <= 1)
-            assertTrue(mgr.transportRepublishCalibrationCsvFile.readLines().size <= 1)
+            assertTrue(!mgr.transportComparisonCsvFile.exists() || mgr.transportComparisonCsvFile.readLines().size <= 1)
+            assertTrue(!mgr.transportRepublishCalibrationCsvFile.exists() || mgr.transportRepublishCalibrationCsvFile.readLines().size <= 1)
         } finally {
             mgr.stop()
             ds.stop()
@@ -132,6 +132,7 @@ class DualStackResearchTelemetryTest {
     @Test
     fun `comparative metrics TTL decay calibration ZIP export and Firestore schema v2 work accurately`(@TempDir tempDir: Path) = runBlocking {
         val settings = AppSettingsManager()
+        settings.setOfflineExperimentEnabled(true)
         settings.setAnonymousStatsEnabled(true)
         assertEquals(TransportMode.DUAL_STACK_RACE, settings.transportMode.value)
         settings.setTransportMode(TransportMode.AUTO_FALLBACK)
@@ -284,20 +285,25 @@ class DualStackResearchTelemetryTest {
                 }
             }
 
-            // Firestore chunked payload schemaVersion == 2 compliance
+            // Firestore aggregate-only payload schemaVersion == 2 compliance
             val payloads = mgr.computeChunkedSessionPayloads()
-            assertTrue(payloads.isNotEmpty())
+            assertEquals(1, payloads.size)
+            val firstDevice = payloads.first().first
             val firstMetrics = payloads.first().second
             assertTrue(firstMetrics.containsKey("transportComparisonStats"))
+            assertEquals("AGGREGATE_ONLY", firstMetrics["bundleZipStatus"])
+            assertEquals("", firstMetrics["bundleZipBase64"])
             val doc = mapOf(
-                "sessionId" to mgr.sessionId,
-                "timestamp" to System.currentTimeMillis(),
-                "deviceInfo" to payloads.first().first,
+                "sessionId" to (firstDevice["sessionId"] as String),
+                "timestamp" to FirebaseResearchSync.coarseHourBucketMs(System.currentTimeMillis()),
+                "deviceInfo" to firstDevice,
                 "metrics" to firstMetrics,
                 "schemaVersion" to 2
             )
             val (valid, err) = FirebaseResearchSync.validatePayloadWithReason(doc)
             assertTrue(valid, "Firestore payload validation failed: $err")
+            val (privacyOk, privacyErr) = FirebaseResearchSync.validateRemoteAggregatePrivacy(doc)
+            assertTrue(privacyOk, "Remote privacy validation failed: $privacyErr")
         } finally {
             mgr.stop()
             dual.stop()

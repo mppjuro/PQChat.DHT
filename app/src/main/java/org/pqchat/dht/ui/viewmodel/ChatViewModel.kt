@@ -899,6 +899,9 @@ class ChatViewModel @JvmOverloads constructor(
     /** Whether anonymous aggregated research telemetry upload is enabled. */
     val isAnonymousStatsEnabled: StateFlow<Boolean> = settingsManager.isAnonymousStatsEnabled
 
+    /** Whether local passive device-only research measurement is enabled. */
+    val isLocalResearchEnabled: StateFlow<Boolean> = settingsManager.localResearchEnabled
+
     /** Whether local offline closed-group experiment CSV/log collection is enabled. */
     val isOfflineExperimentEnabled: StateFlow<Boolean> = settingsManager.offlineExperimentEnabled
 
@@ -1010,6 +1013,11 @@ class ChatViewModel @JvmOverloads constructor(
         settingsManager.setAnonymousStatsEnabled(enabled)
     }
 
+    /** Enables or disables local passive device-only research measurement. */
+    fun setLocalResearchEnabled(enabled: Boolean) {
+        settingsManager.setLocalResearchEnabled(enabled)
+    }
+
     /** Enables or disables local offline closed-group experiment collection. */
     fun setOfflineExperimentEnabled(enabled: Boolean) {
         settingsManager.setOfflineExperimentEnabled(enabled)
@@ -1018,6 +1026,12 @@ class ChatViewModel @JvmOverloads constructor(
     /** Enables or disables periodic active DHT retention probes. */
     fun setActiveProbesEnabled(enabled: Boolean) {
         settingsManager.setActiveProbesEnabled(enabled)
+    }
+
+    /** Revokes all 4 research consents immediately and deletes stored local research files. */
+    fun revokeAllResearchConsentAndPurge(): Int {
+        settingsManager.revokeAllResearchConsent()
+        return researchTelemetry?.purgeAllResearchData() ?: 0
     }
 
     /** Sets the active telemetry probe interval in milliseconds. */

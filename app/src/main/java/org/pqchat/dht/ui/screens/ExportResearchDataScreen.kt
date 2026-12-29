@@ -282,7 +282,7 @@ fun ExportResearchDataScreen(
                         color = appColors.textPrimary
                     )
                     Text(
-                        text = "Session: ${exportSummary?.sessionId ?: "unavailable"} — Records anonymized research CSVs, DHT retention curves, and libp2p correlation logs locally for manual encrypted handoff.",
+                        text = "Session: ${exportSummary?.sessionId ?: "unavailable"} — Records detailed local CSVs (including truncated 8-char DHT prefixes, device model, and event timestamps), DHT retention curves, and libp2p correlation logs strictly on-device for manual AES-256 encrypted handoff. Strictly isolated from optional Firebase aggregate uploads.",
                         style = MaterialTheme.typography.bodySmall,
                         color = appColors.textSecondary,
                         modifier = Modifier.padding(top = 4.dp, bottom = 12.dp)

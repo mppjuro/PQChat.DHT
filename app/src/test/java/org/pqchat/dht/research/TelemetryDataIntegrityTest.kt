@@ -92,7 +92,9 @@ class TelemetryDataIntegrityTest {
 
     @Test
     fun `test absolute zero leakage of PII, private keys and plaintext in all telemetry files`() = runBlocking {
+        settingsManager.setOfflineExperimentEnabled(true)
         settingsManager.setAnonymousStatsEnabled(true)
+        assertTrue(settingsManager.offlineExperimentEnabled.value)
         assertTrue(settingsManager.isAnonymousStatsEnabled.value)
 
         val manager = ResearchTelemetryManager(
@@ -170,14 +172,14 @@ class TelemetryDataIntegrityTest {
                 assertFalse("Entry ${entry.name} must not contain full user IP", content.contains(sensitiveFullIp))
                 assertFalse("Entry ${entry.name} must not contain full 40-char target hex", content.contains(rawTargetHex))
 
-                // The 8-character prefix is allowed for correlation
+                // The 8-character prefix is allowed only in local offline CSVs
                 if (entry.name.contains("packet_events") || entry.name.contains("kademlia") || entry.name.contains("adversarial")) {
                     assertTrue("Entry ${entry.name} should contain 8-hex target prefix", content.contains(allowedPrefix))
                 }
             }
         }
 
-        // Verify JSON payload for Firestore batch sync
+        // Verify JSON payload for Firestore aggregate-only batch sync (no prefixes, no raw ZIP)
         val (deviceInfo, metrics) = manager.computeSessionPayload()
         val metricsStr = metrics.toString()
         val deviceStr = deviceInfo.toString()
@@ -186,11 +188,12 @@ class TelemetryDataIntegrityTest {
         assertFalse("Metrics payload must not contain private key", metricsStr.contains(sensitiveKemPrivateKeyHex))
         assertFalse("Metrics payload must not contain plaintext", metricsStr.contains(sensitivePlaintext))
         assertFalse("Metrics payload must not contain full target hex", metricsStr.contains(rawTargetHex))
+        assertFalse("Remote aggregate payload must not contain 8-hex target prefix", metricsStr.contains(allowedPrefix, ignoreCase = true))
         assertFalse("DeviceInfo must not contain full user IP", deviceStr.contains(sensitiveFullIp))
     }
 
     @Test
-    fun `test schemaVersion 2 and Base64 ZIP bundle Firestore compliance`() = runBlocking {
+    fun `test schemaVersion 2 and aggregate-only Firestore compliance`() = runBlocking {
         settingsManager.setAnonymousStatsEnabled(true)
         val manager = ResearchTelemetryManager(
             settingsManager = settingsManager,
@@ -204,30 +207,19 @@ class TelemetryDataIntegrityTest {
         val (deviceInfo, metrics) = manager.computeSessionPayload()
 
         // 1. Top-level keys required by firestore.rules
-        assertEquals(manager.sessionId, deviceInfo["sessionId"])
+        assertEquals(manager.remoteSessionId, deviceInfo["sessionId"])
         assertTrue("Metrics must contain totalEvents", metrics.containsKey("totalEvents"))
         assertTrue("Metrics must contain dhtRetentionAndConvergenceStats", metrics.containsKey("dhtRetentionAndConvergenceStats"))
         assertTrue("Metrics must contain endToEndDeliveryAndRekeyStats", metrics.containsKey("endToEndDeliveryAndRekeyStats"))
         assertTrue("Metrics must contain adversarialAnomalyStats", metrics.containsKey("adversarialAnomalyStats"))
         assertTrue("Metrics must contain hardwareBatteryStats", metrics.containsKey("hardwareBatteryStats"))
 
-        // 2. Bundle compression status
+        // 2. Standard remote uploads must be strictly aggregate-only with empty bundleZipBase64
         val status = metrics["bundleZipStatus"] as? String
-        assertEquals("EMBEDDED_ZIP_BASE64", status)
-        val b64 = metrics["bundleZipBase64"] as? String
-        assertNotNull(b64)
-        assertTrue("Base64 bundle must be non-empty", b64!!.isNotEmpty())
-
-        // 3. Unpack and verify Base64 bundle can be decompressed
-        val decodedBytes = java.util.Base64.getDecoder().decode(b64)
-        val zipStream = java.util.zip.ZipInputStream(decodedBytes.inputStream())
-        var entryCount = 0
-        var entry = zipStream.nextEntry
-        while (entry != null) {
-            entryCount++
-            entry = zipStream.nextEntry
-        }
-        assertTrue("Decompressed Base64 ZIP must contain entries", entryCount >= 5)
+        assertEquals("AGGREGATE_ONLY", status)
+        assertEquals("", metrics["bundleZipBase64"])
+        assertEquals(0L, (metrics["bundleZipSizeBytes"] as Number).toLong())
+        assertEquals(1, metrics["bundleTotalChunks"])
     }
 
     @Test

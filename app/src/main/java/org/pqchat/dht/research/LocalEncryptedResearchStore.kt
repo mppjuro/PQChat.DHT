@@ -65,7 +65,7 @@ class LocalEncryptedResearchStore(private val directory: File) {
     }
 
     /**
-     * Deletes local raw trace CSV files older than [retentionMs] to enforce bounded local storage.
+     * Deletes local raw trace CSV and archive files older than [retentionMs] to enforce bounded local storage.
      * Returns the number of expired files removed.
      */
     @Synchronized
@@ -73,12 +73,28 @@ class LocalEncryptedResearchStore(private val directory: File) {
         if (!directory.exists() || retentionMs <= 0L) return 0
         val cutoffMs = nowMs - retentionMs
         var deleted = 0
-        for (table in Table.entries) {
-            val file = File(directory, table.filename)
-            if (file.exists() && file.lastModified() in 1L..cutoffMs) {
-                if (file.delete()) deleted++
+        directory.listFiles { f ->
+            f.isFile && (f.extension.equals("csv", ignoreCase = true) || f.extension.equals("zip", ignoreCase = true))
+        }?.forEach { file ->
+            if (file.lastModified() in 1L..cutoffMs && file.delete()) {
+                deleted++
             }
         }
+        return deleted
+    }
+
+    /** Deletes all stored local passive research files and resets the write-error indicator. */
+    @Synchronized
+    fun clearAll(): Int {
+        if (!directory.exists()) {
+            _writeFailed.value = false
+            return 0
+        }
+        var deleted = 0
+        directory.listFiles { f -> f.isFile }?.forEach { file ->
+            if (file.delete()) deleted++
+        }
+        _writeFailed.value = false
         return deleted
     }
 

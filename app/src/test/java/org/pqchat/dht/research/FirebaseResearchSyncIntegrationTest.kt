@@ -83,9 +83,9 @@ class FirebaseResearchSyncIntegrationTest {
             "crowdRepublishCount" to 0,
             "packetsReceivedCount" to 1,
             "ttlSamplesCount" to 0,
-            "bundleZipSizeBytes" to 512L,
-            "bundleZipStatus" to "EMBEDDED_ZIP_BASE64",
-            "bundleZipBase64" to "UEsFBgAAAAAAAAAAAAAAAAAAAAAAAA=="
+            "bundleZipSizeBytes" to 0L,
+            "bundleZipStatus" to "AGGREGATE_ONLY",
+            "bundleZipBase64" to ""
         )
         return mutableMapOf(
             "sessionId" to sessionId,
@@ -138,9 +138,9 @@ class FirebaseResearchSyncIntegrationTest {
         )
 
         val (deviceInfo, metrics) = manager.computeSessionPayload()
-        val nowMs = System.currentTimeMillis().coerceAtLeast(FirebaseResearchSync.MIN_VALID_TIMESTAMP_MS + 1L)
+        val nowMs = FirebaseResearchSync.coarseHourBucketMs(System.currentTimeMillis())
         val documentData = mapOf(
-            "sessionId" to manager.sessionId,
+            "sessionId" to (deviceInfo["sessionId"] as String),
             "timestamp" to nowMs,
             "deviceInfo" to deviceInfo,
             "metrics" to metrics,
@@ -149,11 +149,12 @@ class FirebaseResearchSyncIntegrationTest {
 
         val (isValid, reason) = FirebaseResearchSync.validatePayloadWithReason(documentData)
         assertTrue("Expected valid payload from computeSessionPayload(), error=$reason", isValid)
+        val (privacyOk, privacyErr) = FirebaseResearchSync.validateRemoteAggregatePrivacy(documentData)
+        assertTrue("Expected aggregate-only privacy-safe payload, error=$privacyErr", privacyOk)
         assertTrue(FirebaseResearchSync.validatePayloadAgainstFirestoreRules(documentData))
-        assertEquals("EMBEDDED_ZIP_BASE64", metrics["bundleZipStatus"])
-        val zipSize = (metrics["bundleZipSizeBytes"] as Number).toLong()
-        assertTrue("Generated ZIP must be non-empty", zipSize > 0L)
-        assertTrue("Generated ZIP must fit within Firestore limit", zipSize <= FirebaseResearchSync.MAX_BUNDLE_ZIP_BYTES)
+        assertEquals("AGGREGATE_ONLY", metrics["bundleZipStatus"])
+        assertEquals(0L, (metrics["bundleZipSizeBytes"] as Number).toLong())
+        assertEquals("", metrics["bundleZipBase64"])
     }
 
     @Test
@@ -277,22 +278,54 @@ class FirebaseResearchSyncIntegrationTest {
         assertFalse(secondSync.syncResearchSession(sessionId, deviceInfo, metrics, isManual = false))
         assertEquals(1, writtenDocIds.size)
 
-        // Auto-sync after >= 30 minutes succeeds and writes timestamp-suffixed docId
+        // Auto-sync after >= 30 minutes succeeds and writes non-timestamped monotonic docId
         currentClock.addAndGet(6 * 60 * 1000L)
         val expectedSecondTimestamp = currentClock.get()
         assertTrue(secondSync.syncResearchSession(sessionId, deviceInfo, metrics, isManual = false))
         assertEquals(2, writtenDocIds.size)
-        assertEquals("${sessionId}_${expectedSecondTimestamp}", writtenDocIds[1])
+        assertEquals("${sessionId}_b1", writtenDocIds[1])
         assertEquals(expectedSecondTimestamp, secondSync.getLastAutoSyncTimestamp())
+        assertEquals(
+            FirebaseResearchSync.coarseHourBucketMs(expectedSecondTimestamp),
+            writtenPayloads[1]["timestamp"]
+        )
 
         // Manual sync bypasses both timer throttling and Wi-Fi restriction
         wifiAvailable = false
         currentClock.addAndGet(5_000L)
-        val expectedThirdTimestamp = currentClock.get()
         assertFalse(secondSync.syncResearchSession(sessionId, deviceInfo, metrics, isManual = false))
         assertTrue(secondSync.syncResearchSession(sessionId, deviceInfo, metrics, isManual = true))
         assertEquals(3, writtenDocIds.size)
-        assertEquals("${sessionId}_${expectedThirdTimestamp}", writtenDocIds[2])
+        assertEquals("${sessionId}_b2", writtenDocIds[2])
+
+        // Privacy guard must reject raw ZIP bundles, target prefixes, and exact HH:mm:ss timestamps
+        val rawZipPayload = buildValidPayload(sessionId = sessionId).apply {
+            @Suppress("UNCHECKED_CAST")
+            val m = get("metrics") as MutableMap<String, Any?>
+            m["bundleZipBase64"] = "UEsFBgAAAAAAAAAAAAAAAAAAAAAAAA=="
+            m["bundleZipSizeBytes"] = 22L
+        }
+        assertFalse(FirebaseResearchSync.validateRemoteAggregatePrivacy(rawZipPayload).first)
+        assertFalse(
+            secondSync.syncResearchSession(
+                sessionId,
+                @Suppress("UNCHECKED_CAST") (rawZipPayload["deviceInfo"] as Map<String, Any>),
+                @Suppress("UNCHECKED_CAST") (rawZipPayload["metrics"] as Map<String, Any>),
+                isManual = true
+            )
+        )
+        val prefixPayload = buildValidPayload(sessionId = sessionId).apply {
+            @Suppress("UNCHECKED_CAST")
+            val m = get("metrics") as MutableMap<String, Any?>
+            m["targetPrefix"] = "deadbeef"
+        }
+        assertFalse(FirebaseResearchSync.validateRemoteAggregatePrivacy(prefixPayload).first)
+        val exactTimePayload = buildValidPayload(sessionId = sessionId).apply {
+            @Suppress("UNCHECKED_CAST")
+            val m = get("metrics") as MutableMap<String, Any?>
+            m["note"] = "2026-12-29T12:34:56.000Z"
+        }
+        assertFalse(FirebaseResearchSync.validateRemoteAggregatePrivacy(exactTimePayload).first)
     }
 
     @Test
@@ -312,13 +345,14 @@ class FirebaseResearchSyncIntegrationTest {
             rttMs = 31L
         )
         val (deviceInfo, metrics) = manager.computeSessionPayload()
+        val remoteSessionId = deviceInfo["sessionId"] as String
 
         val resolvedCreds = resolveFirebaseCredentials()
         if (resolvedCreds == null) {
             // Offline mode: verify deterministic Firestore REST JSON encoding and pre-flight validation
-            val nowMs = System.currentTimeMillis().coerceAtLeast(FirebaseResearchSync.MIN_VALID_TIMESTAMP_MS + 1L)
+            val nowMs = FirebaseResearchSync.coarseHourBucketMs(System.currentTimeMillis())
             val docMap = mapOf(
-                "sessionId" to manager.sessionId,
+                "sessionId" to remoteSessionId,
                 "timestamp" to nowMs,
                 "deviceInfo" to deviceInfo,
                 "metrics" to metrics,
@@ -326,7 +360,7 @@ class FirebaseResearchSyncIntegrationTest {
             )
             val restJson = toFirestoreDocumentJson(docMap)
             val fields = restJson.getJSONObject("fields")
-            assertEquals(manager.sessionId, fields.getJSONObject("sessionId").getString("stringValue"))
+            assertEquals(remoteSessionId, fields.getJSONObject("sessionId").getString("stringValue"))
             assertEquals(nowMs.toString(), fields.getJSONObject("timestamp").getString("integerValue"))
             assertEquals("2", fields.getJSONObject("schemaVersion").getString("integerValue"))
             assertTrue(fields.has("deviceInfo"))
@@ -341,7 +375,7 @@ class FirebaseResearchSyncIntegrationTest {
             )
             assertFalse(rejectingSync.syncResearchSession("short", deviceInfo, metrics, isManual = true))
             assertTrue(rejectingSync.syncStatus.value.contains("validation failed"))
-            assertFalse(rejectingSync.syncResearchSession(manager.sessionId, deviceInfo, metrics, isManual = true))
+            assertFalse(rejectingSync.syncResearchSession(remoteSessionId, deviceInfo, metrics, isManual = true))
             assertEquals("Firestore write rejected", rejectingSync.syncStatus.value)
             return@runBlocking
         }

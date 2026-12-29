@@ -450,15 +450,17 @@ private fun OpenScienceExport(viewModel: ChatViewModel) {
     val localEnabled by viewModel.settingsManager.localResearchEnabled.collectAsState()
     val activeProbesEnabled by viewModel.settingsManager.activeProbesEnabled.collectAsState()
     val remoteUploadEnabled by viewModel.settingsManager.isAnonymousStatsEnabled.collectAsState()
+    val offlineExperimentEnabled by viewModel.settingsManager.offlineExperimentEnabled.collectAsState()
     val writeFailed = viewModel.researchTelemetry?.localWriteFailed?.collectAsState()?.value == true
+    var purgeStatus by remember { mutableStateOf<String?>(null) }
     var showConsent by remember { mutableStateOf(false) }
     var showPreview by remember { mutableStateOf(false) }
     var previewJson by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     SectionCard(stringResource(R.string.open_science_title)) {
-        Text("All research telemetry is disabled by default. Enable each consent independently. Full chat and local export work without Google services.")
+        Text("All 4 research consents are disabled by default and strictly isolated. Full chat and local export work without Google services.")
         Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-            Text("1. Local passive measurement", modifier = Modifier.weight(1f))
+            Text("1. Local passive measurement (device-only)", modifier = Modifier.weight(1f))
             Switch(checked = localEnabled, onCheckedChange = viewModel.settingsManager::setLocalResearchEnabled)
         }
         Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
@@ -466,7 +468,7 @@ private fun OpenScienceExport(viewModel: ChatViewModel) {
             Switch(checked = activeProbesEnabled, onCheckedChange = viewModel.settingsManager::setActiveProbesEnabled)
         }
         Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-            Text("3. Upload aggregated results (optional Firebase)", modifier = Modifier.weight(1f))
+            Text("3. Upload coarse aggregates (optional Firebase; no raw CSVs)", modifier = Modifier.weight(1f))
             Switch(
                 checked = remoteUploadEnabled,
                 onCheckedChange = { enabled ->
@@ -474,6 +476,26 @@ private fun OpenScienceExport(viewModel: ChatViewModel) {
                     if (!enabled) viewModel.researchTelemetry?.cancelActiveUpload("Consent revoked in UI")
                 }
             )
+        }
+        Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+            Text("4. Offline closed-group experiment (local CSVs & encrypted ZIP only)", modifier = Modifier.weight(1f))
+            Switch(checked = offlineExperimentEnabled, onCheckedChange = viewModel.settingsManager::setOfflineExperimentEnabled)
+        }
+        Text(
+            "Offline experiment CSVs and earlier local sessions are never included in later Firebase aggregate uploads.",
+            style = MaterialTheme.typography.bodySmall
+        )
+        OutlinedButton(
+            onClick = {
+                val removed = viewModel.revokeAllResearchConsentAndPurge()
+                purgeStatus = "All consents revoked; cleared $removed local research file(s)."
+            },
+            enabled = !busy
+        ) {
+            Text("Revoke all & clear data")
+        }
+        purgeStatus?.let { msg ->
+            Text(msg, style = MaterialTheme.typography.bodySmall)
         }
         if (writeFailed) {
             Text("Some samples could not be saved. Check available device storage.")

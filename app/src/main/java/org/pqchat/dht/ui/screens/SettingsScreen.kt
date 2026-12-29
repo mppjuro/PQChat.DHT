@@ -1933,7 +1933,7 @@ fun SettingsScreen(
                         fontWeight = FontWeight.SemiBold
                     )
                     Text(
-                        text = "Consent to record and anonymously sync telemetry to Google Firebase: packet send/receive latencies, republishing cycle analysis, and empirical DHT record retention (15-min TTL sampling). All data is strictly anonymized (zero identities, zero message payloads, zero cryptographic keys).",
+                        text = "Consent to collect and upload coarse statistical aggregates only (latency histograms, percentiles, delivery/republish counts, and resource summaries) to an optional Firebase receiver. No raw CSVs, no DHT/group target prefixes, and no exact event timestamps are uploaded. Local passive traces, active 15-min DHT retention probes, and closed-group offline CSV experiments are separate opt-in consents (all default OFF) and are never mixed into Firebase uploads.",
                         style = MaterialTheme.typography.bodySmall,
                         color = appColors.textSecondary,
                         modifier = Modifier.padding(top = 4.dp, bottom = 16.dp)
@@ -1953,7 +1953,7 @@ fun SettingsScreen(
                                 fontWeight = FontWeight.SemiBold
                             )
                             Text(
-                                text = if (isAnonymousStatsEnabled) "Enabled (active sampling and Firebase sync)" else "Disabled (default, no recording or transfer)",
+                                text = if (isAnonymousStatsEnabled) "Enabled (aggregate-only Firebase sync; isolated from offline experiments)" else "Disabled (default, Firebase SDK stays uninitialized)",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = if (isAnonymousStatsEnabled) appColors.primary else appColors.textSecondary,
                                 modifier = Modifier.padding(top = 2.dp)
@@ -2353,9 +2353,10 @@ fun SettingsScreen(
                     )
                     Text(
                         "• NO private keys (ML-KEM-512, X25519, Ed25519) or KDF seeds ever leave the device.\n" +
-                        "• NO message contents, contact names, or user identities are ever recorded.\n" +
-                        "• NO user or peer IP addresses are collected (DHT slot hashes are truncated to 8-character prefixes).\n" +
-                        "• Telemetry data is 100% anonymized and processed locally in CSV files.",
+                            "• NO message contents, contact names, or user identities are ever recorded.\n" +
+                            "• NO raw CSV files, DHT/group/message target prefixes, or exact event timestamps are included in standard remote uploads (only coarse hour-bucketed aggregates).\n" +
+                            "• Earlier offline-experiment and local passive sessions are strictly isolated and never uploaded when Firebase sync is enabled.\n" +
+                            "• The optional Firebase SDK stays uninitialized until this consent is enabled; device model, Android version, app version, and session aggregates are sent only while enabled.",
                         style = MaterialTheme.typography.bodySmall,
                         color = appColors.textSecondary,
                         fontSize = 11.sp
@@ -2368,18 +2369,18 @@ fun SettingsScreen(
                         color = appColors.primary
                     )
                     Text(
-                        "1. Poisson Traffic Shaping: packet intervals (Δt_actual vs Δt_theoretical), Kolmogorov-Smirnov test statistics, Android Doze wakeup jitter, packet role distribution.\n" +
-                        "2. DHT Convergence: put/get latencies, KRPC timeout rates, replica survival curves (TTL decay), /24 subnet entropy.\n" +
-                        "3. Delivery & Rekeying: message delivery and Cover ACK times across lifecycle states and network transports (Wi-Fi, Cellular, Tor), KEM rekeying duration.\n" +
-                        "4. Anomaly Detection: invalid Ed25519 signatures, invalid AEAD tags, sequence rollback attempts, clearnet leak blocks on cold Tor start.\n" +
-                        "5. Energy & Resource Consumption: battery current (μAh), RAM/PSS overhead, total UDP traffic.",
+                        "1. Poisson Traffic Shaping: aggregate interval summaries, Kolmogorov-Smirnov test statistics, wakeup jitter averages, packet role distributions.\n" +
+                            "2. DHT Convergence: put/get latency histograms and percentiles, KRPC timeout rates, replica survival curves, /24 subnet entropy.\n" +
+                            "3. Delivery & Rekeying: aggregate delivery and Cover ACK latencies by lifecycle state and transport (Wi-Fi, Cellular, Tor), KEM rekeying averages.\n" +
+                            "4. Anomaly Counts: aggregate counts of rejected Ed25519 signatures, invalid AEAD tags, rollback attempts, and blocked clearnet leaks.\n" +
+                            "5. Energy & Resource Costs: coarse battery current (μAh/h), RAM/PSS overhead, and total DHT byte rates.",
                         style = MaterialTheme.typography.bodySmall,
                         color = appColors.textSecondary,
                         fontSize = 11.sp
                     )
                     Spacer(modifier = Modifier.height(10.dp))
                     Text(
-                        "Participation is completely voluntary. You can disable telemetry at any time with a single click, immediately halting all sampling and synchronization.",
+                        "Participation is completely voluntary. You can disable telemetry at any time with a single click, immediately cancelling pending/active uploads and clearing remote aggregate state.",
                         style = MaterialTheme.typography.bodySmall,
                         fontWeight = FontWeight.Medium,
                         color = appColors.textPrimary,
@@ -3572,4 +3573,3 @@ internal fun SqiSignBenchmarkControl(
         }
     }
 }
-
