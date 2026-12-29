@@ -90,13 +90,13 @@ jobs:
               -c "$DDIR/keys/authority_certificate"
             V3IDENT=$(awk '/^fingerprint /{print $2}' "$DDIR/keys/authority_certificate")
             cat > "$DDIR/torrc.fp" <<EOF
-          TestingTorNetwork 1
           DataDirectory $DDIR
           ORPort 127.0.0.1:$ORPORT
           DirPort 127.0.0.1:$DIRPORT
           Address 127.0.0.1
           Nickname pqchatauth$i
           ContactInfo pqchat-ci@example.invalid
+          ExitRelay 0
           EOF
             tor --list-fingerprint --orport "$ORPORT" -f "$DDIR/torrc.fp"
             FINGERPRINT=$(awk '{$1=""; gsub(/[[:space:]]+/,""); print}' "$DDIR/fingerprint")
@@ -133,16 +133,15 @@ jobs:
           TestingDirAuthVoteExit *
           TestingDirAuthVoteGuard *
           TestingDirAuthVoteHSDir *
-          TestingDirAuthVoteFast *
-          TestingDirAuthVoteStable *
-          TestingDirAuthVoteRunning *
-          TestingDirAuthVoteValid *
           ExitRelay 1
+          ExitPolicyRejectPrivate 0
+          ExitPolicyRejectLocalInterfaces 0
           ExitPolicy accept 127.0.0.1:*
           ExitPolicy reject *:*
           ${DIR_AUTH_LINES}
           Log notice file $DDIR/tor.log
           EOF
+            tor --verify-config -f "$DDIR/torrc"
             tor -f "$DDIR/torrc" >/tmp/tor_auth${i}.out 2>&1 &
             TOR_PIDS+=($!)
           done
@@ -153,11 +152,13 @@ jobs:
           DataDirectory $CLIENT_DIR
           SocksPort 127.0.0.1:19050
           ControlPort 0
-          AllowSingleHopCircuits 0
+          UseMicrodescriptors 0
           EnforceDistinctSubnets 0
+          ClientRejectInternalAddresses 0
           ${DIR_AUTH_LINES}
           Log notice file $CLIENT_DIR/tor.log
           EOF
+          tor --verify-config -f "$CLIENT_DIR/torrc"
           tor -f "$CLIENT_DIR/torrc" >/tmp/tor_client.out 2>&1 &
           TOR_PIDS+=($!)
 
