@@ -253,14 +253,18 @@ func (s *wireBridgeServer) putIntoKadDHT(ctx context.Context, keyStr string, rec
 		return err
 	}
 	if s.kadDHT.RoutingTable().Size() > 0 {
-		return s.kadDHT.PutValue(ctx, keyStr, recVal)
+		if err := s.kadDHT.PutValue(ctx, keyStr, recVal); err == nil {
+			return nil
+		}
 	}
 	return s.kadDHT.PutValue(ctx, keyStr, recVal, routing.Offline)
 }
 
 func (s *wireBridgeServer) getFromKadDHT(ctx context.Context, keyStr string) ([]byte, error) {
 	if s.kadDHT.RoutingTable().Size() > 0 {
-		return s.kadDHT.GetValue(ctx, keyStr, dht.Quorum(1))
+		if val, err := s.kadDHT.GetValue(ctx, keyStr, dht.Quorum(1)); err == nil && len(val) > 0 {
+			return val, nil
+		}
 	}
 	return s.kadDHT.GetValue(ctx, keyStr, routing.Offline)
 }

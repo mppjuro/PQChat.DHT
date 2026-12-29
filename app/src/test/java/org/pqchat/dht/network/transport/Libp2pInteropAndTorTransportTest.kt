@@ -485,10 +485,10 @@ class Libp2pInteropAndTorTransportTest {
         val respResult = org.pqchat.dht.protocol.HandshakeManager.bobProcessQr(initResult.qrBytes)
         assertTrue(
             responder.putMutable(respResult.target0, respResult.frame, DhtClient.DEFAULT_MUTABLE_SEQ, null, respResult.edPrivateKeySeed, skipLocalStore = true),
-            "Handshake Type 0x01 PUT over real Tor must succeed"
+            "Handshake Type 0x01 PUT over real Tor must succeed (error=${responder.lastOperationMetrics.dhtError})"
         )
         val gotHs = initiator.getMutable(initResult.target0, null, skipLocalStore = true, timeoutMs = 20_000L)
-        assertNotNull(gotHs, "Handshake Type 0x01 GET over real Tor must succeed")
+        assertNotNull(gotHs, "Handshake Type 0x01 GET over real Tor must succeed (error=${initiator.lastOperationMetrics.dhtError})")
         val initSession = org.pqchat.dht.protocol.HandshakeManager.aliceFinalize(
             skA = initResult.skA,
             pkA = initResult.pkA,
@@ -510,11 +510,11 @@ class Libp2pInteropAndTorTransportTest {
         val wireFrame = BinaryFrameCodec.packAeadFrame(sendSlot.msgKey, plaintext, sendSlot.target, "AliceToBob")
         assertTrue(
             initiator.putMutable(sendSlot.target, wireFrame, DhtClient.DEFAULT_MUTABLE_SEQ, null, sendSlot.edPrivateKeySeed, skipLocalStore = true),
-            "Encrypted Type 0x02 PUT over real Tor must succeed"
+            "Encrypted Type 0x02 PUT over real Tor must succeed (error=${initiator.lastOperationMetrics.dhtError})"
         )
         val recvSlot = org.pqchat.dht.protocol.RatchetChain.deriveSlot(respResult.chainKeyAtoB, 0)
         val gotMsg = responder.getMutable(recvSlot.target, null, skipLocalStore = true, timeoutMs = 20_000L)
-        assertNotNull(gotMsg, "Encrypted Type 0x02 GET over real Tor must succeed")
+        assertNotNull(gotMsg, "Encrypted Type 0x02 GET over real Tor must succeed (error=${responder.lastOperationMetrics.dhtError})")
         val unpacked = BinaryFrameCodec.unpackAeadFrame(recvSlot.msgKey, gotMsg!!.v, recvSlot.target, "AliceToBob")
         assertEquals(secretText, (unpacked.payload as BinaryFrameCodec.DecodedPayload.TextMessage).text)
 
@@ -528,10 +528,10 @@ class Libp2pInteropAndTorTransportTest {
         )
         assertTrue(
             responder.putMutable(ackTarget, ackFrame, DhtClient.DEFAULT_MUTABLE_SEQ, null, ackSeed, skipLocalStore = true),
-            "Cover ACK PUT over real Tor must succeed"
+            "Cover ACK PUT over real Tor must succeed (error=${responder.lastOperationMetrics.dhtError})"
         )
         val gotAck = initiator.getMutable(ackTarget, null, skipLocalStore = true, timeoutMs = 20_000L)
-        assertNotNull(gotAck, "Cover ACK GET over real Tor must succeed")
+        assertNotNull(gotAck, "Cover ACK GET over real Tor must succeed (error=${initiator.lastOperationMetrics.dhtError})")
         val parsedAck = org.pqchat.dht.protocol.CoverAckProtocol.parseAckPayload(
             ratchetKey = sendSlot.msgKey,
             frame = gotAck!!.v,
@@ -550,7 +550,7 @@ class Libp2pInteropAndTorTransportTest {
         val payloadSurvive = CryptoUtils.secureRandomBytes(BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES)
         assertTrue(
             initiator.putMutable(targetSurvive, payloadSurvive, DhtClient.DEFAULT_MUTABLE_SEQ, null, kpSurvive.seed, skipLocalStore = true),
-            "PUT over real Tor must survive loss of peer #1 via peer #2"
+            "PUT over real Tor must survive loss of peer #1 via peer #2 (error=${initiator.lastOperationMetrics.dhtError})"
         )
         val gotSurvive = responder.getMutable(targetSurvive, null, skipLocalStore = true, timeoutMs = 20_000L)
         assertNotNull(gotSurvive)
