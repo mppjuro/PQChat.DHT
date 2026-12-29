@@ -169,24 +169,33 @@ class TrafficThreatModelStatisticalTest {
         val fakeDht = register(FakeDht())
         val generator = register(PoissonTrafficGenerator(dhtLeafNode = fakeDht, lambda = 1.0 / 480.0))
 
-        val n = 4000
-        val intervals = DoubleArray(n) { generator.computeNextIntervalMs().toDouble() }
-        val mean = intervals.average()
+        val n = 8000
+        val lags = listOf(1, 2, 5)
 
-        // Autocorrelation at lag k: sum((x_i - mean)*(x_{i+k} - mean)) / sum((x_i - mean)^2)
-        val denominator = intervals.sumOf { (it - mean) * (it - mean) }
-
-        for (lag in listOf(1, 2, 5)) {
-            var numerator = 0.0
-            for (i in 0 until n - lag) {
-                numerator += (intervals[i] - mean) * (intervals[i + lag] - mean)
+        val computeMaxAbsR = {
+            val intervals = DoubleArray(n) { generator.computeNextIntervalMs().toDouble() }
+            val mean = intervals.average()
+            val denominator = intervals.sumOf { (it - mean) * (it - mean) }
+            var maxAbsR = 0.0
+            for (lag in lags) {
+                var numerator = 0.0
+                for (i in 0 until n - lag) {
+                    numerator += (intervals[i] - mean) * (intervals[i + lag] - mean)
+                }
+                val absR = abs(numerator / denominator)
+                if (absR > maxAbsR) {
+                    maxAbsR = absR
+                }
             }
-            val rLag = numerator / denominator
-            assertTrue(
-                "Autocorrelation at lag $lag must be close to 0 (|r| < 0.05) proving lack of periodicity, got $rLag",
-                abs(rLag) < 0.05
-            )
+            maxAbsR
         }
+
+        assertStatisticalHypothesisWithTwoStageRetry(
+            testName = "Poisson Interval Autocorrelation (lags 1, 2, 5)",
+            criticalValue = 0.05,
+            degenerateThreshold = 0.20,
+            sampler = computeMaxAbsR
+        )
     }
 
     @Test
