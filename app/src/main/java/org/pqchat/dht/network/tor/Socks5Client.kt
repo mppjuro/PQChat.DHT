@@ -165,8 +165,8 @@ class Socks5Client(
                 throw IOException("SOCKS5 connect failed: code=$repCode (server=$proxyHost:$proxyPort, target=$targetHost:$targetPort)")
             }
 
-            // Read bound address and port
-            readBoundAddress(`in`, atyp)
+            // Drain bound address and port without performing any local DNS lookup
+            skipBoundAddress(`in`, atyp)
             `in`.readUnsignedShort() // Bound port
 
             handedOff = true
@@ -257,6 +257,22 @@ class Socks5Client(
         }
     }
 
+    private fun skipBoundAddress(`in`: DataInputStream, atyp: Int) {
+        when (atyp) {
+            0x01 -> `in`.skipBytes(4).also { if (it < 4) `in`.readFully(ByteArray(4 - it)) }
+
+            0x03 -> {
+                val len = `in`.readUnsignedByte()
+                val domainBytes = ByteArray(len)
+                `in`.readFully(domainBytes)
+            }
+
+            0x04 -> `in`.skipBytes(16).also { if (it < 16) `in`.readFully(ByteArray(16 - it)) }
+
+            else -> throw IOException("Unsupported SOCKS5 address type: $atyp")
+        }
+    }
+
     private fun readBoundAddress(`in`: DataInputStream, atyp: Int): InetAddress = when (atyp) {
         0x01 -> { // IPv4
             val addrBytes = ByteArray(4)
@@ -264,16 +280,12 @@ class Socks5Client(
             InetAddress.getByAddress(addrBytes)
         }
 
-        0x03 -> { // Domain name
+        0x03 -> { // Domain name — never invoke local DNS resolution
             val len = `in`.readUnsignedByte()
             val domainBytes = ByteArray(len)
             `in`.readFully(domainBytes)
             val domain = String(domainBytes, StandardCharsets.US_ASCII)
-            try {
-                InetAddress.getByName(domain)
-            } catch (_: Exception) {
-                InetAddress.getByName("127.0.0.1")
-            }
+            parseNumericIpLiteral(domain) ?: InetAddress.getByAddress(byteArrayOf(0, 0, 0, 0))
         }
 
         0x04 -> { // IPv6
@@ -283,6 +295,29 @@ class Socks5Client(
         }
 
         else -> throw IOException("Unsupported SOCKS5 address type: $atyp")
+    }
+
+    private fun parseNumericIpLiteral(raw: String): InetAddress? {
+        val trimmed = raw.trim().removePrefix("[").removeSuffix("]")
+        if (trimmed.isEmpty()) return null
+        val ipv4Parts = trimmed.split('.')
+        if (ipv4Parts.size == 4) {
+            val bytes = ByteArray(4)
+            for (i in 0 until 4) {
+                val octet = ipv4Parts[i].toIntOrNull() ?: return null
+                if (octet !in 0..255) return null
+                bytes[i] = octet.toByte()
+            }
+            return InetAddress.getByAddress(bytes)
+        }
+        if (':' in trimmed && trimmed.all { it in "0123456789abcdefABCDEF:." }) {
+            return try {
+                InetAddress.getByName(trimmed)
+            } catch (_: Exception) {
+                null
+            }
+        }
+        return null
     }
 
     /**

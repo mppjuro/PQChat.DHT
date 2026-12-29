@@ -167,8 +167,14 @@ class CodedAttachmentTest {
     fun roomDbBackedMediaUsesDirectLibp2pFirstAndFallsBackToChunkedDhtOutbox() = runBlocking {
         val savedLoopback = DhtLeafNode.isTestLoopbackMode
         DhtLeafNode.isTestLoopbackMode = false
-        val aliceLib = Libp2pKademliaTransport(listenPort = 0, autoBootstrap = false, connectTimeoutMs = 400, readTimeoutMs = 400).apply { start() }
-        val bobLib = Libp2pKademliaTransport(listenPort = 0, autoBootstrap = false, connectTimeoutMs = 400, readTimeoutMs = 400).apply { start() }
+        val aliceLib = Libp2pKademliaTransport(listenPort = 0, autoBootstrap = false, connectTimeoutMs = 400, readTimeoutMs = 400).apply {
+            allowClearnetDirectStream = true
+            start()
+        }
+        val bobLib = Libp2pKademliaTransport(listenPort = 0, autoBootstrap = false, connectTimeoutMs = 400, readTimeoutMs = 400).apply {
+            allowClearnetDirectStream = true
+            start()
+        }
         aliceLib.registerDirectPeer(Libp2pKademliaTransport.Libp2pPeer(bobLib.myNodeId, "127.0.0.1", bobLib.localPort))
         bobLib.registerDirectPeer(Libp2pKademliaTransport.Libp2pPeer(aliceLib.myNodeId, "127.0.0.1", aliceLib.localPort))
 

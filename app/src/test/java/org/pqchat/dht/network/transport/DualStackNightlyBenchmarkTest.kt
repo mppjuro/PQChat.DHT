@@ -131,9 +131,11 @@ class DualStackNightlyBenchmarkTest {
         assertTrue(natBlockedPeer.reserveCircuitRelay(relayInfo, keepStandbyTunnel = true))
 
         val directReceiver = Libp2pKademliaTransport(listenPort = 0, autoBootstrap = false).apply {
+            allowClearnetDirectStream = true
             start(); libp2pNodes.add(this)
         }
         val libClient = Libp2pKademliaTransport(listenPort = -1, autoBootstrap = false).apply {
+            allowClearnetDirectStream = true
             start(); libp2pNodes.add(this)
         }
         libPeers.forEach { p ->
@@ -428,9 +430,11 @@ class DualStackNightlyBenchmarkTest {
             }
         }
         val directReceiver = Libp2pKademliaTransport(listenPort = 0, autoBootstrap = false).apply {
+            allowClearnetDirectStream = true
             start(); libp2pNodes.add(this)
         }
         val libClient = Libp2pKademliaTransport(listenPort = -1, autoBootstrap = false, connectTimeoutMs = 400, readTimeoutMs = 400).apply {
+            allowClearnetDirectStream = true
             start(); libp2pNodes.add(this)
         }
         libPeers.forEach { p ->

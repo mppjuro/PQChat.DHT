@@ -22,9 +22,9 @@ permissions:
 
 jobs:
   go-libp2p-interop-and-tor:
-    name: Android <-> go-libp2p Interop & Tor Fail-Closed Verification
+    name: Android <-> go-libp2p Interop & Real Tor Verification
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -42,6 +42,11 @@ jobs:
           java-version: '17'
           cache: 'gradle'
 
+      - name: Install Tor for Controlled TestingTorNetwork
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends tor
+
       - name: Build & Self-Check Independent go-libp2p Peer
         working-directory: tools/libp2p_interop
         run: |
@@ -49,29 +54,148 @@ jobs:
           go build -o libp2p-interop-peer .
           ./libp2p-interop-peer --self-check
 
-      - name: Launch Private CI go-libp2p Bootstrap Cluster (2 Peers) & Run Android Interop Suite
+      - name: Launch 4-Node TestingTorNetwork & 2 go-libp2p Peers and Run Android Interop Suite
         run: |
+          set -euo pipefail
           chmod +x gradlew
+          TOR_BASE="/tmp/pqchat_tor_net"
+          rm -rf "$TOR_BASE"
+          mkdir -p "$TOR_BASE"/{auth1,auth2,auth3,client}
+          chmod 700 "$TOR_BASE"/{auth1,auth2,auth3,client}
+
+          TOR_PIDS=()
+          PEER1_PID=""
+          PEER2_PID=""
+          cleanup() {
+            if [ -n "$PEER1_PID" ]; then kill "$PEER1_PID" 2>/dev/null || true; fi
+            if [ -n "$PEER2_PID" ]; then kill "$PEER2_PID" 2>/dev/null || true; fi
+            for pid in "${TOR_PIDS[@]:-}"; do
+              kill "$pid" 2>/dev/null || true
+            done
+          }
+          trap cleanup EXIT
+
+          DIR_AUTH_LINES=""
+          for i in 1 2 3; do
+            DDIR="$TOR_BASE/auth$i"
+            ORPORT=$((17000 + i * 10))
+            DIRPORT=$((17005 + i * 10))
+            mkdir -p "$DDIR/keys"
+            chmod 700 "$DDIR/keys"
+            printf "pqchat-test-auth-%d\n" "$i" | tor-gencert --create-identity-key --passphrase-fd 0 \
+              -a "127.0.0.1:$DIRPORT" \
+              -o "$DDIR/keys/authority_certificate" \
+              -i "$DDIR/keys/authority_identity_key" \
+              -s "$DDIR/keys/authority_signing_key" >/dev/null 2>&1
+            V3IDENT=$(awk '/^fingerprint /{print $2}' "$DDIR/keys/authority_certificate")
+            cat > "$DDIR/torrc.fp" <<EOF
+          TestingTorNetwork 1
+          DataDirectory $DDIR
+          ORPort 127.0.0.1:$ORPORT
+          DirPort 127.0.0.1:$DIRPORT
+          Address 127.0.0.1
+          Nickname pqchatauth$i
+          EOF
+            FINGERPRINT=$(tor --list-fingerprint --orport "$ORPORT" -f "$DDIR/torrc.fp" 2>/dev/null | awk '/^pqchatauth/{print $2}')
+            DIR_AUTH_LINES="${DIR_AUTH_LINES}DirAuthority pqchatauth$i orport=$ORPORT no-v2 v3ident=$V3IDENT 127.0.0.1:$DIRPORT $FINGERPRINT"$'\n'
+          done
+
+          for i in 1 2 3; do
+            DDIR="$TOR_BASE/auth$i"
+            ORPORT=$((17000 + i * 10))
+            DIRPORT=$((17005 + i * 10))
+            cat > "$DDIR/torrc" <<EOF
+          TestingTorNetwork 1
+          DataDirectory $DDIR
+          Nickname pqchatauth$i
+          Address 127.0.0.1
+          ORPort 127.0.0.1:$ORPORT
+          DirPort 127.0.0.1:$DIRPORT
+          SocksPort 0
+          ControlPort 0
+          AuthoritativeDirectory 1
+          V3AuthoritativeDirectory 1
+          TestingV3AuthInitialVotingInterval 5
+          TestingV3AuthInitialVoteDelay 2
+          TestingV3AuthInitialDistDelay 2
+          TestingV3AuthVotingStartOffset 0
+          TestingDirAuthVoteExit *
+          TestingDirAuthVoteGuard *
+          TestingDirAuthVoteHSDir *
+          ExitRelay 1
+          ExitPolicy accept 127.0.0.1:*
+          ExitPolicy reject *:*
+          ${DIR_AUTH_LINES}
+          Log notice file $DDIR/tor.log
+          EOF
+            tor -f "$DDIR/torrc" >/tmp/tor_auth${i}.out 2>&1 &
+            TOR_PIDS+=($!)
+          done
+
+          CLIENT_DIR="$TOR_BASE/client"
+          cat > "$CLIENT_DIR/torrc" <<EOF
+          TestingTorNetwork 1
+          DataDirectory $CLIENT_DIR
+          SocksPort 127.0.0.1:19050
+          ControlPort 0
+          AllowSingleHopCircuits 0
+          ${DIR_AUTH_LINES}
+          Log notice file $CLIENT_DIR/tor.log
+          EOF
+          tor -f "$CLIENT_DIR/torrc" >/tmp/tor_client.out 2>&1 &
+          TOR_PIDS+=($!)
+
+          BOOTSTRAPPED=0
+          for attempt in $(seq 1 90); do
+            if [ -f "$CLIENT_DIR/tor.log" ] && grep -q "Bootstrapped 100%" "$CLIENT_DIR/tor.log"; then
+              BOOTSTRAPPED=1
+              echo "TestingTorNetwork client bootstrapped 100% after ${attempt}s"
+              break
+            fi
+            sleep 1
+          done
+          if [ "$BOOTSTRAPPED" -ne 1 ]; then
+            echo "::error::TestingTorNetwork client failed to bootstrap within 90s"
+            for i in 1 2 3; do
+              echo "=== auth$i/tor.log ==="
+              cat "$TOR_BASE/auth$i/tor.log" 2>/dev/null || true
+            done
+            echo "=== client/tor.log ==="
+            cat "$CLIENT_DIR/tor.log" 2>/dev/null || true
+            exit 1
+          fi
+
           ./tools/libp2p_interop/libp2p-interop-peer --bridge-port 41001 > /tmp/go_peer1.log 2>&1 &
           PEER1_PID=$!
-          sleep 2
-          BOOT_ADDR=$(grep -m1 '^READY ' /tmp/go_peer1.log | sed -E 's/.*libp2p=([^ ]+).*/\1/')
+          for attempt in $(seq 1 20); do
+            if grep -q '^READY ' /tmp/go_peer1.log; then break; fi
+            sleep 0.5
+          done
+          READY1=$(grep -m1 '^READY ' /tmp/go_peer1.log)
+          echo "Peer 1: $READY1"
+          BOOT_ADDR=$(echo "$READY1" | sed -E 's/.*libp2p=([^ ]+).*/\1/')
+          NATIVE1=$(echo "$READY1" | sed -E 's/.*native=([^ ]+).*/\1/')
+
           ./tools/libp2p_interop/libp2p-interop-peer --bridge-port 41002 --bootstrap "$BOOT_ADDR" > /tmp/go_peer2.log 2>&1 &
           PEER2_PID=$!
-          sleep 2
+          for attempt in $(seq 1 20); do
+            if grep -q '^READY ' /tmp/go_peer2.log; then break; fi
+            sleep 0.5
+          done
+          READY2=$(grep -m1 '^READY ' /tmp/go_peer2.log)
+          echo "Peer 2: $READY2"
+          NATIVE2=$(echo "$READY2" | sed -E 's/.*native=([^ ]+).*/\1/')
 
-          set +e
           LIBP2P_INTEROP_PEER1="127.0.0.1:41001" \
           LIBP2P_INTEROP_PEER2="127.0.0.1:41002" \
-          LIBP2P_INTEROP_PEER1_PID="$PEER1_PID" \
+          LIBP2P_NATIVE_PEER1="$NATIVE1" \
+          LIBP2P_NATIVE_PEER2="$NATIVE2" \
+          LIBP2P_NATIVE_PEER1_PID="$PEER1_PID" \
+          REAL_TOR_SOCKS_PORT="19050" \
           ./gradlew testDebugUnitTest \
+            --tests "org.pqchat.dht.network.transport.Libp2pNoiseAndYamuxTest" \
             --tests "org.pqchat.dht.network.transport.Libp2pInteropAndTorTransportTest" \
             --tests "org.pqchat.dht.network.tor.TorFailClosedTest"
-          TEST_RC=$?
-          set -e
-
-          kill $PEER1_PID $PEER2_PID 2>/dev/null || true
-          exit $TEST_RC
 
       - name: Publish Separate Local Conformance vs Interoperability Summary
         if: always()

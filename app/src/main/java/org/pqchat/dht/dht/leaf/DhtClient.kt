@@ -38,6 +38,33 @@ enum class TorTransportMode {
 }
 
 /**
+ * Honest diagnostic snapshot separating Tor SOCKS5 proxy readiness from reachability of
+ * compatible DHT peers (encrypted `libp2p` peers and TCP-KRPC Mainline relays).
+ */
+data class TorTransportDiagnostics(
+    /** Whether Tor routing is enabled in settings. */
+    val torEnabled: Boolean = false,
+    /** Whether the local Tor SOCKS5 proxy port is configured and active (not blocked). */
+    val socksProxyReady: Boolean = false,
+    /** Configured local SOCKS5 TCP port, or 0 if unavailable. */
+    val socksPort: Int = 0,
+    /** Effective aggregate Tor transport mode across configured backends. */
+    val torTransportMode: TorTransportMode = TorTransportMode.DIRECT_UDP,
+    /** Number of active encrypted (`Noise_XX + Yamux`) `libp2p` peers currently known. */
+    val libp2pEncryptedPeerCount: Int = 0,
+    /** Number of active Mainline peers reachable over Tor SOCKS5 TCP/UDP tunneling. */
+    val mainlineCompatiblePeerCount: Int = 0,
+    /** Whether clearnet `/pqchat/direct/1.0.0` IP-pairing streams are blocked. */
+    val clearnetDirectStreamBlocked: Boolean = true,
+    /** Human-readable single-line summary for diagnostics and UI display. */
+    val diagnosticSummary: String = ""
+) {
+    /** `true` only when at least one compatible encrypted `libp2p` or Mainline tunnel peer is known. */
+    val hasCompatiblePeers: Boolean
+        get() = libp2pEncryptedPeerCount > 0 || mainlineCompatiblePeerCount > 0
+}
+
+/**
  * Operational telemetry metrics captured during the most recent BEP 44 DHT operation.
  * Used for empirical academic analysis (nodes queried, responding replicas, Kademlia routing hops, write tokens, put sent/ack, errors).
  */

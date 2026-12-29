@@ -41,6 +41,12 @@ object Libp2pWireCodec {
     /** PQChat direct-stream frame push protocol identifier. */
     const val PROTOCOL_DIRECT_STREAM = "/pqchat/direct/1.0.0"
 
+    /** libp2p Noise secure channel protocol identifier. */
+    const val PROTOCOL_NOISE = "/noise"
+
+    /** libp2p Yamux stream multiplexer protocol identifier. */
+    const val PROTOCOL_YAMUX = "/yamux/1.0.0"
+
     /** Multistream-select response token indicating an unsupported protocol. */
     const val MULTISTREAM_NA = "na"
 
@@ -311,13 +317,16 @@ object Libp2pWireCodec {
         throw IOException("Malformed varint (>5 bytes)")
     }
 
-    /** Writes a varint length prefix followed by [payload] and flushes [out], enforcing [maxLen]. */
+    /** Writes a varint length prefix followed by [payload] as a single atomic write and flushes [out], enforcing [maxLen]. */
     fun writeLengthPrefixedBytes(out: OutputStream, payload: ByteArray, maxLen: Int = MAX_MESSAGE_BYTES) {
         if (payload.size > maxLen) {
             throw IOException("libp2p frame exceeds MAX_MESSAGE_BYTES: ${payload.size}")
         }
-        writeVarint(out, payload.size)
-        out.write(payload)
+        val frame = ByteArrayOutputStream(payload.size + 5).also {
+            writeVarint(it, payload.size)
+            it.write(payload)
+        }.toByteArray()
+        out.write(frame)
         out.flush()
     }
 

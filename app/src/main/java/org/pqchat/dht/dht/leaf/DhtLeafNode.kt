@@ -626,7 +626,13 @@ open class DhtLeafNode(
         },
         onPeerResponded = { addr, rtt, responderId -> routing.recordNodeSuccess(addr, rtt, responderId) },
         onQueryError = { errStr -> bep44Storage.lastDhtError.set(errStr) },
-        onIncomingKrpcMessage = { msg, sender -> handleDispatchedKrpcMessage(msg, sender) }
+        onIncomingKrpcMessage = { msg, sender -> handleDispatchedKrpcMessage(msg, sender) },
+        onDirectUdpRestored = {
+            scope.launch {
+                loadCachedNodesFromDb()
+                transport.listenLoop()
+            }
+        }
     )
 
     /** Kademlia routing table, peer discovery, and target pre-warming coordinator. */
@@ -730,11 +736,12 @@ open class DhtLeafNode(
 
     override fun start() {
         if (!transport.markStarted()) return
-        transport.initSocket()
-
-        scope.launch {
-            loadCachedNodesFromDb()
-            transport.listenLoop()
+        if (transport.torProxyConfig?.enabled != true) {
+            transport.initSocket()
+            scope.launch {
+                loadCachedNodesFromDb()
+                transport.listenLoop()
+            }
         }
 
         if (nodeIdRotationIntervalMs > 0L) {

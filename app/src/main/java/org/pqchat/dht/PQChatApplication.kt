@@ -295,6 +295,7 @@ class PQChatApplication : Application() {
 
                 override fun onLost(network: android.net.Network) {
                     dhtLeafNode.onNetworkInterfaceLost()
+                    libp2pTransport.onNetworkInterfaceLost()
                 }
             }
             networkCallback = callback
@@ -328,6 +329,7 @@ class PQChatApplication : Application() {
             ?: ""
         val signature = "$network|$transports|$iface|$addrs"
         dhtLeafNode.onNetworkInterfaceChanged(signature)
+        libp2pTransport.onNetworkInterfaceChanged()
         pollingScheduler.updateNetworkAdaptiveK()
     }
 

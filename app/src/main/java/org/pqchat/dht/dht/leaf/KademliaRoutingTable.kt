@@ -84,15 +84,12 @@ class KademliaRoutingTable(
     /** Hydrates [fastestNodesMap] and [routingTable] from the Room `nodeCacheDao` on startup. */
     suspend fun loadCachedNodesFromDb() = withContext(Dispatchers.IO) {
         if (DhtLeafNode.isLocalTestbedActive()) return@withContext
+        if (transport.torProxyConfig?.enabled == true) return@withContext
         val dao = nodeCacheDao ?: return@withContext
         try {
             val cachedEntities = dao.getFastestNodes(DhtLeafNode.MAX_CACHED_NODES)
             for (entity in cachedEntities) {
-                val ip = try {
-                    InetAddress.getByName(entity.ip)
-                } catch (_: Exception) {
-                    null
-                } ?: continue
+                val ip = parseNumericInetAddress(entity.ip) ?: continue
                 val addr = InetSocketAddress(ip, entity.port)
                 val nodeId = if (entity.nodeIdHex != null && entity.nodeIdHex.length == 40) {
                     CryptoUtils.fromHex(entity.nodeIdHex)
@@ -110,6 +107,29 @@ class KademliaRoutingTable(
             println("[PQChat] Loaded ${fastestNodesMap.size} fastest DHT nodes from persistent cache")
         } catch (_: Exception) {
         }
+    }
+
+    internal fun parseNumericInetAddress(raw: String): InetAddress? {
+        val trimmed = raw.trim().removePrefix("[").removeSuffix("]")
+        if (trimmed.isEmpty()) return null
+        val ipv4Parts = trimmed.split('.')
+        if (ipv4Parts.size == 4) {
+            val bytes = ByteArray(4)
+            for (i in 0 until 4) {
+                val octet = ipv4Parts[i].toIntOrNull() ?: return null
+                if (octet !in 0..255) return null
+                bytes[i] = octet.toByte()
+            }
+            return InetAddress.getByAddress(bytes)
+        }
+        if (':' in trimmed && trimmed.all { it in "0123456789abcdefABCDEF:." }) {
+            return try {
+                InetAddress.getByName(trimmed)
+            } catch (_: Exception) {
+                null
+            }
+        }
+        return null
     }
 
     /** Records a successful KRPC reply from [address] with [rttMs], updating RTT caches and Room persistence. */

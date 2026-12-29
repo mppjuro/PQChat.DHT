@@ -321,6 +321,134 @@ class TorFailClosedTest {
         clearnetCatcher.close()
     }
 
+    @Test
+    @Timeout(value = 15, unit = TimeUnit.SECONDS)
+    fun `DhtLeafNode does not bind clearnet UDP socket when Tor is enabled before start and restores on disable`() = runBlocking {
+        val node = DhtLeafNode(port = 0, autoBootstrap = false)
+        leafNode = node
+        node.setTorProxy(TorProxyConfig(enabled = true, socksHost = "127.0.0.1", socksPort = 0))
+        node.start()
+
+        assertNull("No clearnet UDP socket may be bound when Tor is enabled before start()", node.transport.socket)
+
+        // Disable Tor -> clearnet UDP socket should initialize cleanly
+        node.setTorProxy(null)
+        assertNotNull("Clearnet UDP socket should be initialized once Tor is disabled", node.transport.socket)
+        assertFalse(node.transport.socket!!.isClosed)
+
+        // Re-enable Tor -> clearnet UDP socket must close immediately
+        node.setTorProxy(TorProxyConfig(enabled = true, socksHost = "127.0.0.1", socksPort = 0))
+        assertNull("Clearnet UDP socket must be closed and cleared when Tor is re-enabled", node.transport.socket)
+    }
+
+    @Test
+    @Timeout(value = 15, unit = TimeUnit.SECONDS)
+    fun `Socks5Client does not perform DNS lookup on ATYP 0x03 unresolvable hostname in BND ADDR`() {
+        val mockProxy = ServerSocket(0, 10, InetAddress.getByName("127.0.0.1"))
+        val serverThread = Thread {
+            try {
+                mockProxy.accept().use { client ->
+                    val inp = DataInputStream(client.getInputStream())
+                    val out = DataOutputStream(client.getOutputStream())
+                    inp.readUnsignedByte()
+                    val nMethods = inp.readUnsignedByte()
+                    inp.readFully(ByteArray(nMethods))
+                    out.write(byteArrayOf(0x05, 0x00))
+                    out.flush()
+
+                    // Read CONNECT request
+                    inp.readUnsignedByte()
+                    inp.readUnsignedByte()
+                    inp.readUnsignedByte()
+                    val atyp = inp.readUnsignedByte()
+                    if (atyp == 0x01) inp.skipBytes(4)
+                    else if (atyp == 0x03) {
+                        val len = inp.readUnsignedByte()
+                        inp.readFully(ByteArray(len))
+                    }
+                    inp.readUnsignedShort()
+
+                    // Reply OK with ATYP 0x03 unresolvable .invalid domain
+                    val host = "nonexistent.pqchat.invalid".toByteArray(Charsets.US_ASCII)
+                    out.write(byteArrayOf(0x05, 0x00, 0x00, 0x03, host.size.toByte()))
+                    out.write(host)
+                    out.writeShort(12345)
+                    out.flush()
+                }
+            } catch (_: Exception) {
+            } finally {
+                try { mockProxy.close() } catch (_: Exception) {}
+            }
+        }.apply { isDaemon = true; start() }
+
+        val client = Socks5Client("127.0.0.1", mockProxy.localPort, connectTimeoutMs = 1500, readTimeoutMs = 1500)
+        client.connectTcp("target.example.invalid", 4001).use { sock ->
+            assertTrue(sock.isConnected)
+        }
+        serverThread.join(1500)
+    }
+
+    @Test
+    @Timeout(value = 15, unit = TimeUnit.SECONDS)
+    fun `KademliaRoutingTable refuses non-numeric hostnames and skips cached nodes under Tor`() = runBlocking {
+        val fakeDao = object : org.pqchat.dht.data.db.DhtNodeCacheDao {
+            override suspend fun getFastestNodes(limit: Int): List<org.pqchat.dht.data.db.DhtNodeCacheEntity> = listOf(
+                org.pqchat.dht.data.db.DhtNodeCacheEntity(ip = "router.bittorrent.com", port = 6881, rttMs = 10L, lastSeen = 1L),
+                org.pqchat.dht.data.db.DhtNodeCacheEntity(ip = "203.0.113.10", port = 6881, rttMs = 15L, lastSeen = 1L)
+            )
+            override suspend fun getAllNodes(): List<org.pqchat.dht.data.db.DhtNodeCacheEntity> = emptyList()
+            override suspend fun getNode(ip: String, port: Int): org.pqchat.dht.data.db.DhtNodeCacheEntity? = null
+            override suspend fun insertOrUpdate(node: org.pqchat.dht.data.db.DhtNodeCacheEntity) {}
+            override suspend fun insertOrUpdateAll(nodes: List<org.pqchat.dht.data.db.DhtNodeCacheEntity>) {}
+            override suspend fun deleteNode(ip: String, port: Int) {}
+            override suspend fun clearAll() {}
+            override suspend fun count(): Int = 0
+        }
+        val savedLoopback = DhtLeafNode.isTestLoopbackMode
+        DhtLeafNode.isTestLoopbackMode = false
+        try {
+            val node = DhtLeafNode(nodeCacheDao = fakeDao, port = 0, autoBootstrap = false)
+            leafNode = node
+            assertNull(node.routing.parseNumericInetAddress("router.bittorrent.com"))
+            assertNull(node.routing.parseNumericInetAddress("bad.domain.invalid"))
+            assertNotNull(node.routing.parseNumericInetAddress("203.0.113.10"))
+
+            // Under Tor, cached clearnet nodes must be skipped entirely
+            node.setTorProxy(TorProxyConfig(enabled = true, socksHost = "127.0.0.1", socksPort = 0))
+            node.loadCachedNodesFromDb()
+            assertEquals("Tor mode must not hydrate cached clearnet nodes", 0, node.routing.fastestNodesMap.size)
+
+            // Without Tor, only the numeric IP literal is loaded (hostname rejected without DNS lookup)
+            node.setTorProxy(null)
+            node.loadCachedNodesFromDb()
+            assertEquals("Only numeric IPv4/IPv6 cache entries may load", 1, node.routing.fastestNodesMap.size)
+            assertEquals("203.0.113.10", node.routing.fastestNodesMap.keys.first().address.hostAddress)
+        } finally {
+            DhtLeafNode.isTestLoopbackMode = savedLoopback
+        }
+    }
+
+    @Test
+    @Timeout(value = 15, unit = TimeUnit.SECONDS)
+    fun `libp2p stays fail-closed across network interface change and loss when Tor proxy is offline`() = runBlocking {
+        val node = org.pqchat.dht.network.transport.Libp2pKademliaTransport(listenPort = -1, autoBootstrap = false)
+        try {
+            node.start()
+            node.setTorProxy(TorProxyConfig(enabled = true, socksHost = "127.0.0.1", socksPort = 0))
+            assertEquals(TorTransportMode.BLOCKED_ERROR, node.torTransportMode)
+
+            node.onNetworkInterfaceChanged()
+            assertEquals(TorTransportMode.BLOCKED_ERROR, node.torTransportMode)
+            assertTrue(node.isTorRoutingActive)
+
+            node.onNetworkInterfaceLost()
+            assertEquals(TorTransportMode.BLOCKED_ERROR, node.torTransportMode)
+            assertTrue(node.isTorRoutingActive)
+        } finally {
+            node.stop()
+        }
+    }
+
     private fun findClosedPort(): Int {
         val ss = ServerSocket(0)
         val p = ss.localPort

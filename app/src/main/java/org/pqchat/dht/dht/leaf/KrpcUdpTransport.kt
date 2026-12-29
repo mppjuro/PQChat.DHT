@@ -36,7 +36,8 @@ class KrpcUdpTransport(
     private val onTorUnblockedBootstrap: () -> Unit,
     private val onPeerResponded: (InetSocketAddress, Long, ByteArray?) -> Unit,
     private val onQueryError: (String) -> Unit,
-    private val onIncomingKrpcMessage: (KrpcMessage, InetSocketAddress) -> Unit
+    private val onIncomingKrpcMessage: (KrpcMessage, InetSocketAddress) -> Unit,
+    private val onDirectUdpRestored: () -> Unit = {}
 ) {
     /** Local UDP port bound by [socket], or the requested port before initialization. */
     @Volatile
@@ -121,6 +122,11 @@ class KrpcUdpTransport(
         torTcpTunnelClient = null
 
         if (config?.enabled == true) {
+            try {
+                socket?.close()
+            } catch (_: Exception) {
+            }
+            socket = null
             val wasBlocked = torTransportMode == TorTransportMode.BLOCKED_ERROR
             if (config.socksPort <= 0) {
                 torTransportMode = TorTransportMode.BLOCKED_ERROR
@@ -173,6 +179,10 @@ class KrpcUdpTransport(
         } else {
             torTransportMode = TorTransportMode.DIRECT_UDP
             torDiagnosticMessage = null
+            if (isRunning && (socket == null || socket?.isClosed == true)) {
+                initSocket()
+                onDirectUdpRestored()
+            }
             if (previousConfig?.enabled == true || previousMode != TorTransportMode.DIRECT_UDP) {
                 onTorCircuitChanged("direct_udp")
             }
@@ -250,16 +260,17 @@ class KrpcUdpTransport(
      */
     suspend fun listenLoop() = withContext(Dispatchers.IO) {
         val buffer = ByteArray(2048)
-        while (isRunning) {
+        while (isRunning && torProxyConfig?.enabled != true) {
             try {
+                val activeSocket = socket ?: break
                 val packet = DatagramPacket(buffer, buffer.size)
-                socket?.receive(packet) ?: break
-                if (torProxyConfig?.bridgeOnly == true) continue
+                activeSocket.receive(packet)
+                if (torProxyConfig?.enabled == true) break
                 _totalBytesReceived.addAndGet(packet.length.toLong())
                 val data = packet.data.copyOf(packet.length)
                 handleIncomingPacket(data, packet.socketAddress as InetSocketAddress)
             } catch (_: Exception) {
-                if (!isRunning) break
+                if (!isRunning || torProxyConfig?.enabled == true || socket == null) break
             }
         }
     }

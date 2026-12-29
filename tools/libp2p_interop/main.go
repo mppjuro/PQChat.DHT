@@ -33,7 +33,9 @@ import (
 	dht "github.com/libp2p/go-libp2p-kad-dht"
 	record "github.com/libp2p/go-libp2p-record"
 	"github.com/libp2p/go-libp2p/core/host"
+	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/core/protocol"
 	"github.com/libp2p/go-libp2p/core/routing"
 	"github.com/libp2p/go-libp2p/p2p/security/noise"
 	libp2ptls "github.com/libp2p/go-libp2p/p2p/security/tls"
@@ -263,6 +265,50 @@ func (s *wireBridgeServer) getFromKadDHT(ctx context.Context, keyStr string) ([]
 	return s.kadDHT.GetValue(ctx, keyStr, routing.Offline)
 }
 
+func (s *wireBridgeServer) handleKadStreamRpc(r *bufio.Reader, w io.Writer) {
+	rpcRaw, err := readUvarintFrame(r)
+	if err != nil {
+		return
+	}
+	msgType, keyBytes, recKey, recVal := parseKadRpcMinimal(rpcRaw)
+	ctx, cancel := context.WithTimeout(context.Background(), rpcOpTimeout)
+	defer cancel()
+
+	switch msgType {
+	case 0: // PUT_VALUE
+		rawKey := recKey
+		if len(rawKey) == 0 {
+			rawKey = keyBytes
+		}
+		keyStr := string(rawKey)
+		if keyStr == "" || len(recVal) == 0 {
+			return
+		}
+		if err := s.putIntoKadDHT(ctx, keyStr, append([]byte(nil), recVal...)); err != nil {
+			log.Printf("PUT_VALUE rejected for %q: %v", keyStr, err)
+			return
+		}
+		_ = writeUvarintFrame(w, rpcRaw)
+	case 1: // GET_VALUE
+		keyStr := string(keyBytes)
+		val, err := s.getFromKadDHT(ctx, keyStr)
+		if err == nil && len(val) > 0 {
+			resp := encodeKadGetResponse(keyBytes, val)
+			_ = writeUvarintFrame(w, resp)
+		} else {
+			_ = writeUvarintFrame(w, encodeKadEmptyResponse(1, keyBytes))
+		}
+	default: // FIND_NODE / PING
+		_ = writeUvarintFrame(w, encodeKadEmptyResponse(msgType, keyBytes))
+	}
+}
+
+func (s *wireBridgeServer) handleNativeStream(stream network.Stream) {
+	defer stream.Close()
+	_ = stream.SetDeadline(time.Now().Add(rpcOpTimeout + 2*time.Second))
+	s.handleKadStreamRpc(bufio.NewReader(stream), stream)
+}
+
 func (s *wireBridgeServer) handleConn(conn net.Conn) {
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(rpcOpTimeout + 2*time.Second))
@@ -292,41 +338,7 @@ func (s *wireBridgeServer) handleConn(conn net.Conn) {
 	}
 
 	// 2. Read single protobuf Kad RPC message (PUT_VALUE=0, GET_VALUE=1, FIND_NODE=4, PING=5)
-	rpcRaw, err := readUvarintFrame(r)
-	if err != nil {
-		return
-	}
-	msgType, keyBytes, recKey, recVal := parseKadRpcMinimal(rpcRaw)
-	ctx, cancel := context.WithTimeout(context.Background(), rpcOpTimeout)
-	defer cancel()
-
-	switch msgType {
-	case 0: // PUT_VALUE
-		rawKey := recKey
-		if len(rawKey) == 0 {
-			rawKey = keyBytes
-		}
-		keyStr := string(rawKey)
-		if keyStr == "" || len(recVal) == 0 {
-			return
-		}
-		if err := s.putIntoKadDHT(ctx, keyStr, append([]byte(nil), recVal...)); err != nil {
-			log.Printf("bridge PUT_VALUE rejected for %q: %v", keyStr, err)
-			return
-		}
-		_ = writeUvarintFrame(conn, rpcRaw)
-	case 1: // GET_VALUE
-		keyStr := string(keyBytes)
-		val, err := s.getFromKadDHT(ctx, keyStr)
-		if err == nil && len(val) > 0 {
-			resp := encodeKadGetResponse(keyBytes, val)
-			_ = writeUvarintFrame(conn, resp)
-		} else {
-			_ = writeUvarintFrame(conn, encodeKadEmptyResponse(1, keyBytes))
-		}
-	default: // FIND_NODE / PING
-		_ = writeUvarintFrame(conn, encodeKadEmptyResponse(msgType, keyBytes))
-	}
+	s.handleKadStreamRpc(r, conn)
 }
 
 func parseKadRpcMinimal(data []byte) (msgType int, key []byte, recKey []byte, recVal []byte) {
@@ -670,6 +682,18 @@ func runSelfCheck(ctx context.Context) error {
 	return nil
 }
 
+func extractTcpEndpoint(addr ma.Multiaddr, fallbackHost string) string {
+	hostVal, err := addr.ValueForProtocol(ma.P_IP4)
+	if err != nil || hostVal == "" {
+		hostVal = fallbackHost
+	}
+	portVal, err := addr.ValueForProtocol(ma.P_TCP)
+	if err != nil || portVal == "" {
+		return hostVal
+	}
+	return fmt.Sprintf("%s:%s", hostVal, portVal)
+}
+
 func main() {
 	listenHost := flag.String("listen-host", "127.0.0.1", "TCP listen host for go-libp2p and wire bridge")
 	libp2pPort := flag.Int("libp2p-port", 0, "go-libp2p TCP listen port")
@@ -701,7 +725,9 @@ func main() {
 	defer ln.Close()
 
 	bridge := newWireBridgeServer(kad, []byte(h.ID()))
-	fmt.Printf("READY libp2p=%s/p2p/%s bridge=%s:%d\n", h.Addrs()[0].String(), h.ID().String(), *listenHost, *bridgePort)
+	h.SetStreamHandler(protocol.ID(protocolKad), bridge.handleNativeStream)
+	nativeEndpoint := extractTcpEndpoint(h.Addrs()[0], *listenHost)
+	fmt.Printf("READY libp2p=%s/p2p/%s bridge=%s:%d native=%s\n", h.Addrs()[0].String(), h.ID().String(), *listenHost, *bridgePort, nativeEndpoint)
 
 	go func() {
 		for {

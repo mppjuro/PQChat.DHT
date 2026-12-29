@@ -321,6 +321,7 @@ class TransportPriorityFallbackTest {
             connectTimeoutMs = 400,
             readTimeoutMs = 400
         ).also {
+            it.allowClearnetDirectStream = true
             it.start()
             activeLibp2pNodes.add(it)
         }

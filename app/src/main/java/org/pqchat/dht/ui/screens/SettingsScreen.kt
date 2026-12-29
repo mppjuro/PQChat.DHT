@@ -133,6 +133,7 @@ fun SettingsScreen(
     val sqiSignBenchmarkResult by viewModel.sqiSignBenchmarkResult.collectAsState()
     val sqiSignBenchmarkError by viewModel.sqiSignBenchmarkError.collectAsState()
     val torState by viewModel.torState.collectAsState()
+    val torDiagnostics by viewModel.torDiagnostics.collectAsState()
     val transportMode by viewModel.transportMode.collectAsState()
     val transportPriorityPolicy by viewModel.transportPriorityPolicy.collectAsState()
     val activeTransportBackend by viewModel.activeTransportBackend.collectAsState()
@@ -1515,7 +1516,11 @@ fun SettingsScreen(
                     }
 
                     // Real-time Tor status
-                    TorStatusCard(isTorEnabled = isTorEnabled, torState = torState)
+                    TorStatusCard(
+                        isTorEnabled = isTorEnabled,
+                        torState = torState,
+                        torDiagnostics = torDiagnostics
+                    )
                 }
             }
 
@@ -3286,11 +3291,13 @@ private fun TorBridgeOptions(
  *
  * @param isTorEnabled `true` if Tor tunneling is enabled in settings.
  * @param torState Current [TorState] reported by the embedded Tor manager.
+ * @param torDiagnostics Optional [org.pqchat.dht.dht.leaf.TorTransportDiagnostics] separating SOCKS5 readiness from compatible DHT peers.
  */
 @Composable
 fun TorStatusCard(
     isTorEnabled: Boolean,
-    torState: TorState
+    torState: TorState,
+    torDiagnostics: org.pqchat.dht.dht.leaf.TorTransportDiagnostics? = null
 ) {
     val appColors = LocalAppColors.current
 
@@ -3343,9 +3350,15 @@ fun TorStatusCard(
                         }
 
                         is TorState.Connected -> {
-                            badgeText = "Connected"
-                            badgeColor = ElectricGreen.copy(alpha = 0.2f)
-                            badgeBorder = ElectricGreen
+                            if (torDiagnostics != null && torDiagnostics.socksProxyReady && !torDiagnostics.hasCompatiblePeers) {
+                                badgeText = "SOCKS5 Ready — No Peers"
+                                badgeColor = Color(0xFFFF9800).copy(alpha = 0.2f)
+                                badgeBorder = Color(0xFFFF9800)
+                            } else {
+                                badgeText = if (torDiagnostics != null) "Connected (Tor + DHT)" else "Connected"
+                                badgeColor = ElectricGreen.copy(alpha = 0.2f)
+                                badgeBorder = ElectricGreen
+                            }
                         }
 
                         is TorState.Error -> {
@@ -3420,23 +3433,33 @@ fun TorStatusCard(
                     }
 
                     is TorState.Connected -> {
+                        val noPeers = torDiagnostics != null && torDiagnostics.socksProxyReady && !torDiagnostics.hasCompatiblePeers
+                        val statusColor = if (noPeers) Color(0xFFFF9800) else ElectricGreen
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Icon(
                                 imageVector = Icons.Default.Lock,
                                 contentDescription = null,
-                                tint = ElectricGreen,
+                                tint = statusColor,
                                 modifier = Modifier.size(16.dp)
                             )
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(
-                                text = "Connected to TOR network (SOCKS5 Port: ${torState.socksPort})",
+                                text = if (noPeers) {
+                                    "SOCKS5 ready on port ${torDiagnostics.socksPort} — 0 compatible DHT peers reachable"
+                                } else {
+                                    "Connected to TOR network (SOCKS5 Port: ${torState.socksPort})"
+                                },
                                 style = MaterialTheme.typography.bodySmall,
                                 fontWeight = FontWeight.Bold,
-                                color = ElectricGreen
+                                color = statusColor
                             )
                         }
                         Text(
-                            text = "DHT KRPC traffic is encapsulated through SOCKS5 proxy (UDP ASSOCIATE or TCP stream tunnel for standard Tor daemons). Domain name resolution (RFC 1928) occurs at exit relays.",
+                            text = if (noPeers) {
+                                "The local Tor SOCKS5 proxy is bootstrapped and fail-closed, but no compatible encrypted libp2p (/ipfs/kad/1.0.0) or TCP-KRPC Mainline peers are currently reachable."
+                            } else {
+                                "DHT traffic is encapsulated through SOCKS5 TCP (encrypted libp2p Noise_XX + Yamux preferred, with TCP-KRPC Mainline fallback). Domain resolution stays inside Tor."
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = appColors.textSecondary,
                             fontSize = 11.sp,
@@ -3460,6 +3483,22 @@ fun TorStatusCard(
                         )
                     }
                 }
+            }
+
+            if (torDiagnostics != null) {
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = "SOCKS5: ${if (torDiagnostics.socksProxyReady) "Ready (:${torDiagnostics.socksPort})" else "Offline"} • Encrypted libp2p peers: ${torDiagnostics.libp2pEncryptedPeerCount} • Mainline TCP-KRPC peers: ${torDiagnostics.mainlineCompatiblePeerCount}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = appColors.textSecondary,
+                    fontSize = 10.sp
+                )
+                Text(
+                    text = "Clearnet /pqchat/direct/1.0.0 (anti-IP-pairing): ${if (torDiagnostics.clearnetDirectStreamBlocked) "Blocked" else "Allowed"}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = appColors.textSecondary,
+                    fontSize = 10.sp
+                )
             }
         }
     }

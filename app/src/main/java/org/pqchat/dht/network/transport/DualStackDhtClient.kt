@@ -12,6 +12,7 @@ import org.pqchat.dht.dht.leaf.DhtClient
 import org.pqchat.dht.dht.leaf.DhtLeafNode
 import org.pqchat.dht.dht.leaf.DhtOpMetrics
 import org.pqchat.dht.dht.leaf.TorProxyConfig
+import org.pqchat.dht.dht.leaf.TorTransportDiagnostics
 import org.pqchat.dht.dht.leaf.TorTransportMode
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
@@ -123,6 +124,72 @@ class DualStackDhtClient(
     @Volatile
     private var torConfig: TorProxyConfig? = null
 
+    private val _torDiagnostics = MutableStateFlow(TorTransportDiagnostics())
+
+    /** Observable diagnostic snapshot separating Tor SOCKS5 readiness from compatible peer reachability. */
+    val torDiagnostics: StateFlow<TorTransportDiagnostics> = _torDiagnostics.asStateFlow()
+
+    init {
+        (secondaryLibp2p as? Libp2pKademliaTransport)?.onStateChanged = {
+            refreshTorDiagnostics()
+        }
+        refreshTorDiagnostics()
+    }
+
+    /** Returns an honest snapshot separating SOCKS5 proxy readiness from reachable compatible DHT peers. */
+    fun getTorTransportDiagnostics(): TorTransportDiagnostics {
+        val enabled = torConfig?.enabled == true
+        val effectiveMode = torTransportMode
+        val socksPort = if (enabled) (torConfig?.socksPort ?: 0).coerceAtLeast(0) else 0
+        val socksReady = enabled && socksPort > 0 && effectiveMode != TorTransportMode.BLOCKED_ERROR
+        val libp2pTransport = secondaryLibp2p as? Libp2pKademliaTransport
+        val libp2pPeers = when {
+            libp2pTransport != null && libp2pTransport.requireEncryptedTransport -> libp2pTransport.getActivePeerCount()
+            libp2pTransport != null -> 0
+            else -> secondaryLibp2p.getActivePeerCount()
+        }
+        val mainlinePeers = if (!enabled ||
+            primaryDht.torTransportMode == TorTransportMode.SOCKS5_TCP ||
+            primaryDht.torTransportMode == TorTransportMode.SOCKS5_UDP
+        ) {
+            primaryDht.getActivePeerCount()
+        } else {
+            0
+        }
+        val clearnetBlocked = !(libp2pTransport?.allowClearnetDirectStream ?: false)
+        val summary = when {
+            !enabled -> "Tor disabled (direct UDP Mainline; clearnet /pqchat/direct/1.0.0 ${if (clearnetBlocked) "blocked" else "allowed"})"
+
+            !socksReady -> "Tor enabled — SOCKS5 proxy offline or blocked (fail-closed)"
+
+            libp2pPeers > 0 || mainlinePeers > 0 ->
+                "Tor SOCKS5 ready (port $socksPort) — $libp2pPeers encrypted libp2p peer(s), $mainlinePeers Mainline tunnel peer(s)"
+
+            else ->
+                "Tor SOCKS5 ready (port $socksPort) — 0 compatible encrypted libp2p or TCP-KRPC peers reachable"
+        }
+        return TorTransportDiagnostics(
+            torEnabled = enabled,
+            socksProxyReady = socksReady,
+            socksPort = socksPort,
+            torTransportMode = effectiveMode,
+            libp2pEncryptedPeerCount = libp2pPeers,
+            mainlineCompatiblePeerCount = mainlinePeers,
+            clearnetDirectStreamBlocked = clearnetBlocked,
+            diagnosticSummary = summary
+        )
+    }
+
+    /** Recomputes and publishes [torDiagnostics] after Tor, routing mode, or peer-count changes. */
+    fun refreshTorDiagnostics() {
+        _torDiagnostics.value = getTorTransportDiagnostics()
+    }
+
+    private fun shouldPrioritizeLibp2pOverTor(): Boolean = torConfig?.enabled == true &&
+        _transportMode.value != TransportMode.MAINLINE_BEP44_ONLY &&
+        secondaryLibp2p.torTransportMode == TorTransportMode.SOCKS5_TCP &&
+        secondaryLibp2p.getActivePeerCount() > 0
+
     /** Backend that most recently completed a DHT read or write operation successfully. */
     @Volatile
     var lastSuccessfulBackend: TransportBackend = _activeBackend.value
@@ -224,6 +291,12 @@ class DualStackDhtClient(
         torConfig = config
         secondaryLibp2p.setTorProxy(config)
         primaryDht.setTorProxy(config)
+        if (shouldPrioritizeLibp2pOverTor()) {
+            _activeBackend.value = TransportBackend.LIBP2P_KADEMLIA
+        } else if (config?.enabled != true && _transportMode.value != TransportMode.LIBP2P_ONLY) {
+            _activeBackend.value = TransportBackend.MAINLINE_BEP44
+        }
+        refreshTorDiagnostics()
     }
 
     override val isTorRoutingActive: Boolean
@@ -269,12 +342,14 @@ class DualStackDhtClient(
     override fun start() {
         primaryDht.start()
         secondaryLibp2p.start()
+        refreshTorDiagnostics()
     }
 
     override fun stop() {
         primaryDht.stop()
         secondaryLibp2p.stop()
         scope.cancel()
+        refreshTorDiagnostics()
     }
 
     override fun getActivePeerCount(): Int = when (_transportMode.value) {
@@ -448,31 +523,59 @@ class DualStackDhtClient(
             }
 
             TransportPathPreference.DUAL_STACK_RACE -> {
-                executeRaceGet(
-                    mode = mode,
-                    target = target,
-                    targetPrefix = targetPrefix,
-                    salt = salt,
-                    skipLocalStore = skipLocalStore,
-                    timeoutMs = timeoutMs,
-                    probeAllReplicas = probeAllReplicas,
-                    minSeq = minSeq,
-                    packetType = packetType
-                )
+                if (shouldPrioritizeLibp2pOverTor()) {
+                    executeLibp2pKadFirstGet(
+                        mode = mode,
+                        target = target,
+                        targetPrefix = targetPrefix,
+                        salt = salt,
+                        skipLocalStore = skipLocalStore,
+                        timeoutMs = timeoutMs,
+                        probeAllReplicas = probeAllReplicas,
+                        minSeq = minSeq,
+                        packetType = packetType
+                    )
+                } else {
+                    executeRaceGet(
+                        mode = mode,
+                        target = target,
+                        targetPrefix = targetPrefix,
+                        salt = salt,
+                        skipLocalStore = skipLocalStore,
+                        timeoutMs = timeoutMs,
+                        probeAllReplicas = probeAllReplicas,
+                        minSeq = minSeq,
+                        packetType = packetType
+                    )
+                }
             }
 
             TransportPathPreference.DHT_PRIMARY_LIBP2P_FALLBACK -> {
-                executeAutoFallbackGet(
-                    mode = mode,
-                    target = target,
-                    targetPrefix = targetPrefix,
-                    salt = salt,
-                    skipLocalStore = skipLocalStore,
-                    timeoutMs = timeoutMs,
-                    probeAllReplicas = probeAllReplicas,
-                    minSeq = minSeq,
-                    packetType = packetType
-                )
+                if (shouldPrioritizeLibp2pOverTor()) {
+                    executeLibp2pKadFirstGet(
+                        mode = mode,
+                        target = target,
+                        targetPrefix = targetPrefix,
+                        salt = salt,
+                        skipLocalStore = skipLocalStore,
+                        timeoutMs = timeoutMs,
+                        probeAllReplicas = probeAllReplicas,
+                        minSeq = minSeq,
+                        packetType = packetType
+                    )
+                } else {
+                    executeAutoFallbackGet(
+                        mode = mode,
+                        target = target,
+                        targetPrefix = targetPrefix,
+                        salt = salt,
+                        skipLocalStore = skipLocalStore,
+                        timeoutMs = timeoutMs,
+                        probeAllReplicas = probeAllReplicas,
+                        minSeq = minSeq,
+                        packetType = packetType
+                    )
+                }
             }
 
             TransportPathPreference.LIBP2P_DIRECT_PRIMARY_DHT_FALLBACK -> {
@@ -488,7 +591,54 @@ class DualStackDhtClient(
                     packetType = packetType
                 )
             }
+        }.also { refreshTorDiagnostics() }
+    }
+
+    private suspend fun executeLibp2pKadFirstGet(
+        mode: TransportMode,
+        target: ByteArray,
+        targetPrefix: String,
+        salt: ByteArray?,
+        skipLocalStore: Boolean,
+        timeoutMs: Long,
+        probeAllReplicas: Boolean,
+        minSeq: Long,
+        packetType: TransportPacketType
+    ): DhtLeafNode.MutableItem? {
+        val secItem = executeGetSingle(
+            client = secondaryLibp2p,
+            backend = TransportBackend.LIBP2P_KADEMLIA,
+            mode = mode,
+            target = target,
+            targetPrefix = targetPrefix,
+            salt = salt,
+            skipLocalStore = skipLocalStore,
+            timeoutMs = timeoutMs,
+            probeAllReplicas = probeAllReplicas,
+            minSeq = minSeq,
+            wasFallback = false,
+            packetType = packetType
+        )
+        if (secItem != null) {
+            return secItem
         }
+        if (torConfig?.enabled == true && primaryDht.torTransportMode == TorTransportMode.BLOCKED_ERROR) {
+            return null
+        }
+        return executeGetSingle(
+            client = primaryDht,
+            backend = TransportBackend.MAINLINE_BEP44,
+            mode = mode,
+            target = target,
+            targetPrefix = targetPrefix,
+            salt = salt,
+            skipLocalStore = skipLocalStore,
+            timeoutMs = timeoutMs,
+            probeAllReplicas = probeAllReplicas,
+            minSeq = minSeq,
+            wasFallback = true,
+            packetType = packetType
+        )
     }
 
     override suspend fun putMutable(
@@ -662,24 +812,44 @@ class DualStackDhtClient(
             }
 
             TransportPathPreference.DUAL_STACK_RACE -> {
-                executeRaceBatch(
-                    mode = mode,
-                    preference = preference,
-                    packetType = packetType,
-                    frames = frames,
-                    skipLocalStore = skipLocalStore
-                )
+                if (shouldPrioritizeLibp2pOverTor()) {
+                    executeLibp2pKadFirstBatch(
+                        mode = mode,
+                        preference = preference,
+                        packetType = packetType,
+                        frames = frames,
+                        skipLocalStore = skipLocalStore
+                    )
+                } else {
+                    executeRaceBatch(
+                        mode = mode,
+                        preference = preference,
+                        packetType = packetType,
+                        frames = frames,
+                        skipLocalStore = skipLocalStore
+                    )
+                }
             }
 
             TransportPathPreference.DHT_PRIMARY_LIBP2P_FALLBACK -> {
-                executeDhtPrimaryLibp2pFallbackBatch(
-                    mode = mode,
-                    preference = preference,
-                    packetType = packetType,
-                    frames = frames,
-                    skipLocalStore = skipLocalStore,
-                    preferredDirectPeer = preferredDirectPeer
-                )
+                if (shouldPrioritizeLibp2pOverTor()) {
+                    executeLibp2pKadFirstBatch(
+                        mode = mode,
+                        preference = preference,
+                        packetType = packetType,
+                        frames = frames,
+                        skipLocalStore = skipLocalStore
+                    )
+                } else {
+                    executeDhtPrimaryLibp2pFallbackBatch(
+                        mode = mode,
+                        preference = preference,
+                        packetType = packetType,
+                        frames = frames,
+                        skipLocalStore = skipLocalStore,
+                        preferredDirectPeer = preferredDirectPeer
+                    )
+                }
             }
 
             TransportPathPreference.LIBP2P_DIRECT_PRIMARY_DHT_FALLBACK -> {
@@ -694,7 +864,91 @@ class DualStackDhtClient(
             }
         }
         _lastSendResult.value = result
+        refreshTorDiagnostics()
         return result
+    }
+
+    private suspend fun executeLibp2pKadFirstBatch(
+        mode: TransportMode,
+        preference: TransportPathPreference,
+        packetType: TransportPacketType,
+        frames: List<SignedFrameUnit>,
+        skipLocalStore: Boolean
+    ): TransportSendResult {
+        val (secOk, secDelivered, secErr) = executeBatchOnClient(
+            client = secondaryLibp2p,
+            backend = TransportBackend.LIBP2P_KADEMLIA,
+            mode = mode,
+            packetType = packetType,
+            frames = frames,
+            skipLocalStore = skipLocalStore,
+            wasFallback = false,
+            timeoutPerFrameMs = 0L
+        )
+        if (secOk) {
+            lastSuccessfulBackend = TransportBackend.LIBP2P_KADEMLIA
+            _activeBackend.value = TransportBackend.LIBP2P_KADEMLIA
+            return TransportSendResult(
+                success = true,
+                packetType = packetType,
+                chosenPreference = preference,
+                finalBackend = TransportBackend.LIBP2P_KADEMLIA,
+                usedDirectLibp2p = false,
+                usedFallback = false,
+                framesDelivered = secDelivered,
+                totalFrames = frames.size
+            )
+        }
+        val secFailure = fallbackCoordinator.classifyFailure(
+            errorMessage = secErr,
+            activePeerCount = secondaryLibp2p.getActivePeerCount()
+        )
+        val primaryReady = isPrimaryDhtAvailable() &&
+            !(torConfig?.enabled == true && primaryDht.torTransportMode == TorTransportMode.BLOCKED_ERROR)
+        if (!primaryReady) {
+            return TransportSendResult(
+                success = false,
+                packetType = packetType,
+                chosenPreference = preference,
+                finalBackend = null,
+                usedFallback = false,
+                primaryFailureReason = secFailure,
+                framesDelivered = secDelivered,
+                totalFrames = frames.size
+            )
+        }
+        val (pOk, pDelivered, pErr) = executeBatchOnClient(
+            client = primaryDht,
+            backend = TransportBackend.MAINLINE_BEP44,
+            mode = mode,
+            packetType = packetType,
+            frames = frames,
+            skipLocalStore = skipLocalStore,
+            wasFallback = true,
+            timeoutPerFrameMs = _priorityPolicy.value.dhtAttemptTimeoutMs
+        )
+        if (pOk) {
+            lastSuccessfulBackend = TransportBackend.MAINLINE_BEP44
+            _activeBackend.value = TransportBackend.MAINLINE_BEP44
+        }
+        return TransportSendResult(
+            success = pOk,
+            packetType = packetType,
+            chosenPreference = preference,
+            finalBackend = if (pOk) TransportBackend.MAINLINE_BEP44 else null,
+            usedDirectLibp2p = false,
+            usedFallback = true,
+            primaryFailureReason = if (pOk) {
+                TransportFailureReason.NONE
+            } else {
+                fallbackCoordinator.classifyFailure(
+                    errorMessage = pErr ?: secErr,
+                    activePeerCount = primaryDht.getActivePeerCount()
+                )
+            },
+            framesDelivered = pDelivered,
+            totalFrames = frames.size
+        )
     }
 
     /**
@@ -1378,7 +1632,7 @@ class DualStackDhtClient(
 
     private fun Libp2pKademliaTransport.directPeersOrPreferredAvailable(
         preferred: Libp2pKademliaTransport.Libp2pPeer?
-    ): Boolean = preferred != null || getDirectPeers().isNotEmpty()
+    ): Boolean = isDirectStreamPermitted() && (preferred != null || getDirectPeers().isNotEmpty())
 
     private suspend fun executeRaceBatch(
         mode: TransportMode,
@@ -1543,7 +1797,7 @@ class DualStackDhtClient(
         val timing = fallbackTiming(
             packetType, TransportBackend.MAINLINE_BEP44, routeStarted, primaryFinished, triedPrimary
         )
-        if (libp2p != null && libp2p.directStreamEnabled) {
+        if (libp2p != null && libp2p.isDirectStreamPermitted()) {
             val (directOk, directCount, _) = tryDirectLibp2pStreamBatch(
                 mode = mode,
                 packetType = packetType,
@@ -1653,7 +1907,7 @@ class DualStackDhtClient(
         val dhtReady = isPrimaryDhtAvailable()
         val libp2pAvailable = when (val lib = secondaryLibp2p) {
             is Libp2pKademliaTransport ->
-                lib.directStreamEnabled && (preferredDirectPeer != null || lib.getActivePeerCount() > 0)
+                lib.isDirectStreamPermitted() && (preferredDirectPeer != null || lib.getActivePeerCount() > 0)
 
             else -> secondaryLibp2p.getActivePeerCount() > 0 || DhtLeafNode.isTestLoopbackMode
         }

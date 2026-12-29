@@ -468,6 +468,11 @@ class ChatViewModel @JvmOverloads constructor(
     val torState: StateFlow<org.pqchat.dht.network.tor.TorState> =
         app?.embeddedTorManager?.state ?: MutableStateFlow(org.pqchat.dht.network.tor.TorState.Disconnected)
 
+    /** Live diagnostic snapshot separating SOCKS5 proxy readiness from compatible DHT peer reachability. */
+    val torDiagnostics: StateFlow<org.pqchat.dht.dht.leaf.TorTransportDiagnostics> =
+        (transportClient as? org.pqchat.dht.network.transport.DualStackDhtClient)?.torDiagnostics
+            ?: MutableStateFlow(org.pqchat.dht.dht.leaf.TorTransportDiagnostics())
+
     /** Enables or disables fail-closed embedded Tor transport in settings. */
     fun setTorEnabled(enabled: Boolean) {
         settingsManager.setTorEnabled(enabled)

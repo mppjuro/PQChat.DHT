@@ -14,6 +14,7 @@ import org.pqchat.dht.dht.leaf.DhtOpMetrics
 import org.pqchat.dht.dht.leaf.TorProxyConfig
 import org.pqchat.dht.dht.leaf.TorTransportMode
 import org.pqchat.dht.network.tor.Socks5Client
+import java.io.Closeable
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
@@ -45,7 +46,9 @@ class Libp2pKademliaTransport(
     private val enableRelayHopService: Boolean = false,
     private val connectTimeoutMs: Int = 2500,
     private val readTimeoutMs: Int = 3500,
-    private val clockProvider: () -> Long = { System.currentTimeMillis() }
+    private val clockProvider: () -> Long = { System.currentTimeMillis() },
+    /** When `true` (default), all libp2p streams require `/noise` (`Noise_XX`) + `/yamux/1.0.0`. */
+    val requireEncryptedTransport: Boolean = true
 ) : DhtClient {
 
     /**
@@ -96,11 +99,58 @@ class Libp2pKademliaTransport(
             get() = "${host}:${port}:${relayHost ?: ""}:${relayPort ?: 0}:${CryptoUtils.toHex(nodeId)}"
     }
 
+    internal class UpgradedStream(
+        val socket: Socket,
+        val input: InputStream,
+        val output: OutputStream,
+        val noise: NoiseSecureChannel? = null,
+        val yamux: Libp2pYamuxSession? = null,
+        val yamuxStream: Libp2pYamuxSession.YamuxStream? = null,
+        val parent: UpgradedStream? = null
+    ) : Closeable {
+        fun shutdownOutput() {
+            try {
+                when {
+                    yamuxStream != null -> yamuxStream.closeWrite()
+                    noise != null -> noise.close()
+                    else -> socket.shutdownOutput()
+                }
+            } catch (_: Throwable) {
+            }
+        }
+
+        override fun close() {
+            try {
+                yamuxStream?.close()
+            } catch (_: Throwable) {
+            }
+            try {
+                yamux?.close()
+            } catch (_: Throwable) {
+            }
+            try {
+                noise?.close()
+            } catch (_: Throwable) {
+            }
+            if (parent != null) {
+                try {
+                    parent.close()
+                } catch (_: Throwable) {
+                }
+            } else {
+                try {
+                    socket.close()
+                } catch (_: Throwable) {
+                }
+            }
+        }
+    }
+
     private data class RelayReservation(
         val peerId: ByteArray,
         val stopHost: String,
         val stopPort: Int,
-        val standbySocket: Socket? = null,
+        val standbyStream: UpgradedStream? = null,
         val lastRenewedMs: Long = System.currentTimeMillis()
     )
 
@@ -131,7 +181,7 @@ class Libp2pKademliaTransport(
 
     private val relayReservations = ConcurrentHashMap<String, RelayReservation>()
     private val activeRelayPeer = AtomicReference<Libp2pPeer?>(null)
-    private val relayStandbySockets = java.util.concurrent.CopyOnWriteArrayList<Socket>()
+    private val relayStandbyStreams = java.util.concurrent.CopyOnWriteArrayList<UpgradedStream>()
 
     @Volatile
     private var torProxyConfig: TorProxyConfig? = null
@@ -147,9 +197,23 @@ class Libp2pKademliaTransport(
     @Volatile
     private var _replicationK: Int = DhtLeafNode.DEFAULT_K
 
-    /** Controls whether direct `/pqchat/direct/1.0.0` frame pushing is permitted. */
+    /** Controls whether direct `/pqchat/direct/1.0.0` frame pushing is permitted when routed over Tor (or explicitly allowed). */
     @Volatile
     var directStreamEnabled: Boolean = true
+
+    /**
+     * Controls whether `/pqchat/direct/1.0.0` direct peer-to-peer streams are permitted over clearnet
+     * when Tor is disabled. Defaults to `false` to prevent direct IP-pairing metadata leaks.
+     */
+    @Volatile
+    var allowClearnetDirectStream: Boolean = false
+
+    /** Optional listener invoked when peer counts or Tor routing mode change so diagnostics stay current. */
+    @Volatile
+    internal var onStateChanged: (() -> Unit)? = null
+
+    /** Returns `true` iff `/pqchat/direct/1.0.0` direct streams are currently permitted by policy. */
+    fun isDirectStreamPermitted(): Boolean = directStreamEnabled && (isTorRoutingActive || allowClearnetDirectStream)
 
     /** True if the most recent outbound operation traversed a Circuit Relay v2 hop. */
     @Volatile
@@ -237,6 +301,7 @@ class Libp2pKademliaTransport(
         }
         if (config?.bridgeOnly == true) closeListener()
         else if (isRunningFlag.get()) startListener()
+        onStateChanged?.invoke()
     }
 
     @Synchronized
@@ -287,8 +352,38 @@ class Libp2pKademliaTransport(
     private fun closeRouteSockets() {
         routeSockets.forEach { try { it.close() } catch (_: Throwable) {} }
         routeSockets.clear()
-        relayStandbySockets.clear()
+        relayStandbyStreams.forEach {
+            try {
+                it.close()
+            } catch (_: Throwable) {
+            }
+        }
+        relayStandbyStreams.clear()
+        relayReservations.values.forEach {
+            try {
+                it.standbyStream?.close()
+            } catch (_: Throwable) {
+            }
+        }
         relayReservations.clear()
+    }
+
+    /** Closes cached sockets and standby relay tunnels when the active network interface changes. */
+    @Synchronized
+    fun onNetworkInterfaceChanged() {
+        socketRouteGeneration++
+        closeRouteSockets()
+        activeRelayPeer.set(null)
+        onStateChanged?.invoke()
+    }
+
+    /** Closes cached sockets and standby relay tunnels immediately when connectivity is lost. */
+    @Synchronized
+    fun onNetworkInterfaceLost() {
+        socketRouteGeneration++
+        closeRouteSockets()
+        activeRelayPeer.set(null)
+        onStateChanged?.invoke()
     }
 
     @Synchronized
@@ -298,6 +393,7 @@ class Libp2pKademliaTransport(
         closeListener()
         closeRouteSockets()
         scope.cancel()
+        onStateChanged?.invoke()
     }
 
     /** Inserts or refreshes a [Libp2pPeer] in the bounded Kademlia routing table. */
@@ -308,6 +404,7 @@ class Libp2pKademliaTransport(
             if (oldest != null) routingPeers.remove(oldest)
         }
         routingPeers[key] = peer
+        onStateChanged?.invoke()
     }
 
     /** Registers a peer in the Kademlia routing table from raw socket and optional relay addresses. */
@@ -333,19 +430,21 @@ class Libp2pKademliaTransport(
     /** Registers a peer eligible for direct `/pqchat/direct/1.0.0` frame delivery. */
     fun registerDirectPeer(peer: Libp2pPeer) {
         directPeers[CryptoUtils.toHex(peer.nodeId)] = peer
+        onStateChanged?.invoke()
     }
 
     /** Removes a previously registered direct peer identified by [nodeId]. */
     fun unregisterDirectPeer(nodeId: ByteArray) {
         directPeers.remove(CryptoUtils.toHex(nodeId))
+        onStateChanged?.invoke()
     }
 
     /** Returns a snapshot of all registered direct-stream peers. */
     fun getDirectPeers(): List<Libp2pPeer> = directPeers.values.toList()
 
-    /** Returns true if direct `/pqchat/direct/1.0.0` streaming is enabled and a target peer or registered direct peer is available. */
+    /** Returns true if direct `/pqchat/direct/1.0.0` streaming is permitted by policy and a target peer is available. */
     fun hasDirectPeerAvailable(preferredPeer: Libp2pPeer? = null): Boolean =
-        directStreamEnabled && (preferredPeer != null || directPeers.isNotEmpty())
+        isDirectStreamPermitted() && (preferredPeer != null || directPeers.isNotEmpty())
 
     /**
      * Checks the local direct-stream inbox in O(1) for frames pushed directly over `/pqchat/direct/1.0.0`.
@@ -464,14 +563,160 @@ class Libp2pKademliaTransport(
     }
 
     @Throws(IOException::class)
+    private fun upgradeClientStream(
+        input: InputStream,
+        output: OutputStream,
+        socket: Socket,
+        parent: UpgradedStream? = null
+    ): UpgradedStream {
+        if (!requireEncryptedTransport) {
+            return UpgradedStream(socket = socket, input = input, output = output, parent = parent)
+        }
+        var noise: NoiseSecureChannel? = null
+        var yamux: Libp2pYamuxSession? = null
+        return try {
+            if (!Libp2pWireCodec.negotiateClient(input, output, Libp2pWireCodec.PROTOCOL_NOISE)) {
+                throw IOException("Peer rejected mandatory ${Libp2pWireCodec.PROTOCOL_NOISE} security upgrade")
+            }
+            noise = Libp2pNoiseChannel.performClientHandshake(
+                input = input,
+                output = output,
+                localIdentitySeed = myKeyPair.seed,
+                localIdentityPublicKey = myKeyPair.publicKey
+            )
+            if (!Libp2pWireCodec.negotiateClient(noise.inputStream, noise.outputStream, Libp2pWireCodec.PROTOCOL_YAMUX)) {
+                throw IOException("Peer rejected mandatory ${Libp2pWireCodec.PROTOCOL_YAMUX} muxer upgrade")
+            }
+            yamux = Libp2pYamuxSession(noise.inputStream, noise.outputStream)
+            val yamuxStream = yamux.openClientStream(1)
+            UpgradedStream(
+                socket = socket,
+                input = yamuxStream.inputStream,
+                output = yamuxStream.outputStream,
+                noise = noise,
+                yamux = yamux,
+                yamuxStream = yamuxStream,
+                parent = parent
+            )
+        } catch (e: Exception) {
+            try {
+                yamux?.close()
+            } catch (_: Throwable) {
+            }
+            try {
+                noise?.close()
+            } catch (_: Throwable) {
+            }
+            if (parent != null) {
+                try {
+                    parent.close()
+                } catch (_: Throwable) {
+                }
+            } else {
+                try {
+                    socket.close()
+                } catch (_: Throwable) {
+                }
+            }
+            if (e is IOException) throw e
+            throw IOException("libp2p Noise/Yamux client upgrade failed: ${e.message}", e)
+        }
+    }
+
+    private fun upgradeServerStream(
+        input: InputStream,
+        output: OutputStream,
+        socket: Socket,
+        parent: UpgradedStream? = null
+    ): UpgradedStream? {
+        if (!requireEncryptedTransport) {
+            return UpgradedStream(socket = socket, input = input, output = output, parent = parent)
+        }
+        var noise: NoiseSecureChannel? = null
+        var yamux: Libp2pYamuxSession? = null
+        return try {
+            val sec = Libp2pWireCodec.negotiateServer(input, output, setOf(Libp2pWireCodec.PROTOCOL_NOISE))
+                ?: return null
+            if (sec != Libp2pWireCodec.PROTOCOL_NOISE) return null
+            noise = Libp2pNoiseChannel.performServerHandshake(
+                input = input,
+                output = output,
+                localIdentitySeed = myKeyPair.seed,
+                localIdentityPublicKey = myKeyPair.publicKey
+            )
+            val mux = Libp2pWireCodec.negotiateServer(
+                noise.inputStream,
+                noise.outputStream,
+                setOf(Libp2pWireCodec.PROTOCOL_YAMUX)
+            ) ?: return null.also {
+                try {
+                    noise.close()
+                } catch (_: Throwable) {
+                }
+            }
+            if (mux != Libp2pWireCodec.PROTOCOL_YAMUX) {
+                try {
+                    noise.close()
+                } catch (_: Throwable) {
+                }
+                return null
+            }
+            yamux = Libp2pYamuxSession(noise.inputStream, noise.outputStream)
+            val yamuxStream = yamux.acceptServerStream()
+            UpgradedStream(
+                socket = socket,
+                input = yamuxStream.inputStream,
+                output = yamuxStream.outputStream,
+                noise = noise,
+                yamux = yamux,
+                yamuxStream = yamuxStream,
+                parent = parent
+            )
+        } catch (_: Exception) {
+            try {
+                yamux?.close()
+            } catch (_: Throwable) {
+            }
+            try {
+                noise?.close()
+            } catch (_: Throwable) {
+            }
+            if (parent != null) {
+                try {
+                    parent.close()
+                } catch (_: Throwable) {
+                }
+            } else {
+                try {
+                    socket.close()
+                } catch (_: Throwable) {
+                }
+            }
+            null
+        }
+    }
+
+    @Throws(IOException::class)
+    private fun openUpgradedStream(
+        host: String,
+        port: Int,
+        connectTimeoutOverrideMs: Int = connectTimeoutMs,
+        readTimeoutOverrideMs: Int = readTimeoutMs
+    ): UpgradedStream {
+        val sock = openStream(host, port, connectTimeoutOverrideMs, readTimeoutOverrideMs)
+        sock.soTimeout = readTimeoutOverrideMs
+        return upgradeClientStream(sock.getInputStream(), sock.getOutputStream(), sock)
+    }
+
+    @Throws(IOException::class)
     private fun connectToPeerWithRelayFallback(
         peer: Libp2pPeer,
         connectTimeoutOverrideMs: Int = connectTimeoutMs,
         readTimeoutOverrideMs: Int = readTimeoutMs
-    ): Pair<Socket, Boolean> {
+    ): Pair<UpgradedStream, Boolean> {
         if (peer.port > 0 && peer.host.isNotBlank()) {
             try {
-                val direct = openStream(peer.host, peer.port, connectTimeoutOverrideMs, readTimeoutOverrideMs)
+                val direct = openUpgradedStream(peer.host, peer.port, connectTimeoutOverrideMs, readTimeoutOverrideMs)
                 return direct to false
             } catch (directErr: IOException) {
                 val rHost = peer.relayHost ?: activeRelayPeer.get()?.host
@@ -479,7 +724,7 @@ class Libp2pKademliaTransport(
                 if (rHost.isNullOrBlank() || rPort <= 0) {
                     throw directErr
                 }
-                return openRelayedStream(rHost, rPort, peer.nodeId, connectTimeoutOverrideMs, readTimeoutOverrideMs) to true
+                return openRelayedUpgradedStream(rHost, rPort, peer.nodeId, connectTimeoutOverrideMs, readTimeoutOverrideMs) to true
             }
         }
         val rHost = peer.relayHost ?: activeRelayPeer.get()?.host
@@ -487,27 +732,26 @@ class Libp2pKademliaTransport(
         if (rHost.isNullOrBlank() || rPort <= 0) {
             throw IOException("No direct port or Circuit Relay v2 endpoint available for peer")
         }
-        return openRelayedStream(rHost, rPort, peer.nodeId, connectTimeoutOverrideMs, readTimeoutOverrideMs) to true
+        return openRelayedUpgradedStream(rHost, rPort, peer.nodeId, connectTimeoutOverrideMs, readTimeoutOverrideMs) to true
     }
 
     /**
      * Opens a Circuit Relay v2 stream through [relayHost]:[relayPort] to [targetNodeId]
-     * using `/libp2p/circuit/relay/0.2.0/hop`.
+     * using `/libp2p/circuit/relay/0.2.0/hop`, establishing a nested end-to-end encrypted
+     * Noise_XX + Yamux session over the spliced relay channel when [requireEncryptedTransport] is `true`.
      */
     @Throws(IOException::class)
-    fun openRelayedStream(
+    internal fun openRelayedUpgradedStream(
         relayHost: String,
         relayPort: Int,
         targetNodeId: ByteArray,
         connectTimeoutOverrideMs: Int = connectTimeoutMs,
         readTimeoutOverrideMs: Int = readTimeoutMs
-    ): Socket {
-        val sock = openStream(relayHost, relayPort, connectTimeoutOverrideMs, readTimeoutOverrideMs)
+    ): UpgradedStream {
+        val relayStream = openUpgradedStream(relayHost, relayPort, connectTimeoutOverrideMs, readTimeoutOverrideMs)
         try {
-            sock.soTimeout = readTimeoutOverrideMs
-            val input = sock.getInputStream()
-            val output = sock.getOutputStream()
-            if (!Libp2pWireCodec.negotiateClient(input, output, Libp2pWireCodec.PROTOCOL_RELAY_HOP)) {
+            relayStream.socket.soTimeout = readTimeoutOverrideMs
+            if (!Libp2pWireCodec.negotiateClient(relayStream.input, relayStream.output, Libp2pWireCodec.PROTOCOL_RELAY_HOP)) {
                 throw IOException("Relay peer rejected ${Libp2pWireCodec.PROTOCOL_RELAY_HOP}")
             }
             val connectReq = Libp2pWireCodec.encodeRelayHopMessage(
@@ -516,16 +760,24 @@ class Libp2pKademliaTransport(
                     peerId = targetNodeId
                 )
             )
-            sendWireFrame(output, connectReq)
-            val respBytes = receiveWireFrame(input)
+            sendWireFrame(relayStream.output, connectReq)
+            val respBytes = receiveWireFrame(relayStream.input)
             val resp = Libp2pWireCodec.decodeRelayHopMessage(respBytes)
             if (resp.type != Libp2pWireCodec.RELAY_HOP_STATUS || resp.status != Libp2pWireCodec.RELAY_STATUS_OK) {
                 throw IOException("Circuit Relay v2 CONNECT failed with status=${resp.status}")
             }
             lastOperationUsedRelay = true
-            return sock
+            return upgradeClientStream(
+                input = relayStream.input,
+                output = relayStream.output,
+                socket = relayStream.socket,
+                parent = relayStream
+            )
         } catch (e: Exception) {
-            try { sock.close() } catch (_: Exception) {}
+            try {
+                relayStream.close()
+            } catch (_: Throwable) {
+            }
             if (e is IOException) throw e
             throw IOException("Circuit Relay v2 error: ${e.message}", e)
         }
@@ -545,13 +797,11 @@ class Libp2pKademliaTransport(
             return@withContext AutoNatStatus.UNKNOWN
         }
         if (torProxyConfig?.bridgeOnly == true) return@withContext AutoNatStatus.PRIVATE
-        var sock: Socket? = null
+        var stream: UpgradedStream? = null
         try {
-            sock = openStream(peer.host, peer.port)
-            sock.soTimeout = readTimeoutMs
-            val input = sock.getInputStream()
-            val output = sock.getOutputStream()
-            if (!Libp2pWireCodec.negotiateClient(input, output, Libp2pWireCodec.PROTOCOL_AUTONAT)) {
+            stream = openUpgradedStream(peer.host, peer.port)
+            stream.socket.soTimeout = readTimeoutMs
+            if (!Libp2pWireCodec.negotiateClient(stream.input, stream.output, Libp2pWireCodec.PROTOCOL_AUTONAT)) {
                 return@withContext _autoNatStatus.value
             }
             val req = Libp2pWireCodec.encodeAutoNatMessage(
@@ -561,8 +811,8 @@ class Libp2pKademliaTransport(
                     dialPort = advertisedPort
                 )
             )
-            sendWireFrame(output, req)
-            val resp = Libp2pWireCodec.decodeAutoNatMessage(receiveWireFrame(input))
+            sendWireFrame(stream.output, req)
+            val resp = Libp2pWireCodec.decodeAutoNatMessage(receiveWireFrame(stream.input))
             val status = if (resp.status == Libp2pWireCodec.AUTONAT_OK) {
                 AutoNatStatus.PUBLIC
             } else {
@@ -573,7 +823,10 @@ class Libp2pKademliaTransport(
         } catch (_: Exception) {
             AutoNatStatus.UNKNOWN
         } finally {
-            try { sock?.close() } catch (_: Exception) {}
+            try {
+                stream?.close()
+            } catch (_: Throwable) {
+            }
         }
     }
 
@@ -592,13 +845,12 @@ class Libp2pKademliaTransport(
         }
         val bridgeOnly = torProxyConfig?.bridgeOnly == true
         if (bridgeOnly && !keepStandbyTunnel) return@withContext false
+        var stream: UpgradedStream? = null
         try {
-            val sock = openStream(relay.host, relay.port)
-            sock.soTimeout = readTimeoutMs
-            val input = sock.getInputStream()
-            val output = sock.getOutputStream()
-            if (!Libp2pWireCodec.negotiateClient(input, output, Libp2pWireCodec.PROTOCOL_RELAY_HOP)) {
-                sock.close()
+            stream = openUpgradedStream(relay.host, relay.port)
+            stream.socket.soTimeout = readTimeoutMs
+            if (!Libp2pWireCodec.negotiateClient(stream.input, stream.output, Libp2pWireCodec.PROTOCOL_RELAY_HOP)) {
+                stream.close()
                 return@withContext false
             }
             val reserveReq = Libp2pWireCodec.encodeRelayHopMessage(
@@ -609,46 +861,61 @@ class Libp2pKademliaTransport(
                     stopPort = if (bridgeOnly) 0 else advertisedLocalPort
                 )
             )
-            sendWireFrame(output, reserveReq)
-            val resp = Libp2pWireCodec.decodeRelayHopMessage(receiveWireFrame(input))
+            sendWireFrame(stream.output, reserveReq)
+            val resp = Libp2pWireCodec.decodeRelayHopMessage(receiveWireFrame(stream.input))
             if (resp.type != Libp2pWireCodec.RELAY_HOP_STATUS || resp.status != Libp2pWireCodec.RELAY_STATUS_OK) {
-                sock.close()
+                stream.close()
                 return@withContext false
             }
 
             activeRelayPeer.set(relay)
             _autoNatStatus.value = AutoNatStatus.RELAYED
             if (keepStandbyTunnel) {
-                relayStandbySockets.add(sock)
-                sock.soTimeout = 0
+                val activeStream = stream
+                relayStandbyStreams.add(activeStream)
+                activeStream.socket.soTimeout = 0
                 scope.launch {
-                    handleStandbyRelayTunnel(sock, relay, advertisedLocalHost, advertisedLocalPort)
+                    handleStandbyRelayTunnel(activeStream, relay, advertisedLocalHost, advertisedLocalPort)
                 }
             } else {
-                sock.close()
+                stream.close()
             }
             true
         } catch (_: Exception) {
+            try {
+                stream?.close()
+            } catch (_: Throwable) {
+            }
             false
         }
     }
 
     private suspend fun handleStandbyRelayTunnel(
-        sock: Socket,
+        stream: UpgradedStream,
         relay: Libp2pPeer,
         advertisedLocalHost: String,
         advertisedLocalPort: Int
     ) {
         try {
-            val input = sock.getInputStream()
-            val output = sock.getOutputStream()
-            val selected = Libp2pWireCodec.negotiateServer(input, output, setOf(Libp2pWireCodec.PROTOCOL_RELAY_STOP))
-                ?: return
-            if (selected != Libp2pWireCodec.PROTOCOL_RELAY_STOP) return
-            val stopReq = Libp2pWireCodec.decodeRelayStopMessage(receiveWireFrame(input))
-            if (stopReq.type != Libp2pWireCodec.RELAY_STOP_CONNECT) return
+            val selected = Libp2pWireCodec.negotiateServer(
+                stream.input,
+                stream.output,
+                setOf(Libp2pWireCodec.PROTOCOL_RELAY_STOP)
+            ) ?: run {
+                stream.close()
+                return
+            }
+            if (selected != Libp2pWireCodec.PROTOCOL_RELAY_STOP) {
+                stream.close()
+                return
+            }
+            val stopReq = Libp2pWireCodec.decodeRelayStopMessage(receiveWireFrame(stream.input))
+            if (stopReq.type != Libp2pWireCodec.RELAY_STOP_CONNECT) {
+                stream.close()
+                return
+            }
             sendWireFrame(
-                output,
+                stream.output,
                 Libp2pWireCodec.encodeRelayStopMessage(
                     Libp2pWireCodec.RelayStopMessage(
                         type = Libp2pWireCodec.RELAY_STOP_STATUS,
@@ -663,11 +930,23 @@ class Libp2pKademliaTransport(
                     reserveCircuitRelay(relay, advertisedLocalHost, advertisedLocalPort, keepStandbyTunnel = true)
                 }
             }
-            handleIncomingSocket(sock, alreadyAccepted = true)
+            val endToEnd = upgradeServerStream(
+                input = stream.input,
+                output = stream.output,
+                socket = stream.socket,
+                parent = stream
+            ) ?: run {
+                stream.close()
+                return
+            }
+            handleUpgradedStream(endToEnd, alreadyAccepted = true)
         } catch (_: Exception) {
-            try { sock.close() } catch (_: Exception) {}
+            try {
+                stream.close()
+            } catch (_: Throwable) {
+            }
         } finally {
-            relayStandbySockets.remove(sock)
+            relayStandbyStreams.remove(stream)
         }
     }
 
@@ -676,49 +955,74 @@ class Libp2pKademliaTransport(
     private fun handleIncomingSocket(socket: Socket, alreadyAccepted: Boolean = false) {
         try {
             socket.soTimeout = readTimeoutMs.coerceAtLeast(3000)
-            val input = socket.getInputStream()
-            val output = socket.getOutputStream()
+            val upgraded = upgradeServerStream(socket.getInputStream(), socket.getOutputStream(), socket) ?: run {
+                if (!alreadyAccepted) {
+                    try {
+                        socket.close()
+                    } catch (_: Throwable) {
+                    }
+                }
+                return
+            }
+            handleUpgradedStream(upgraded, alreadyAccepted = alreadyAccepted)
+        } catch (_: Exception) {
+            try {
+                socket.close()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun handleUpgradedStream(stream: UpgradedStream, alreadyAccepted: Boolean = false) {
+        try {
+            stream.socket.soTimeout = readTimeoutMs.coerceAtLeast(3000)
             val supported = buildSet {
                 add(Libp2pWireCodec.PROTOCOL_KAD)
-                add(Libp2pWireCodec.PROTOCOL_DIRECT_STREAM)
+                if (isDirectStreamPermitted()) add(Libp2pWireCodec.PROTOCOL_DIRECT_STREAM)
                 add(Libp2pWireCodec.PROTOCOL_AUTONAT)
                 add(Libp2pWireCodec.PROTOCOL_RELAY_STOP)
                 if (enableRelayHopService) add(Libp2pWireCodec.PROTOCOL_RELAY_HOP)
             }
-            val protocol = Libp2pWireCodec.negotiateServer(input, output, supported) ?: run {
-                socket.close()
+            val protocol = Libp2pWireCodec.negotiateServer(stream.input, stream.output, supported) ?: run {
+                stream.close()
                 return
             }
 
             when (protocol) {
                 Libp2pWireCodec.PROTOCOL_KAD -> {
-                    handleKadStream(socket, input, output)
+                    handleKadStream(stream)
                 }
 
                 Libp2pWireCodec.PROTOCOL_DIRECT_STREAM -> {
-                    handleDirectStream(socket, input, output)
+                    handleDirectStream(stream)
                 }
 
                 Libp2pWireCodec.PROTOCOL_AUTONAT -> {
-                    handleAutoNatStream(socket, input, output)
+                    handleAutoNatStream(stream)
                 }
 
                 Libp2pWireCodec.PROTOCOL_RELAY_HOP -> {
-                    handleRelayHopStream(socket, input, output)
+                    handleRelayHopStream(stream)
                 }
 
                 Libp2pWireCodec.PROTOCOL_RELAY_STOP -> {
-                    handleRelayStopStream(socket, input, output)
+                    handleRelayStopStream(stream)
                 }
 
-                else -> if (!alreadyAccepted) socket.close()
+                else -> if (!alreadyAccepted) stream.close()
             }
         } catch (_: Exception) {
-            try { socket.close() } catch (_: Exception) {}
+            try {
+                stream.close()
+            } catch (_: Throwable) {
+            }
         }
     }
 
-    private fun handleKadStream(socket: Socket, input: InputStream, output: OutputStream) {
+    private fun handleKadStream(stream: UpgradedStream) {
+        val socket = stream.socket
+        val input = stream.input
+        val output = stream.output
         try {
             while (!socket.isClosed && isRunningFlag.get()) {
                 val frame = try {
@@ -806,11 +1110,16 @@ class Libp2pKademliaTransport(
                 sendWireFrame(output, Libp2pWireCodec.encodeKadRpc(resp))
             }
         } finally {
-            try { socket.close() } catch (_: Exception) {}
+            try {
+                stream.close()
+            } catch (_: Throwable) {
+            }
         }
     }
 
-    private fun handleDirectStream(socket: Socket, input: InputStream, output: OutputStream) {
+    private fun handleDirectStream(stream: UpgradedStream) {
+        val input = stream.input
+        val output = stream.output
         try {
             val rawFirst = receiveWireFrame(input, maxLen = Libp2pWireCodec.MAX_DIRECT_MEDIA_MESSAGE_BYTES)
             val firstMsg = Libp2pWireCodec.decodeDirectStreamMessage(
@@ -989,11 +1298,17 @@ class Libp2pKademliaTransport(
             )
         } catch (_: Exception) {
         } finally {
-            try { socket.close() } catch (_: Exception) {}
+            try {
+                stream.close()
+            } catch (_: Throwable) {
+            }
         }
     }
 
-    private fun handleAutoNatStream(socket: Socket, input: InputStream, output: OutputStream) {
+    private fun handleAutoNatStream(stream: UpgradedStream) {
+        val socket = stream.socket
+        val input = stream.input
+        val output = stream.output
         try {
             val req = Libp2pWireCodec.decodeAutoNatMessage(receiveWireFrame(input))
             if (req.type != Libp2pWireCodec.AUTONAT_DIAL) return
@@ -1022,11 +1337,16 @@ class Libp2pKademliaTransport(
                 )
             )
         } finally {
-            try { socket.close() } catch (_: Exception) {}
+            try {
+                stream.close()
+            } catch (_: Throwable) {
+            }
         }
     }
 
-    private fun handleRelayHopStream(socket: Socket, input: InputStream, output: OutputStream) {
+    private fun handleRelayHopStream(stream: UpgradedStream) {
+        val input = stream.input
+        val output = stream.output
         var keepOpenForStandby = false
         try {
             val req = Libp2pWireCodec.decodeRelayHopMessage(receiveWireFrame(input))
@@ -1049,7 +1369,7 @@ class Libp2pKademliaTransport(
                         peerId = req.peerId,
                         stopHost = req.stopHost,
                         stopPort = req.stopPort,
-                        standbySocket = socket,
+                        standbyStream = stream,
                         lastRenewedMs = clockProvider()
                     )
                     sendWireFrame(
@@ -1088,8 +1408,8 @@ class Libp2pKademliaTransport(
                         return
                     }
 
-                    val targetSocket = acquireRelayedTargetSocket(targetHex, res)
-                    if (targetSocket == null) {
+                    val targetStream = acquireRelayedTargetStream(targetHex, res)
+                    if (targetStream == null) {
                         sendWireFrame(
                             output,
                             Libp2pWireCodec.encodeRelayHopMessage(
@@ -1113,27 +1433,28 @@ class Libp2pKademliaTransport(
                         )
                     )
                     keepOpenForStandby = true
-                    spliceSocketsBidirectionally(socket, targetSocket)
+                    spliceStreamsBidirectionally(stream, targetStream)
                 }
             }
         } finally {
             if (!keepOpenForStandby) {
-                try { socket.close() } catch (_: Exception) {}
+                try {
+                    stream.close()
+                } catch (_: Throwable) {
+                }
             }
         }
     }
 
-    private fun acquireRelayedTargetSocket(targetHex: String, res: RelayReservation): Socket? {
-        val standby = res.standbySocket
-        if (standby != null && !standby.isClosed) {
+    private fun acquireRelayedTargetStream(targetHex: String, res: RelayReservation): UpgradedStream? {
+        val standby = res.standbyStream
+        if (standby != null && !standby.socket.isClosed) {
             relayReservations.remove(targetHex, res)
             try {
-                standby.soTimeout = readTimeoutMs.coerceAtLeast(3000)
-                val tIn = standby.getInputStream()
-                val tOut = standby.getOutputStream()
-                if (Libp2pWireCodec.negotiateClient(tIn, tOut, Libp2pWireCodec.PROTOCOL_RELAY_STOP)) {
+                standby.socket.soTimeout = readTimeoutMs.coerceAtLeast(3000)
+                if (Libp2pWireCodec.negotiateClient(standby.input, standby.output, Libp2pWireCodec.PROTOCOL_RELAY_STOP)) {
                     sendWireFrame(
-                        tOut,
+                        standby.output,
                         Libp2pWireCodec.encodeRelayStopMessage(
                             Libp2pWireCodec.RelayStopMessage(
                                 type = Libp2pWireCodec.RELAY_STOP_CONNECT,
@@ -1141,26 +1462,31 @@ class Libp2pKademliaTransport(
                             )
                         )
                     )
-                    val ack = Libp2pWireCodec.decodeRelayStopMessage(receiveWireFrame(tIn))
+                    val ack = Libp2pWireCodec.decodeRelayStopMessage(receiveWireFrame(standby.input))
                     if (ack.type == Libp2pWireCodec.RELAY_STOP_STATUS && ack.status == Libp2pWireCodec.RELAY_STATUS_OK) {
                         return standby
                     }
                 }
                 standby.close()
             } catch (_: Exception) {
-                try { standby.close() } catch (_: Exception) {}
+                try {
+                    standby.close()
+                } catch (_: Throwable) {
+                }
             }
         }
 
         if (res.stopHost.isNotBlank() && res.stopPort > 0) {
-            var dialSock: Socket? = null
+            var dialStream: UpgradedStream? = null
             try {
-                dialSock = openStream(res.stopHost, res.stopPort, readTimeoutOverrideMs = readTimeoutMs.coerceAtLeast(3000))
-                val tIn = dialSock.getInputStream()
-                val tOut = dialSock.getOutputStream()
-                if (Libp2pWireCodec.negotiateClient(tIn, tOut, Libp2pWireCodec.PROTOCOL_RELAY_STOP)) {
+                dialStream = openUpgradedStream(
+                    host = res.stopHost,
+                    port = res.stopPort,
+                    readTimeoutOverrideMs = readTimeoutMs.coerceAtLeast(3000)
+                )
+                if (Libp2pWireCodec.negotiateClient(dialStream.input, dialStream.output, Libp2pWireCodec.PROTOCOL_RELAY_STOP)) {
                     sendWireFrame(
-                        tOut,
+                        dialStream.output,
                         Libp2pWireCodec.encodeRelayStopMessage(
                             Libp2pWireCodec.RelayStopMessage(
                                 type = Libp2pWireCodec.RELAY_STOP_CONNECT,
@@ -1168,26 +1494,29 @@ class Libp2pKademliaTransport(
                             )
                         )
                     )
-                    val ack = Libp2pWireCodec.decodeRelayStopMessage(receiveWireFrame(tIn))
+                    val ack = Libp2pWireCodec.decodeRelayStopMessage(receiveWireFrame(dialStream.input))
                     if (ack.type == Libp2pWireCodec.RELAY_STOP_STATUS && ack.status == Libp2pWireCodec.RELAY_STATUS_OK) {
-                        return dialSock
+                        return dialStream
                     }
                 }
             } catch (_: Exception) {
             }
-            try { dialSock?.close() } catch (_: Throwable) {}
+            try {
+                dialStream?.close()
+            } catch (_: Throwable) {
+            }
         }
         return null
     }
 
-    private fun handleRelayStopStream(socket: Socket, input: InputStream, output: OutputStream) {
-        val req = Libp2pWireCodec.decodeRelayStopMessage(receiveWireFrame(input))
+    private fun handleRelayStopStream(stream: UpgradedStream) {
+        val req = Libp2pWireCodec.decodeRelayStopMessage(receiveWireFrame(stream.input))
         if (req.type != Libp2pWireCodec.RELAY_STOP_CONNECT) {
-            socket.close()
+            stream.close()
             return
         }
         sendWireFrame(
-            output,
+            stream.output,
             Libp2pWireCodec.encodeRelayStopMessage(
                 Libp2pWireCodec.RelayStopMessage(
                     type = Libp2pWireCodec.RELAY_STOP_STATUS,
@@ -1196,22 +1525,37 @@ class Libp2pKademliaTransport(
                 )
             )
         )
-        handleIncomingSocket(socket, alreadyAccepted = true)
+        val endToEnd = upgradeServerStream(
+            input = stream.input,
+            output = stream.output,
+            socket = stream.socket,
+            parent = stream
+        ) ?: run {
+            stream.close()
+            return
+        }
+        handleUpgradedStream(endToEnd, alreadyAccepted = true)
     }
 
-    private fun spliceSocketsBidirectionally(a: Socket, b: Socket) {
+    private fun spliceStreamsBidirectionally(a: UpgradedStream, b: UpgradedStream) {
         val t1 = Thread {
-            copyStreamQuietly(a.getInputStream(), b.getOutputStream())
-            try { b.shutdownOutput() } catch (_: Exception) {}
+            copyStreamQuietly(a.input, b.output)
+            b.shutdownOutput()
         }.apply { isDaemon = true; start() }
         val t2 = Thread {
-            copyStreamQuietly(b.getInputStream(), a.getOutputStream())
-            try { a.shutdownOutput() } catch (_: Exception) {}
+            copyStreamQuietly(b.input, a.output)
+            a.shutdownOutput()
         }.apply { isDaemon = true; start() }
         try { t1.join() } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
         try { t2.join() } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
-        try { a.close() } catch (_: Exception) {}
-        try { b.close() } catch (_: Exception) {}
+        try {
+            a.close()
+        } catch (_: Throwable) {
+        }
+        try {
+            b.close()
+        } catch (_: Throwable) {
+        }
     }
 
     private fun copyStreamQuietly(input: InputStream, output: OutputStream) {
@@ -1570,17 +1914,15 @@ class Libp2pKademliaTransport(
         .take(count)
 
     private fun sendKadRpcToPeer(peer: Libp2pPeer, reqBytes: ByteArray): Libp2pWireCodec.KadRpcMessage {
-        val (sock, usedRelay) = connectToPeerWithRelayFallback(peer)
+        val (stream, usedRelay) = connectToPeerWithRelayFallback(peer)
         if (usedRelay) lastOperationUsedRelay = true
-        return sock.use { s ->
-            s.soTimeout = readTimeoutMs
-            val input = s.getInputStream()
-            val output = s.getOutputStream()
-            if (!Libp2pWireCodec.negotiateClient(input, output, Libp2pWireCodec.PROTOCOL_KAD)) {
+        return stream.use { s ->
+            s.socket.soTimeout = readTimeoutMs
+            if (!Libp2pWireCodec.negotiateClient(s.input, s.output, Libp2pWireCodec.PROTOCOL_KAD)) {
                 throw IOException("Peer rejected ${Libp2pWireCodec.PROTOCOL_KAD}")
             }
-            sendWireFrame(output, reqBytes)
-            val respBytes = receiveWireFrame(input)
+            sendWireFrame(s.output, reqBytes)
+            val respBytes = receiveWireFrame(s.input)
             Libp2pWireCodec.decodeKadRpc(respBytes)
         }
     }
@@ -1644,8 +1986,12 @@ class Libp2pKademliaTransport(
             _lastOperationMetrics.set(DhtOpMetrics(dhtError = err, isLiveNetwork = true))
             return@withContext false
         }
-        if (!directStreamEnabled) {
-            val err = "Direct libp2p stream disabled"
+        if (!isDirectStreamPermitted()) {
+            val err = if (!directStreamEnabled) {
+                "Direct libp2p stream disabled"
+            } else {
+                "Direct libp2p clearnet stream disabled (anti-IP-pairing)"
+            }
             lastDirectStreamError = err
             _lastOperationMetrics.set(DhtOpMetrics(dhtError = err))
             return@withContext false
@@ -1672,7 +2018,7 @@ class Libp2pKademliaTransport(
         )
         val effectiveTimeout = timeoutMs.coerceAtLeast(100L)
         val timeoutInt = effectiveTimeout.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-        val activeSocket = AtomicReference<Socket?>(null)
+        val activeStream = AtomicReference<UpgradedStream?>(null)
         val attempted = AtomicInteger(0)
         val lastErr = AtomicReference<String?>(null)
         val delivered = AtomicBoolean(false)
@@ -1681,18 +2027,18 @@ class Libp2pKademliaTransport(
         val completedWithinTimeout = withTimeoutOrNull(effectiveTimeout) {
             for (peer in candidates.values) {
                 attempted.incrementAndGet()
-                var sock: Socket? = null
+                var stream: UpgradedStream? = null
                 try {
                     val (opened, usedRelay) = connectToPeerWithRelayFallback(
                         peer = peer,
                         connectTimeoutOverrideMs = minOf(connectTimeoutMs, timeoutInt),
                         readTimeoutOverrideMs = minOf(readTimeoutMs, timeoutInt)
                     )
-                    sock = opened
-                    activeSocket.set(opened)
-                    opened.soTimeout = timeoutInt
-                    val input = opened.getInputStream()
-                    val output = opened.getOutputStream()
+                    stream = opened
+                    activeStream.set(opened)
+                    opened.socket.soTimeout = timeoutInt
+                    val input = opened.input
+                    val output = opened.output
                     if (!Libp2pWireCodec.negotiateClient(input, output, Libp2pWireCodec.PROTOCOL_DIRECT_STREAM)) {
                         throw IOException("Peer rejected ${Libp2pWireCodec.PROTOCOL_DIRECT_STREAM}")
                     }
@@ -1719,16 +2065,16 @@ class Libp2pKademliaTransport(
                     lastErr.set("Direct media stream rejected with status=${ack.status}")
                 } catch (ce: CancellationException) {
                     try {
-                        sock?.close()
+                        stream?.close()
                     } catch (_: Throwable) {
                     }
                     throw ce
                 } catch (e: Exception) {
                     lastErr.set(e.message ?: "Direct libp2p media stream failed")
                 } finally {
-                    activeSocket.compareAndSet(sock, null)
+                    activeStream.compareAndSet(stream, null)
                     try {
-                        sock?.close()
+                        stream?.close()
                     } catch (_: Throwable) {
                     }
                 }
@@ -1738,7 +2084,7 @@ class Libp2pKademliaTransport(
 
         if (completedWithinTimeout == null) {
             try {
-                activeSocket.getAndSet(null)?.close()
+                activeStream.getAndSet(null)?.close()
             } catch (_: Throwable) {
             }
             val err = "Timeout waiting for direct libp2p media stream (${effectiveTimeout}ms)"
@@ -1867,8 +2213,12 @@ class Libp2pKademliaTransport(
             return@withContext false
         }
 
-        if (!directStreamEnabled) {
-            val err = "Direct libp2p stream disabled"
+        if (!isDirectStreamPermitted()) {
+            val err = if (!directStreamEnabled) {
+                "Direct libp2p stream disabled"
+            } else {
+                "Direct libp2p clearnet stream disabled (anti-IP-pairing)"
+            }
             lastDirectStreamError = err
             _lastOperationMetrics.set(DhtOpMetrics(dhtError = err))
             return@withContext false
@@ -1894,7 +2244,7 @@ class Libp2pKademliaTransport(
 
         val effectiveTimeout = timeoutMs.coerceAtLeast(100L)
         val timeoutInt = effectiveTimeout.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-        val activeSocket = AtomicReference<Socket?>(null)
+        val activeStream = AtomicReference<UpgradedStream?>(null)
         val attempted = AtomicInteger(0)
         val lastErr = AtomicReference<String?>(null)
         val delivered = AtomicBoolean(false)
@@ -1903,18 +2253,18 @@ class Libp2pKademliaTransport(
         val completedWithinTimeout = withTimeoutOrNull(effectiveTimeout) {
             for (peer in candidates.values) {
                 attempted.incrementAndGet()
-                var sock: Socket? = null
+                var stream: UpgradedStream? = null
                 try {
                     val (opened, usedRelay) = connectToPeerWithRelayFallback(
                         peer = peer,
                         connectTimeoutOverrideMs = minOf(connectTimeoutMs, timeoutInt),
                         readTimeoutOverrideMs = minOf(readTimeoutMs, timeoutInt)
                     )
-                    sock = opened
-                    activeSocket.set(opened)
-                    opened.soTimeout = timeoutInt
-                    val input = opened.getInputStream()
-                    val output = opened.getOutputStream()
+                    stream = opened
+                    activeStream.set(opened)
+                    opened.socket.soTimeout = timeoutInt
+                    val input = opened.input
+                    val output = opened.output
                     if (!Libp2pWireCodec.negotiateClient(input, output, Libp2pWireCodec.PROTOCOL_DIRECT_STREAM)) {
                         throw IOException("Peer rejected ${Libp2pWireCodec.PROTOCOL_DIRECT_STREAM}")
                     }
@@ -1943,16 +2293,16 @@ class Libp2pKademliaTransport(
                     lastErr.set("Direct stream rejected with status=${ack.status}")
                 } catch (ce: CancellationException) {
                     try {
-                        sock?.close()
+                        stream?.close()
                     } catch (_: Throwable) {
                     }
                     throw ce
                 } catch (e: Exception) {
                     lastErr.set(e.message ?: "Direct libp2p stream failed")
                 } finally {
-                    activeSocket.compareAndSet(sock, null)
+                    activeStream.compareAndSet(stream, null)
                     try {
-                        sock?.close()
+                        stream?.close()
                     } catch (_: Throwable) {
                     }
                 }
@@ -1962,7 +2312,7 @@ class Libp2pKademliaTransport(
 
         if (completedWithinTimeout == null) {
             try {
-                activeSocket.getAndSet(null)?.close()
+                activeStream.getAndSet(null)?.close()
             } catch (_: Throwable) {
             }
             val err = "Timeout waiting for direct libp2p stream (${effectiveTimeout}ms)"
