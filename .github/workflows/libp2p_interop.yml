@@ -83,10 +83,11 @@ jobs:
             mkdir -p "$DDIR/keys"
             chmod 700 "$DDIR/keys"
             printf "pqchat-test-auth-%d\n" "$i" | tor-gencert --create-identity-key --passphrase-fd 0 \
+              -m 12 \
               -a "127.0.0.1:$DIRPORT" \
-              -o "$DDIR/keys/authority_certificate" \
               -i "$DDIR/keys/authority_identity_key" \
-              -s "$DDIR/keys/authority_signing_key" >/dev/null 2>&1
+              -s "$DDIR/keys/authority_signing_key" \
+              -c "$DDIR/keys/authority_certificate"
             V3IDENT=$(awk '/^fingerprint /{print $2}' "$DDIR/keys/authority_certificate")
             cat > "$DDIR/torrc.fp" <<EOF
           TestingTorNetwork 1
@@ -95,8 +96,11 @@ jobs:
           DirPort 127.0.0.1:$DIRPORT
           Address 127.0.0.1
           Nickname pqchatauth$i
+          ContactInfo pqchat-ci@example.invalid
           EOF
-            FINGERPRINT=$(tor --list-fingerprint --orport "$ORPORT" -f "$DDIR/torrc.fp" 2>/dev/null | awk '/^pqchatauth/{print $2}')
+            tor --list-fingerprint --orport "$ORPORT" -f "$DDIR/torrc.fp"
+            FINGERPRINT=$(awk '{$1=""; gsub(/[[:space:]]+/,""); print}' "$DDIR/fingerprint")
+            echo "Auth$i v3ident=$V3IDENT fp=$FINGERPRINT"
             DIR_AUTH_LINES="${DIR_AUTH_LINES}DirAuthority pqchatauth$i orport=$ORPORT no-v2 v3ident=$V3IDENT 127.0.0.1:$DIRPORT $FINGERPRINT"$'\n'
           done
 
@@ -108,20 +112,31 @@ jobs:
           TestingTorNetwork 1
           DataDirectory $DDIR
           Nickname pqchatauth$i
+          ContactInfo pqchat-ci@example.invalid
           Address 127.0.0.1
           ORPort 127.0.0.1:$ORPORT
           DirPort 127.0.0.1:$DIRPORT
           SocksPort 0
           ControlPort 0
+          AssumeReachable 1
+          DirCache 1
           AuthoritativeDirectory 1
           V3AuthoritativeDirectory 1
-          TestingV3AuthInitialVotingInterval 5
+          TestingV3AuthInitialVotingInterval 20
+          V3AuthVotingInterval 20
           TestingV3AuthInitialVoteDelay 2
+          V3AuthVoteDelay 2
           TestingV3AuthInitialDistDelay 2
+          V3AuthDistDelay 2
           TestingV3AuthVotingStartOffset 0
+          TestingMinExitFlagThreshold 0
           TestingDirAuthVoteExit *
           TestingDirAuthVoteGuard *
           TestingDirAuthVoteHSDir *
+          TestingDirAuthVoteFast *
+          TestingDirAuthVoteStable *
+          TestingDirAuthVoteRunning *
+          TestingDirAuthVoteValid *
           ExitRelay 1
           ExitPolicy accept 127.0.0.1:*
           ExitPolicy reject *:*
@@ -139,6 +154,7 @@ jobs:
           SocksPort 127.0.0.1:19050
           ControlPort 0
           AllowSingleHopCircuits 0
+          EnforceDistinctSubnets 0
           ${DIR_AUTH_LINES}
           Log notice file $CLIENT_DIR/tor.log
           EOF
@@ -146,7 +162,7 @@ jobs:
           TOR_PIDS+=($!)
 
           BOOTSTRAPPED=0
-          for attempt in $(seq 1 90); do
+          for attempt in $(seq 1 120); do
             if [ -f "$CLIENT_DIR/tor.log" ] && grep -q "Bootstrapped 100%" "$CLIENT_DIR/tor.log"; then
               BOOTSTRAPPED=1
               echo "TestingTorNetwork client bootstrapped 100% after ${attempt}s"
@@ -155,11 +171,15 @@ jobs:
             sleep 1
           done
           if [ "$BOOTSTRAPPED" -ne 1 ]; then
-            echo "::error::TestingTorNetwork client failed to bootstrap within 90s"
+            echo "::error::TestingTorNetwork client failed to bootstrap within 120s"
             for i in 1 2 3; do
+              echo "=== /tmp/tor_auth${i}.out ==="
+              cat "/tmp/tor_auth${i}.out" 2>/dev/null || true
               echo "=== auth$i/tor.log ==="
               cat "$TOR_BASE/auth$i/tor.log" 2>/dev/null || true
             done
+            echo "=== /tmp/tor_client.out ==="
+            cat /tmp/tor_client.out 2>/dev/null || true
             echo "=== client/tor.log ==="
             cat "$CLIENT_DIR/tor.log" 2>/dev/null || true
             exit 1

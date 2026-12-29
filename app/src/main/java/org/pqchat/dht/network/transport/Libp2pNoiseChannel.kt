@@ -158,6 +158,7 @@ class NoiseSecureChannel internal constructor(
         }
     }
 
+    /** Marks this channel closed and securely zeroes both cipher keys and any buffered plaintext. */
     override fun close() {
         if (!closed) {
             closed = true
@@ -190,12 +191,15 @@ object Libp2pNoiseChannel {
     private val STATIC_KEY_SIG_PREFIX = "noise-libp2p-static-key:".toByteArray(StandardCharsets.UTF_8)
     internal val EMPTY_BYTES = ByteArray(0)
 
+    /** Mutable ChaCha20-Poly1305 cipher state tracking a 32-byte key and monotonic nonce counter. */
     internal class CipherState {
         private var key: ByteArray? = null
         private var nonceCounter: Long = 0L
 
+        /** Returns `true` if a symmetric key has been installed in this cipher state. */
         fun hasKey(): Boolean = key != null
 
+        /** Installs a fresh 32-byte symmetric key, wiping any previous key and resetting the nonce to 0. */
         fun initializeKey(newKey: ByteArray) {
             require(newKey.size == KEY_SIZE) { "Noise key must be $KEY_SIZE bytes" }
             key?.fill(0)
@@ -203,6 +207,7 @@ object Libp2pNoiseChannel {
             nonceCounter = 0L
         }
 
+        /** Encrypts [plaintext] with associated data [ad] and advances the nonce, or copies raw bytes if unkeyed. */
         fun encryptWithAd(ad: ByteArray, plaintext: ByteArray): ByteArray {
             val k = key ?: return plaintext.copyOf()
             if (nonceCounter < 0L || nonceCounter == Long.MAX_VALUE) {
@@ -222,6 +227,7 @@ object Libp2pNoiseChannel {
             }
         }
 
+        /** Decrypts and verifies [ciphertext] with associated data [ad] and advances the nonce, or copies if unkeyed. */
         fun decryptWithAd(ad: ByteArray, ciphertext: ByteArray): ByteArray {
             val k = key ?: return ciphertext.copyOf()
             if (ciphertext.size < TAG_SIZE) {
@@ -246,6 +252,7 @@ object Libp2pNoiseChannel {
             }
         }
 
+        /** Securely zeroes the symmetric key buffer and resets the nonce counter to 0. */
         fun wipe() {
             key?.fill(0)
             key = null

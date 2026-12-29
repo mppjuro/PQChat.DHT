@@ -224,6 +224,7 @@ class Libp2pYamuxSession(
             }
         }
 
+        /** Marks this Yamux stream closed and half-closes its outbound write direction with `FLAG_FIN`. */
         override fun close() {
             if (closed.compareAndSet(false, true)) {
                 closeWrite()
@@ -429,6 +430,7 @@ class Libp2pYamuxSession(
         }
     }
 
+    /** Marks the session closed and sends a normal `GO_AWAY` frame to the peer. */
     override fun close() {
         if (sessionClosed.compareAndSet(false, true)) {
             try {

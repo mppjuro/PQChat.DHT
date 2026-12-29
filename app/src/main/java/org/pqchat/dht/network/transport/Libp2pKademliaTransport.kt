@@ -99,7 +99,7 @@ class Libp2pKademliaTransport(
             get() = "${host}:${port}:${relayHost ?: ""}:${relayPort ?: 0}:${CryptoUtils.toHex(nodeId)}"
     }
 
-    internal class UpgradedStream(
+    private class UpgradedStream(
         val socket: Socket,
         val input: InputStream,
         val output: OutputStream,
@@ -741,7 +741,7 @@ class Libp2pKademliaTransport(
      * Noise_XX + Yamux session over the spliced relay channel when [requireEncryptedTransport] is `true`.
      */
     @Throws(IOException::class)
-    internal fun openRelayedUpgradedStream(
+    private fun openRelayedUpgradedStream(
         relayHost: String,
         relayPort: Int,
         targetNodeId: ByteArray,
