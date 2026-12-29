@@ -18,6 +18,8 @@ from . import ed25519
 
 def xor_distance(a: bytes, b: bytes) -> bytes:
     """Computes XOR distance between two 20-byte Node IDs / target hashes."""
+    if len(a) == len(b):
+        return (int.from_bytes(a, "big") ^ int.from_bytes(b, "big")).to_bytes(len(a), "big")
     return bytes(x ^ y for x, y in zip(a, b))
 
 

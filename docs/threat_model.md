@@ -312,11 +312,19 @@ To validate analytical and simulation assumptions, a dedicated testbed (`tools/t
 | **Baseline (No Defense)** | 100.0% | 100.0% | 0.00 ± 0.00 | 1.0 | Confirmed |
 | **+ Polling Jitter (±30%)** | 98.4% | 100.0% ± 0.0% | 0.00 ± 0.00 | 1.0 | Confirmed |
 | **+ Decoy GETs (Synthetic 0-PUT)** | 98.4% (filtered) | 100.0% (filtered) | 0.00 ± 0.00 | 1.0 | Confirmed |
-| **+ Delayed PUT & Populated Decoys** | 14.8% | 94.5% ± 0.6% | 0.11 ± 0.00 | 1.9 | Confirmed |
-| **Full Defense (+ Poisson 1/480s)** | **5.2%** | 95.1% ± 0.7% | 0.11 ± 0.00 | 1.9 | Confirmed |
+| **+ Delayed PUT & Populated Decoys** | 14.8% | 94.5% ± 0.6% | 0.11 ± 0.00 | 1.9 | Diverged (Simulator Optimistic) |
+| **Full Defense (+ Poisson 1/480s)** | **5.2%** | 95.1% ± 0.7% | 0.11 ± 0.00 | 1.9 | Diverged (Simulator Optimistic) |
 | **Storing Node (No Defense)** | 100.0% | 100.0% ± 0.0% | 0.00 ± 0.00 | 1.0 | Confirmed |
-| **Storing Node (Full Defense)** | **12.0%** | 95.1% ± 0.7% | 0.11 ± 0.00 | 1.9 | Confirmed |
+| **Storing Node (Full Defense)** | **12.0%** | 95.1% ± 0.7% | 0.11 ± 0.00 | 1.9 | Diverged (Simulator Optimistic) |
 | **Full Defense + VPN / Tor** | **4.0% (Random $1/N$)** | **0.0% (Random $1/N$)** | 0.51 ± 0.01 | **1.2 (VPN Gateways)** | Confirmed (IP does not reveal client) |
+
+#### B.1. Root-Cause Reconciliation (`5.2%` SIMULATED vs `95.1%` MEASURED)
+
+The three rows marked *Diverged (Simulator Optimistic)* expose a modeling gap between the analytical simulator (`tools/threat_sim/threat_simulator.py`) and the KRPC testbed (`tools/testbed/testbed_runner.py`):
+
+1. **Optimistic Collision Assumptions in `threat_simulator.py`:** The analytical model compresses active conversation slots into a fixed small pool $s_{\text{active}} = \max(10, 2N) = 50$ (`pairs = 25`), applies a synthetic sender-dilution factor `decoy_put_blur` $= 1/(1 + \text{decoy\_put\_slots}) = 0.5$, injects `lambda_poisson_cover_blur` $= ((N - 1) \cdot \lambda \cdot \tau_{\text{total}}) / s_{\text{active}}$ onto that same pool, and uses single-poll correlation weighting. In practice, every BEP-44 cover PUT uses a fresh ephemeral Ed25519 key and produces a distinct 160-bit target rather than colliding on an existing message's `Target_i`.
+2. **Real KRPC Target Matching in `testbed_runner.py`:** Emitting actual KRPC `PUT(T)` and `GET(T)` frames against a 200-slot `DecoyTargetPoolModel` with repeated lookahead polling produces only $\approx 0.9$ competing decoy hits per target (mean candidate set size $1.9$, Shannon entropy $0.11$), allowing raw-IP target matching by a target-observing DHT node at $94.5\%$–$95.1\%$ Top-1 accuracy.
+3. **Scientific Conclusion:** Clearnet constant-rate Poisson shaping plus decoy polling strongly mitigates timing, activity-frequency (`H1`), and active-hour (`H2`) inference by an access-network observer (`ACCESS_OPERATOR`) that cannot inspect DHT targets, but **does not** prevent raw-IP `PUT(T) -> GET(T)` target matching by a storing DHT node (`DHT_NODE`) or global DHT observer (`GLOBAL_TESTBED_OBSERVER`). Shared egress multiplexing via Tor or VPN is required to break target-level IP linkage.
 
 #### C. Testbed Telemetry Plot
 
@@ -330,7 +338,42 @@ To guarantee continuous verification of correlation resistance without prolongin
 - Schedule: runs nightly at **22:00 UTC** (`cron: '0 22 * * *'`).
 - Manual trigger: `workflow_dispatch` with configurable release skipping (`skip_release`), fast smoke mode (`quick`), fake-DHT toggle (`use_fake_dht`), and emulator count (`nodes`).
 - Artifacts: automatic publication of CSV reports (`metrics_testbed_correlation.csv`, `metrics_threat_sim.csv`) and PNG plots as GitHub Actions artifacts.
-- See also the held-out **Blinded Private-DHT Traffic Analysis Experiment** (`docs/measurements/blinded_private_dht_experiment.md`), which evaluates `SILENCE`, `VANILLA_DHT`, `NO_MASKING`, `CONSTANT_POISSON`, and `EPOCH_POLICY` across `ACCESS_OPERATOR`, `DHT_NODE`, and `GLOBAL_TESTBED_OBSERVER` perspectives in `NORMAL` and `DOZE` regimes.
+- See also the re-validated **Blinded Private-DHT Traffic Analysis Experiment** ([`docs/measurements/blinded_private_dht_experiment.md`](measurements/blinded_private_dht_experiment.md) and [`blinded_private_dht_experiment.tex`](measurements/blinded_private_dht_experiment.tex)), which evaluates 8 policies (`SILENCE`, `VANILLA_DHT`, `NO_MASKING`, `DECOY_POLLING`, `CONSTANT_POISSON`, `STRICT_POISSON_RS`, `TOR_STRICT_POISSON`, and `EPOCH_POLICY`) across `ACCESS_OPERATOR`, `DHT_NODE`, and `GLOBAL_TESTBED_OBSERVER` perspectives and 4 tasks (`H1` activity frequency, `H2` active hours, `H3a` pair identification, and `H3b` group membership for sizes 2–10) in both `NORMAL` and `DOZE` regimes.
+
+#### E. Re-Validated Working-DHT Blinded Experiment Summary (H1–H3)
+
+> **Provenance Notice:** All results below were measured using **synthetic Python headless clients** (`SYNTHETIC_PYTHON_HEADLESS_NOT_APK`) issuing authentic BEP-44 KRPC packets (`ro=1`, IP-bound write tokens, RFC 8032 Ed25519 signatures over optional salts) against an **isolated private 40-node BEP-5/BEP-44 DHT cluster** (`TESTBED`, 10% observer nodes, 20 clients, 4 h timeline, 8 strictly held-out sessions disjoint from 2 calibration sessions). They are **not** Android APK or public Mainline DHT measurements.
+
+- **Positive & Negative Storage Controls:** `passed = True` (`positive_stored_replicas = 4`, `positive_verified_read = True`, bogus fixed token `b"tok"` rejected = `True`, stale un-salted signature rejected = `True`). Every active-messaging policy achieved `rejected_put_requests = 0` and non-zero verified storage replicas across all sessions.
+- **Working-DHT Transport Overhead (`NORMAL` Regime):**
+
+| Policy | Logical PUTs (Real / Cover) | Stored Replicas | Verified GET Hits | Delivered / Sent | Delivery Rate (95% CI) | p50 / p95 (s) | KB / Deliv. Msg |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `NO_MASKING` | 468 (468 / 0) | 1872 | 468 | 468 / 468 | 100.0% [100.0%, 100.0%] | 4.2 / 7.5 | 5.1 |
+| `DECOY_POLLING` | 480 (480 / 0) | 1920 | 28800 | 480 / 480 | 100.0% [100.0%, 100.0%] | 120.8 / 222.1 | 26.9 |
+| `CONSTANT_POISSON` | 12878 (460 / 12418) | 51512 | 28794 | 460 / 460 | 100.0% [100.0%, 100.0%] | 429.8 / 1612.3 | 156.0 |
+| `STRICT_POISSON_RS` | 12932 (1426 / 11506) | 51728 | 28794 | 474 / 484 | 98.0% [95.7%, 99.8%] | 852.6 / 4001.1 | 152.7 |
+| `TOR_STRICT_POISSON` | 12773 (472 / 12301) | 51092 | 28797 | 472 / 472 | 100.0% [100.0%, 100.0%] | 379.6 / 1635.5 | 152.1 |
+| `EPOCH_POLICY` | 11256 (468 / 10788) | 45024 | 33258 | 468 / 468 | 100.0% [100.0%, 100.0%] | 310.4 / 1210.3 | 140.9 |
+
+- **Key Adversary ROC-AUC Findings (`NORMAL` Regime, Held-Out Sessions):**
+
+| Policy | H1 Activity (`ACCESS_OP`) | H2 Active Hour (`ACCESS_OP`) | H3a Pair (`ACCESS_OP`) | H3a Pair (`DHT_NODE`) | H3a Pair (`GLOBAL`) | H3b Group (`GLOBAL`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `SILENCE` | 0.500 | 0.500 | 0.500 | 0.500 | 0.500 | 0.500 |
+| `VANILLA_DHT` | 0.507 | 0.500 | 0.500 | 0.500 | 0.500 | 0.500 |
+| `NO_MASKING` | 1.000 | 0.656 | 0.889 | 0.935 | 1.000 | 0.620 |
+| `DECOY_POLLING` | 0.994 | 0.682 | 0.523 | 0.870 | 0.963 | 0.557 |
+| `CONSTANT_POISSON` | 0.521 | 0.529 | 0.499 | 0.836 | 0.897 | 0.525 |
+| `STRICT_POISSON_RS` | 0.495 | 0.505 | 0.458 | 0.943 | 0.991 | 0.546 |
+| `TOR_STRICT_POISSON` | 0.536 | 0.494 | 0.487 | **0.500** | **0.500** | **0.500** |
+| `EPOCH_POLICY` | 0.805 | 1.000 | 0.669 | 0.806 | 0.874 | 0.525 |
+
+- **Interpretation & Limitations:**
+  1. Constant-rate Poisson shaping suppresses `H1` and `H2` near random guessing ($0.494$–$0.536$) even for `ACCESS_OPERATOR`, whereas adaptive `EPOCH_POLICY` leaks `H1` ($0.805$) and `H2` ($1.000$).
+  2. Against target-observing clearnet adversaries (`DHT_NODE`, `GLOBAL_TESTBED_OBSERVER`), `CONSTANT_POISSON` retains significant `H3a` pair linkage ($0.836$ / $0.897$), and `STRICT_POISSON_RS` amplifies it ($0.943$ / $0.991$; Top-1 $0.927$ globally) because 3 coded shards emit $\approx 3.1\times$ more distinct real targets per message into the Poisson stream while raising `NORMAL` p50/p95 latency from $429.8 / 1612.3\text{ s}$ to $852.6 / 4001.1\text{ s}$.
+  3. Routing constant-rate Poisson traffic through shared rotating Tor exit pseudonyms (`TOR_STRICT_POISSON`, 4 shared exits, 600 s circuit epochs) collapses `H1`, `H2`, `H3a`, and `H3b` to $0.500$ (normalized entropy $1.000$) for both `DHT_NODE` and `GLOBAL_TESTBED_OBSERVER`. Note that the `DOZE` regime quantizes immediate `PUT` and `GET` timestamps into the same 900 s wake window, so `max(0, t_get - t_create)` reports $0.0\text{ s}$ latency for `NO_MASKING` and `DECOY_POLLING`; real Android Doze wakeups introduce additional OS deferral not captured in this Python cluster.
+  4. Full confidence intervals, `DOZE` regime metrics, Top-3 rates, normalized entropy, and LaTeX `booktabs` tables are archived in [`docs/measurements/blinded_private_dht_experiment.md`](measurements/blinded_private_dht_experiment.md) and [`docs/measurements/blinded_private_dht_experiment.tex`](measurements/blinded_private_dht_experiment.tex).
 
 ---
 
