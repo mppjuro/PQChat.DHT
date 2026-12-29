@@ -3,6 +3,11 @@ package org.pqchat.dht.data.repository
 import android.app.Application
 import android.content.Context
 import androidx.room.Room
+import java.nio.file.Files
+import java.util.UUID
+import javax.crypto.spec.SecretKeySpec
+import kotlin.random.Random
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.After
@@ -20,13 +25,12 @@ import org.pqchat.dht.dht.leaf.DhtClient
 import org.pqchat.dht.protocol.CoverAckProtocol
 import org.pqchat.dht.protocol.RatchetChain
 import org.pqchat.dht.protocol.SlidingWindowBitmap
+import org.pqchat.dht.research.NoOpResearchSync
+import org.pqchat.dht.research.ResearchTelemetryManager
 import org.pqchat.dht.traffic.PollingWorker
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
-import java.util.UUID
-import javax.crypto.spec.SecretKeySpec
-import kotlin.random.Random
 
 /**
  * Regression and property-based tests proving that out-of-order lookahead reception never causes
@@ -553,6 +557,76 @@ class AckLookaheadDeliveryRegressionTest {
                     }
                 }
             }
+        }
+    }
+
+    @Test
+    fun `incoming text persists before piggybacked ACK tombstone cancellation and CancellationException propagates`() = runBlocking {
+        seedContactPair()
+        val tempDir = Files.createTempDirectory("ack-cancel-telemetry").toFile()
+        val telemetry = ResearchTelemetryManager(
+            context = context,
+            dhtClient = dht,
+            firebaseSync = NoOpResearchSync(),
+            baseDir = tempDir
+        )
+        val cancellingTombstoneDht = object : DhtClient by dht {
+            override suspend fun putMutable(
+                target: ByteArray,
+                v: ByteArray,
+                seq: Long,
+                salt: ByteArray?,
+                sk: ByteArray,
+                skipLocalStore: Boolean
+            ): Boolean {
+                if (seq > DhtClient.DEFAULT_MUTABLE_SEQ) {
+                    throw CancellationException("Simulated poll timeout during tombstone write")
+                }
+                return dht.putMutable(target, v, seq, salt, sk, skipLocalStore)
+            }
+        }
+        val cancellingAliceRepo = ChatRepository(
+            contactDao = aliceDb.contactDao(),
+            messageDao = aliceDb.messageDao(),
+            chunkDao = aliceDb.chunkDao(),
+            pendingRekeyOfferDao = aliceDb.pendingRekeyOfferDao(),
+            skippedKeyDao = aliceDb.skippedKeyDao(),
+            dhtLeafNode = cancellingTombstoneDht,
+            database = aliceDb,
+            researchTelemetryProvider = { telemetry }
+        ).also { it.isFastTestMode = true }
+
+        try {
+            assertTrue(aliceRepo.sendTextMessage("bob", "Initial ping"))
+            assertTrue(bobRepo.pollContactIncoming("alice"))
+
+            // Bob's reply carries piggybacked ackNum = 1, triggering Alice's tombstone write.
+            assertTrue(bobRepo.sendTextMessage("alice", "Reply during poll timeout"))
+            val aliceContact = aliceRepo.getContact("bob")!!
+            val replySlot = RatchetChain.deriveSlot(aliceContact.chainKeyIn, aliceContact.counterIn)
+            val replyItem = dht.getMutable(replySlot.target, skipLocalStore = true)!!
+
+            var caughtCancellation: CancellationException? = null
+            try {
+                cancellingAliceRepo.processIncomingItem("bob", replySlot, replyItem, isSelf = false)
+            } catch (e: CancellationException) {
+                caughtCancellation = e
+            }
+
+            assertNotNull("CancellationException must propagate out of processIncomingItem", caughtCancellation)
+            assertEquals(
+                "Incoming text must already be persisted before tombstone cancellation",
+                "Reply during poll timeout",
+                getMessageBySeq(aliceDb, "bob", 0, outgoing = false)?.rawTextContent
+            )
+            assertEquals(
+                "CancellationException must NOT be recorded as BAD_AEAD_TAG",
+                0,
+                telemetry.computeAdversarialStats().badAeadTagCount
+            )
+        } finally {
+            cancellingAliceRepo.closeAndJoin()
+            tempDir.deleteRecursively()
         }
     }
 }

@@ -510,7 +510,7 @@ class AdaptivePollingManager(
             while (isActive) {
                 _isSyncing.value = true
                 val pollStartMs = System.currentTimeMillis()
-                val cycleTimeout = if (isFastMode) 35_000L else 65_000L
+                val cycleTimeout = if (isFastMode) 35_000L else 95_000L
                 try {
                     withTimeoutOrNull(cycleTimeout) {
                         onPollRequested(activeChatContactId)

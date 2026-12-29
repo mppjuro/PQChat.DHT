@@ -382,6 +382,8 @@ internal class RepublishAndPollingCoordinator(
                     recordTelemetry = true,
                     minTotalShards = minTotalShards
                 )
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: Exception) {}
         }
     }
@@ -422,6 +424,8 @@ internal class RepublishAndPollingCoordinator(
                         recordTelemetry = true,
                         minTotalShards = minTotalShards
                     )
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (_: Exception) {}
             }
             changed = true
@@ -2183,6 +2187,8 @@ internal class RepublishAndPollingCoordinator(
                                         dht.getMutable(task.target, skipLocalStore = task.isSelf, minSeq = minExpectedSeq)
                                     }
                                 }
+                            } catch (e: CancellationException) {
+                                throw e
                             } catch (_: Exception) {
                                 null
                             }
@@ -2313,6 +2319,8 @@ internal class RepublishAndPollingCoordinator(
                             anyReceived = true
                         }
                     }
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (_: Exception) {}
             }
 

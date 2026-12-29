@@ -3112,7 +3112,7 @@ class MultiEmulatorOrchestrator:
 
         # Verify real Cover-ACK state on sender (Alice) after Bob's receipt
         if getattr(self.args, "verify_cover_ack", True):
-            cover_ack_timeout = 90 if no_sync else 35
+            cover_ack_timeout = 90 if no_sync else 65
             cover_ack_start = time.time()
             cover_ack_ok = bool(self.args.dry_run)
             while not cover_ack_ok and (time.time() - cover_ack_start) < cover_ack_timeout:

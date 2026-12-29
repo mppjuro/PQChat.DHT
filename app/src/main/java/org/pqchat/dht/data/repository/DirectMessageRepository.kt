@@ -2444,19 +2444,21 @@ internal class DirectMessageRepository(
                 return@withContext false
             }
 
-            if (!signedText && !isSelf) {
+            if (frameMsg.msgType != BinaryFrameCodec.TYPE_TEXT_MESSAGE && !isSelf) {
                 ctx.pollingCoordinator.processPiggybackedAck(contactId, frameMsg.last_received_seq)
             }
 
             when (frameMsg.msgType) {
                 BinaryFrameCodec.TYPE_TEXT_MESSAGE -> {
                     if (ctx.database != null && !isSelf) {
-                        val processed = ctx.durableDirectDelivery.storeIncomingText(
-                            contact, slot.counter, slot.target, slot.msgKey, slot.edPrivateKeySeed,
-                            frameMsg, bitmap, nextChainKey = slot.nextChainKey, skipped = false
-                        )
+                        val processed = withContext(NonCancellable) {
+                            ctx.durableDirectDelivery.storeIncomingText(
+                                contact, slot.counter, slot.target, slot.msgKey, slot.edPrivateKeySeed,
+                                frameMsg, bitmap, nextChainKey = slot.nextChainKey, skipped = false
+                            )
+                        }
                         if (processed) {
-                            if (signedText) ctx.pollingCoordinator.processPiggybackedAck(contactId, frameMsg.last_received_seq)
+                            ctx.pollingCoordinator.processPiggybackedAck(contactId, frameMsg.last_received_seq)
                             ctx.preWarmNextIncomingTarget(slot.nextChainKey, slot.counter + 1)
                         }
                         return@withContext processed
@@ -2532,6 +2534,7 @@ internal class DirectMessageRepository(
                                 )
                             }
                         }
+                        ctx.pollingCoordinator.processPiggybackedAck(contactId, frameMsg.last_received_seq)
                     }
                     true
                 }
@@ -2914,6 +2917,8 @@ internal class DirectMessageRepository(
 
                 else -> false
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             if (item.seq > DhtClient.DEFAULT_MUTABLE_SEQ) {
                 val bitmap = SlidingWindowBitmap(contact.receivedBitmapBase, 1024, contact.receivedBitmap)
