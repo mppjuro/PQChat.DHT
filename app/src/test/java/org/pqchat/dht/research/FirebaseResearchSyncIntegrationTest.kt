@@ -103,6 +103,7 @@ class FirebaseResearchSyncIntegrationTest {
             context = appContext,
             settingsManager = settingsManager,
             dhtClient = null,
+            firebaseSync = NoOpResearchSync(),
             baseDir = tempDir
         ).also { telemetryManager = it }
 
@@ -335,6 +336,7 @@ class FirebaseResearchSyncIntegrationTest {
             context = appContext,
             settingsManager = settingsManager,
             dhtClient = null,
+            firebaseSync = NoOpResearchSync(),
             baseDir = tempDir
         ).also { telemetryManager = it }
 

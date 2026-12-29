@@ -149,6 +149,7 @@ class FirebaseResearchSync(
         if (firestoreProvider != null || authProvider != null || customDocumentWriter != null) {
             return true
         }
+        val ctx = context ?: return false
         val projectId = try {
             BuildConfig.FIREBASE_PROJECT_ID
         } catch (_: Throwable) {
@@ -167,7 +168,6 @@ class FirebaseResearchSync(
         if (projectId.isNotBlank() && appId.isNotBlank() && apiKey.isNotBlank()) {
             return true
         }
-        val ctx = context ?: return false
         val resourceOptions = try {
             FirebaseOptions.fromResource(ctx)
         } catch (_: Throwable) {
