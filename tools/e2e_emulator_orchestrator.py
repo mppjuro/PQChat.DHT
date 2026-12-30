@@ -889,13 +889,24 @@ logcat -c
     def is_keyboard_open(self) -> bool:
         """Check whether the Android soft input keyboard is currently visible."""
         _, insets, _ = self.shell("dumpsys window displays")
-        ime = re.search(r"InsetsSource id=\S+ type=ime frame=[^\n]*?\bvisible=(true|false)", insets)
+        # Match both API 34+ (`type=ime`) and API 30-33 (`type=ITYPE_IME`) and require a non-empty frame.
+        ime = re.search(
+            r"InsetsSource[^\n]*?\btype=(?:ime|ITYPE_IME)\b[^\n]*?\bframe=\[(\d+),(\d+)\]\[(\d+),(\d+)\][^\n]*?\bvisible=(true|false)",
+            insets,
+        )
         if ime:
-            return ime[1] == "true"
+            left, top, right, bottom, visible = int(ime[1]), int(ime[2]), int(ime[3]), int(ime[4]), ime[5]
+            return visible == "true" and bottom > top and right > left
         _, out, _ = self.shell("dumpsys input_method")
-        # The IME can keep a previously attached view marked shown after its window closed.
+        # The IME can keep a previously attached view marked shown after its window closed, or keep
+        # mInputShown=true with mIsInputViewShown=false when a hardware keyboard suppresses the soft view.
         current = re.search(r"\bmInputShown=(true|false)\b", out)
-        return current[1] == "true" if current else "mIsInputViewShown=true" in out
+        if current and current[1] == "false":
+            return False
+        view_shown = re.search(r"\bmIsInputViewShown=(true|false)\b", out)
+        if view_shown:
+            return view_shown[1] == "true"
+        return bool(current and current[1] == "true")
 
     def close_keyboard(self):
         """Dismiss a visible IME with one Back event, without leaving the current screen."""

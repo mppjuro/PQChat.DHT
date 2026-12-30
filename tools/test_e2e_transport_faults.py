@@ -90,3 +90,19 @@ class TransportFaultAssertionsTest(unittest.TestCase):
             0, "InsetsSource id=3 type=ime frame=[0,0][0,0] visible=false mInputShown=true", ""
         )):
             self.assertFalse(device.is_keyboard_open())
+        with patch.object(device, "shell", return_value=(
+            0, "InsetsSource type=ITYPE_IME frame=[0,0][0,0] visible=true", ""
+        )):
+            self.assertFalse(device.is_keyboard_open())
+        with patch.object(device, "shell", return_value=(
+            0, "InsetsSource type=ITYPE_IME frame=[0,1520][1080,2400] visible=true", ""
+        )):
+            self.assertTrue(device.is_keyboard_open())
+        with patch.object(device, "shell", return_value=(
+            0, "InsetsSource id=3 type=ime frame=[0,1520][1080,2400] visible=true", ""
+        )):
+            self.assertTrue(device.is_keyboard_open())
+        with patch.object(device, "shell", return_value=(0, "mInputShown=true mIsInputViewShown=false", "")):
+            self.assertFalse(device.is_keyboard_open())
+        with patch.object(device, "shell", return_value=(0, "mInputShown=true mIsInputViewShown=true", "")):
+            self.assertTrue(device.is_keyboard_open())
