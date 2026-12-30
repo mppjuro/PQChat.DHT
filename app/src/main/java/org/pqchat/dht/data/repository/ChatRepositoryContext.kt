@@ -1130,9 +1130,19 @@ internal class ChatRepositoryContext(
     }
 
     private fun clearSensitiveCaches() {
-        pendingRekeyOfferFrames.values.forEach { it.edSeed.fill(0) }
+        pendingRekeyOfferFrames.values.forEach { it.zeroSensitiveMemory() }
         pendingRekeyOfferFrames.clear()
+        deferredGroupControls.values.forEach { list ->
+            list.forEach { it.zeroSensitiveMemory() }
+        }
         deferredGroupControls.clear()
+        recentGroupOutboundFrames.values.forEach { list ->
+            synchronized(list) {
+                list.forEach { it.zeroSensitiveMemory() }
+                list.clear()
+            }
+        }
+        recentGroupOutboundFrames.clear()
         queuedGroupControlRetransmits.clear()
         queuedRekeyOfferContacts.clear()
         queuedGroupFrameRepublishes.clear()
@@ -1160,7 +1170,9 @@ internal class ChatRepositoryContext(
         canaryQueue.clear()
         pendingPreWarmQueue.forEach { it.fill(0) }
         pendingPreWarmQueue.clear()
+        pendingGroupControls.values.forEach { it.zeroSensitiveMemory() }
         pendingGroupControls.clear()
+        org.pqchat.dht.traffic.PollingWorker.clearRepublishTasks()
         targetLastSeenSeq.clear()
         readIncomingSeqsByContact.clear()
         lastPublishedReadBitmapByContact.clear()
@@ -1186,12 +1198,21 @@ internal class ChatRepositoryContext(
         val edSeed: ByteArray,
         /** Whole-record Reed-Solomon profile captured when the rekey offer was encoded. */
         val coding: AttachmentCoding = AttachmentCoding.OFF
-    )
+    ) {
+        /** Zeroes [edSeed] and [frame] buffers in memory. */
+        fun zeroSensitiveMemory() {
+            edSeed.fill(0)
+            frame.fill(0)
+        }
+    }
 
     /** Group control action deferred until an in-flight 1-on-1 PQC rekey completes for the recipient. */
     internal sealed class DeferredGroupControlAction {
         /** UUID string of the target group chat. */
         abstract val groupId: String
+
+        /** Zeroes any embedded group sender chain keys in memory. */
+        abstract fun zeroSensitiveMemory()
 
         /** Deferred Type `0x06` group invite action. */
         data class Invite(
@@ -1211,7 +1232,11 @@ internal class ChatRepositoryContext(
             val groupName: String,
             /** Summary list of group members included in the invite payload. */
             val membersSummary: List<BinaryFrameCodec.DecodedPayload.GroupMemberSummary>
-        ) : DeferredGroupControlAction()
+        ) : DeferredGroupControlAction() {
+            override fun zeroSensitiveMemory() {
+                myChainKeyOut.fill(0)
+            }
+        }
 
         /** Deferred Type `0x06` group rekey, leave, or generic control action. */
         data class RekeyOrControl(
@@ -1231,7 +1256,11 @@ internal class ChatRepositoryContext(
             val currentCounter: Long,
             /** Human-readable group display name. */
             val groupName: String
-        ) : DeferredGroupControlAction()
+        ) : DeferredGroupControlAction() {
+            override fun zeroSensitiveMemory() {
+                myChainKeyOut.fill(0)
+            }
+        }
 
         /** Deferred Type `0x06` group member key-bundle relay action. */
         data class KeysBundle(
@@ -1247,6 +1276,10 @@ internal class ChatRepositoryContext(
             val memberKeys: List<BinaryFrameCodec.DecodedPayload.GroupMemberKey>,
             /** Human-readable group display name. */
             val groupName: String
-        ) : DeferredGroupControlAction()
+        ) : DeferredGroupControlAction() {
+            override fun zeroSensitiveMemory() {
+                memberKeys.forEach { it.chainKey.fill(0) }
+            }
+        }
     }
 }

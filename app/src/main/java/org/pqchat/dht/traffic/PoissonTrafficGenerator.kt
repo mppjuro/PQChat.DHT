@@ -316,18 +316,17 @@ class PoissonTrafficGenerator(
                         packetClass = PacketClass.BACKGROUND_COVER
                     )
                 }
-                val shards = WholeRecordCoding.encode(
-                    frame = ackPayload,
-                    baseTarget = ackTarget,
-                    baseSeed = ackSeed,
-                    seq = pendingAck.dhtSeq,
-                    dataShards = coding.dataShards,
-                    totalShards = coding.totalShards
-                )
+                var shards: List<WholeRecordCoding.WriteShard>? = null
                 return@cover try {
-                    ackPayload.fill(0)
-                    ackSeed.fill(0)
-                    for (shard in shards.drop(1)) {
+                    val encoded = WholeRecordCoding.encode(
+                        frame = ackPayload,
+                        baseTarget = ackTarget,
+                        baseSeed = ackSeed,
+                        seq = pendingAck.dhtSeq,
+                        dataShards = coding.dataShards,
+                        totalShards = coding.totalShards
+                    ).also { shards = it }
+                    for (shard in encoded.drop(1)) {
                         val pair = Ed25519Engine.generateKeyPairFromSeed(shard.signingSeed)
                         val sig = try {
                             Ed25519Engine.sign(shard.signingSeed, Bencode.encodeBep44SignData(shard.value, shard.seq, null))
@@ -351,7 +350,7 @@ class PoissonTrafficGenerator(
                             )
                         )
                     }
-                    val first = shards.first()
+                    val first = encoded.first()
                     OutboundPoissonFrame(
                         target = first.target,
                         payload = first.value,
@@ -365,7 +364,9 @@ class PoissonTrafficGenerator(
                         packetClass = PacketClass.BACKGROUND_COVER
                     )
                 } finally {
-                    shards.forEach { it.close() }
+                    ackPayload.fill(0)
+                    ackSeed.fill(0)
+                    shards?.forEach { it.close() }
                 }
             }
             val now = clock()

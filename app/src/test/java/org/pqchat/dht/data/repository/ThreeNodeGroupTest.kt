@@ -125,25 +125,29 @@ class ThreeNodeGroupTest {
 
     private class FakeSkippedKeyDao : SkippedKeyDao {
         private val keys = java.util.concurrent.ConcurrentHashMap<String, MutableMap<Int, SkippedKeyEntity>>()
+        private fun SkippedKeyEntity.snapshot() = copy(
+            msgKey = msgKey.copy(raw = msgKey.raw.copyOf()),
+            edPrivateKeySeed = edPrivateKeySeed.copy(raw = edPrivateKeySeed.raw.copyOf())
+        )
 
         override suspend fun getSkippedKeysForContact(contactId: String): List<SkippedKeyEntity> =
-            keys[contactId]?.values?.sortedBy { it.slotIndex } ?: emptyList()
+            keys[contactId]?.values?.sortedBy { it.slotIndex }?.map { it.snapshot() } ?: emptyList()
 
         override suspend fun getSkippedKey(contactId: String, slotIndex: Int): SkippedKeyEntity? =
-            keys[contactId]?.get(slotIndex)
+            keys[contactId]?.get(slotIndex)?.snapshot()
 
         override suspend fun insertOrUpdate(skippedKey: SkippedKeyEntity) {
-            keys.computeIfAbsent(skippedKey.contactId) { java.util.concurrent.ConcurrentHashMap() }[skippedKey.slotIndex] = skippedKey
+            keys.computeIfAbsent(skippedKey.contactId) { java.util.concurrent.ConcurrentHashMap() }[skippedKey.slotIndex] = skippedKey.snapshot()
         }
 
         override suspend fun deleteSkippedKey(contactId: String, slotIndex: Int) {
-            keys[contactId]?.remove(slotIndex)
+            keys[contactId]?.remove(slotIndex)?.destroy()
         }
 
         override suspend fun deleteExpiredKeys(now: Long) {
             keys.values.forEach { map ->
                 val expired = map.entries.filter { it.value.expiresAt < now }.map { it.key }
-                expired.forEach { map.remove(it) }
+                expired.forEach { map.remove(it)?.destroy() }
             }
         }
 
@@ -152,7 +156,11 @@ class ThreeNodeGroupTest {
 
         override suspend fun deleteOldestSkippedKeys(contactId: String, count: Int) {
             val map = keys[contactId] ?: return
-            map.values.sortedBy { it.createdAt }.take(count).forEach { map.remove(it.slotIndex) }
+            map.values.sortedBy { it.createdAt }.take(count).forEach { map.remove(it.slotIndex)?.destroy() }
+        }
+
+        override suspend fun deleteSkippedKeysForContact(contactId: String) {
+            keys.remove(contactId)?.values?.forEach { it.destroy() }
         }
     }
 

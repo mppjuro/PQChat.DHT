@@ -61,12 +61,16 @@ MODEL_TRACEABILITY: Dict[str, Dict[str, Any]] = {
         "timing_experiment": "docs/measurements/blinded_private_dht_experiment.md",
     },
     "pqchat_forward_secrecy.pv": {
-        "title": "Forward Secrecy upon Chain Compromise",
+        "title": "Forward Secrecy upon Chain Compromise & Bounded Retention Boundary",
         "kotlin_functions": [
             "RatchetChain.kt::deriveSlot/fastForwardChain",
+            "RepublishAndPollingCoordinator.kt::purgeStaleKeyMaterial",
         ],
-        "jvm_tests": ["CryptoEngineTest", "ChatRepositoryRekeyIntegrationTest"],
-        "observer_assumptions": "Adversary compromises future chain state after step 0 memory zeroization.",
+        "jvm_tests": ["CryptoEngineTest", "ChatRepositoryRekeyIntegrationTest", "KeyLifecycleAndZeroingTest"],
+        "observer_assumptions": (
+            "Adversary compromises future chain state after step 0 scrubbing; retained in-flight/48h/pre-TTL "
+            "ackRatchetKey is modeled explicitly as exposed under full device and Keystore seizure."
+        ),
         "timing_experiment": "docs/measurements/blinded_private_dht_experiment.md",
     },
     "pqchat_post_compromise.pv": {
@@ -217,6 +221,7 @@ REQUIRED_LEMMA_PATTERNS: Dict[str, List[str]] = {
     ],
     "pqchat_forward_secrecy.pv": [
         "secret_msg_0",
+        "secret_msg_retained",
         "secret_msg_1",
     ],
     "pqchat_post_compromise.pv": [
@@ -289,6 +294,7 @@ EXPECTED_FALSE_QUERY_PATTERNS: Dict[str, List[str]] = {
         "WeakGetAccepted",
     ],
     "pqchat_forward_secrecy.pv": [
+        "not attacker(secret_msg_retained[])",
         "not attacker(secret_msg_1[])",
     ],
     "pqchat_dht_public_ops_and_reachability.pv": [

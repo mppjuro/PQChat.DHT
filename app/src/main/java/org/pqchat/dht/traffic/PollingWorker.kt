@@ -151,6 +151,12 @@ class PollingWorker(
         /** Defensive copy of the 32-byte Ed25519 private key seed used to re-sign the BEP 44 item. */
         val edPrivateKeySeed: ByteArray = edPrivateKeySeed.copyOf()
 
+        /** Zeroes the cached Ed25519 signing seed and payload bytes in memory. */
+        fun zeroSensitiveMemory() {
+            edPrivateKeySeed.fill(0)
+            payload.fill(0)
+        }
+
         /** Compares tasks by [messageId] and [contactId]. */
         override fun equals(other: Any?): Boolean {
             if (this === other) return true
@@ -235,8 +241,8 @@ class PollingWorker(
         }
 
         /**
-         * Registers a [RepublishTask] in the active pool, replacing any older task targeting
-         * the exact same `(contactId, target)` DHT slot to prevent self-clobbering.
+         * Registers a [RepublishTask] in the active pool, replacing and zeroing any older task
+         * targeting the exact same `(contactId, target)` DHT slot to prevent self-clobbering.
          *
          * @param task Republish task to register.
          */
@@ -248,9 +254,13 @@ class PollingWorker(
                 if (entry.value.contactId == task.contactId && entry.value.target.contentEquals(task.target) && entry.key != task.messageId) {
                     iterator.remove()
                     queuedRepublishTaskIds.remove(entry.key)
+                    entry.value.zeroSensitiveMemory()
                 }
             }
-            republishTasks[task.messageId] = task
+            val previous = republishTasks.put(task.messageId, task)
+            if (previous != null && previous !== task) {
+                previous.zeroSensitiveMemory()
+            }
         }
 
         /**
@@ -262,6 +272,27 @@ class PollingWorker(
         fun unregisterRepublishTask(messageId: Long): RepublishTask? {
             queuedRepublishTaskIds.remove(messageId)
             return republishTasks.remove(messageId)
+        }
+
+        /**
+         * Removes and zeroes all registered republish tasks belonging to [contactId].
+         *
+         * @param contactId Contact identifier whose tasks should be purged.
+         * @return Number of tasks removed and wiped.
+         */
+        fun unregisterRepublishTasksForContact(contactId: String): Int {
+            var removed = 0
+            val iterator = republishTasks.entries.iterator()
+            while (iterator.hasNext()) {
+                val entry = iterator.next()
+                if (entry.value.contactId == contactId) {
+                    iterator.remove()
+                    queuedRepublishTaskIds.remove(entry.key)
+                    entry.value.zeroSensitiveMemory()
+                    removed++
+                }
+            }
+            return removed
         }
 
         /**
@@ -283,9 +314,15 @@ class PollingWorker(
             return republishTasks.values.toList()
         }
 
-        /** Clears all registered republish tasks from the in-memory pool. */
+        /** Clears and zeroes all registered republish tasks from the in-memory pool. */
         fun clearRepublishTasks() {
-            republishTasks.clear()
+            val iterator = republishTasks.entries.iterator()
+            while (iterator.hasNext()) {
+                val entry = iterator.next()
+                iterator.remove()
+                queuedRepublishTaskIds.remove(entry.key)
+                entry.value.zeroSensitiveMemory()
+            }
             queuedRepublishTaskIds.clear()
         }
 

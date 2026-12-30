@@ -106,9 +106,12 @@ object HybridKemEngine {
         } finally {
             transcript.fill(0)
         }
-        return ByteArray(HYBRID_KDF_INFO_PREFIX.size + digest.size).also { out ->
+        return try {
+            val out = ByteArray(HYBRID_KDF_INFO_PREFIX.size + digest.size)
             System.arraycopy(HYBRID_KDF_INFO_PREFIX, 0, out, 0, HYBRID_KDF_INFO_PREFIX.size)
             System.arraycopy(digest, 0, out, HYBRID_KDF_INFO_PREFIX.size, digest.size)
+            out
+        } finally {
             digest.fill(0)
         }
     }
@@ -221,20 +224,26 @@ object HybridKemEngine {
      */
     fun generateKeyPair(random: SecureRandom = CryptoUtils.secureRandom): HybridKeyPair {
         val kemPair = MLKemEngine.generateKeyPair(random)
+        var xPriv: ByteArray? = null
+        return try {
+            val xKeyGen = X25519KeyPairGenerator()
+            xKeyGen.init(X25519KeyGenerationParameters(random))
+            val xPair = xKeyGen.generateKeyPair()
 
-        val xKeyGen = X25519KeyPairGenerator()
-        xKeyGen.init(X25519KeyGenerationParameters(random))
-        val xPair = xKeyGen.generateKeyPair()
+            val xPub = (xPair.public as X25519PublicKeyParameters).encoded
+            val xPrivBytes = (xPair.private as X25519PrivateKeyParameters).encoded.also { xPriv = it }
 
-        val xPub = (xPair.public as X25519PublicKeyParameters).encoded
-        val xPriv = (xPair.private as X25519PrivateKeyParameters).encoded
-
-        return HybridKeyPair(
-            mlKemPublicKey = kemPair.publicKey,
-            mlKemPrivateKey = kemPair.privateKey,
-            x25519PublicKey = xPub,
-            x25519PrivateKey = xPriv
-        )
+            HybridKeyPair(
+                mlKemPublicKey = kemPair.publicKey,
+                mlKemPrivateKey = kemPair.privateKey,
+                x25519PublicKey = xPub,
+                x25519PrivateKey = xPrivBytes
+            )
+        } catch (t: Throwable) {
+            kemPair.wipe()
+            xPriv?.fill(0)
+            throw t
+        }
     }
 
     /**

@@ -158,21 +158,25 @@ class ChatRepositoryPropertyTest {
         val keys = ConcurrentHashMap<String, SkippedKeyEntity>()
 
         private fun key(contactId: String, slotIndex: Int) = "$contactId:$slotIndex"
+        private fun SkippedKeyEntity.snapshot() = copy(
+            msgKey = msgKey.copy(raw = msgKey.raw.copyOf()),
+            edPrivateKeySeed = edPrivateKeySeed.copy(raw = edPrivateKeySeed.raw.copyOf())
+        )
 
         override suspend fun insertOrUpdate(skippedKey: SkippedKeyEntity) {
-            keys[key(skippedKey.contactId, skippedKey.slotIndex)] = skippedKey
+            keys[key(skippedKey.contactId, skippedKey.slotIndex)] = skippedKey.snapshot()
         }
 
         override suspend fun getSkippedKeysForContact(contactId: String): List<SkippedKeyEntity> {
-            return keys.values.filter { it.contactId == contactId }.sortedBy { it.slotIndex }
+            return keys.values.filter { it.contactId == contactId }.sortedBy { it.slotIndex }.map { it.snapshot() }
         }
 
         override suspend fun getSkippedKey(contactId: String, slotIndex: Int): SkippedKeyEntity? {
-            return keys[key(contactId, slotIndex)]
+            return keys[key(contactId, slotIndex)]?.snapshot()
         }
 
         override suspend fun deleteSkippedKey(contactId: String, slotIndex: Int) {
-            keys.remove(key(contactId, slotIndex))
+            keys.remove(key(contactId, slotIndex))?.destroy()
         }
 
         override suspend fun deleteExpiredKeys(now: Long) {
@@ -187,7 +191,18 @@ class ChatRepositoryPropertyTest {
             val contactKeys = keys.values.filter { it.contactId == contactId }.sortedBy { it.createdAt }
             val toRemove = contactKeys.take(count)
             for (k in toRemove) {
-                keys.remove(key(k.contactId, k.slotIndex))
+                keys.remove(key(k.contactId, k.slotIndex))?.destroy()
+            }
+        }
+
+        override suspend fun deleteSkippedKeysForContact(contactId: String) {
+            val iter = keys.entries.iterator()
+            while (iter.hasNext()) {
+                val entry = iter.next()
+                if (entry.value.contactId == contactId) {
+                    iter.remove()
+                    entry.value.destroy()
+                }
             }
         }
     }

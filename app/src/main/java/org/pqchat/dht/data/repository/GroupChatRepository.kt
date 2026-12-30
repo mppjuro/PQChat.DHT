@@ -1493,14 +1493,14 @@ internal class GroupChatRepository(
             if (!ctx.pendingGroupControls.containsKey(record.taskId)) continue
             val age = (currentTimeMs - record.timestamp).coerceAtLeast(0L)
             if (effectivePolicy.isExpired(age)) {
-                PollingWorker.unregisterRepublishTask(record.taskId)
-                ctx.pendingGroupControls.remove(record.taskId)
+                PollingWorker.unregisterRepublishTask(record.taskId)?.zeroSensitiveMemory()
+                ctx.pendingGroupControls.remove(record.taskId)?.zeroSensitiveMemory()
                 continue
             }
 
             if (record.currentAttempts >= 40) {
-                PollingWorker.unregisterRepublishTask(record.taskId)
-                ctx.pendingGroupControls.remove(record.taskId)
+                PollingWorker.unregisterRepublishTask(record.taskId)?.zeroSensitiveMemory()
+                ctx.pendingGroupControls.remove(record.taskId)?.zeroSensitiveMemory()
                 continue
             }
 
@@ -1534,11 +1534,26 @@ internal class GroupChatRepository(
         startCounter: Int,
         targetCounter: Int
     ): ByteArray {
-        var ck = startKey
-        for (c in startCounter until targetCounter) {
-            ck = RatchetChain.deriveSlot(ck, c).nextChainKey
+        var ck = startKey.copyOf()
+        var completed = false
+        return try {
+            for (c in startCounter until targetCounter) {
+                val prev = ck
+                val slot = RatchetChain.deriveSlot(prev, c)
+                try {
+                    ck = slot.nextChainKey
+                } finally {
+                    prev.fill(0)
+                    slot.msgKey.fill(0)
+                    slot.edPrivateKeySeed.fill(0)
+                }
+            }
+            ck.also { completed = true }
+        } finally {
+            if (!completed) {
+                ck.fill(0)
+            }
         }
-        return ck
     }
 
     private fun isSameOrOlderChainState(
@@ -1567,8 +1582,9 @@ internal class GroupChatRepository(
             val entry = it.next()
             val rec = entry.value
             if (rec.groupId == groupId && rec.contactId == contactId && rec.controlSubType == BinaryFrameCodec.GROUP_SUBTYPE_INVITE) {
-                PollingWorker.unregisterRepublishTask(rec.taskId)
+                PollingWorker.unregisterRepublishTask(rec.taskId)?.zeroSensitiveMemory()
                 it.remove()
+                rec.zeroSensitiveMemory()
                 removedAny = true
             }
         }

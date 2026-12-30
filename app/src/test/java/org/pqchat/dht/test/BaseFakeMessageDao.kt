@@ -19,7 +19,7 @@ open class BaseFakeMessageDao : MessageDao {
 
     override suspend fun insertMessage(message: MessageEntity): Long {
         val id = if (message.id != 0L) message.id else idCounter.getAndIncrement()
-        messages.add(message.copy(id = id))
+        messages.add(message.copy(id = id).snapshot())
         return id
     }
 
@@ -119,30 +119,35 @@ open class BaseFakeMessageDao : MessageDao {
     override suspend fun getPendingDeliveryMessagesForContact(contactId: String): List<MessageEntity> =
         messages.filter { it.contactId == contactId && it.isOutgoing && (it.status == "PENDING_DELIVERY" || it.status == "SENT_DHT") }
             .sortedBy { it.id }
+            .map { it.snapshot() }
 
     override suspend fun getAllPendingDeliveryMessages(): List<MessageEntity> =
         messages.filter { it.isOutgoing && (it.status == "PENDING_DELIVERY" || it.status == "SENT_DHT") }
             .sortedBy { it.id }
+            .map { it.snapshot() }
 
     override suspend fun getRecentIncomingMessagesForContact(contactId: String): List<MessageEntity> =
         messages.filter { it.contactId == contactId && !it.isOutgoing }
             .sortedByDescending { it.seqNum }
             .take(64)
+            .map { it.snapshot() }
 
     override suspend fun getAwaitingAckOrReadMessagesForContact(contactId: String): List<MessageEntity> =
         messages.filter {
             it.contactId == contactId && it.isOutgoing &&
                 (it.status == "PENDING_DELIVERY" || it.status == "SENT_DHT" || it.status == "DELIVERED")
         }.sortedBy { it.id }
+            .map { it.snapshot() }
 
     override suspend fun getAllAwaitingAckOrReadMessages(): List<MessageEntity> =
         messages.filter {
             it.isOutgoing &&
                 (it.status == "PENDING_DELIVERY" || it.status == "SENT_DHT" || it.status == "DELIVERED")
         }.sortedBy { it.id }
+            .map { it.snapshot() }
 
     override suspend fun getMessageById(id: Long): MessageEntity? =
-        messages.firstOrNull { it.id == id }
+        messages.firstOrNull { it.id == id }?.snapshot()
 
     override suspend fun updateMessageForResend(
         id: Long,
@@ -223,7 +228,7 @@ open class BaseFakeMessageDao : MessageDao {
     }
 
     override suspend fun getMessagesWithExpiration(): List<MessageEntity> =
-        messages.filter { it.expiresAtTimestamp != null }
+        messages.filter { it.expiresAtTimestamp != null }.map { it.snapshot() }
 
     override suspend fun updateExpiresAtTimestampById(id: Long, expiresAt: EncryptedLong) {
         val idx = messages.indexOfFirst { it.id == id }
@@ -233,10 +238,10 @@ open class BaseFakeMessageDao : MessageDao {
     }
 
     override suspend fun getMessagesWithoutExpirationForContact(contactId: String): List<MessageEntity> =
-        messages.filter { it.contactId == contactId && it.expiresAtTimestamp == null }
+        messages.filter { it.contactId == contactId && it.expiresAtTimestamp == null }.map { it.snapshot() }
 
     override suspend fun getMessageByContactAndSeq(contactId: String, seqEpoch: Int, seqNum: Int): MessageEntity? =
-        messages.firstOrNull { it.contactId == contactId && it.seqEpoch == seqEpoch && it.seqNum == seqNum }
+        messages.firstOrNull { it.contactId == contactId && it.seqEpoch == seqEpoch && it.seqNum == seqNum }?.snapshot()
 
     override suspend fun findReactionTargets(
         contactId: String,
@@ -246,7 +251,7 @@ open class BaseFakeMessageDao : MessageDao {
     ): List<MessageEntity> = messages.asSequence().filter {
         it.contactId == contactId && it.seqNum == seqNum &&
             (seqEpoch == null || it.seqEpoch == seqEpoch) && (isOutgoing == null || it.isOutgoing == isOutgoing)
-    }.take(2).toList()
+    }.take(2).map { it.snapshot() }.toList()
 
     override suspend fun getExpiredMessages(now: Long): List<MessageEntity> =
         messages.filter { it.expiresAtTimestamp != null && (it.rawExpiresAtTimestamp ?: Long.MAX_VALUE) <= now }
@@ -281,9 +286,51 @@ open class BaseFakeMessageDao : MessageDao {
         }
     }
 
+    private fun MessageEntity.snapshot(): MessageEntity = copy(
+        imageBytes = imageBytes?.copy(raw = imageBytes.raw.copyOf()),
+        ackRatchetKey = ackRatchetKey?.copy(raw = ackRatchetKey.raw.copyOf()),
+        slotEdSeed = slotEdSeed?.copy(raw = slotEdSeed.raw.copyOf()),
+        voiceBytes = voiceBytes?.copy(raw = voiceBytes.raw.copyOf())
+    )
+
     override suspend fun deleteMessageById(id: Long) {
-        messages.removeIf { it.id == id }
+        messages.removeIf {
+            val match = it.id == id
+            if (match) it.zeroSensitiveMemory()
+            match
+        }
     }
+
+    override suspend fun clearSlotEdSeed(id: Long) {
+        val idx = messages.indexOfFirst { it.id == id }
+        if (idx >= 0) {
+            messages[idx].slotEdSeed?.zeroSensitiveMemory()
+            messages[idx] = messages[idx].copy(slotEdSeed = null)
+        }
+    }
+
+    override suspend fun clearMessageKeyMaterial(id: Long) {
+        val idx = messages.indexOfFirst { it.id == id }
+        if (idx >= 0) {
+            messages[idx].ackRatchetKey?.zeroSensitiveMemory()
+            messages[idx].slotEdSeed?.zeroSensitiveMemory()
+            messages[idx] = messages[idx].copy(ackRatchetKey = null, slotEdSeed = null)
+        }
+    }
+
+    override suspend fun clearKeyMaterialForContact(contactId: String) {
+        for (idx in messages.indices) {
+            val msg = messages[idx]
+            if (msg.contactId == contactId) {
+                msg.ackRatchetKey?.zeroSensitiveMemory()
+                msg.slotEdSeed?.zeroSensitiveMemory()
+                messages[idx] = msg.copy(ackRatchetKey = null, slotEdSeed = null)
+            }
+        }
+    }
+
+    override suspend fun getMessagesWithRetainedKeyMaterial(): List<MessageEntity> =
+        messages.filter { it.ackRatchetKey != null || it.slotEdSeed != null }.map { it.snapshot() }
 
     override suspend fun updateMessageReactionById(id: Long, reaction: EncryptedText?) {
         val idx = messages.indexOfFirst { it.id == id }

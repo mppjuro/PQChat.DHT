@@ -112,13 +112,16 @@ class PendingAckQueue {
     /** Returns `true` if no pending acknowledgments are queued. */
     fun isEmpty(): Boolean = queue.isEmpty()
 
-    /** Removes all pending acknowledgments from the queue. */
+    /** Removes and zeroes all pending acknowledgments from the queue. */
     fun clear() {
-        queue.clear()
+        while (true) {
+            val item = queue.poll() ?: break
+            item.zeroSensitiveMemory()
+        }
     }
 
     /**
-     * Removes all pending ACKs for a contact where seqNum <= upToSeqNum.
+     * Removes and zeroes all pending ACKs for a contact where seqNum <= upToSeqNum.
      * When a user sends a normal response, the received sequence is piggybacked directly,
      * so dedicated cover-traffic ACKs for those messages are cancelled.
      *
@@ -131,6 +134,26 @@ class PendingAckQueue {
             val item = iterator.next()
             if (item.contactId == contactId && item.seqNum <= upToSeqNum) {
                 iterator.remove()
+                item.zeroSensitiveMemory()
+                removed++
+            }
+        }
+        return removed
+    }
+
+    /**
+     * Removes and zeroes all pending ACKs whose age relative to [now] meets or exceeds [maxAgeMs].
+     *
+     * @return Number of expired ACKs purged from the queue.
+     */
+    fun purgeExpired(now: Long = System.currentTimeMillis(), maxAgeMs: Long): Int {
+        var removed = 0
+        val iterator = queue.iterator()
+        while (iterator.hasNext()) {
+            val item = iterator.next()
+            if ((now - item.timestamp).coerceAtLeast(0L) >= maxAgeMs) {
+                iterator.remove()
+                item.zeroSensitiveMemory()
                 removed++
             }
         }
@@ -147,18 +170,27 @@ class PendingAckQueue {
         if (queue.isEmpty() || readSeqBitmap == 0L) return 0
         var updated = 0
         val snapshot = ArrayList<PendingAck>(queue.size)
-        while (true) {
-            val item = queue.poll() ?: break
-            if (item.contactId == contactId) {
-                val upgraded = item.withReadReceipt(readBaseSeq, readSeqBitmap)
-                item.zeroSensitiveMemory()
-                snapshot.add(upgraded)
-                updated++
-            } else {
-                snapshot.add(item)
+        var current: PendingAck? = null
+        try {
+            while (true) {
+                val item = queue.poll() ?: break
+                current = item
+                if (item.contactId == contactId) {
+                    val upgraded = item.withReadReceipt(readBaseSeq, readSeqBitmap)
+                    item.zeroSensitiveMemory()
+                    snapshot.add(upgraded)
+                    updated++
+                } else {
+                    snapshot.add(item)
+                }
+                current = null
             }
+        } catch (t: Throwable) {
+            current?.let { snapshot.add(it) }
+            throw t
+        } finally {
+            snapshot.forEach { queue.add(it) }
         }
-        snapshot.forEach { queue.add(it) }
         return updated
     }
 

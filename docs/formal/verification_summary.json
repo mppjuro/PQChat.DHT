@@ -1,8 +1,8 @@
 {
   "overall_status": "PASS",
   "models_count": 11,
-  "total_lemmas": 86,
-  "passed_lemmas": 86,
+  "total_lemmas": 87,
+  "passed_lemmas": 87,
   "failed_lemmas": 0,
   "models": [
     {
@@ -61,21 +61,23 @@
     },
     {
       "model": "pqchat_forward_secrecy.pv",
-      "title": "Forward Secrecy upon Chain Compromise",
+      "title": "Forward Secrecy upon Chain Compromise & Bounded Retention Boundary",
       "status": "PASS",
-      "total_lemmas": 2,
-      "passed_lemmas": 2,
+      "total_lemmas": 3,
+      "passed_lemmas": 3,
       "failed_lemmas": 0,
       "reachability_checks_passed": 0,
       "control_falsifications_passed": 0,
       "kotlin_functions": [
-        "RatchetChain.kt::deriveSlot/fastForwardChain"
+        "RatchetChain.kt::deriveSlot/fastForwardChain",
+        "RepublishAndPollingCoordinator.kt::purgeStaleKeyMaterial"
       ],
       "jvm_tests": [
         "CryptoEngineTest",
-        "ChatRepositoryRekeyIntegrationTest"
+        "ChatRepositoryRekeyIntegrationTest",
+        "KeyLifecycleAndZeroingTest"
       ],
-      "observer_assumptions": "Adversary compromises future chain state after step 0 memory zeroization.",
+      "observer_assumptions": "Adversary compromises future chain state after step 0 scrubbing; retained in-flight/48h/pre-TTL ackRatchetKey is modeled explicitly as exposed under full device and Keystore seizure.",
       "timing_experiment": "docs/measurements/blinded_private_dht_experiment.md",
       "failures": []
     },

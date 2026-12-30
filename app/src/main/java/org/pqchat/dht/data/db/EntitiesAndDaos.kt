@@ -714,6 +714,10 @@ interface SkippedKeyDao {
     /** Deletes up to `count` oldest skipped keys for `contactId` to enforce per-contact storage bounds. */
     @Query("DELETE FROM skipped_keys WHERE contactId = :contactId AND slotIndex IN (SELECT slotIndex FROM skipped_keys WHERE contactId = :contactId ORDER BY createdAt ASC LIMIT :count)")
     suspend fun deleteOldestSkippedKeys(contactId: String, count: Int)
+
+    /** Deletes all persisted skipped keys belonging to `contactId`. */
+    @Query("DELETE FROM skipped_keys WHERE contactId = :contactId")
+    suspend fun deleteSkippedKeysForContact(contactId: String)
 }
 
 /**
@@ -1564,6 +1568,22 @@ interface MessageDao {
     /** Deletes the message row with SQLite `id`. */
     @Query("DELETE FROM messages WHERE id = :id")
     suspend fun deleteMessageById(id: Long)
+
+    /** Clears the per-slot Ed25519 signing seed for message `id` once no longer needed for tombstoning. */
+    @Query("UPDATE messages SET slotEdSeed = NULL WHERE id = :id")
+    suspend fun clearSlotEdSeed(id: Long)
+
+    /** Clears both `ackRatchetKey` and `slotEdSeed` for message `id` after delivery/read completion or expiry. */
+    @Query("UPDATE messages SET ackRatchetKey = NULL, slotEdSeed = NULL WHERE id = :id")
+    suspend fun clearMessageKeyMaterial(id: Long)
+
+    /** Clears retained `ackRatchetKey` and `slotEdSeed` columns across all messages belonging to `contactId`. */
+    @Query("UPDATE messages SET ackRatchetKey = NULL, slotEdSeed = NULL WHERE contactId = :contactId")
+    suspend fun clearKeyMaterialForContact(contactId: String)
+
+    /** Returns all messages that still retain either `ackRatchetKey` or `slotEdSeed`. */
+    @Query("SELECT * FROM messages WHERE ackRatchetKey IS NOT NULL OR slotEdSeed IS NOT NULL")
+    suspend fun getMessagesWithRetainedKeyMaterial(): List<MessageEntity>
 }
 
 

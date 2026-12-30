@@ -160,7 +160,7 @@ internal class HandshakeRepository(
                 edSeed = slot.edPrivateKeySeed.copyOf(),
                 coding = initialCoding
             )
-            ctx.pendingRekeyOfferFrames.put(contact.id, offerFrameRecord)?.edSeed?.fill(0)
+            ctx.pendingRekeyOfferFrames.put(contact.id, offerFrameRecord)?.zeroSensitiveMemory()
             ctx.contactDao.updateOutgoingState(
                 id = contact.id,
                 counterOut = contact.counterOut + 1,
@@ -182,7 +182,7 @@ internal class HandshakeRepository(
                         ctx.decoyTargetPool.registerPopulatedTarget(nextTarget)
                     } else {
                         ctx.pendingRekeyOfferDao?.deletePendingOffer(contact.id)
-                        ctx.pendingRekeyOfferFrames.remove(contact.id)?.edSeed?.fill(0)
+                        ctx.pendingRekeyOfferFrames.remove(contact.id)?.zeroSensitiveMemory()
                         ctx.rekeyInProgressContactsFlow.value = ctx.rekeyInProgressContactsFlow.value - contact.id
                     }
                 }
@@ -217,7 +217,7 @@ internal class HandshakeRepository(
                     edSeed = slot.edPrivateKeySeed.copyOf(),
                     coding = initialCoding
                 )
-                ctx.pendingRekeyOfferFrames.put(contact.id, offerFrameRecord)?.edSeed?.fill(0)
+                ctx.pendingRekeyOfferFrames.put(contact.id, offerFrameRecord)?.zeroSensitiveMemory()
                 ctx.contactDao.updateOutgoingState(
                     id = contact.id,
                     counterOut = contact.counterOut + 1,
@@ -225,7 +225,7 @@ internal class HandshakeRepository(
                 )
             } else {
                 ctx.pendingRekeyOfferDao?.deletePendingOffer(contact.id)
-                ctx.pendingRekeyOfferFrames.remove(contact.id)?.edSeed?.fill(0)
+                ctx.pendingRekeyOfferFrames.remove(contact.id)?.zeroSensitiveMemory()
                 ctx.rekeyInProgressContactsFlow.value = ctx.rekeyInProgressContactsFlow.value - contact.id
             }
         }
@@ -437,7 +437,7 @@ internal class HandshakeRepository(
                         rekeyedChainOut.fill(0)
                         root.fill(0)
                     }
-                    ctx.pendingRekeyOfferFrames.remove(contactId)?.edSeed?.fill(0)
+                    ctx.pendingRekeyOfferFrames.remove(contactId)?.zeroSensitiveMemory()
                     ctx.rekeyInProgressContactsFlow.value = ctx.rekeyInProgressContactsFlow.value - contactId
                 } finally {
                     ssRekey.fill(0)

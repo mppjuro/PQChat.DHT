@@ -1,6 +1,6 @@
 ==============================================================================
 PQChat.DHT Protocol Formal Verification Report
-Generated: 2026-12-30 14:36:05 UTC
+Generated: 2026-12-30 18:20:01 UTC
 Verifier: ProVerif 2.05 (Symbolic Dolev-Yao Protocol Analyzer)
 ==============================================================================
 
@@ -1831,7 +1831,7 @@ Process 0 (that is, the initial process):
 {2}let entropy_0: bitstring = hkdf_expand(chain_key_0,TAG_STEP_0) in
 {3}let msg_key_0: bitstring = get_msg_key(entropy_0) in
 {4}let ed_seed_0: bitstring = get_ed_seed(entropy_0) in
-{5}let chain_key_1: bitstring = get_next_chain(entropy_0) in
+{5}let chain_key_ret: bitstring = get_next_chain(entropy_0) in
 {6}let ed_sk_0: ed_skey = ed_derive_sk(ed_seed_0) in
 {7}let ed_pk_0: ed_pkey = ed_pk(ed_sk_0) in
 {8}let target_0: bitstring = sha1(ed_pk_0) in
@@ -1842,19 +1842,31 @@ Process 0 (that is, the initial process):
 {13}out(c_dht, (target_0,c_0,iv_0,sig_0));
 {14}new tombstone_0: bitstring;
 {15}out(c_dht, (target_0,tombstone_0));
-{16}let entropy_1: bitstring = hkdf_expand(chain_key_1,TAG_STEP_1) in
-{17}let msg_key_1: bitstring = get_msg_key(entropy_1) in
-{18}let ed_seed_1: bitstring = get_ed_seed(entropy_1) in
-{19}let chain_key_2: bitstring = get_next_chain(entropy_1) in
-{20}let ed_sk_1: ed_skey = ed_derive_sk(ed_seed_1) in
-{21}let ed_pk_1: ed_pkey = ed_pk(ed_sk_1) in
-{22}let target_1: bitstring = sha1(ed_pk_1) in
-{23}new iv_1: bitstring;
-{24}let aad_1: bitstring = (target_1,TAG_DIRECTION) in
-{25}let c_1: bitstring = aead_enc(msg_key_1,iv_1,secret_msg_1,aad_1) in
-{26}let sig_1: bitstring = ed_sign(ed_sk_1,(target_1,c_1)) in
-{27}out(c_dht, (target_1,c_1,iv_1,sig_1));
-{28}out(c_leak, chain_key_1)
+{16}let entropy_ret: bitstring = hkdf_expand(chain_key_ret,TAG_STEP_RETAINED) in
+{17}let msg_key_retained: bitstring = get_msg_key(entropy_ret) in
+{18}let ed_seed_ret: bitstring = get_ed_seed(entropy_ret) in
+{19}let chain_key_1: bitstring = get_next_chain(entropy_ret) in
+{20}let ed_sk_ret: ed_skey = ed_derive_sk(ed_seed_ret) in
+{21}let ed_pk_ret: ed_pkey = ed_pk(ed_sk_ret) in
+{22}let target_ret: bitstring = sha1(ed_pk_ret) in
+{23}new iv_ret: bitstring;
+{24}let aad_ret: bitstring = (target_ret,TAG_DIRECTION) in
+{25}let c_ret: bitstring = aead_enc(msg_key_retained,iv_ret,secret_msg_retained,aad_ret) in
+{26}let sig_ret: bitstring = ed_sign(ed_sk_ret,(target_ret,c_ret)) in
+{27}out(c_dht, (target_ret,c_ret,iv_ret,sig_ret));
+{28}let entropy_1: bitstring = hkdf_expand(chain_key_1,TAG_STEP_1) in
+{29}let msg_key_1: bitstring = get_msg_key(entropy_1) in
+{30}let ed_seed_1: bitstring = get_ed_seed(entropy_1) in
+{31}let chain_key_2: bitstring = get_next_chain(entropy_1) in
+{32}let ed_sk_1: ed_skey = ed_derive_sk(ed_seed_1) in
+{33}let ed_pk_1: ed_pkey = ed_pk(ed_sk_1) in
+{34}let target_1: bitstring = sha1(ed_pk_1) in
+{35}new iv_1: bitstring;
+{36}let aad_1: bitstring = (target_1,TAG_DIRECTION) in
+{37}let c_1: bitstring = aead_enc(msg_key_1,iv_1,secret_msg_1,aad_1) in
+{38}let sig_1: bitstring = ed_sign(ed_sk_1,(target_1,c_1)) in
+{39}out(c_dht, (target_1,c_1,iv_1,sig_1));
+{40}out(c_leak, (chain_key_1,msg_key_retained))
 
 --  Process 1 (that is, process 0, with let moved downwards):
 {1}new chain_key_0: bitstring;
@@ -1871,25 +1883,113 @@ Process 0 (that is, the initial process):
 {13}out(c_dht, (target_0,c_0,iv_0,sig_0));
 {14}new tombstone_0: bitstring;
 {15}out(c_dht, (target_0,tombstone_0));
-{23}new iv_1: bitstring;
-{5}let chain_key_1: bitstring = get_next_chain(entropy_0) in
-{16}let entropy_1: bitstring = hkdf_expand(chain_key_1,TAG_STEP_1) in
-{18}let ed_seed_1: bitstring = get_ed_seed(entropy_1) in
-{20}let ed_sk_1: ed_skey = ed_derive_sk(ed_seed_1) in
-{21}let ed_pk_1: ed_pkey = ed_pk(ed_sk_1) in
-{22}let target_1: bitstring = sha1(ed_pk_1) in
-{24}let aad_1: bitstring = (target_1,TAG_DIRECTION) in
-{17}let msg_key_1: bitstring = get_msg_key(entropy_1) in
-{25}let c_1: bitstring = aead_enc(msg_key_1,iv_1,secret_msg_1,aad_1) in
-{26}let sig_1: bitstring = ed_sign(ed_sk_1,(target_1,c_1)) in
-{27}out(c_dht, (target_1,c_1,iv_1,sig_1));
-{28}out(c_leak, chain_key_1)
+{23}new iv_ret: bitstring;
+{5}let chain_key_ret: bitstring = get_next_chain(entropy_0) in
+{16}let entropy_ret: bitstring = hkdf_expand(chain_key_ret,TAG_STEP_RETAINED) in
+{18}let ed_seed_ret: bitstring = get_ed_seed(entropy_ret) in
+{20}let ed_sk_ret: ed_skey = ed_derive_sk(ed_seed_ret) in
+{21}let ed_pk_ret: ed_pkey = ed_pk(ed_sk_ret) in
+{22}let target_ret: bitstring = sha1(ed_pk_ret) in
+{24}let aad_ret: bitstring = (target_ret,TAG_DIRECTION) in
+{17}let msg_key_retained: bitstring = get_msg_key(entropy_ret) in
+{25}let c_ret: bitstring = aead_enc(msg_key_retained,iv_ret,secret_msg_retained,aad_ret) in
+{26}let sig_ret: bitstring = ed_sign(ed_sk_ret,(target_ret,c_ret)) in
+{27}out(c_dht, (target_ret,c_ret,iv_ret,sig_ret));
+{35}new iv_1: bitstring;
+{19}let chain_key_1: bitstring = get_next_chain(entropy_ret) in
+{28}let entropy_1: bitstring = hkdf_expand(chain_key_1,TAG_STEP_1) in
+{30}let ed_seed_1: bitstring = get_ed_seed(entropy_1) in
+{32}let ed_sk_1: ed_skey = ed_derive_sk(ed_seed_1) in
+{33}let ed_pk_1: ed_pkey = ed_pk(ed_sk_1) in
+{34}let target_1: bitstring = sha1(ed_pk_1) in
+{36}let aad_1: bitstring = (target_1,TAG_DIRECTION) in
+{29}let msg_key_1: bitstring = get_msg_key(entropy_1) in
+{37}let c_1: bitstring = aead_enc(msg_key_1,iv_1,secret_msg_1,aad_1) in
+{38}let sig_1: bitstring = ed_sign(ed_sk_1,(target_1,c_1)) in
+{39}out(c_dht, (target_1,c_1,iv_1,sig_1));
+{40}out(c_leak, (chain_key_1,msg_key_retained))
 
 -- Query not attacker(secret_msg_0[]) in process 1.
 Translating the process into Horn clauses...
 Completing...
 Starting query not attacker(secret_msg_0[])
 RESULT not attacker(secret_msg_0[]) is true.
+-- Query not attacker(secret_msg_retained[]) in process 1.
+Translating the process into Horn clauses...
+Completing...
+Starting query not attacker(secret_msg_retained[])
+goal reachable: attacker(secret_msg_retained[])
+
+Derivation:
+
+1. Using the function TAG_DIRECTION the attacker may obtain TAG_DIRECTION.
+attacker(TAG_DIRECTION).
+
+2. The message (sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED))))),aead_enc(get_msg_key(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),iv_ret[],secret_msg_retained[],(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED))))),TAG_DIRECTION)),iv_ret[],ed_sign(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED))),(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED))))),aead_enc(get_msg_key(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),iv_ret[],secret_msg_retained[],(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED))))),TAG_DIRECTION))))) may be sent to the attacker at output {27}.
+attacker((sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED))))),aead_enc(get_msg_key(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),iv_ret[],secret_msg_retained[],(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED))))),TAG_DIRECTION)),iv_ret[],ed_sign(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED))),(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED))))),aead_enc(get_msg_key(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),iv_ret[],secret_msg_retained[],(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED))))),TAG_DIRECTION)))))).
+
+3. By 2, the attacker may know (sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED))))),aead_enc(get_msg_key(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),iv_ret[],secret_msg_retained[],(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED))))),TAG_DIRECTION)),iv_ret[],ed_sign(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED))),(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED))))),aead_enc(get_msg_key(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),iv_ret[],secret_msg_retained[],(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED))))),TAG_DIRECTION))))).
+Using the function 1-proj-4-tuple the attacker may obtain sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED))))).
+attacker(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)))))).
+
+4. By 3, the attacker may know sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED))))).
+By 1, the attacker may know TAG_DIRECTION.
+Using the function 2-tuple the attacker may obtain (sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED))))),TAG_DIRECTION).
+attacker((sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED))))),TAG_DIRECTION)).
+
+5. By 2, the attacker may know (sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED))))),aead_enc(get_msg_key(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),iv_ret[],secret_msg_retained[],(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED))))),TAG_DIRECTION)),iv_ret[],ed_sign(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED))),(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED))))),aead_enc(get_msg_key(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),iv_ret[],secret_msg_retained[],(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED))))),TAG_DIRECTION))))).
+Using the function 2-proj-4-tuple the attacker may obtain aead_enc(get_msg_key(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),iv_ret[],secret_msg_retained[],(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED))))),TAG_DIRECTION)).
+attacker(aead_enc(get_msg_key(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),iv_ret[],secret_msg_retained[],(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED))))),TAG_DIRECTION))).
+
+6. By 2, the attacker may know (sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED))))),aead_enc(get_msg_key(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),iv_ret[],secret_msg_retained[],(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED))))),TAG_DIRECTION)),iv_ret[],ed_sign(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED))),(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED))))),aead_enc(get_msg_key(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),iv_ret[],secret_msg_retained[],(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED))))),TAG_DIRECTION))))).
+Using the function 3-proj-4-tuple the attacker may obtain iv_ret[].
+attacker(iv_ret[]).
+
+7. The message (get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),get_msg_key(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED))) may be sent to the attacker at output {40}.
+attacker((get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),get_msg_key(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)))).
+
+8. By 7, the attacker may know (get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),get_msg_key(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED))).
+Using the function 2-proj-2-tuple the attacker may obtain get_msg_key(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)).
+attacker(get_msg_key(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED))).
+
+9. By 8, the attacker may know get_msg_key(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)).
+By 6, the attacker may know iv_ret[].
+By 5, the attacker may know aead_enc(get_msg_key(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),iv_ret[],secret_msg_retained[],(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED))))),TAG_DIRECTION)).
+By 4, the attacker may know (sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED))))),TAG_DIRECTION).
+Using the function aead_dec the attacker may obtain secret_msg_retained[].
+attacker(secret_msg_retained[]).
+
+10. By 9, attacker(secret_msg_retained[]).
+The goal is reached, represented in the following fact:
+attacker(secret_msg_retained[]).
+
+
+A more detailed output of the traces is available with
+  set traceDisplay = long.
+
+new chain_key_0: bitstring creating chain_key_0_1 at {1}
+
+new iv_0: bitstring creating iv_0_1 at {9}
+
+out(c_dht, (~M,~M_1,~M_2,~M_3)) with ~M = sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(chain_key_0_1,TAG_STEP_0))))), ~M_1 = aead_enc(get_msg_key(hkdf_expand(chain_key_0_1,TAG_STEP_0)),iv_0_1,secret_msg_0,(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(chain_key_0_1,TAG_STEP_0))))),TAG_DIRECTION)), ~M_2 = iv_0_1, ~M_3 = ed_sign(ed_derive_sk(get_ed_seed(hkdf_expand(chain_key_0_1,TAG_STEP_0))),(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(chain_key_0_1,TAG_STEP_0))))),aead_enc(get_msg_key(hkdf_expand(chain_key_0_1,TAG_STEP_0)),iv_0_1,secret_msg_0,(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(chain_key_0_1,TAG_STEP_0))))),TAG_DIRECTION)))) at {13}
+
+new tombstone_0: bitstring creating tombstone_0_1 at {14}
+
+out(c_dht, (~M_4,~M_5)) with ~M_4 = sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(chain_key_0_1,TAG_STEP_0))))), ~M_5 = tombstone_0_1 at {15}
+
+new iv_ret: bitstring creating iv_ret_1 at {23}
+
+out(c_dht, (~M_6,~M_7,~M_8,~M_9)) with ~M_6 = sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0_1,TAG_STEP_0)),TAG_STEP_RETAINED))))), ~M_7 = aead_enc(get_msg_key(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0_1,TAG_STEP_0)),TAG_STEP_RETAINED)),iv_ret_1,secret_msg_retained,(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0_1,TAG_STEP_0)),TAG_STEP_RETAINED))))),TAG_DIRECTION)), ~M_8 = iv_ret_1, ~M_9 = ed_sign(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0_1,TAG_STEP_0)),TAG_STEP_RETAINED))),(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0_1,TAG_STEP_0)),TAG_STEP_RETAINED))))),aead_enc(get_msg_key(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0_1,TAG_STEP_0)),TAG_STEP_RETAINED)),iv_ret_1,secret_msg_retained,(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0_1,TAG_STEP_0)),TAG_STEP_RETAINED))))),TAG_DIRECTION)))) at {27}
+
+new iv_1: bitstring creating iv at {35}
+
+out(c_dht, (~M_10,~M_11,~M_12,~M_13)) with ~M_10 = sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0_1,TAG_STEP_0)),TAG_STEP_RETAINED)),TAG_STEP_1))))), ~M_11 = aead_enc(get_msg_key(hkdf_expand(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0_1,TAG_STEP_0)),TAG_STEP_RETAINED)),TAG_STEP_1)),iv,secret_msg_1,(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0_1,TAG_STEP_0)),TAG_STEP_RETAINED)),TAG_STEP_1))))),TAG_DIRECTION)), ~M_12 = iv, ~M_13 = ed_sign(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0_1,TAG_STEP_0)),TAG_STEP_RETAINED)),TAG_STEP_1))),(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0_1,TAG_STEP_0)),TAG_STEP_RETAINED)),TAG_STEP_1))))),aead_enc(get_msg_key(hkdf_expand(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0_1,TAG_STEP_0)),TAG_STEP_RETAINED)),TAG_STEP_1)),iv,secret_msg_1,(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0_1,TAG_STEP_0)),TAG_STEP_RETAINED)),TAG_STEP_1))))),TAG_DIRECTION)))) at {39}
+
+out(c_leak, (~M_14,~M_15)) with ~M_14 = get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0_1,TAG_STEP_0)),TAG_STEP_RETAINED)), ~M_15 = get_msg_key(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0_1,TAG_STEP_0)),TAG_STEP_RETAINED)) at {40}
+
+The attacker has the message aead_dec(~M_15,~M_8,~M_7,(~M_6,TAG_DIRECTION)) = secret_msg_retained.
+A trace has been found.
+RESULT not attacker(secret_msg_retained[]) is false.
 -- Query not attacker(secret_msg_1[]) in process 1.
 Translating the process into Horn clauses...
 Completing...
@@ -1901,49 +2001,53 @@ Derivation:
 1. Using the function TAG_DIRECTION the attacker may obtain TAG_DIRECTION.
 attacker(TAG_DIRECTION).
 
-2. The message (sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_1))))),aead_enc(get_msg_key(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_1)),iv_1[],secret_msg_1[],(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_1))))),TAG_DIRECTION)),iv_1[],ed_sign(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_1))),(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_1))))),aead_enc(get_msg_key(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_1)),iv_1[],secret_msg_1[],(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_1))))),TAG_DIRECTION))))) may be sent to the attacker at output {27}.
-attacker((sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_1))))),aead_enc(get_msg_key(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_1)),iv_1[],secret_msg_1[],(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_1))))),TAG_DIRECTION)),iv_1[],ed_sign(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_1))),(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_1))))),aead_enc(get_msg_key(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_1)),iv_1[],secret_msg_1[],(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_1))))),TAG_DIRECTION)))))).
+2. The message (sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),TAG_STEP_1))))),aead_enc(get_msg_key(hkdf_expand(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),TAG_STEP_1)),iv_1[],secret_msg_1[],(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),TAG_STEP_1))))),TAG_DIRECTION)),iv_1[],ed_sign(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),TAG_STEP_1))),(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),TAG_STEP_1))))),aead_enc(get_msg_key(hkdf_expand(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),TAG_STEP_1)),iv_1[],secret_msg_1[],(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),TAG_STEP_1))))),TAG_DIRECTION))))) may be sent to the attacker at output {39}.
+attacker((sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),TAG_STEP_1))))),aead_enc(get_msg_key(hkdf_expand(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),TAG_STEP_1)),iv_1[],secret_msg_1[],(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),TAG_STEP_1))))),TAG_DIRECTION)),iv_1[],ed_sign(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),TAG_STEP_1))),(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),TAG_STEP_1))))),aead_enc(get_msg_key(hkdf_expand(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),TAG_STEP_1)),iv_1[],secret_msg_1[],(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),TAG_STEP_1))))),TAG_DIRECTION)))))).
 
-3. By 2, the attacker may know (sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_1))))),aead_enc(get_msg_key(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_1)),iv_1[],secret_msg_1[],(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_1))))),TAG_DIRECTION)),iv_1[],ed_sign(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_1))),(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_1))))),aead_enc(get_msg_key(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_1)),iv_1[],secret_msg_1[],(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_1))))),TAG_DIRECTION))))).
-Using the function 1-proj-4-tuple the attacker may obtain sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_1))))).
-attacker(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_1)))))).
+3. By 2, the attacker may know (sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),TAG_STEP_1))))),aead_enc(get_msg_key(hkdf_expand(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),TAG_STEP_1)),iv_1[],secret_msg_1[],(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),TAG_STEP_1))))),TAG_DIRECTION)),iv_1[],ed_sign(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),TAG_STEP_1))),(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),TAG_STEP_1))))),aead_enc(get_msg_key(hkdf_expand(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),TAG_STEP_1)),iv_1[],secret_msg_1[],(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),TAG_STEP_1))))),TAG_DIRECTION))))).
+Using the function 1-proj-4-tuple the attacker may obtain sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),TAG_STEP_1))))).
+attacker(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),TAG_STEP_1)))))).
 
-4. By 3, the attacker may know sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_1))))).
+4. By 3, the attacker may know sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),TAG_STEP_1))))).
 By 1, the attacker may know TAG_DIRECTION.
-Using the function 2-tuple the attacker may obtain (sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_1))))),TAG_DIRECTION).
-attacker((sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_1))))),TAG_DIRECTION)).
+Using the function 2-tuple the attacker may obtain (sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),TAG_STEP_1))))),TAG_DIRECTION).
+attacker((sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),TAG_STEP_1))))),TAG_DIRECTION)).
 
-5. By 2, the attacker may know (sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_1))))),aead_enc(get_msg_key(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_1)),iv_1[],secret_msg_1[],(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_1))))),TAG_DIRECTION)),iv_1[],ed_sign(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_1))),(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_1))))),aead_enc(get_msg_key(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_1)),iv_1[],secret_msg_1[],(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_1))))),TAG_DIRECTION))))).
-Using the function 2-proj-4-tuple the attacker may obtain aead_enc(get_msg_key(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_1)),iv_1[],secret_msg_1[],(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_1))))),TAG_DIRECTION)).
-attacker(aead_enc(get_msg_key(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_1)),iv_1[],secret_msg_1[],(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_1))))),TAG_DIRECTION))).
+5. By 2, the attacker may know (sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),TAG_STEP_1))))),aead_enc(get_msg_key(hkdf_expand(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),TAG_STEP_1)),iv_1[],secret_msg_1[],(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),TAG_STEP_1))))),TAG_DIRECTION)),iv_1[],ed_sign(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),TAG_STEP_1))),(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),TAG_STEP_1))))),aead_enc(get_msg_key(hkdf_expand(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),TAG_STEP_1)),iv_1[],secret_msg_1[],(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),TAG_STEP_1))))),TAG_DIRECTION))))).
+Using the function 2-proj-4-tuple the attacker may obtain aead_enc(get_msg_key(hkdf_expand(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),TAG_STEP_1)),iv_1[],secret_msg_1[],(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),TAG_STEP_1))))),TAG_DIRECTION)).
+attacker(aead_enc(get_msg_key(hkdf_expand(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),TAG_STEP_1)),iv_1[],secret_msg_1[],(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),TAG_STEP_1))))),TAG_DIRECTION))).
 
-6. By 2, the attacker may know (sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_1))))),aead_enc(get_msg_key(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_1)),iv_1[],secret_msg_1[],(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_1))))),TAG_DIRECTION)),iv_1[],ed_sign(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_1))),(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_1))))),aead_enc(get_msg_key(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_1)),iv_1[],secret_msg_1[],(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_1))))),TAG_DIRECTION))))).
+6. By 2, the attacker may know (sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),TAG_STEP_1))))),aead_enc(get_msg_key(hkdf_expand(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),TAG_STEP_1)),iv_1[],secret_msg_1[],(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),TAG_STEP_1))))),TAG_DIRECTION)),iv_1[],ed_sign(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),TAG_STEP_1))),(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),TAG_STEP_1))))),aead_enc(get_msg_key(hkdf_expand(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),TAG_STEP_1)),iv_1[],secret_msg_1[],(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),TAG_STEP_1))))),TAG_DIRECTION))))).
 Using the function 3-proj-4-tuple the attacker may obtain iv_1[].
 attacker(iv_1[]).
 
 7. Using the function TAG_STEP_1 the attacker may obtain TAG_STEP_1.
 attacker(TAG_STEP_1).
 
-8. The message get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)) may be sent to the attacker at output {28}.
-attacker(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0))).
+8. The message (get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),get_msg_key(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED))) may be sent to the attacker at output {40}.
+attacker((get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),get_msg_key(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)))).
 
-9. By 8, the attacker may know get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)).
+9. By 8, the attacker may know (get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),get_msg_key(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED))).
+Using the function 1-proj-2-tuple the attacker may obtain get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)).
+attacker(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED))).
+
+10. By 9, the attacker may know get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)).
 By 7, the attacker may know TAG_STEP_1.
-Using the function hkdf_expand the attacker may obtain hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_1).
-attacker(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_1)).
+Using the function hkdf_expand the attacker may obtain hkdf_expand(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),TAG_STEP_1).
+attacker(hkdf_expand(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),TAG_STEP_1)).
 
-10. By 9, the attacker may know hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_1).
-Using the function get_msg_key the attacker may obtain get_msg_key(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_1)).
-attacker(get_msg_key(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_1))).
+11. By 10, the attacker may know hkdf_expand(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),TAG_STEP_1).
+Using the function get_msg_key the attacker may obtain get_msg_key(hkdf_expand(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),TAG_STEP_1)).
+attacker(get_msg_key(hkdf_expand(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),TAG_STEP_1))).
 
-11. By 10, the attacker may know get_msg_key(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_1)).
+12. By 11, the attacker may know get_msg_key(hkdf_expand(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),TAG_STEP_1)).
 By 6, the attacker may know iv_1[].
-By 5, the attacker may know aead_enc(get_msg_key(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_1)),iv_1[],secret_msg_1[],(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_1))))),TAG_DIRECTION)).
-By 4, the attacker may know (sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_1))))),TAG_DIRECTION).
+By 5, the attacker may know aead_enc(get_msg_key(hkdf_expand(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),TAG_STEP_1)),iv_1[],secret_msg_1[],(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),TAG_STEP_1))))),TAG_DIRECTION)).
+By 4, the attacker may know (sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0[],TAG_STEP_0)),TAG_STEP_RETAINED)),TAG_STEP_1))))),TAG_DIRECTION).
 Using the function aead_dec the attacker may obtain secret_msg_1[].
 attacker(secret_msg_1[]).
 
-12. By 11, attacker(secret_msg_1[]).
+13. By 12, attacker(secret_msg_1[]).
 The goal is reached, represented in the following fact:
 attacker(secret_msg_1[]).
 
@@ -1961,13 +2065,17 @@ new tombstone_0: bitstring creating tombstone_0_1 at {14}
 
 out(c_dht, (~M_4,~M_5)) with ~M_4 = sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(chain_key_0_1,TAG_STEP_0))))), ~M_5 = tombstone_0_1 at {15}
 
-new iv_1: bitstring creating iv at {23}
+new iv_ret: bitstring creating iv_ret_1 at {23}
 
-out(c_dht, (~M_6,~M_7,~M_8,~M_9)) with ~M_6 = sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0_1,TAG_STEP_0)),TAG_STEP_1))))), ~M_7 = aead_enc(get_msg_key(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0_1,TAG_STEP_0)),TAG_STEP_1)),iv,secret_msg_1,(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0_1,TAG_STEP_0)),TAG_STEP_1))))),TAG_DIRECTION)), ~M_8 = iv, ~M_9 = ed_sign(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0_1,TAG_STEP_0)),TAG_STEP_1))),(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0_1,TAG_STEP_0)),TAG_STEP_1))))),aead_enc(get_msg_key(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0_1,TAG_STEP_0)),TAG_STEP_1)),iv,secret_msg_1,(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0_1,TAG_STEP_0)),TAG_STEP_1))))),TAG_DIRECTION)))) at {27}
+out(c_dht, (~M_6,~M_7,~M_8,~M_9)) with ~M_6 = sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0_1,TAG_STEP_0)),TAG_STEP_RETAINED))))), ~M_7 = aead_enc(get_msg_key(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0_1,TAG_STEP_0)),TAG_STEP_RETAINED)),iv_ret_1,secret_msg_retained,(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0_1,TAG_STEP_0)),TAG_STEP_RETAINED))))),TAG_DIRECTION)), ~M_8 = iv_ret_1, ~M_9 = ed_sign(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0_1,TAG_STEP_0)),TAG_STEP_RETAINED))),(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0_1,TAG_STEP_0)),TAG_STEP_RETAINED))))),aead_enc(get_msg_key(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0_1,TAG_STEP_0)),TAG_STEP_RETAINED)),iv_ret_1,secret_msg_retained,(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0_1,TAG_STEP_0)),TAG_STEP_RETAINED))))),TAG_DIRECTION)))) at {27}
 
-out(c_leak, ~M_10) with ~M_10 = get_next_chain(hkdf_expand(chain_key_0_1,TAG_STEP_0)) at {28}
+new iv_1: bitstring creating iv at {35}
 
-The attacker has the message aead_dec(get_msg_key(hkdf_expand(~M_10,TAG_STEP_1)),~M_8,~M_7,(~M_6,TAG_DIRECTION)) = secret_msg_1.
+out(c_dht, (~M_10,~M_11,~M_12,~M_13)) with ~M_10 = sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0_1,TAG_STEP_0)),TAG_STEP_RETAINED)),TAG_STEP_1))))), ~M_11 = aead_enc(get_msg_key(hkdf_expand(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0_1,TAG_STEP_0)),TAG_STEP_RETAINED)),TAG_STEP_1)),iv,secret_msg_1,(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0_1,TAG_STEP_0)),TAG_STEP_RETAINED)),TAG_STEP_1))))),TAG_DIRECTION)), ~M_12 = iv, ~M_13 = ed_sign(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0_1,TAG_STEP_0)),TAG_STEP_RETAINED)),TAG_STEP_1))),(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0_1,TAG_STEP_0)),TAG_STEP_RETAINED)),TAG_STEP_1))))),aead_enc(get_msg_key(hkdf_expand(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0_1,TAG_STEP_0)),TAG_STEP_RETAINED)),TAG_STEP_1)),iv,secret_msg_1,(sha1(ed_pk(ed_derive_sk(get_ed_seed(hkdf_expand(get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0_1,TAG_STEP_0)),TAG_STEP_RETAINED)),TAG_STEP_1))))),TAG_DIRECTION)))) at {39}
+
+out(c_leak, (~M_14,~M_15)) with ~M_14 = get_next_chain(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0_1,TAG_STEP_0)),TAG_STEP_RETAINED)), ~M_15 = get_msg_key(hkdf_expand(get_next_chain(hkdf_expand(chain_key_0_1,TAG_STEP_0)),TAG_STEP_RETAINED)) at {40}
+
+The attacker has the message aead_dec(get_msg_key(hkdf_expand(~M_14,TAG_STEP_1)),~M_12,~M_11,(~M_10,TAG_DIRECTION)) = secret_msg_1.
 A trace has been found.
 RESULT not attacker(secret_msg_1[]) is false.
 
@@ -1975,6 +2083,8 @@ RESULT not attacker(secret_msg_1[]) is false.
 Verification summary:
 
 Query not attacker(secret_msg_0[]) is true.
+
+Query not attacker(secret_msg_retained[]) is false.
 
 Query not attacker(secret_msg_1[]) is false.
 

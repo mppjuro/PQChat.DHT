@@ -527,7 +527,14 @@ class ChatRepository(
         var currentAttempts: Int = 0,
         /** Highest BEP-44 sequence number successfully published for this control slot. */
         @Volatile var maxPublishedSeq: Long = DhtClient.DEFAULT_MUTABLE_SEQ
-    )
+    ) {
+        /** Zeroes [ackRatchetKey], [slotEdSeed], and [payload] buffers in memory. */
+        fun zeroSensitiveMemory() {
+            ackRatchetKey.fill(0)
+            slotEdSeed.fill(0)
+            payload.fill(0)
+        }
+    }
 
     /**
      * In-memory record of a recently published group frame kept briefly for reliability republishing.
@@ -547,7 +554,13 @@ class ChatRepository(
         val recipientMemberId: String? = null,
         /** Whole-record Reed-Solomon profile captured when this frame was constructed. */
         val coding: org.pqchat.dht.data.settings.AttachmentCoding = org.pqchat.dht.data.settings.AttachmentCoding.OFF
-    )
+    ) {
+        /** Zeroes [signingKey] and [frame] buffers in memory. */
+        fun zeroSensitiveMemory() {
+            signingKey.fill(0)
+            frame.fill(0)
+        }
+    }
 
     /** Returns `true` when strict Poisson outbound traffic shaping is currently active. */
     fun isStrictPoissonShaping(): Boolean = ctx.isStrictPoissonShaping()
@@ -583,6 +596,64 @@ class ChatRepository(
     suspend fun setContactVerified(contactId: String, isVerified: Boolean) = handshakeRepo.setContactVerified(contactId, isVerified)
     /** Updates the display name of `contactId` to `newName`. */
     suspend fun updateContactName(contactId: String, newName: String) = handshakeRepo.updateContactName(contactId, newName)
+
+    /**
+     * Securely deletes `contactId`, removing persisted messages, skipped keys, rekey offers,
+     * outbox records, pending chunk transfers, revocation/signature bindings, and in-memory
+     * queues/caches holding key material for that contact.
+     */
+    suspend fun deleteContact(contactId: String) = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+        ctx.getContactMutex(contactId).lock()
+        try {
+            val pendingTransfers = ctx.chunkDao.getPendingTransfersForContact(contactId)
+            for (transfer in pendingTransfers) {
+                try {
+                    ctx.chunkDao.deleteChunks(transfer.transferId)
+                    ctx.chunkDao.deletePendingTransfer(transfer.transferId)
+                } finally {
+                    transfer.zeroSensitiveMemory()
+                }
+            }
+            ctx.messageDao.clearKeyMaterialForContact(contactId)
+            ctx.messageDao.deleteMessagesForContact(contactId)
+            ctx.skippedKeyDao?.deleteSkippedKeysForContact(contactId)
+            ctx.pendingRekeyOfferDao?.deletePendingOffer(contactId)
+            ctx.database?.let { db ->
+                db.dhtOutboxDao().deleteByIdPrefix("direct-message/$contactId/%")
+                db.dhtOutboxDao().deleteByIdPrefix("direct-ack/$contactId/%")
+                db.dhtOutboxDao().deleteByIdPrefix("out/$contactId/%")
+                db.revocationRecoveryBindingDao().deleteBinding(contactId)
+                db.restoredPeerDao().delete(contactId)
+            }
+            ctx.contactDao.deleteContact(contactId)
+            ctx.pendingAckQueue.removeForContact(contactId)
+            ctx.outboundPoissonQueue.removeForContact(contactId)
+            PollingWorker.unregisterRepublishTasksForContact(contactId)
+            ctx.pendingRekeyOfferFrames.remove(contactId)?.zeroSensitiveMemory()
+            ctx.deferredGroupControls.remove(contactId)?.forEach { it.zeroSensitiveMemory() }
+            val controlIter = ctx.pendingGroupControls.entries.iterator()
+            while (controlIter.hasNext()) {
+                val entry = controlIter.next()
+                if (entry.value.contactId == contactId) {
+                    PollingWorker.unregisterRepublishTask(entry.key)?.zeroSensitiveMemory()
+                    controlIter.remove()
+                    entry.value.zeroSensitiveMemory()
+                }
+            }
+            ctx.queuedRekeyOfferContacts.remove(contactId)
+            ctx.pendingPostUnlockGroupKeyRelays.remove(contactId)
+            ctx.pendingPostUnlockGroupLeaveRotations.remove(contactId)
+            ctx.readIncomingSeqsByContact.remove(contactId)
+            ctx.lastPublishedReadBitmapByContact.remove(contactId)
+            ctx.lastResyncFallbackProbeMs.remove(contactId)
+            ctx.rekeyInProgressContactsFlow.value = ctx.rekeyInProgressContactsFlow.value - contactId
+            ctx.verifiedRevocationAlertsFlow.value = ctx.verifiedRevocationAlertsFlow.value - contactId
+            pollingCoordinator.clearContactState(contactId)
+            ctx.onRepublishTaskUpdated?.invoke()
+        } finally {
+            ctx.getContactMutex(contactId).unlock()
+        }
+    }
     /** Emits `true` while a post-quantum ratchet rekey offer is pending for `contactId`. */
     fun isRekeyPendingFlow(contactId: String): Flow<Boolean> = handshakeRepo.isRekeyPendingFlow(contactId)
     /** Initiates a Type `0x03` hybrid KEM rekey offer for `contactId` if none is pending. */
@@ -860,6 +931,10 @@ class ChatRepository(
 
     /** Marks `messageId` as `EXPIRED_OFFLINE` and unregisters any active republish task. */
     suspend fun markMessageExpiredOffline(messageId: Long) = pollingCoordinator.markMessageExpiredOffline(messageId)
+    internal suspend fun purgeStaleKeyMaterial(
+        now: Long = System.currentTimeMillis(),
+        ackRetentionWindowMs: Long = RepublishAndPollingCoordinator.ACK_KEY_RETENTION_MS
+    ): Int = pollingCoordinator.purgeStaleKeyMaterial(now, ackRetentionWindowMs)
     /** Marks pending-delivery messages older than `maxTtlMs` at `currentTimeMs` as `EXPIRED_OFFLINE`. */
     suspend fun expireOutdatedPendingMessages(maxTtlMs: Long, currentTimeMs: Long = System.currentTimeMillis()): List<Long> =
         pollingCoordinator.expireOutdatedPendingMessages(maxTtlMs, currentTimeMs)

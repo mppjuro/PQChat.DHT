@@ -30,6 +30,7 @@ reduc forall k: bitstring, iv: bitstring, pt: bitstring, aad: bitstring;
 
 (* --- Protocol Constants --- *)
 const TAG_STEP_0: bitstring.
+const TAG_STEP_RETAINED: bitstring.
 const TAG_STEP_1: bitstring.
 const TAG_DIRECTION: bitstring.
 
@@ -38,17 +39,23 @@ free c_dht: channel.             (* Public DHT network *)
 free c_leak: channel.            (* Adversary state compromise channel *)
 
 (* --- Secret Messages --- *)
-free secret_msg_0: bitstring [private].  (* Sent at step 0 BEFORE state compromise *)
-free secret_msg_1: bitstring [private].  (* Sent at step 1 AT/AFTER state compromise *)
+free secret_msg_0: bitstring [private].         (* Step 0: delivered & scrubbed BEFORE compromise *)
+free secret_msg_retained: bitstring [private].  (* In-flight/48h/pre-TTL message whose ackRatchetKey remains in Room *)
+free secret_msg_1: bitstring [private].         (* Step 1: sent AT/AFTER chain compromise *)
 
 (* ============================================================================== *)
 (* SECURITY QUERIES                                                               *)
 (* ============================================================================== *)
 
-(* Forward Secrecy: past message 0 remains confidential despite compromise of ChainKey_1 *)
+(* Forward Secrecy: scrubbed past message 0 remains confidential despite ChainKey_1 + retained key leak *)
 query attacker(secret_msg_0).
 
-(* Sanity check: message 1 SHOULD be learnable because ChainKey_1 was leaked *)
+(* Soundness / Boundary check: a message whose ackRatchetKey is still retained in Room *)
+(* (in-flight, within the 48h read-receipt window, or pre-TTL ephemeral) IS exposed if *)
+(* both the DB row and Keystore master key are seized (expected verdict: false).       *)
+query attacker(secret_msg_retained).
+
+(* Sanity check: message 1 SHOULD be learnable because ChainKey_1 was leaked (expected verdict: false) *)
 query attacker(secret_msg_1).
 
 (* ============================================================================== *)
@@ -59,11 +66,11 @@ process
   (* Parties share initial unidirectional chain key ChainKey_0 *)
   new chain_key_0: bitstring;
   
-  (* === STEP 0: Send Message 0 === *)
+  (* === STEP 0: Send Message 0 (scrubbed after delivery/read) === *)
   let entropy_0 = hkdf_expand(chain_key_0, TAG_STEP_0) in
   let msg_key_0 = get_msg_key(entropy_0) in
   let ed_seed_0 = get_ed_seed(entropy_0) in
-  let chain_key_1 = get_next_chain(entropy_0) in
+  let chain_key_ret = get_next_chain(entropy_0) in
   let ed_sk_0 = ed_derive_sk(ed_seed_0) in
   let ed_pk_0 = ed_pk(ed_sk_0) in
   let target_0 = sha1(ed_pk_0) in
@@ -76,9 +83,26 @@ process
   (* Publish message 0 to DHT *)
   out(c_dht, (target_0, c_0, iv_0, sig_0));
   
-  (* Recipient consumes message 0 and replaces slot with 900-byte Tombstone *)
+  (* Recipient consumes message 0, replaces slot with 900-byte Tombstone, and sender scrubs keys *)
   new tombstone_0: bitstring;
   out(c_dht, (target_0, tombstone_0));
+
+  (* === STEP RETAINED: Send message whose ackRatchetKey stays in Room at compromise === *)
+  let entropy_ret = hkdf_expand(chain_key_ret, TAG_STEP_RETAINED) in
+  let msg_key_retained = get_msg_key(entropy_ret) in
+  let ed_seed_ret = get_ed_seed(entropy_ret) in
+  let chain_key_1 = get_next_chain(entropy_ret) in
+  let ed_sk_ret = ed_derive_sk(ed_seed_ret) in
+  let ed_pk_ret = ed_pk(ed_sk_ret) in
+  let target_ret = sha1(ed_pk_ret) in
+
+  new iv_ret: bitstring;
+  let aad_ret = (target_ret, TAG_DIRECTION) in
+  let c_ret = aead_enc(msg_key_retained, iv_ret, secret_msg_retained, aad_ret) in
+  let sig_ret = ed_sign(ed_sk_ret, (target_ret, c_ret)) in
+
+  (* Publish retained message to DHT *)
+  out(c_dht, (target_ret, c_ret, iv_ret, sig_ret));
   
   (* === STEP 1: Send Message 1 === *)
   let entropy_1 = hkdf_expand(chain_key_1, TAG_STEP_1) in
@@ -98,5 +122,5 @@ process
   out(c_dht, (target_1, c_1, iv_1, sig_1));
   
   (* === COMPROMISE OF EPHEMERAL STATE AT STEP 1 === *)
-  (* Attacker inspects device memory and gains ChainKey_1 *)
-  out(c_leak, chain_key_1)
+  (* Attacker seizes device memory/DB and gains ChainKey_1 plus the still-retained ackRatchetKey *)
+  out(c_leak, (chain_key_1, msg_key_retained))

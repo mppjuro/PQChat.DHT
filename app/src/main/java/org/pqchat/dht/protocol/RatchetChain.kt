@@ -51,6 +51,12 @@ object RatchetChain {
         /** 20-byte BEP-44 SHA-1 target (`SHA-1(edPublicKey)`). */
         val target: ByteArray
     ) {
+        /** Zeroes [msgKey] and [edPrivateKeySeed] in memory. */
+        fun zeroSensitiveMemory() {
+            msgKey.fill(0)
+            edPrivateKeySeed.fill(0)
+        }
+
         /** Compares two [ResyncSlotParameters] instances by [rekeyEpoch] and byte-array contents. */
         override fun equals(other: Any?): Boolean {
             if (this === other) return true
@@ -90,6 +96,13 @@ object RatchetChain {
         /** 64-byte advanced chain key for step `counter + 1`. */
         val nextChainKey: ByteArray
     ) {
+        /** Zeroes [msgKey], [edPrivateKeySeed], and [nextChainKey] in memory. */
+        fun zeroSensitiveMemory() {
+            msgKey.fill(0)
+            edPrivateKeySeed.fill(0)
+            nextChainKey.fill(0)
+        }
+
         /** Compares two [SlotParameters] instances by [counter] and byte-array contents. */
         override fun equals(other: Any?): Boolean {
             if (this === other) return true
@@ -135,25 +148,34 @@ object RatchetChain {
         val info = buildStepInfo(counter)
         val entropy = HkdfSha512.expand(chainKey, info, TOTAL_ENTROPY_SIZE)
         var edKeyPair: Ed25519Engine.KeyPair? = null
+        var msgKey: ByteArray? = null
+        var edSeed: ByteArray? = null
+        var nextChainKey: ByteArray? = null
+        var completed = false
         return try {
-            val msgKey = entropy.copyOfRange(0, 32)
-            val edSeed = entropy.copyOfRange(32, 64)
-            val nextChainKey = entropy.copyOfRange(64, 128)
+            val mk = entropy.copyOfRange(0, 32).also { msgKey = it }
+            val es = entropy.copyOfRange(32, 64).also { edSeed = it }
+            val nck = entropy.copyOfRange(64, 128).also { nextChainKey = it }
 
-            edKeyPair = Ed25519Engine.generateKeyPairFromSeed(edSeed)
+            edKeyPair = Ed25519Engine.generateKeyPairFromSeed(es)
             val target = Ed25519Engine.computeTarget(edKeyPair.publicKey)
 
             SlotParameters(
                 counter = counter,
-                msgKey = msgKey,
-                edPrivateKeySeed = edSeed,
+                msgKey = mk,
+                edPrivateKeySeed = es,
                 edPublicKey = edKeyPair.publicKey,
                 target = target,
-                nextChainKey = nextChainKey
-            )
+                nextChainKey = nck
+            ).also { completed = true }
         } finally {
             entropy.fill(0)
             edKeyPair?.seed?.fill(0)
+            if (!completed) {
+                msgKey?.fill(0)
+                edSeed?.fill(0)
+                nextChainKey?.fill(0)
+            }
         }
     }
 
@@ -170,11 +192,16 @@ object RatchetChain {
         var currentChain = startChainKey
         var currentCounter = startCounter
 
-        for (k in 0..windowSize) {
-            val slot = deriveSlot(currentChain, currentCounter)
-            slots.add(slot)
-            currentChain = slot.nextChainKey
-            currentCounter++
+        try {
+            for (k in 0..windowSize) {
+                val slot = deriveSlot(currentChain, currentCounter)
+                slots.add(slot)
+                currentChain = slot.nextChainKey
+                currentCounter++
+            }
+        } catch (t: Throwable) {
+            slots.forEach { it.zeroSensitiveMemory() }
+            throw t
         }
 
         return slots
@@ -217,21 +244,28 @@ object RatchetChain {
         require(root.size == RESYNC_ROOT_SIZE)
         val entropy = HkdfSha512.expand(root, resyncInfo("Slot", direction, rekeyEpoch), MSG_KEY_SIZE + ED_SEED_SIZE)
         var edKeyPair: Ed25519Engine.KeyPair? = null
+        var msgKey: ByteArray? = null
+        var edSeed: ByteArray? = null
+        var completed = false
         return try {
-            val msgKey = entropy.copyOfRange(0, 32)
-            val edSeed = entropy.copyOfRange(32, 64)
-            edKeyPair = Ed25519Engine.generateKeyPairFromSeed(edSeed)
+            val mk = entropy.copyOfRange(0, 32).also { msgKey = it }
+            val es = entropy.copyOfRange(32, 64).also { edSeed = it }
+            edKeyPair = Ed25519Engine.generateKeyPairFromSeed(es)
             val target = Ed25519Engine.computeTarget(edKeyPair.publicKey)
             ResyncSlotParameters(
                 rekeyEpoch = rekeyEpoch,
-                msgKey = msgKey,
-                edPrivateKeySeed = edSeed,
+                msgKey = mk,
+                edPrivateKeySeed = es,
                 edPublicKey = edKeyPair.publicKey,
                 target = target
-            )
+            ).also { completed = true }
         } finally {
             entropy.fill(0)
             edKeyPair?.seed?.fill(0)
+            if (!completed) {
+                msgKey?.fill(0)
+                edSeed?.fill(0)
+            }
         }
     }
 
@@ -256,13 +290,25 @@ object RatchetChain {
             "Fast-forward delta $delta exceeds max allowed steps $maxSteps"
         }
         var ck = currentChainKey.copyOf()
-        for (c in currentCounter until targetCounter) {
-            val slot = deriveSlot(ck, c)
-            ck = slot.nextChainKey
-            slot.msgKey.fill(0)
-            slot.edPrivateKeySeed.fill(0)
+        var completed = false
+        return try {
+            for (c in currentCounter until targetCounter) {
+                val prev = ck
+                val slot = deriveSlot(prev, c)
+                try {
+                    ck = slot.nextChainKey
+                } finally {
+                    prev.fill(0)
+                    slot.msgKey.fill(0)
+                    slot.edPrivateKeySeed.fill(0)
+                }
+            }
+            ck.also { completed = true }
+        } finally {
+            if (!completed) {
+                ck.fill(0)
+            }
         }
-        return ck
     }
 
     /**
@@ -376,27 +422,36 @@ object RatchetChain {
         }
 
         // Recipient-specific derivation: context "group_target:" || groupId || counter || memberId
-        val recipientInfo = buildGroupTargetInfo(groupId, counter, memberId)
-        val recipientEntropy = HkdfSha512.expand(chainKey, recipientInfo, 64)
         var edKeyPair: Ed25519Engine.KeyPair? = null
+        var recipientEntropy: ByteArray? = null
+        var msgKey: ByteArray? = null
+        var edSeed: ByteArray? = null
+        var completed = false
         return try {
-            val msgKey = recipientEntropy.copyOfRange(0, 32)
-            val edSeed = recipientEntropy.copyOfRange(32, 64)
+            val recipientInfo = buildGroupTargetInfo(groupId, counter, memberId)
+            val entropy = HkdfSha512.expand(chainKey, recipientInfo, 64).also { recipientEntropy = it }
+            val mk = entropy.copyOfRange(0, 32).also { msgKey = it }
+            val es = entropy.copyOfRange(32, 64).also { edSeed = it }
 
-            edKeyPair = Ed25519Engine.generateKeyPairFromSeed(edSeed)
+            edKeyPair = Ed25519Engine.generateKeyPairFromSeed(es)
             val target = Ed25519Engine.computeTarget(edKeyPair.publicKey)
 
             SlotParameters(
                 counter = counter,
-                msgKey = msgKey,
-                edPrivateKeySeed = edSeed,
+                msgKey = mk,
+                edPrivateKeySeed = es,
                 edPublicKey = edKeyPair.publicKey,
                 target = target,
                 nextChainKey = nextChainKey
-            )
+            ).also { completed = true }
         } finally {
-            recipientEntropy.fill(0)
+            recipientEntropy?.fill(0)
             edKeyPair?.seed?.fill(0)
+            if (!completed) {
+                nextChainKey.fill(0)
+                msgKey?.fill(0)
+                edSeed?.fill(0)
+            }
         }
     }
 
@@ -521,13 +576,18 @@ object RatchetChain {
         }
     }
 
-    /** String-ID overload returning the 20-byte BEP-44 DHT target for group member [memberId] at [counter]. */
+    /** String-ID overload returning the 20-byte BEP-44 DHT target for group member [memberId] at [counter], zeroing key material. */
     fun deriveGroupMemberTarget(
         chainKey: ByteArray,
         counter: Int,
         groupId: String,
         memberId: String
-    ): ByteArray = deriveGroupRecipientSlot(chainKey, counter, groupId, memberId).target
+    ): ByteArray = deriveGroupMemberTarget(
+        chainKey,
+        counter,
+        uuidStringToBytes(groupId),
+        uuidStringToBytes(memberId)
+    )
 
     /**
      * Deterministically derives a per-member 64-byte Sender ChainKey from the root group seed
@@ -577,11 +637,16 @@ object RatchetChain {
         var currentChain = startChainKey
         var currentCounter = startCounter
 
-        for (k in 0..windowSize) {
-            val slot = deriveGroupRecipientSlot(currentChain, currentCounter, groupId, recipientMemberId)
-            slots.add(slot)
-            currentChain = slot.nextChainKey
-            currentCounter++
+        try {
+            for (k in 0..windowSize) {
+                val slot = deriveGroupRecipientSlot(currentChain, currentCounter, groupId, recipientMemberId)
+                slots.add(slot)
+                currentChain = slot.nextChainKey
+                currentCounter++
+            }
+        } catch (t: Throwable) {
+            slots.forEach { it.zeroSensitiveMemory() }
+            throw t
         }
 
         return slots

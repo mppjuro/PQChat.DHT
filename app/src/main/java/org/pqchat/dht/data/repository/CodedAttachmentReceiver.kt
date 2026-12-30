@@ -133,8 +133,12 @@ internal class CodedAttachmentReceiver(private val ctx: ChatRepositoryContext) {
             val slot = if (probe.skipped) {
                 if (probe.counter >= contact.counterIn) return@withLock Result.NONE
                 val skipped = ctx.skippedKeyDao?.getSkippedKey(contactId, probe.counter) ?: return@withLock Result.NONE
-                if (skipped.expiresAt <= System.currentTimeMillis()) return@withLock Result.NONE
-                skipped.toRatchetSlot().also { skipped.destroy() }
+                try {
+                    if (skipped.expiresAt <= System.currentTimeMillis()) return@withLock Result.NONE
+                    skipped.toRatchetSlot()
+                } finally {
+                    skipped.destroy()
+                }
             } else {
                 if (contact.counterIn != probe.counter) return@withLock Result.NONE
                 RatchetChain.deriveSlot(contact.chainKeyIn, contact.counterIn)

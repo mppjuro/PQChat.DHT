@@ -6,8 +6,8 @@
 
 % --- Summary Macros (ASCII-letter names only) ---
 \newcommand{\pqchatProverifTotalModels}{11}
-\newcommand{\pqchatProverifTotalLemmas}{86}
-\newcommand{\pqchatProverifPassedLemmas}{86}
+\newcommand{\pqchatProverifTotalLemmas}{87}
+\newcommand{\pqchatProverifPassedLemmas}{87}
 \newcommand{\pqchatProverifFailedLemmas}{0}
 \newcommand{\pqchatKsPoissonN}{250}
 \newcommand{\pqchatKsPoissonMeanSec}{494.71}
@@ -64,7 +64,7 @@
 \textbf{Model File} & \textbf{Verified Security Properties} & \textbf{Lemmas} & \textbf{Verdict} \\
 \midrule
 \texttt{pqchat\_protocol.pv} & Unified Protocol (Hybrid KEM, SAS, Cover ACKs, Resync, SQIsign, Revocation 0x0F v2) & 27/27 & \textbf{PASS} \\
-\texttt{pqchat\_forward\_secrecy.pv} & Forward Secrecy upon Chain Compromise & 2/2 & \textbf{PASS} \\
+\texttt{pqchat\_forward\_secrecy.pv} & Forward Secrecy upon Chain Compromise \& Bounded Retention Boundary & 3/3 & \textbf{PASS} \\
 \texttt{pqchat\_post\_compromise.pv} & Post-Compromise Security (PCS) via Hybrid KEM Rekey \& Key Confirmation & 4/4 & \textbf{PASS} \\
 \texttt{pqchat\_replay.pv} & Anti-Replay, Selective PQSA ACK \& Epoch Consistency & 8/8 & \textbf{PASS} \\
 \texttt{pqchat\_group\_protocol.pv} & Group Chat Protocol (0x06), Epoch-Bound AAD, Post-Leave Membership \& Rotation & 8/8 & \textbf{PASS} \\
@@ -75,7 +75,7 @@
 \texttt{pqchat\_control\_weakened\_assumption.pv} & Negative Control Model (Weakened pk Equality Check $\rightarrow$ Expected Falsification) & 1/1 & \textbf{PASS} \\
 \texttt{pqchat\_ecc\_broken.pv} & Broken-ECC PQ Security (Leaked X25519 + Ed25519, ML-KEM-512 \& Hybrid Revocation) & 10/10 & \textbf{PASS} \\
 \midrule
-\textbf{Total (11 models)} & Symbolic Dolev-Yao + Diff-Equivalence & \textbf{86/86} & \textbf{PASS} \\
+\textbf{Total (11 models)} & Symbolic Dolev-Yao + Diff-Equivalence & \textbf{87/87} & \textbf{PASS} \\
 \bottomrule
 \end{tabular}
 \begin{tablenotes}\footnotesize

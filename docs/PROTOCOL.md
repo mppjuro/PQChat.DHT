@@ -241,9 +241,19 @@ Room persists `resyncRootKeyOut` and `resyncRootKeyIn` separately from the messa
 
 ### 6.5. Local Lifetime of ACK and Retry Material
 
-Skipped direct-message slots have a 72-hour expiry and a limit of 100 stored keys per contact. The default republishing deadline for pending messages is 48 hours. The durable outbox stores signed values and public signature material with explicit deadlines. It does not need the signing seeds to retry its records.
+Skipped direct-message slots have a 72-hour expiry and a limit of 100 stored keys per contact. Periodic retention sweeps call `SkippedKeyDao.deleteExpiredKeys(now)` and `PendingAckQueue.purgeExpired(now, ACK_KEY_RETENTION_MS)`, and fetched `SkippedKeyEntity` instances are destroyed in memory inside `finally` blocks after use. The default republishing deadline for pending messages is 48 hours. The durable `dht_outbox` stores pre-signed values and public signature material with explicit deadlines and does not retain private signing seeds for retries.
 
-Ordinary direct-message rows also retain the original frame AES key as `ackRatchetKey` and the slot signing seed as `slotEdSeed`, both as row- and column-bound ciphertext. Delivery and read status changes stop retrying the message. These transitions do not erase the stored fields. An incoming read receipt may still use the key of a recent message, and a delivery or expiry tombstone can require the signing seed. Ephemeral deletion removes the message row and preserves only any independently signed retry records needed to complete expiry. Forward-secrecy claims for rolling chain compromise do not cover disclosure of retained message keys or compromise of the Android Keystore master key.
+Ordinary non-ephemeral direct-message rows (`ephemeralTtlSeconds == 0`) apply bounded retention to `ackRatchetKey` and `slotEdSeed` (stored at rest as `MAGIC_ROW_BOUND_V2` row- and column-bound ciphertext) via immediate transition scrubbing and a rate-limited periodic sweep (`RepublishAndPollingCoordinator.purgeStaleKeyMaterial`, `KEY_MATERIAL_PURGE_INTERVAL_MS = 5 minutes`, `ACK_KEY_RETENTION_MS = 48 hours`, also executed from `DirectMessageRepository.purgeExpiredMessages`):
+
+* **Outgoing `slotEdSeed`:** Cleared immediately upon `DELIVERED`, `READ`, or `EXPIRED_OFFLINE` (after tombstone enqueueing/emission).
+* **Outgoing `ackRatchetKey`:** Cleared immediately on `READ`, `EXPIRED_OFFLINE`, or on `DELIVERED` when read receipts are disabled. When read receipts are enabled, it is retained only while awaiting a read receipt up to `ACK_KEY_RETENTION_MS` (48 hours) and cleared thereafter.
+* **Incoming `slotEdSeed`:** Cleared on sweep for non-ephemeral incoming messages.
+* **Incoming `ackRatchetKey`:** Retained only on the single latest incoming read-receipt anchor per contact within `ACK_KEY_RETENTION_MS` (48 hours) when read receipts are enabled; all older incoming messages and expired anchors are cleared.
+* **Ephemeral messages (`ephemeralTtlSeconds > 0`):** Retain `slotEdSeed` and `ackRatchetKey` until their disappearing-message TTL fires so slot and ACK expiry tombstones can be emitted, after which content, key columns, and the row are wiped and deleted. Independently pre-signed outbox records retain only ciphertext and public signature material until deadline completion.
+
+`ChatRepository.deleteContact(contactId)` acquires the contact mutex and purges persisted rows (`chunks`/`pending_chunk_transfers`, `messages`, `skipped_keys`, `pending_rekey_offers`, `dht_outbox` prefixes `direct-message/<id>/`, `direct-ack/<id>/`, and `out/<id>/`, `revocation_recovery_bindings`, `restored_peers`, `contacts`, and cascaded `direct_signature_keys`) together with all in-memory queues, republish tasks, and caches holding key material for that contact. Duress PIN wipe (`wipeForDuress()` paired with `KeystoreCrypto.deleteMasterKey()`) zeroes all in-memory caches, pending queues, and `PollingWorker` republish tasks and destroys the hardware master key.
+
+**Forward-secrecy boundary:** Rolling chain-key compromise cannot recover scrubbed past messages (`secret_msg_0`). However, full device seizure while a message is in-flight (`PENDING_DELIVERY`/`SENT_DHT`), within the 48-hour read-receipt window, or prior to ephemeral TTL expiry exposes any still-retained row-bound `ackRatchetKey` if the Android Keystore master key is also compromised. This explicit residual boundary is modeled as the soundness query `secret_msg_retained` in `docs/formal/pqchat_forward_secrecy.pv`.
 
 ---
 
@@ -651,7 +661,7 @@ Ratio:        50%             25%            50%           12.5%           50%  
 
 ## 11. Formal Security Verification (docs/formal/)
 
-The eleven [ProVerif models](formal/README.md) cover symbolic pairing, secrecy, replay protection, selective PQSA ACK and epoch consistency, authenticated frame fields, group rekeying and post-leave membership enforcement, selected at-rest properties, direct text SQIsign correspondence, and broken-ECC post-quantum resilience (`pqchat_ecc_broken.pv`). The [generated summary](formal/verification_summary.md) records 86 expected outcomes, including reachability sanity checks and the deliberately falsified negative control.
+The eleven [ProVerif models](formal/README.md) cover symbolic pairing, secrecy, forward secrecy with bounded retention boundary (`secret_msg_retained`), replay protection, selective PQSA ACK and epoch consistency, authenticated frame fields, group rekeying and post-leave membership enforcement, selected at-rest properties, direct text SQIsign correspondence, and broken-ECC post-quantum resilience (`pqchat_ecc_broken.pv`). The [generated summary](formal/verification_summary.md) records 87 expected outcomes, including reachability sanity checks and deliberately falsified soundness/negative controls.
 
 The [verification guide](verification.md) describes how to rerun the model and application checks. Real-world retention, platform scheduling and traffic correlation are examined separately in the [research guide](research.md).
 

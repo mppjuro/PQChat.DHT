@@ -459,10 +459,15 @@ class OutboundPoissonQueue {
     /** Returns `true` if no outbound frames are currently buffered in any class queue. */
     fun isEmpty(): Boolean = size == 0
 
-    /** Removes all queued frames across all classes and resets the WFQ schedule cursor. */
+    /** Removes and zeroes all queued frames across all classes and resets the WFQ schedule cursor. */
     fun clear() {
         synchronized(this) {
-            classQueues.values.forEach { it.clear() }
+            classQueues.values.forEach { q ->
+                while (true) {
+                    val frame = q.pollFirst() ?: break
+                    frame.zeroSensitiveMemory()
+                }
+            }
             currentScheduleIndex = 0
         }
     }
@@ -476,7 +481,7 @@ class OutboundPoissonQueue {
     fun removeForMessage(messageId: Long): Boolean = removeForMessageId(messageId)
 
     /**
-     * Removes all queued frames whose [OutboundPoissonFrame.messageId] equals [messageId].
+     * Removes and zeroes all queued frames whose [OutboundPoissonFrame.messageId] equals [messageId].
      *
      * @param messageId Room message identifier to purge.
      * @return `true` if at least one frame was removed.
@@ -487,9 +492,35 @@ class OutboundPoissonQueue {
             for (q in classQueues.values) {
                 val iter = q.iterator()
                 while (iter.hasNext()) {
-                    if (iter.next().messageId == messageId) {
+                    val frame = iter.next()
+                    if (frame.messageId == messageId) {
                         iter.remove()
+                        frame.zeroSensitiveMemory()
                         removed = true
+                    }
+                }
+            }
+            return removed
+        }
+    }
+
+    /**
+     * Removes and zeroes all queued frames whose [OutboundPoissonFrame.contactId] equals [contactId].
+     *
+     * @param contactId Contact or group identifier to purge.
+     * @return Number of frames removed and wiped.
+     */
+    fun removeForContact(contactId: String): Int {
+        synchronized(this) {
+            var removed = 0
+            for (q in classQueues.values) {
+                val iter = q.iterator()
+                while (iter.hasNext()) {
+                    val frame = iter.next()
+                    if (frame.contactId == contactId) {
+                        iter.remove()
+                        frame.zeroSensitiveMemory()
+                        removed++
                     }
                 }
             }

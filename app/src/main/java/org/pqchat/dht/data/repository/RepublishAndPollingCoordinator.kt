@@ -2,6 +2,7 @@ package org.pqchat.dht.data.repository
 
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -57,17 +58,97 @@ internal class RepublishAndPollingCoordinator(
     private val poissonFlushMutex = Mutex()
     private val consecutiveEmptyPollsByContact = ConcurrentHashMap<String, Int>()
     private val isPreWarming = AtomicBoolean(false)
+    private val lastKeyMaterialPurgeMs = AtomicLong(0L)
 
-    /** Marks `messageId` as `EXPIRED_OFFLINE` and unregisters any active republish task for it. */
+    /** Clears per-contact transient polling counters when a contact is deleted. */
+    fun clearContactState(contactId: String) {
+        consecutiveEmptyPollsByContact.remove(contactId)
+    }
+
+    /**
+     * Enforces bounded Room retention for `ackRatchetKey`, `slotEdSeed`, expired `skipped_keys`,
+     * and stale `pendingAckQueue` entries.
+     */
+    internal suspend fun purgeStaleKeyMaterial(
+        now: Long = System.currentTimeMillis(),
+        ackRetentionWindowMs: Long = ACK_KEY_RETENTION_MS
+    ): Int = withContext(Dispatchers.IO) {
+        if (org.pqchat.dht.crypto.KeystoreCrypto.isMasterKeyWiped()) return@withContext 0
+        var scrubbed = 0
+        ctx.skippedKeyDao?.deleteExpiredKeys(now)
+        ctx.pendingAckQueue.purgeExpired(now, ackRetentionWindowMs)
+        val readReceiptsEnabled = ctx.areReadReceiptsEnabled()
+        val retained = ctx.messageDao.getMessagesWithRetainedKeyMaterial()
+        val latestIncomingAnchorByContact = retained
+            .filter { !it.isOutgoing && it.ackRatchetKey != null }
+            .groupBy { it.contactId }
+            .mapValues { (_, list) -> list.maxByOrNull { it.seqNum }?.id }
+        try {
+            for (msg in retained) {
+                val isEphemeral = msg.rawEphemeralTtlSeconds > 0L
+                val ageMs = (now - msg.timestamp).coerceAtLeast(0L)
+                if (msg.isOutgoing) {
+                    when (msg.status) {
+                        "READ", "EXPIRED_OFFLINE" -> {
+                            if (!isEphemeral) {
+                                ctx.messageDao.clearMessageKeyMaterial(msg.id)
+                                scrubbed++
+                            }
+                        }
+
+                        "DELIVERED" -> {
+                            if (!isEphemeral) {
+                                if (!readReceiptsEnabled || ageMs >= ackRetentionWindowMs) {
+                                    ctx.messageDao.clearMessageKeyMaterial(msg.id)
+                                    scrubbed++
+                                } else if (msg.slotEdSeed != null) {
+                                    ctx.messageDao.clearSlotEdSeed(msg.id)
+                                    scrubbed++
+                                }
+                            }
+                        }
+                    }
+                } else if (!isEphemeral) {
+                    val isAnchor = readReceiptsEnabled &&
+                        latestIncomingAnchorByContact[msg.contactId] == msg.id &&
+                        ageMs < ackRetentionWindowMs
+                    if (!isAnchor && msg.ackRatchetKey != null) {
+                        ctx.messageDao.clearMessageKeyMaterial(msg.id)
+                        scrubbed++
+                    } else if (msg.slotEdSeed != null) {
+                        ctx.messageDao.clearSlotEdSeed(msg.id)
+                        scrubbed++
+                    }
+                }
+            }
+        } finally {
+            retained.forEach {
+                it.ackRatchetKey?.zeroSensitiveMemory()
+                it.slotEdSeed?.zeroSensitiveMemory()
+            }
+        }
+        scrubbed
+    }
+
+    /** Marks `messageId` as `EXPIRED_OFFLINE`, scrubs non-ephemeral key columns, and unregisters any active republish task. */
     suspend fun markMessageExpiredOffline(messageId: Long) = withContext(Dispatchers.IO) {
-        ctx.messageDao.updateStatus(messageId, "EXPIRED_OFFLINE")
-        PollingWorker.unregisterRepublishTask(messageId)
+        val msg = ctx.messageDao.getMessageById(messageId)
+        try {
+            ctx.messageDao.updateStatus(messageId, "EXPIRED_OFFLINE")
+            if (msg == null || msg.rawEphemeralTtlSeconds == 0L) {
+                ctx.messageDao.clearMessageKeyMaterial(messageId)
+            }
+        } finally {
+            msg?.ackRatchetKey?.zeroSensitiveMemory()
+            msg?.slotEdSeed?.zeroSensitiveMemory()
+        }
+        PollingWorker.unregisterRepublishTask(messageId)?.zeroSensitiveMemory()
         ctx.onRepublishTaskUpdated?.invoke()
     }
 
     /**
      * Marks all pending-delivery messages older than `maxTtlMs` relative to `currentTimeMs` as
-     * `EXPIRED_OFFLINE`, returning the list of expired message IDs.
+     * `EXPIRED_OFFLINE`, scrubs non-ephemeral key columns, and returns the list of expired message IDs.
      */
     suspend fun expireOutdatedPendingMessages(
         maxTtlMs: Long,
@@ -76,18 +157,37 @@ internal class RepublishAndPollingCoordinator(
         if (org.pqchat.dht.crypto.KeystoreCrypto.isMasterKeyWiped()) return@withContext emptyList()
         val pending = ctx.messageDao.getAllPendingDeliveryMessages()
         val expiredIds = mutableListOf<Long>()
-        for (msg in pending) {
-            val age = (currentTimeMs - msg.timestamp).coerceAtLeast(0L)
-            if (age >= maxTtlMs) {
-                ctx.messageDao.updateStatus(msg.id, "EXPIRED_OFFLINE")
-                PollingWorker.unregisterRepublishTask(msg.id)
-                expiredIds.add(msg.id)
+        try {
+            for (msg in pending) {
+                val age = (currentTimeMs - msg.timestamp).coerceAtLeast(0L)
+                if (age >= maxTtlMs) {
+                    ctx.messageDao.updateStatus(msg.id, "EXPIRED_OFFLINE")
+                    if (msg.rawEphemeralTtlSeconds == 0L) {
+                        ctx.messageDao.clearMessageKeyMaterial(msg.id)
+                    }
+                    PollingWorker.unregisterRepublishTask(msg.id)?.zeroSensitiveMemory()
+                    expiredIds.add(msg.id)
+                }
+            }
+        } finally {
+            pending.forEach {
+                it.ackRatchetKey?.zeroSensitiveMemory()
+                it.slotEdSeed?.zeroSensitiveMemory()
             }
         }
         if (expiredIds.isNotEmpty()) {
             ctx.onRepublishTaskUpdated?.invoke()
         }
         expiredIds
+    }
+
+    /** Key-material retention and sweep interval constants for [RepublishAndPollingCoordinator]. */
+    companion object {
+        /** Maximum window (48 hours) to retain `ackRatchetKey` awaiting read receipts for non-ephemeral messages. */
+        const val ACK_KEY_RETENTION_MS = 48L * 60L * 60L * 1000L
+
+        /** Minimum interval (5 minutes) between periodic key-material retention sweeps inside polling batches. */
+        const val KEY_MATERIAL_PURGE_INTERVAL_MS = 5L * 60L * 1000L
     }
 
     internal suspend fun publishDecoyPutSlots(count: Int) {
@@ -229,9 +329,14 @@ internal class RepublishAndPollingCoordinator(
     /** Returns the number of unacknowledged pending group control records. */
     fun getPendingGroupControlCount(): Int = ctx.pendingGroupControls.size
 
-    /** Clears all tracked pending group control records from memory. */
+    /** Clears and zeroes all tracked pending group control records from memory. */
     fun clearPendingGroupControls() {
-        ctx.pendingGroupControls.clear()
+        val iter = ctx.pendingGroupControls.entries.iterator()
+        while (iter.hasNext()) {
+            val entry = iter.next()
+            iter.remove()
+            entry.value.zeroSensitiveMemory()
+        }
     }
 
     /**
@@ -274,7 +379,7 @@ internal class RepublishAndPollingCoordinator(
                 expectedSeqNum = record.seqNum
             )
             if (isValid) {
-                PollingWorker.unregisterRepublishTask(record.taskId)
+                PollingWorker.unregisterRepublishTask(record.taskId)?.zeroSensitiveMemory()
                 ctx.pendingGroupControls.remove(record.taskId)
                 ctx.onRepublishTaskUpdated?.invoke()
 
@@ -289,7 +394,10 @@ internal class RepublishAndPollingCoordinator(
                         skipLocalStore = true,
                         recordTelemetry = true
                     )
-                } catch (_: Exception) {}
+                } catch (_: Exception) {
+                } finally {
+                    record.zeroSensitiveMemory()
+                }
                 acksFound++
             }
         }
@@ -311,45 +419,52 @@ internal class RepublishAndPollingCoordinator(
         if (candidates.isEmpty()) return@withContext controlAcks
 
         var acksFound = controlAcks
-        val pendingDelivery = candidates.filter { it.status == "PENDING_DELIVERY" || it.status == "SENT_DHT" }.takeLast(3)
-        val awaitingRead = candidates.filter { it.status == "DELIVERED" }.takeLast(2)
-        val checkBatch = (pendingDelivery + awaitingRead).distinctBy { it.id }
+        try {
+            val pendingDelivery = candidates.filter { it.status == "PENDING_DELIVERY" || it.status == "SENT_DHT" }.takeLast(3)
+            val awaitingRead = candidates.filter { it.status == "DELIVERED" }.takeLast(2)
+            val checkBatch = (pendingDelivery + awaitingRead).distinctBy { it.id }
 
-        val liveTimeoutMs = if (ctx.isLiveMainlineDht) 15_000L else 60_000L
-        val semaphore = Semaphore(3)
-        val fetched = coroutineScope {
-            checkBatch.map { msg ->
-                async {
-                    val targetAck = msg.ackTarget ?: return@async null
-                    val ratchetKey = msg.ackRatchetKey?.raw ?: return@async null
-                    val msgIdStr = "${msg.seqNum}"
-                    val isSelf = msg.contactId == ChatRepository.SELF_CONTACT_ID
-                    val ackItem = semaphore.withPermit {
-                        val ackSeed = CoverAckProtocol.deriveAckSeed(ratchetKey, msgIdStr)
-                        try {
-                            withTimeoutOrNull(liveTimeoutMs) {
-                                ctx.getCodedRecord(targetAck, ackSeed, skipLocalStore = isSelf)
+            val liveTimeoutMs = if (ctx.isLiveMainlineDht) 15_000L else 60_000L
+            val semaphore = Semaphore(3)
+            val fetched = coroutineScope {
+                checkBatch.map { msg ->
+                    async {
+                        val targetAck = msg.ackTarget ?: return@async null
+                        val ratchetKey = msg.ackRatchetKey?.raw ?: return@async null
+                        val msgIdStr = "${msg.seqNum}"
+                        val isSelf = msg.contactId == ChatRepository.SELF_CONTACT_ID
+                        val ackItem = semaphore.withPermit {
+                            val ackSeed = CoverAckProtocol.deriveAckSeed(ratchetKey, msgIdStr)
+                            try {
+                                withTimeoutOrNull(liveTimeoutMs) {
+                                    ctx.getCodedRecord(targetAck, ackSeed, skipLocalStore = isSelf)
+                                }
+                            } finally {
+                                ackSeed.fill(0)
                             }
-                        } finally {
-                            ackSeed.fill(0)
-                        }
-                    } ?: return@async null
-                    Triple(msg, ratchetKey, ackItem)
+                        } ?: return@async null
+                        Triple(msg, ratchetKey, ackItem)
+                    }
+                }.awaitAll()
+            }
+
+            for (entry in fetched) {
+                val (msg, ratchetKey, ackItem) = entry ?: continue
+                val parsedAck = CoverAckProtocol.parseAckPayload(
+                    ratchetKey = ratchetKey,
+                    frame = ackItem.v,
+                    expectedMessageId = "${msg.seqNum}",
+                    expectedSeqNum = msg.seqNum
+                ) ?: continue
+
+                if (applyParsedAckUpdate(msg, parsedAck)) {
+                    acksFound++
                 }
-            }.awaitAll()
-        }
-
-        for (entry in fetched) {
-            val (msg, ratchetKey, ackItem) = entry ?: continue
-            val parsedAck = CoverAckProtocol.parseAckPayload(
-                ratchetKey = ratchetKey,
-                frame = ackItem.v,
-                expectedMessageId = "${msg.seqNum}",
-                expectedSeqNum = msg.seqNum
-            ) ?: continue
-
-            if (applyParsedAckUpdate(msg, parsedAck)) {
-                acksFound++
+            }
+        } finally {
+            candidates.forEach {
+                it.ackRatchetKey?.zeroSensitiveMemory()
+                it.slotEdSeed?.zeroSensitiveMemory()
             }
         }
         acksFound
@@ -363,7 +478,7 @@ internal class RepublishAndPollingCoordinator(
         if (ctx.database == null) {
             ctx.outboundPoissonQueue.removeForMessageId(msg.id)
         }
-        PollingWorker.unregisterRepublishTask(msg.id)
+        PollingWorker.unregisterRepublishTask(msg.id)?.zeroSensitiveMemory()
         ctx.onRepublishTaskUpdated?.invoke()
 
         val slotTarget = msg.slotTarget
@@ -386,6 +501,13 @@ internal class RepublishAndPollingCoordinator(
                 throw e
             } catch (_: Exception) {}
         }
+        if (msg.rawEphemeralTtlSeconds == 0L) {
+            if (ctx.areReadReceiptsEnabled()) {
+                ctx.messageDao.clearSlotEdSeed(msg.id)
+            } else {
+                ctx.messageDao.clearMessageKeyMaterial(msg.id)
+            }
+        }
     }
 
     private suspend fun applyParsedAckUpdate(
@@ -405,7 +527,7 @@ internal class RepublishAndPollingCoordinator(
             if (ctx.database == null) {
                 ctx.outboundPoissonQueue.removeForMessageId(msg.id)
             }
-            PollingWorker.unregisterRepublishTask(msg.id)
+            PollingWorker.unregisterRepublishTask(msg.id)?.zeroSensitiveMemory()
             ctx.onRepublishTaskUpdated?.invoke()
 
             val slotTarget = msg.slotTarget
@@ -428,9 +550,19 @@ internal class RepublishAndPollingCoordinator(
                     throw e
                 } catch (_: Exception) {}
             }
+            if (msg.rawEphemeralTtlSeconds == 0L) {
+                if (primaryRead || !ctx.areReadReceiptsEnabled()) {
+                    ctx.messageDao.clearMessageKeyMaterial(msg.id)
+                } else {
+                    ctx.messageDao.clearSlotEdSeed(msg.id)
+                }
+            }
             changed = true
         } else if (primaryRead && msg.status != "READ") {
             ctx.messageDao.updateStatus(msg.id, "READ")
+            if (msg.rawEphemeralTtlSeconds == 0L) {
+                ctx.messageDao.clearMessageKeyMaterial(msg.id)
+            }
             changed = true
         }
 
@@ -438,14 +570,21 @@ internal class RepublishAndPollingCoordinator(
             val deliveredSeqs = parsedAck.extractDeliveredSequenceNumbers().toSet()
             if (deliveredSeqs.isNotEmpty()) {
                 val pending = ctx.messageDao.getPendingDeliveryMessagesForContact(msg.contactId)
-                for (candidate in pending) {
-                    if (candidate.id != msg.id &&
-                        candidate.seqNum in deliveredSeqs &&
-                        candidate.voiceBytes == null &&
-                        candidate.imageBytes == null
-                    ) {
-                        markOutgoingMessageDeliveredAndTombstone(candidate)
-                        changed = true
+                try {
+                    for (candidate in pending) {
+                        if (candidate.id != msg.id &&
+                            candidate.seqNum in deliveredSeqs &&
+                            candidate.voiceBytes == null &&
+                            candidate.imageBytes == null
+                        ) {
+                            markOutgoingMessageDeliveredAndTombstone(candidate)
+                            changed = true
+                        }
+                    }
+                } finally {
+                    pending.forEach {
+                        it.ackRatchetKey?.zeroSensitiveMemory()
+                        it.slotEdSeed?.zeroSensitiveMemory()
                     }
                 }
             }
@@ -455,12 +594,22 @@ internal class RepublishAndPollingCoordinator(
             val readSeqs = parsedAck.extractReadSequenceNumbers().toSet()
             if (readSeqs.isNotEmpty()) {
                 val awaiting = ctx.messageDao.getAwaitingAckOrReadMessagesForContact(msg.contactId)
-                for (candidate in awaiting) {
-                    if (candidate.seqNum in readSeqs && candidate.status != "READ") {
-                        ctx.messageDao.updateStatus(candidate.id, "READ")
-                        ctx.database?.dhtOutboxDao()?.deleteForMessage(candidate.id)
-                        PollingWorker.unregisterRepublishTask(candidate.id)
-                        changed = true
+                try {
+                    for (candidate in awaiting) {
+                        if (candidate.seqNum in readSeqs && candidate.status != "READ") {
+                            ctx.messageDao.updateStatus(candidate.id, "READ")
+                            if (candidate.rawEphemeralTtlSeconds == 0L) {
+                                ctx.messageDao.clearMessageKeyMaterial(candidate.id)
+                            }
+                            ctx.database?.dhtOutboxDao()?.deleteForMessage(candidate.id)
+                            PollingWorker.unregisterRepublishTask(candidate.id)?.zeroSensitiveMemory()
+                            changed = true
+                        }
+                    }
+                } finally {
+                    awaiting.forEach {
+                        it.ackRatchetKey?.zeroSensitiveMemory()
+                        it.slotEdSeed?.zeroSensitiveMemory()
                     }
                 }
             }
@@ -551,7 +700,7 @@ internal class RepublishAndPollingCoordinator(
                                     task.lastRepublishedTimestamp = System.currentTimeMillis()
                                     task.currentAttempts++
                                     if (task.currentAttempts >= task.maxRetries) {
-                                        PollingWorker.unregisterRepublishTask(task.messageId)
+                                        PollingWorker.unregisterRepublishTask(task.messageId)?.zeroSensitiveMemory()
                                         ctx.onRepublishTaskUpdated?.invoke()
                                     }
                                 }
@@ -571,7 +720,7 @@ internal class RepublishAndPollingCoordinator(
                 task.lastRepublishedTimestamp = republishNow
                 task.currentAttempts++
                 if (task.currentAttempts >= task.maxRetries) {
-                    PollingWorker.unregisterRepublishTask(task.messageId)
+                    PollingWorker.unregisterRepublishTask(task.messageId)?.zeroSensitiveMemory()
                     ctx.onRepublishTaskUpdated?.invoke()
                     break
                 }
@@ -1575,7 +1724,7 @@ internal class RepublishAndPollingCoordinator(
                     applyParsedAckUpdate(msg, parsedAck)
                 } else {
                     ctx.messageDao.updateStatus(messageId, if (parsedAck.isSeqRead(seqNumInt)) "READ" else "DELIVERED")
-                    PollingWorker.unregisterRepublishTask(messageId)
+                    PollingWorker.unregisterRepublishTask(messageId)?.zeroSensitiveMemory()
                     ctx.onRepublishTaskUpdated?.invoke()
                 }
                 return true
@@ -1604,7 +1753,7 @@ internal class RepublishAndPollingCoordinator(
                 expectedSeqNum = record.seqNum
             )
             if (isValid) {
-                PollingWorker.unregisterRepublishTask(record.taskId)
+                PollingWorker.unregisterRepublishTask(record.taskId)?.zeroSensitiveMemory()
                 ctx.pendingGroupControls.remove(record.taskId)
                 ctx.onRepublishTaskUpdated?.invoke()
                 ctx.researchTelemetry?.recordDeliveryAck(record.slotTarget)
@@ -1617,7 +1766,10 @@ internal class RepublishAndPollingCoordinator(
                         skipLocalStore = true,
                         recordTelemetry = true
                     )
-                } catch (_: Exception) {}
+                } catch (_: Exception) {
+                } finally {
+                    record.zeroSensitiveMemory()
+                }
                 return true
             }
             return false
@@ -1835,7 +1987,20 @@ internal class RepublishAndPollingCoordinator(
                 return@withContext false
             }
         }
+        val loadedSkippedKeys = mutableListOf<SkippedKeyEntity>()
+        val loadedPendingMsgs = mutableListOf<MessageEntity>()
         try {
+            val sweepNow = System.currentTimeMillis()
+            val lastSweep = lastKeyMaterialPurgeMs.get()
+            if (sweepNow - lastSweep >= KEY_MATERIAL_PURGE_INTERVAL_MS &&
+                lastKeyMaterialPurgeMs.compareAndSet(lastSweep, sweepNow)
+            ) {
+                try {
+                    purgeStaleKeyMaterial(sweepNow)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {}
+            }
             val tasks = mutableListOf<PollTask>()
             val attachmentTasks = mutableListOf<PollTask>()
             val attachmentBudget = maxOf(1, batchSize / 4)
@@ -1862,6 +2027,7 @@ internal class RepublishAndPollingCoordinator(
                 val isFocusedContact = (contact.id == focusContactId) || (contact.id in focusedMemberContactIds)
 
                 val skipped = ctx.skippedKeyDao?.getSkippedKeysForContact(contact.id) ?: emptyList()
+                loadedSkippedKeys.addAll(skipped)
                 for (sk in skipped) {
                     tasks.add(
                         SkippedKeyPollTask(
@@ -2030,6 +2196,7 @@ internal class RepublishAndPollingCoordinator(
             } else {
                 ctx.messageDao.getAllAwaitingAckOrReadMessages()
             }
+            loadedPendingMsgs.addAll(pendingMsgs)
             for (msg in pendingMsgs) {
                 val targetAck = msg.ackTarget ?: continue
                 val ratchetKey = msg.ackRatchetKey?.raw ?: continue
@@ -2334,6 +2501,11 @@ internal class RepublishAndPollingCoordinator(
 
             anyReceived
         } finally {
+            loadedSkippedKeys.forEach { it.destroy() }
+            loadedPendingMsgs.forEach {
+                it.ackRatchetKey?.zeroSensitiveMemory()
+                it.slotEdSeed?.zeroSensitiveMemory()
+            }
             ctx.isPollingBatch.set(false)
         }
     }

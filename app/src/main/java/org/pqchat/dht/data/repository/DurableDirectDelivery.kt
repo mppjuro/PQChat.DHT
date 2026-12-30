@@ -323,13 +323,16 @@ internal class DurableDirectDelivery(private val ctx: ChatRepositoryContext) {
                                 ByteBuffer.wrap(data).int
                             }
                             val pair = Ed25519Engine.generateKeyPairFromSeed(head.rawBaseEdSeed)
-                            pair.seed.fill(0)
-                            persistIncomingVoice(
-                                contactId, start, Ed25519Engine.computeTarget(pair.publicKey),
-                                head.rawBaseMsgKey, head.rawBaseEdSeed, head.ackNum, head.timestampUTC,
-                                voice, clip.array(), duration,
-                                selectiveAck = CoverAckProtocol.buildSelectiveAckWindow(bitmap)
-                            )
+                            try {
+                                persistIncomingVoice(
+                                    contactId, start, Ed25519Engine.computeTarget(pair.publicKey),
+                                    head.rawBaseMsgKey, head.rawBaseEdSeed, head.ackNum, head.timestampUTC,
+                                    voice, clip.array(), duration,
+                                    selectiveAck = CoverAckProtocol.buildSelectiveAckWindow(bitmap)
+                                )
+                            } finally {
+                                pair.seed.fill(0)
+                            }
                             deliveredDuration = duration
                             ctx.chunkDao.deleteChunks(transferId)
                             ctx.chunkDao.deletePendingTransfer(transferId)
@@ -492,23 +495,25 @@ internal class DurableDirectDelivery(private val ctx: ChatRepositoryContext) {
         selectiveAck: Pair<Int, Long>? = null
     ) {
         val now = System.currentTimeMillis()
-        val seed = CoverAckProtocol.deriveAckSeed(key, counter.toString())
-        val payload = CoverAckProtocol.createAckPayload(
-            ratchetKey = key,
-            messageId = counter.toString(),
-            seqNum = counter,
-            selectiveAckBaseSeq = selectiveAck?.first,
-            selectiveAckBitmap = selectiveAck?.second ?: 0L
-        )
+        var seed: ByteArray? = null
+        var payload: ByteArray? = null
         try {
+            val ackSeed = CoverAckProtocol.deriveAckSeed(key, counter.toString()).also { seed = it }
+            val ackPayload = CoverAckProtocol.createAckPayload(
+                ratchetKey = key,
+                messageId = counter.toString(),
+                seqNum = counter,
+                selectiveAckBaseSeq = selectiveAck?.first,
+                selectiveAckBitmap = selectiveAck?.second ?: 0L
+            ).also { payload = it }
             checkNotNull(ctx.database).dhtOutboxDao().insertAll(
                 ctx.buildCodedOutboxRecords(
                     baseId = "direct-ack/$contactId/$counter",
                     messageId = id,
                     target = target,
-                    frame = payload,
+                    frame = ackPayload,
                     seq = DhtClient.DEFAULT_MUTABLE_SEQ,
-                    seed = seed,
+                    seed = ackSeed,
                     packetClass = PacketClass.BACKGROUND_COVER.name,
                     nextAttemptAt = now,
                     deadline = now + DELIVERY_WINDOW_MS,
@@ -516,8 +521,8 @@ internal class DurableDirectDelivery(private val ctx: ChatRepositoryContext) {
                 )
             )
         } finally {
-            seed.fill(0)
-            payload.fill(0)
+            seed?.fill(0)
+            payload?.fill(0)
         }
     }
 

@@ -44,6 +44,11 @@ object MLKemEngine {
          */
         val privateKey: ByteArray
     ) {
+        /** Zeroes the private decapsulation key bytes in memory. */
+        fun wipe() {
+            privateKey.fill(0)
+        }
+
         /**
          * Compares two [KeyPair] instances by byte-array content equality of [publicKey] and [privateKey].
          */
@@ -76,6 +81,11 @@ object MLKemEngine {
          */
         val ciphertext: ByteArray    // 768 bytes
     ) {
+        /** Zeroes the derived shared secret bytes in memory. */
+        fun wipe() {
+            sharedSecret.fill(0)
+        }
+
         /**
          * Compares two [EncapsulationResult] instances by byte-array content equality.
          */
@@ -110,8 +120,13 @@ object MLKemEngine {
         val pkBytes = pub.encoded
         val skBytes = priv.encoded
 
-        require(pkBytes.size == PUBLIC_KEY_SIZE) {
-            "ML-KEM-512 public key size mismatch: ${pkBytes.size}, expected $PUBLIC_KEY_SIZE"
+        try {
+            require(pkBytes.size == PUBLIC_KEY_SIZE) {
+                "ML-KEM-512 public key size mismatch: ${pkBytes.size}, expected $PUBLIC_KEY_SIZE"
+            }
+        } catch (t: Throwable) {
+            skBytes.fill(0)
+            throw t
         }
 
         return KeyPair(pkBytes, skBytes)
@@ -136,8 +151,13 @@ object MLKemEngine {
         val sharedSecret = secEnc.secret
         val ciphertext = secEnc.encapsulation
 
-        require(sharedSecret.size == SHARED_SECRET_SIZE) { "Invalid shared secret size" }
-        require(ciphertext.size == CIPHERTEXT_SIZE) { "Invalid ciphertext size: ${ciphertext.size}, expected $CIPHERTEXT_SIZE" }
+        try {
+            require(sharedSecret.size == SHARED_SECRET_SIZE) { "Invalid shared secret size" }
+            require(ciphertext.size == CIPHERTEXT_SIZE) { "Invalid ciphertext size: ${ciphertext.size}, expected $CIPHERTEXT_SIZE" }
+        } catch (t: Throwable) {
+            sharedSecret.fill(0)
+            throw t
+        }
 
         return EncapsulationResult(sharedSecret, ciphertext)
     }
@@ -155,7 +175,12 @@ object MLKemEngine {
         val kemExt = MLKEMExtractor(privParams)
         val secret = kemExt.extractSecret(ciphertext)
 
-        require(secret.size == SHARED_SECRET_SIZE) { "Invalid shared secret size" }
+        try {
+            require(secret.size == SHARED_SECRET_SIZE) { "Invalid shared secret size" }
+        } catch (t: Throwable) {
+            secret.fill(0)
+            throw t
+        }
         return secret
     }
 

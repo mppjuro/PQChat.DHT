@@ -217,6 +217,10 @@ interface DhtOutboxDao {
     @Query("DELETE FROM dht_outbox WHERE messageId = :messageId")
     suspend fun deleteForMessage(messageId: Long)
 
+    /** Deletes all outbox records whose primary-key `id` matches the SQL LIKE pattern `idPrefix`. */
+    @Query("DELETE FROM dht_outbox WHERE id LIKE :idPrefix")
+    suspend fun deleteByIdPrefix(idPrefix: String)
+
     /** Removes outbox records whose `deadline` has passed or whose `remainingAttempts` is exhausted at `now`. */
     @Query("DELETE FROM dht_outbox WHERE deadline <= :now OR remainingAttempts <= 0")
     suspend fun purgeUnavailable(now: Long)
