@@ -17,13 +17,13 @@ import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Tests for NIST FIPS 203 ML-KEM-512 Known Answer Tests (KAT),
+ * Tests for NIST FIPS 203 ML-KEM-512 deterministic reproducibility,
  * Hybrid KEM (X25519 + ML-KEM), and IV/Key uniqueness verification.
  */
 class MlKemKatAndUniquenessTest {
 
     @Test
-    fun testMlKem512KnownAnswerTestDeterministicKeyGenAndEncaps() {
+    fun testMlKem512DeterministicKeyGenAndEncaps() {
         // Deterministic seeds for ML-KEM-512 (FIPS 203 Section 6.1/6.2)
         // d: 32 bytes seed for matrix generation and error sampling
         // z: 32 bytes seed for implicit rejection key

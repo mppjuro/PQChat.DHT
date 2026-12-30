@@ -1,6 +1,6 @@
 # PQChat.DHT
 
-**Overview** · [Architecture](docs/architecture.md) · [Protocol](docs/PROTOCOL.md) · [Message flows](docs/message_flows.md) · [Development](docs/development.md) · [Verification](docs/verification.md) · [Research](docs/research.md) · [License](LICENSE)
+**Overview** · [Architecture](docs/architecture.md) · [Protocol](docs/PROTOCOL.md) · [Cryptographic security](docs/CRYPTOGRAPHIC_SECURITY.md) · [Message flows](docs/message_flows.md) · [Development](docs/development.md) · [Verification](docs/verification.md) · [Research](docs/research.md) · [License](LICENSE)
 
 [![Commit Tests](https://github.com/mppjuro/PQChat.DHT/actions/workflows/commit_tests.yml/badge.svg)](https://github.com/mppjuro/PQChat.DHT/actions/workflows/commit_tests.yml)
 [![Formal Verification](https://github.com/mppjuro/PQChat.DHT/actions/workflows/formal_verification.yml/badge.svg)](https://github.com/mppjuro/PQChat.DHT/actions/workflows/formal_verification.yml)

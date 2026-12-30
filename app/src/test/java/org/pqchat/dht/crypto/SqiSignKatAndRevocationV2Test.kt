@@ -416,6 +416,24 @@ class SqiSignKatAndRevocationV2Test {
         assertNotNull(respPayload.keyConfirmationTag)
         assertEquals(32, respPayload.keyConfirmationTag!!.size)
 
+        assertEquals(900, offerFrame.size)
+        assertEquals(900, respFrame.size)
+        assertArrayEquals(pendingOffer.pkNew, offerPayload.hybridPublicKey)
+        assertEquals(832, offerPayload.hybridPublicKey.size)
+        assertEquals(800, respPayload.hybridCiphertext.size)
+        val originalKey = pendingOffer.skNew.copyOf()
+        try {
+            assertThrows(IllegalArgumentException::class.java) {
+                RekeyCoordinator.processResponse(respPayload.copy(rekeyEpoch = 4L), pendingOffer)
+            }
+            assertThrows(SecurityException::class.java) {
+                RekeyCoordinator.processResponse(respPayload.copy(keyConfirmationTag = ByteArray(31)), pendingOffer)
+            }
+            assertArrayEquals(originalKey, pendingOffer.skNew)
+        } finally {
+            originalKey.fill(0)
+        }
+
         // Missing confirmation tag rejected; pendingOffer.skNew remains intact
         val stripped = respPayload.copy(keyConfirmationTag = null)
         assertThrows(SecurityException::class.java) { RekeyCoordinator.processResponse(stripped, pendingOffer) }

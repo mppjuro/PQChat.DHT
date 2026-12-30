@@ -1,6 +1,6 @@
 # Threat Model and Anonymity Analysis (Traffic Correlation & Threat Model)
 
-[Overview](../README.md) · [Architecture](architecture.md) · [Protocol](PROTOCOL.md) · [Research](research.md)
+[Overview](../README.md) · [Architecture](architecture.md) · [Protocol](PROTOCOL.md) · [Cryptographic security](CRYPTOGRAPHIC_SECURITY.md) · [Research](research.md)
 
 This document constitutes the formal threat model for the **PQChat.DHT** mobile messenger, focusing specifically on time-address correlation vectors, lookahead window pre-polling (*Lookahead Window*), decoy query distinguishability (*Decoy GETs*), multi-session statistical disclosure attacks (*Statistical Disclosure / Intersection Attack*), and Sybil/Eclipse attacks in the public **BitTorrent Mainline DHT (BEP 44)** network.
 
@@ -393,9 +393,9 @@ To protect user data from local attacks (physical extraction, on-device spyware,
 
 ### 7.1. Room Encryption Architecture: V2 Row/Column Binding and Swap Attack Mitigation
 
-Room schema **22**, with **15 entities**, applies authenticated encryption to sensitive fields. The per-contact SQIsign key table uses the same row-bound storage scheme.
+Room schema **24**, with **18 entities**, applies authenticated encryption to sensitive fields. The per-contact SQIsign key table uses the same row-bound storage scheme.
 1. **Encrypted Sensitive Payloads, Metadata, and Keys (Zero Sensitive Plaintext at Rest):**
-   - All sensitive columns are wrapped in `EncryptedBlob`, `EncryptedText`, or `EncryptedLong` and encrypted under the hardware AES-256-GCM master key from **Android Keystore**:
+   - All sensitive columns are wrapped in `EncryptedBlob`, `EncryptedText`, or `EncryptedLong` and encrypted under the AES-256-GCM master key from **Android Keystore**:
      - `contacts` (`ContactEntity`): `name`, `chainKeyOut`, `chainKeyIn`, `sas`, `fingerprint`, `resyncRootKeyOut`, `resyncRootKeyIn`.
      - `messages` (`MessageEntity`, row ID `${contactId}_${seqEpoch}_${seqNum}_${isOutgoing}`): `textContent`, `imageBytes`, `ackRatchetKey`, `slotEdSeed`, `senderMemberId`, `senderName`, `ephemeralTtlSeconds`, `expiresAtTimestamp`, `reaction`, `voiceBytes`, `replyToSeqEpoch`, `replyToSeqNum`.
      - `skipped_keys` (`SkippedKeyEntity`): `msgKey`, `edPrivateKeySeed`.
@@ -416,7 +416,7 @@ Room schema **22**, with **15 entities**, applies authenticated encryption to se
    - Only non-secret relational/routing and SQLite indexing fields remain plaintext: primary/foreign keys (`id`, `contactId`, `groupId`, `memberId`, `pollId`, `transferId`, `backupContactId`), timestamps & delivery state (`timestamp`, `lastActive`, `createdAt`, `expiresAt`, `status`, `retryCount`, `lastAttemptTimestamp`), sequence/bitmap state (`seqEpoch`, `seqNum`, `ackNum`, `counterOut`, `counterIn`, `rekeyEpoch`, `receivedBitmapBase`, `receivedBitmap`, `isInitiator`, `isVerified`, `isOutgoing`, `isActive`, `isMultiChoice`, `isClosed`, `voiceDurationMs`), ephemeral public DHT routing metadata (`slotTarget`, `ackTarget`, `dht_node_cache`, `dht_outbox` scheduling columns, `attachment_budgets`, `pkNew`), and `PendingRekeyOfferEntity.pkNew`.
    - **Architectural Rationale:**
      - *Query and Indexing Requirements:* SQLite B-trees require plaintext keys and ordering timestamps (`ORDER BY timestamp ASC/DESC`) for efficient pagination and composite queries `(contactId, seqEpoch, seqNum)`, while random-IV AEAD (`MAGIC_ROW_BOUND_V2`) protects contact names, group/member names, SAS codes, fingerprints, ephemeral TTLs, reactions, replies, polls, and message contents without deterministic encryption leakage.
-     - *Elimination of Native C/C++ Libraries:* Full page-level database encryption (e.g., SQLCipher) requires bundling compiled native binaries (`.so`), which violates the core architectural rule of the project (`AGENTS.md §1`: 100% pure Kotlin, zero C++/JNI).
+     - *Implementation boundary:* Kotlin/JVM code handles protocol cryptography and Room field encryption via Bouncy Castle, JCA and Android Keystore. There is no SQLCipher database or app-specific cryptographic JNI layer. Hardware backing depends on the device. The build extracts two native networking executables, `libtor.so` and `liblyrebird.so`. AndroidX dependencies can package additional native code for graphics, storage and camera support. Platform providers may also use native implementations.
    - **Residual Risk Assessment:**
      - Metadata exposure under root/offline flash extraction is strictly limited to opaque contact/group UUIDs, message counts, sequence numbers, and timestamps; **contact names, group names, SAS codes, fingerprints, ephemeral TTLs, reactions, poll questions/votes, message plaintexts, and all session keys remain encrypted under `MAGIC_ROW_BOUND_V2`**.
      - `slotTarget` and `ackTarget` are derived per message. DHT values are temporary and can be evicted at different times by different peers. An observer can retain a separate history of previously seen targets.

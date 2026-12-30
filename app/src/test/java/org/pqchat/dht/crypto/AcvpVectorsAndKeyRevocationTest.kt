@@ -18,6 +18,7 @@ import java.security.KeyFactory
 import java.security.spec.NamedParameterSpec
 import java.security.spec.XECPrivateKeySpec
 import java.security.spec.XECPublicKeySpec
+import java.util.Properties
 import javax.crypto.KeyAgreement
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
@@ -99,47 +100,76 @@ class AcvpVectorsAndKeyRevocationTest {
         assertArrayEquals("RFC 7748 shared secret mismatch (JDK B->A)", sharedExpected, jdkSharedBA)
     }
 
+    private val vectors = Properties().apply {
+        checkNotNull(AcvpVectorsAndKeyRevocationTest::class.java.getResourceAsStream("/kat.properties")).use { load(it) }
+    }
+
+    private fun vector(name: String): ByteArray = hexToBytes(vectors.getProperty(name))
+
     @Test
     fun `NIST ACVP FIPS 203 ML-KEM-512 deterministic vectors match byte-for-byte`() {
-        // Independent NIST ACVP FIPS 203 ML-KEM-512 test case 1 seeds (d, z, m)
-        val d = hexToBytes("6dbbc4375136df3b07f7c70e639e223e177e7fd53b161b3f4d57791794f12624")
-        val z = hexToBytes("e689c0199911583f3c42950b5e579f3a3b7d1a5e1c3f8a92b4c6d8e0f1a2b3c4")
-        val m = hexToBytes("1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef")
-
         val kg = MLKEMKeyPairGenerator()
-        kg.init(MLKEMKeyGenerationParameters(FixedSecureRandom(arrayOf(d, z)), MLKEMParameters.ml_kem_512))
-        val kp = kg.generateKeyPair()
-        val ek = (kp.public as MLKEMPublicKeyParameters).encoded
-        val dk = (kp.private as MLKEMPrivateKeyParameters).encoded
+        val random = FixedSecureRandom(arrayOf(vector("keygen.d"), vector("keygen.z")))
+        kg.init(MLKEMKeyGenerationParameters(random, MLKEMParameters.ml_kem_512))
+        val pair = kg.generateKeyPair()
+        assertArrayEquals(vector("keygen.ek"), (pair.public as MLKEMPublicKeyParameters).encoded)
+        assertArrayEquals(vector("keygen.dk"), (pair.private as MLKEMPrivateKeyParameters).encoded)
 
-        assertEquals(800, ek.size)
-        assertEquals(1632, dk.size)
+        // ACVP uses a separate key pair for the encapsulation example.
+        val pk = MLKEMPublicKeyParameters(MLKEMParameters.ml_kem_512, vector("encap.ek"))
+        val result = MLKEMGenerator.internalGenerateEncapsulated(pk, vector("encap.m"))
+        assertArrayEquals(vector("encap.c"), result.encapsulation)
+        assertArrayEquals(vector("encap.k"), result.secret)
+        for (case in listOf("encap", "reject")) {
+            val actual = MLKemEngine.decapsulate(vector("$case.dk"), vector("$case.c"))
+            assertArrayEquals(vector("$case.k"), actual)
+        }
+        for (size in listOf(767, 769)) {
+            assertThrows(IllegalArgumentException::class.java) {
+                MLKemEngine.decapsulate(vector("encap.dk"), vector("encap.c").copyOf(size))
+            }
+        }
+    }
 
-        // Encapsulate deterministically with FIPS 203 internal randomness m
-        val enc = MLKEMGenerator.internalGenerateEncapsulated(kp.public as MLKEMPublicKeyParameters, m)
-        assertEquals(768, enc.encapsulation.size)
-        assertEquals(32, enc.secret.size)
+    @Test
+    fun `RFC 7748 section 5_2 one X25519 iteration`() {
+        val base = ByteArray(32).apply { this[0] = 9 }
+        val expected = hexToBytes("422c8e7a6227d7bca1350b3e2bb7279f7897b87bb6854b783c60e80311ae3079")
+        assertArrayEquals(expected, jdkSunEcX25519(base, base))
+        val actual = ByteArray(32)
+        val agreement = X25519Agreement()
+        agreement.init(X25519PrivateKeyParameters(base, 0))
+        agreement.calculateAgreement(X25519PublicKeyParameters(base, 0), actual, 0)
+        assertArrayEquals(expected, actual)
+    }
 
-        // Verify exact byte-for-byte reproducibility & decapsulation via MLKemEngine
-        val decSecret = MLKemEngine.decapsulate(dk, enc.encapsulation)
-        assertArrayEquals("ML-KEM-512 decapsulation must match encapsulated shared secret byte-for-byte", enc.secret, decSecret)
+    @Test
+    fun `RFC 8032 section 7_1 Ed25519 test 1 and malformed encodings`() {
+        val seed = hexToBytes("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+        val pk = hexToBytes("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+        val signature = hexToBytes(
+            "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155" +
+                "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+        )
+        val empty = byteArrayOf()
+        assertArrayEquals(pk, Ed25519Engine.generateKeyPairFromSeed(seed).publicKey)
+        assertArrayEquals(signature, Ed25519Engine.sign(seed, empty))
+        assertTrue(Ed25519Engine.verify(pk, empty, signature))
+        assertFalse(Ed25519Engine.verify(pk, byteArrayOf(1), signature))
+        assertFalse(Ed25519Engine.verify(pk.copyOf(31), empty, signature))
+        assertFalse(Ed25519Engine.verify(pk, empty, signature.copyOf(65)))
+    }
 
-        // Verify FIPS 203 implicit rejection on single-bit ciphertext corruption
-        val badCt = enc.encapsulation.copyOf()
-        badCt[0] = (badCt[0].toInt() xor 0x01).toByte()
-        val rejectedSecret = MLKemEngine.decapsulate(dk, badCt)
-        assertEquals(32, rejectedSecret.size)
-        assertFalse("Corrupted ciphertext must trigger FIPS 203 implicit rejection", enc.secret.contentEquals(rejectedSecret))
-
-        // Repeat KeyGen + Encap with identical ACVP seeds and assert byte-for-byte equality
-        val kg2 = MLKEMKeyPairGenerator()
-        kg2.init(MLKEMKeyGenerationParameters(FixedSecureRandom(arrayOf(d, z)), MLKEMParameters.ml_kem_512))
-        val kp2 = kg2.generateKeyPair()
-        assertArrayEquals(ek, (kp2.public as MLKEMPublicKeyParameters).encoded)
-        assertArrayEquals(dk, (kp2.private as MLKEMPrivateKeyParameters).encoded)
-        val enc2 = MLKEMGenerator.internalGenerateEncapsulated(kp2.public as MLKEMPublicKeyParameters, m)
-        assertArrayEquals(enc.encapsulation, enc2.encapsulation)
-        assertArrayEquals(enc.secret, enc2.secret)
+    @Test
+    fun `Wycheproof HKDF SHA512 case 23 spans two blocks with empty salt`() {
+        val expected = vector("hkdf.okm")
+        for (salt in listOf(null, byteArrayOf())) {
+            val actual = HkdfSha512.derive(salt, vector("hkdf.ikm"), vector("hkdf.info"), 80)
+            assertArrayEquals(expected, actual)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            HkdfSha512.expand(ByteArray(64), byteArrayOf(), 255 * 64 + 1)
+        }
     }
 
     @Test
