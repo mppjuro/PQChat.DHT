@@ -233,7 +233,9 @@ class ErasureCodingEngine:
     #: Primitive polynomial matching ``ErasureCodingEngine.kt`` (x^8 + x^4 + x^3 + x^2 + 1).
     _PRIMITIVE_POLYNOMIAL: int = 0x11D
 
+    #: Precomputed GF(256) discrete logarithm lookup table.
     _LOG: List[int] = [0] * _FIELD_SIZE
+    #: Precomputed GF(256) antilogarithm (exponential) lookup table.
     _EXP: List[int] = [0] * (_FIELD_ORDER * 2)
 
     @classmethod
