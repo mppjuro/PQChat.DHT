@@ -2,10 +2,12 @@
 """
 Dynamic ProVerif Lemma Verifier & Traceability Report Generator.
 
-Parses live ProVerif output per model, verifies security lemmas, authentication
-reachability sanity checks, and negative control-model falsification, and maps
-every formal result to its corresponding Kotlin function(s), JVM unit test(s),
-observer assumptions, and empirical timing experiments.
+Parses live ProVerif output per model in fail-closed mode, enforces complete
+model coverage, rejects unrecognized RESULT lines and ProVerif syntax/type/fatal
+errors, verifies security lemmas, authentication reachability sanity checks, and
+negative control-model falsification, and maps every formal result to its
+corresponding Kotlin function(s), JVM unit test(s), observer assumptions, and
+empirical timing experiments.
 """
 
 from __future__ import annotations
@@ -15,7 +17,7 @@ import json
 import os
 import re
 import sys
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 
 #: Traceability metadata mapping each ProVerif model filename to its Kotlin functions, JVM tests, and scope.
@@ -42,7 +44,10 @@ MODEL_TRACEABILITY: Dict[str, Dict[str, Any]] = {
             "SqiSignKatAndRevocationV2Test",
             "KeyRevocationV2PersistenceAndRsTest",
         ],
-        "observer_assumptions": "Active Dolev-Yao network adversary on public DHT; out-of-band SAS and Bob<->Charlie QR channels; symbolic timing abstraction.",
+        "observer_assumptions": (
+            "Active Dolev-Yao network adversary on public DHT; out-of-band SAS and Bob<->Charlie QR channels; "
+            "symbolic timing abstraction."
+        ),
         "timing_experiment": "docs/measurements/blinded_private_dht_experiment.md",
     },
     "pqchat_secrecy.pv": {
@@ -71,24 +76,29 @@ MODEL_TRACEABILITY: Dict[str, Dict[str, Any]] = {
             "HybridKemEngine.kt::encapsulate/decapsulate/buildCombinerInfo",
         ],
         "jvm_tests": ["ChatRepositoryRekeyIntegrationTest", "SqiSignKatAndRevocationV2Test"],
-        "observer_assumptions": "Adversary compromised prior ratchet state but cannot forge fresh ephemeral X25519+ML-KEM-512 randomness.",
+        "observer_assumptions": (
+            "Adversary compromised prior ratchet state but cannot forge fresh ephemeral X25519+ML-KEM-512 randomness."
+        ),
         "timing_experiment": "docs/measurements/blinded_private_dht_experiment.md",
     },
     "pqchat_replay.pv": {
-        "title": "Anti-Replay Injective Agreement",
+        "title": "Anti-Replay Injective Agreement, Selective PQSA ACK & Epoch Consistency",
         "kotlin_functions": [
             "SlidingWindowBitmap.kt::markReceived",
             "Bep44MutableStorage.kt::updateHighestVerifiedSeq",
+            "CoverAckProtocol.kt::createAckPayload/parseAckPayload",
         ],
-        "jvm_tests": ["ChunkTransferResumptionTest", "AdversarialDhtSecurityTest"],
-        "observer_assumptions": "Active Dolev-Yao adversary replaying or reordering BEP-44 records.",
+        "jvm_tests": ["ChunkTransferResumptionTest", "AdversarialDhtSecurityTest", "CoverTrafficAckTest"],
+        "observer_assumptions": (
+            "Active Dolev-Yao adversary replaying or reordering BEP-44 records across lookahead gaps and epochs."
+        ),
         "timing_experiment": "docs/measurements/blinded_private_dht_experiment.md",
     },
     "pqchat_unlinkability.pv": {
-        "title": "Target Unlinkability & 900B Real/Cover/Blind-Republish/Tombstone Indistinguishability",
+        "title": "Target Unlinkability, Multi-Op Slot Lifecycle & Group/Real/Cover/Republish/Tombstone Equivalence",
         "kotlin_functions": [
-            "RatchetChain.kt::deriveSlot",
-            "BinaryFrameCodec.kt::packAeadFrame/createTombstonePayload",
+            "RatchetChain.kt::deriveSlot/deriveGroupRecipientSlot",
+            "BinaryFrameCodec.kt::packAeadFrame/createTombstonePayload/packGroupAeadFrame",
             "BlindRepublishPool.kt::verifyAndAdd/sampleRandomEntry",
         ],
         "jvm_tests": [
@@ -96,23 +106,27 @@ MODEL_TRACEABILITY: Dict[str, Dict[str, Any]] = {
             "CoverTrafficAckTest",
             "RepublishAndKeepaliveTest",
             "AdversarialDhtSecurityTest",
+            "GroupChatCryptoTest",
         ],
         "observer_assumptions": (
-            "Symbolic Dolev-Yao equivalence over 900B BEP-44 packets (real, cover, Blind Republish, tombstone) "
-            "and SHA-1(pk_i) targets only; wall-clock timing, burstiness, and Doze window alignment are evaluated "
-            "empirically in docs/measurements/blinded_private_dht_experiment.md."
+            "Symbolic Dolev-Yao equivalence over 900B BEP-44 packets (real, cover, Blind Republish, tombstone, "
+            "publish->republish->tombstone lifecycle, and group sender slots) and SHA-1(pk_i) targets only; "
+            "wall-clock timing, burstiness, and Doze window alignment are evaluated empirically in "
+            "docs/measurements/blinded_private_dht_experiment.md."
         ),
         "timing_experiment": "docs/measurements/blinded_private_dht_experiment.md",
     },
     "pqchat_group_protocol.pv": {
-        "title": "Group Chat Protocol (0x06), AAD Binding & Key Rotation",
+        "title": "Group Chat Protocol (0x06), Epoch-Bound AAD, Post-Leave Membership & Key Rotation",
         "kotlin_functions": [
             "BinaryFrameCodec.kt::packGroupAeadFrame",
             "RatchetChain.kt::deriveGroupRecipientSlot",
             "GroupChatRepository.kt::rotateGroupSenderKey",
         ],
         "jvm_tests": ["ThreeNodeGroupTest", "GroupChatRepositoryTest", "GroupChatCryptoTest"],
-        "observer_assumptions": "Active DHT adversary plus revoked/departed group member after epoch rotation.",
+        "observer_assumptions": (
+            "Active DHT adversary plus revoked/departed group member after epoch rotation and membership exclusion."
+        ),
         "timing_experiment": "docs/measurements/blinded_private_dht_experiment.md",
     },
     "pqchat_duress_wipe.pv": {
@@ -137,7 +151,10 @@ MODEL_TRACEABILITY: Dict[str, Dict[str, Any]] = {
             "AdversarialDhtSecurityTest",
             "ThreeNodeGroupTest",
         ],
-        "observer_assumptions": "Active Dolev-Yao adversary on public DHT channel; includes reachability sanity queries proving authentication events are reachable.",
+        "observer_assumptions": (
+            "Active Dolev-Yao adversary on public DHT channel; includes reachability sanity queries proving "
+            "authentication events are reachable."
+        ),
         "timing_experiment": "docs/measurements/blinded_private_dht_experiment.md",
     },
     "pqchat_control_weakened_assumption.pv": {
@@ -147,8 +164,33 @@ MODEL_TRACEABILITY: Dict[str, Dict[str, Any]] = {
             "dht_retention_cli.py::verify_bep44_probe_response",
         ],
         "jvm_tests": ["AdversarialDhtSecurityTest", "tests/test_dht_retention_cli.py"],
-        "observer_assumptions": "Control check: deliberately drops pk == expected_pk; ProVerif MUST falsify authentication to prove model non-vacuity.",
+        "observer_assumptions": (
+            "Control check: deliberately drops pk == expected_pk; ProVerif MUST falsify authentication to prove "
+            "model non-vacuity."
+        ),
         "timing_experiment": "N/A (control falsification model)",
+    },
+    "pqchat_ecc_broken.pv": {
+        "title": "Broken-ECC Post-Quantum Security (Leaked X25519 + Ed25519, ML-KEM-512 & Hybrid Revocation)",
+        "kotlin_functions": [
+            "HybridKemEngine.kt::encapsulate/decapsulate/buildCombinerInfo",
+            "RekeyCoordinator.kt::createRekeyOffer/processOfferAndCreateResponse/processResponse",
+            "BinaryFrameCodec.kt::encodeKeyRevocationV2/verifyKeyRevocationSignature",
+            "KeyRevocationManager.kt::registerHybridRecoveryBinding/completePendingEpochTransition",
+        ],
+        "jvm_tests": [
+            "CryptoEngineTest",
+            "MlKemKatAndUniquenessTest",
+            "ChatRepositoryRekeyIntegrationTest",
+            "SqiSignKatAndRevocationV2Test",
+            "KeyRevocationV2PersistenceAndRsTest",
+        ],
+        "observer_assumptions": (
+            "Quantum adversary (Shor/HNDL) leaks all classical X25519 (handshake/rekey) and Ed25519 (BEP-44 slot "
+            "and revocation) private keys onto public channel; relies on ML-KEM-512 + AES-256-GCM + SQIsign Level III "
+            "(experimental NIST Round 3 candidate). Outer BEP-44 availability/DoS is excluded."
+        ),
+        "timing_experiment": "docs/measurements/blinded_private_dht_experiment.md",
     },
 }
 
@@ -166,19 +208,125 @@ REQUIRED_LEMMA_PATTERNS: Dict[str, List[str]] = {
         "AliceIssuedHybridRevocation",
         "BobAcceptedHybridRevocation",
     ],
+    "pqchat_secrecy.pv": [
+        "secret_chain_A2B",
+        "secret_chain_B2A",
+        "secret_msg_A2B",
+        "secret_msg_B2A",
+        "AliceFinished",
+    ],
+    "pqchat_forward_secrecy.pv": [
+        "secret_msg_0",
+        "secret_msg_1",
+    ],
     "pqchat_post_compromise.pv": [
+        "secret_new_chain_key",
+        "secret_msg_post_rekey",
         "AliceAcceptedRekey",
         "BobConfirmedRekey",
+        "not event(AliceAcceptedRekey(",
+    ],
+    "pqchat_replay.pv": [
+        "HandshakeAccepted",
+        "MessageAccepted",
+        "AliceConfirmedDelivered",
+        "AliceFalseConfirmedSkippedSlot",
+        "BobAcceptedEpochMsg",
+        "OldEpochAcceptedInNewEpoch",
+        "not event(AliceConfirmedDelivered(",
+        "not event(BobAcceptedEpochMsg(",
     ],
     "pqchat_unlinkability.pv": [
         "Observational equivalence",
     ],
+    "pqchat_group_protocol.pv": [
+        "secret_sender_group_chain_key",
+        "BobRecvGroupMsg",
+        "secret_group_msg_pre_leave",
+        "secret_group_msg_post_leave",
+        "CharlieRecvGroupMsgEpoch2",
+        "DepartedMemberMsgAccepted",
+        "not event(BobRecvGroupMsg(",
+        "not event(CharlieRecvGroupMsgEpoch2(",
+    ],
+    "pqchat_duress_wipe.pv": [
+        "secret_db_payload",
+        "DecoyModeActivated",
+        "SwappedRecordDecrypted",
+        "LegacyDowngradeAccepted",
+    ],
+    "pqchat_dht_public_ops_and_reachability.pv": [
+        "secret_group_payload",
+        "secret_resync_state",
+        "DhtGetVerified",
+        "GroupFrameAccepted",
+        "Resync0x0EAccepted",
+        "not event(DhtGetVerified(",
+        "not event(GroupFrameAccepted(",
+        "not event(Resync0x0EAccepted(",
+    ],
+    "pqchat_control_weakened_assumption.pv": [
+        "WeakGetAccepted",
+    ],
+    "pqchat_ecc_broken.pv": [
+        "secret_master_key_pq",
+        "secret_chain_A2B_pq",
+        "secret_chain_B2A_pq",
+        "secret_msg_A2B_pq",
+        "secret_msg_post_rekey_pq",
+        "BobAcceptedRevocationBrokenEcc",
+        "AliceIssuedRevocationBrokenEcc",
+        "not event(AliceFinishedBrokenEcc(",
+        "not event(BobRecvMsgBrokenEcc(",
+        "not event(AliceAcceptedRekeyBrokenEcc(",
+        "not event(BobAcceptedRevocationBrokenEcc(",
+    ],
+}
+
+#: Strict per-model allowlist of query prefixes/substrings where ProVerif 'is false' is the expected passing verdict.
+EXPECTED_FALSE_QUERY_PATTERNS: Dict[str, List[str]] = {
+    "pqchat_control_weakened_assumption.pv": [
+        "WeakGetAccepted",
+    ],
+    "pqchat_forward_secrecy.pv": [
+        "not attacker(secret_msg_1[])",
+    ],
+    "pqchat_dht_public_ops_and_reachability.pv": [
+        "not event(DhtGetVerified(",
+        "not event(GroupFrameAccepted(",
+        "not event(Resync0x0EAccepted(",
+    ],
+    "pqchat_ecc_broken.pv": [
+        "not event(AliceFinishedBrokenEcc(",
+        "not event(BobRecvMsgBrokenEcc(",
+        "not event(AliceAcceptedRekeyBrokenEcc(",
+        "not event(BobAcceptedRevocationBrokenEcc(",
+    ],
+    "pqchat_group_protocol.pv": [
+        "not event(BobRecvGroupMsg(",
+        "not event(CharlieRecvGroupMsgEpoch2(",
+    ],
+    "pqchat_replay.pv": [
+        "not event(AliceConfirmedDelivered(",
+        "not event(BobAcceptedEpochMsg(",
+    ],
+    "pqchat_post_compromise.pv": [
+        "not event(AliceAcceptedRekey(",
+    ],
 }
 
 #: Compiled regex matching ProVerif RESULT lines and extracting the query expression and verdict.
-RESULT_LINE_RE = re.compile(r"^RESULT\s+(.+?)\s+is\s+(true|false|cannot be proved)\.$")
+RESULT_LINE_RE = re.compile(r"^RESULT\s+(.+?)\s+(?:is\s+(true|false|cannot be proved)|(cannot be proved))\.$")
+#: Compiled regex matching ProVerif 2.05 parenthetical corollary RESULT notes (e.g. non-injective falsification).
+RESULT_PAREN_RE = re.compile(r"^RESULT\s+\(even\s+.+?\s+is\s+(true|false)\.\)$")
 #: Compiled regex matching explicit model section delimiter headers in ProVerif output logs.
 MODEL_HEADER_RE = re.compile(r"===\s*MODEL:\s*([A-Za-z0-9_.\-]+\.pv)\s*===")
+#: Compiled regex matching ProVerif syntax, type, or fatal error lines.
+PROVERIF_ERROR_RE = re.compile(
+    r"^(?:Syntax error\b|Error:|Fatal error\b|Type error\b|Internal error\b)"
+)
+#: Compiled regex matching ProVerif source-location lines (which precede either a Warning or an Error).
+PROVERIF_FILE_LOC_RE = re.compile(r'^File\s+"[^"]+",\s+line\s+\d+')
 #: Legacy header token to canonical .pv filename mapping for older verification log formats.
 LEGACY_SECTION_MAP = [
     ("pqchat_protocol.pv", "pqchat_protocol.pv"),
@@ -191,15 +339,20 @@ LEGACY_SECTION_MAP = [
     ("pqchat_duress_wipe.pv", "pqchat_duress_wipe.pv"),
     ("pqchat_dht_public_ops_and_reachability.pv", "pqchat_dht_public_ops_and_reachability.pv"),
     ("pqchat_control_weakened_assumption.pv", "pqchat_control_weakened_assumption.pv"),
+    ("pqchat_ecc_broken.pv", "pqchat_ecc_broken.pv"),
 ]
 
 
-def parse_proverif_report_by_model(report_text: str) -> Dict[str, List[Tuple[str, str]]]:
-    """Parses live ProVerif RESULT lines grouped by .pv model filename."""
+def parse_proverif_report_detailed(
+    report_text: str,
+) -> Tuple[Dict[str, List[Tuple[str, str]]], Dict[str, List[str]]]:
+    """Parse live ProVerif RESULT lines and fail-closed parser/syntax errors grouped by model."""
     by_model: Dict[str, List[Tuple[str, str]]] = {}
+    parse_errors: Dict[str, List[str]] = {}
     current_model: Optional[str] = None
+    lines = report_text.splitlines()
 
-    for raw_line in report_text.splitlines():
+    for idx, raw_line in enumerate(lines):
         line = raw_line.strip()
         m_hdr = MODEL_HEADER_RE.search(line)
         if m_hdr:
@@ -207,6 +360,7 @@ def parse_proverif_report_by_model(report_text: str) -> Dict[str, List[Tuple[str
             by_model.setdefault(current_model, [])
             continue
 
+        matched_legacy = False
         for token, model_name in LEGACY_SECTION_MAP:
             if token in line and (
                 f"({token})" in line
@@ -217,39 +371,73 @@ def parse_proverif_report_by_model(report_text: str) -> Dict[str, List[Tuple[str
             ):
                 current_model = model_name
                 by_model.setdefault(current_model, [])
+                matched_legacy = True
                 break
+        if matched_legacy:
+            continue
 
-        m_res = RESULT_LINE_RE.match(line)
-        if m_res:
+        if line.startswith("RESULT "):
+            m_res = RESULT_LINE_RE.match(line)
             key = current_model or "unknown_model.pv"
-            by_model.setdefault(key, []).append((m_res.group(1), m_res.group(2)))
+            by_model.setdefault(key, [])
+            if m_res:
+                verdict = m_res.group(2) or m_res.group(3)
+                by_model[key].append((m_res.group(1), verdict))
+            elif RESULT_PAREN_RE.match(line):
+                continue
+            else:
+                parse_errors.setdefault(key, []).append(f"Unrecognized ProVerif RESULT line: {line}")
+            continue
 
+        if PROVERIF_ERROR_RE.match(line):
+            key = current_model or "unknown_model.pv"
+            by_model.setdefault(key, [])
+            parse_errors.setdefault(key, []).append(f"ProVerif error output: {line}")
+            continue
+
+        if PROVERIF_FILE_LOC_RE.match(line):
+            next_line = lines[idx + 1].strip() if idx + 1 < len(lines) else ""
+            if not next_line.startswith("Warning:"):
+                key = current_model or "unknown_model.pv"
+                by_model.setdefault(key, [])
+                parse_errors.setdefault(key, []).append(f"ProVerif error output: {line}")
+
+    return by_model, parse_errors
+
+
+def parse_proverif_report_by_model(report_text: str) -> Dict[str, List[Tuple[str, str]]]:
+    """Parse live ProVerif RESULT lines grouped by .pv model filename."""
+    by_model, _ = parse_proverif_report_detailed(report_text)
     return by_model
 
 
 def is_expected_false_query(model_name: str, query_expr: str) -> bool:
     """
-    Identifies queries where ProVerif 'is false' is the expected passing outcome:
-      - Reachability sanity queries: `not event(...)` -> false means event IS reachable.
-      - Soundness compromise checks: `not attacker(secret_msg_1[])` in forward secrecy.
-      - Negative control model: `pqchat_control_weakened_assumption.pv`.
+    Identify queries where ProVerif 'is false' is the expected passing outcome
+    using a strict per-model allowlist so security invariants can never be
+    misclassified as reachability sanity checks.
     """
-    if model_name == "pqchat_control_weakened_assumption.pv":
-        return True
-    if "secret_msg_1[]" in query_expr:
-        return True
-    # Reachability sanity queries in ProVerif output appear as `not event(X)` -> is false (event reachable)
-    if model_name == "pqchat_dht_public_ops_and_reachability.pv" and query_expr.startswith("not event("):
-        return True
+    patterns = EXPECTED_FALSE_QUERY_PATTERNS.get(model_name, [])
+    for pat in patterns:
+        if pat.startswith("not "):
+            if query_expr.startswith(pat):
+                return True
+        elif pat in query_expr:
+            return True
     return False
 
 
-def evaluate_models(by_model: Dict[str, List[Tuple[str, str]]]) -> Dict[str, Any]:
-    """Evaluates per-model pass/fail status and lemma counts dynamically from ProVerif output."""
+def evaluate_models(
+    by_model: Dict[str, List[Tuple[str, str]]],
+    expected_models: Optional[Sequence[str]] = None,
+    parse_errors: Optional[Dict[str, List[str]]] = None,
+) -> Dict[str, Any]:
+    """Evaluate per-model pass/fail status and lemma counts in fail-closed mode."""
     model_summaries: List[Dict[str, Any]] = []
     total_queries = 0
     total_passed = 0
     total_failed = 0
+    errors_map = parse_errors or {}
 
     for model_name, results in by_model.items():
         passed = 0
@@ -257,6 +445,22 @@ def evaluate_models(by_model: Dict[str, List[Tuple[str, str]]]) -> Dict[str, Any
         reachability_verified = 0
         control_falsified = 0
         failures: List[str] = []
+
+        if model_name == "unknown_model.pv":
+            failed += 1
+            failures.append("Parsed ProVerif output outside any recognized '=== MODEL: <name>.pv ===' section")
+        elif model_name not in MODEL_TRACEABILITY:
+            failed += 1
+            failures.append(f"Model '{model_name}' is not registered in MODEL_TRACEABILITY")
+
+        model_parse_errors = errors_map.get(model_name, [])
+        for perr in model_parse_errors:
+            failed += 1
+            failures.append(perr)
+
+        if len(results) == 0:
+            failed += 1
+            failures.append(f"No ProVerif RESULT lines parsed for {model_name} (empty or failed run)")
 
         passing_exprs: List[str] = []
         for expr, verdict in results:
@@ -272,6 +476,10 @@ def evaluate_models(by_model: Dict[str, List[Tuple[str, str]]]) -> Dict[str, Any
             else:
                 failed += 1
                 failures.append(f"Expected {'false' if expected_false else 'true'}, got '{verdict}' for: {expr}")
+
+        if model_name == "pqchat_control_weakened_assumption.pv" and control_falsified < 1:
+            failed += 1
+            failures.append("Negative control model must record at least one expected falsification")
 
         for required_pat in REQUIRED_LEMMA_PATTERNS.get(model_name, []):
             if not any(required_pat in expr for expr in passing_exprs):
@@ -302,8 +510,34 @@ def evaluate_models(by_model: Dict[str, List[Tuple[str, str]]]) -> Dict[str, Any
             }
         )
 
+    if expected_models is not None:
+        present = set(by_model.keys())
+        for expected in expected_models:
+            if expected not in present:
+                meta = MODEL_TRACEABILITY.get(expected, {})
+                total_failed += 1
+                model_summaries.append(
+                    {
+                        "model": expected,
+                        "title": meta.get("title", expected),
+                        "status": "FAIL",
+                        "total_lemmas": 0,
+                        "passed_lemmas": 0,
+                        "failed_lemmas": 1,
+                        "reachability_checks_passed": 0,
+                        "control_falsifications_passed": 0,
+                        "kotlin_functions": meta.get("kotlin_functions", []),
+                        "jvm_tests": meta.get("jvm_tests", []),
+                        "observer_assumptions": meta.get("observer_assumptions", ""),
+                        "timing_experiment": meta.get("timing_experiment", ""),
+                        "failures": [f"Missing expected model in report: {expected}"],
+                    }
+                )
+
+    all_models_pass = bool(model_summaries) and all(m["status"] == "PASS" for m in model_summaries)
+    overall_status = "PASS" if (total_queries > 0 and total_failed == 0 and all_models_pass) else "FAIL"
     return {
-        "overall_status": "PASS" if (total_queries > 0 and total_failed == 0) else "FAIL",
+        "overall_status": overall_status,
         "models_count": len(model_summaries),
         "total_lemmas": total_queries,
         "passed_lemmas": total_passed,
@@ -313,7 +547,7 @@ def evaluate_models(by_model: Dict[str, List[Tuple[str, str]]]) -> Dict[str, Any
 
 
 def render_markdown_summary(evaluation: Dict[str, Any]) -> str:
-    """Renders a Markdown traceability & live status table from parsed ProVerif results."""
+    """Render a Markdown traceability & live status table from parsed ProVerif results."""
     lines = [
         "## Formal Protocol Verification Summary (Generated Dynamically from ProVerif Output)",
         "",
@@ -347,6 +581,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("report_file", nargs="?", default="docs/formal/report.txt", help="Path to ProVerif report.txt")
     parser.add_argument("--summary-md", default=None, help="Optional path to write dynamic Markdown summary")
     parser.add_argument("--json", dest="json_out", default=None, help="Optional path to write JSON summary")
+    parser.add_argument(
+        "--allow-partial",
+        action="store_true",
+        help="Allow reports containing only a subset of MODEL_TRACEABILITY models (unit tests/debugging only).",
+    )
+    parser.add_argument(
+        "--expected-models",
+        default=None,
+        help="Optional comma-separated list of model filenames required in the report.",
+    )
     args = parser.parse_args(argv)
 
     if not os.path.isfile(args.report_file):
@@ -356,8 +600,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     with open(args.report_file, "r", encoding="utf-8", errors="ignore") as f:
         text = f.read()
 
-    by_model = parse_proverif_report_by_model(text)
-    evaluation = evaluate_models(by_model)
+    expected_models: Optional[List[str]]
+    if args.expected_models:
+        expected_models = [item.strip() for item in args.expected_models.split(",") if item.strip()]
+    elif args.allow_partial:
+        expected_models = None
+    else:
+        expected_models = list(MODEL_TRACEABILITY.keys())
+
+    by_model, parse_errors = parse_proverif_report_detailed(text)
+    evaluation = evaluate_models(by_model, expected_models=expected_models, parse_errors=parse_errors)
     md = render_markdown_summary(evaluation)
 
     if args.summary_md:
@@ -371,6 +623,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             json.dump(evaluation, f, indent=2)
 
     print(md)
+    if evaluation["overall_status"] != "PASS":
+        for m in evaluation["models"]:
+            for failure in m["failures"]:
+                print(f"[-] {m['model']}: {failure}", file=sys.stderr)
     return 0 if evaluation["overall_status"] == "PASS" else 1
 
 

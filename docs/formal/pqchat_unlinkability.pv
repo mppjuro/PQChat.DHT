@@ -208,8 +208,74 @@ process
   let sig_cov2 = ed_sign(sk_cov2, (v_cov2, SEQ_2)) in
   let cover_tomb_pkt = (target_cov2, pk_cov2, SEQ_2, v_cov2, sig_cov2) in
 
+  (* Pair 5: Multi-operation slot lifecycle on the SAME ephemeral keypair:
+     Real Publish (SEQ_1) -> Blind Republish (same SEQ_1) -> Tombstone (SEQ_2)
+     vs Cover Publish (SEQ_1) -> Cover Republish (same SEQ_1) -> Cover Overwrite (SEQ_2) *)
+  new ed_seed_life_real: bitstring;
+  new k_life_real: bitstring;
+  new iv_life_real_1: bitstring;
+  new iv_life_real_2: bitstring;
+  new secret_life_msg: bitstring;
+  new r_life_tomb: bitstring;
+  let sk_life_real = ed_derive_sk(ed_seed_life_real) in
+  let pk_life_real = ed_pk(sk_life_real) in
+  let target_life_real = sha1(pk_life_real) in
+  let v_life_real_1 = aead_enc(k_life_real, iv_life_real_1, secret_life_msg, (target_life_real, TAG_A2B)) in
+  let sig_life_real_1 = ed_sign(sk_life_real, (v_life_real_1, SEQ_1)) in
+  let pkt_life_real_pub = (target_life_real, pk_life_real, SEQ_1, v_life_real_1, sig_life_real_1) in
+  let pkt_life_real_repub = pkt_life_real_pub in
+  let v_life_real_2 = aead_enc(k_life_real, iv_life_real_2, r_life_tomb, (target_life_real, TAG_TOMBSTONE)) in
+  let sig_life_real_2 = ed_sign(sk_life_real, (v_life_real_2, SEQ_2)) in
+  let pkt_life_real_tomb = (target_life_real, pk_life_real, SEQ_2, v_life_real_2, sig_life_real_2) in
+
+  new ed_seed_life_cov: bitstring;
+  new k_life_cov: bitstring;
+  new iv_life_cov_1: bitstring;
+  new iv_life_cov_2: bitstring;
+  new r_life_cov_1: bitstring;
+  new r_life_cov_2: bitstring;
+  let sk_life_cov = ed_derive_sk(ed_seed_life_cov) in
+  let pk_life_cov = ed_pk(sk_life_cov) in
+  let target_life_cov = sha1(pk_life_cov) in
+  let v_life_cov_1 = aead_enc(k_life_cov, iv_life_cov_1, r_life_cov_1, (target_life_cov, TAG_COVER)) in
+  let sig_life_cov_1 = ed_sign(sk_life_cov, (v_life_cov_1, SEQ_1)) in
+  let pkt_life_cov_pub = (target_life_cov, pk_life_cov, SEQ_1, v_life_cov_1, sig_life_cov_1) in
+  let pkt_life_cov_repub = pkt_life_cov_pub in
+  let v_life_cov_2 = aead_enc(k_life_cov, iv_life_cov_2, r_life_cov_2, (target_life_cov, TAG_COVER)) in
+  let sig_life_cov_2 = ed_sign(sk_life_cov, (v_life_cov_2, SEQ_2)) in
+  let pkt_life_cov_tomb = (target_life_cov, pk_life_cov, SEQ_2, v_life_cov_2, sig_life_cov_2) in
+
+  (* Pair 6: Group sender slot BEP-44 record vs 1-on-1 / cover BEP-44 record *)
+  new group_id_u: bitstring;
+  new sender_id_u: bitstring;
+  new ed_seed_grp: bitstring;
+  new k_grp: bitstring;
+  new iv_grp: bitstring;
+  new secret_grp_msg: bitstring;
+  let sk_grp = ed_derive_sk(ed_seed_grp) in
+  let pk_grp = ed_pk(sk_grp) in
+  let target_grp = sha1(pk_grp) in
+  let v_grp = aead_enc(k_grp, iv_grp, secret_grp_msg, (target_grp, group_id_u, sender_id_u)) in
+  let sig_grp = ed_sign(sk_grp, (v_grp, SEQ_1)) in
+  let grp_pkt = (target_grp, pk_grp, SEQ_1, v_grp, sig_grp) in
+
+  new ed_seed_cov_grp: bitstring;
+  new k_cov_grp: bitstring;
+  new iv_cov_grp: bitstring;
+  new r_cov_grp: bitstring;
+  let sk_cov_grp = ed_derive_sk(ed_seed_cov_grp) in
+  let pk_cov_grp = ed_pk(sk_cov_grp) in
+  let target_cov_grp = sha1(pk_cov_grp) in
+  let v_cov_grp = aead_enc(k_cov_grp, iv_cov_grp, r_cov_grp, (target_cov_grp, TAG_COVER)) in
+  let sig_cov_grp = ed_sign(sk_cov_grp, (v_cov_grp, SEQ_1)) in
+  let cover_grp_pkt = (target_cov_grp, pk_cov_grp, SEQ_1, v_cov_grp, sig_cov_grp) in
+
   (* Pairwise Observational Equivalence on the public DHT network *)
   out(c_pub, choice[real_pkt_1, cover_pkt_1]);
   out(c_pub, choice[real_pkt_2, repub_pkt_2]);
   out(c_pub, choice[cover_pkt_3, repub_pkt_3]);
-  out(c_pub, choice[tomb_pkt, cover_tomb_pkt])
+  out(c_pub, choice[tomb_pkt, cover_tomb_pkt]);
+  out(c_pub, choice[pkt_life_real_pub, pkt_life_cov_pub]);
+  out(c_pub, choice[pkt_life_real_repub, pkt_life_cov_repub]);
+  out(c_pub, choice[pkt_life_real_tomb, pkt_life_cov_tomb]);
+  out(c_pub, choice[grp_pkt, cover_grp_pkt])

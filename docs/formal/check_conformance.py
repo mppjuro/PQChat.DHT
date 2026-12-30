@@ -102,8 +102,12 @@ def check_formal_conformance(repo_root: Path | str = DEFAULT_REPO_ROOT) -> Dict[
     for pv in pv_files:
         if pv not in MODEL_TRACEABILITY:
             errors.append(f"ProVerif model '{pv}' missing from MODEL_TRACEABILITY in docs/formal/verify_lemmas.py")
-        if pv not in run_sh_text:
-            errors.append(f"ProVerif model '{pv}' is not executed in docs/formal/run_verification.sh")
+        if f'"{pv}"' not in run_sh_text and f"=== MODEL: {pv} ===" not in run_sh_text:
+            errors.append(f"ProVerif model '{pv}' is not executed with a canonical MODEL header in docs/formal/run_verification.sh")
+    if '=== MODEL: ${pv_file} ===' not in run_sh_text:
+        for pv in pv_files:
+            if f"=== MODEL: {pv} ===" not in run_sh_text:
+                errors.append(f"ProVerif model '{pv}' missing canonical header '=== MODEL: {pv} ===' in run_verification.sh")
     for mapped_pv in MODEL_TRACEABILITY:
         if mapped_pv not in pv_files:
             errors.append(f"MODEL_TRACEABILITY references missing model file '{mapped_pv}'")
@@ -114,8 +118,9 @@ def check_formal_conformance(repo_root: Path | str = DEFAULT_REPO_ROOT) -> Dict[
         "details": f"{len(pv_files)} .pv models mapped and verified in run_verification.sh",
     })
 
-    # 2. Verify checked-in verification_summary.json
+    # 2. Verify checked-in verification_summary.json and exact sync with verification_summary.md
     summary_json_path = formal_dir / "verification_summary.json"
+    summary_md_path = formal_dir / "verification_summary.md"
     summary_ok = True
     summary_details = ""
     if not summary_json_path.is_file():
@@ -123,20 +128,113 @@ def check_formal_conformance(repo_root: Path | str = DEFAULT_REPO_ROOT) -> Dict[
         summary_ok = False
     else:
         summary_data = json.loads(summary_json_path.read_text(encoding="utf-8"))
-        if summary_data.get("overall_status") != "PASS":
-            errors.append(f"verification_summary.json overall_status={summary_data.get('overall_status')} != PASS")
+        overall_status = summary_data.get("overall_status")
+        total_lemmas = int(summary_data.get("total_lemmas", 0))
+        passed_lemmas = int(summary_data.get("passed_lemmas", 0))
+        failed_lemmas = int(summary_data.get("failed_lemmas", 1))
+        models_count = int(summary_data.get("models_count", 0))
+        model_entries = summary_data.get("models", [])
+
+        if overall_status != "PASS":
+            errors.append(f"verification_summary.json overall_status={overall_status} != PASS")
             summary_ok = False
-        if int(summary_data.get("failed_lemmas", 1)) != 0:
-            errors.append(f"verification_summary.json reports failed_lemmas={summary_data.get('failed_lemmas')}")
+        if total_lemmas <= 0:
+            errors.append(f"verification_summary.json reports total_lemmas={total_lemmas} <= 0")
             summary_ok = False
-        summarized_models = {m.get("model") for m in summary_data.get("models", [])}
-        missing_in_summary = sorted(set(pv_files) - summarized_models)
+        if failed_lemmas != 0:
+            errors.append(f"verification_summary.json reports failed_lemmas={failed_lemmas}")
+            summary_ok = False
+        if passed_lemmas != total_lemmas:
+            errors.append(
+                f"verification_summary.json passed_lemmas={passed_lemmas} != total_lemmas={total_lemmas}"
+            )
+            summary_ok = False
+        if models_count != len(pv_files) or len(model_entries) != len(pv_files):
+            errors.append(
+                f"verification_summary.json models_count={models_count} (entries={len(model_entries)}) "
+                f"!= {len(pv_files)} .pv files"
+            )
+            summary_ok = False
+
+        summarized_models: Dict[str, Dict[str, Any]] = {}
+        for entry in model_entries:
+            mname = str(entry.get("model", ""))
+            summarized_models[mname] = entry
+            if entry.get("status") != "PASS":
+                errors.append(f"verification_summary.json model '{mname}' status={entry.get('status')} != PASS")
+                summary_ok = False
+            if int(entry.get("total_lemmas", 0)) <= 0:
+                errors.append(f"verification_summary.json model '{mname}' has total_lemmas <= 0")
+                summary_ok = False
+            if int(entry.get("failed_lemmas", 1)) != 0:
+                errors.append(
+                    f"verification_summary.json model '{mname}' reports failed_lemmas={entry.get('failed_lemmas')}"
+                )
+                summary_ok = False
+
+        missing_in_summary = sorted(set(pv_files) - set(summarized_models.keys()))
+        extra_in_summary = sorted(set(summarized_models.keys()) - set(pv_files))
         if missing_in_summary:
             errors.append(f"verification_summary.json missing models: {', '.join(missing_in_summary)}")
             summary_ok = False
+        if extra_in_summary:
+            errors.append(f"verification_summary.json lists unknown models: {', '.join(extra_in_summary)}")
+            summary_ok = False
+
+        if not summary_md_path.is_file():
+            errors.append(f"Missing formal verification Markdown summary: {summary_md_path}")
+            summary_ok = False
+        else:
+            md_text = summary_md_path.read_text(encoding="utf-8")
+            verdict_match = re.search(
+                r"\*\*Overall Verdict:\*\*\s*`([A-Z]+)`\s*\((\d+)/(\d+)\s+queries verified across\s+(\d+)\s+models\)\.",
+                md_text,
+            )
+            if not verdict_match:
+                errors.append("verification_summary.md missing canonical Overall Verdict line")
+                summary_ok = False
+            else:
+                md_status, md_passed, md_total, md_models = verdict_match.groups()
+                if (
+                    md_status != overall_status
+                    or int(md_passed) != passed_lemmas
+                    or int(md_total) != total_lemmas
+                    or int(md_models) != models_count
+                ):
+                    errors.append(
+                        f"verification_summary.md verdict ({md_status} {md_passed}/{md_total} across {md_models} models) "
+                        f"does not match verification_summary.json ({overall_status} {passed_lemmas}/{total_lemmas} across {models_count} models)"
+                    )
+                    summary_ok = False
+
+            row_matches = re.findall(
+                r"^\|\s*\*\*([A-Za-z0-9_.\-]+\.pv)\*\*\s*\|\s*(\d+)/(\d+)\s*\|\s*(PASS|FAIL)\s*\|",
+                md_text,
+                flags=re.MULTILINE,
+            )
+            md_rows = {m: (int(p), int(t), st) for m, p, t, st in row_matches}
+            if set(md_rows.keys()) != set(summarized_models.keys()):
+                errors.append(
+                    "verification_summary.md model rows do not match verification_summary.json models"
+                )
+                summary_ok = False
+            else:
+                for mname, entry in summarized_models.items():
+                    exp_tuple = (
+                        int(entry.get("passed_lemmas", -1)),
+                        int(entry.get("total_lemmas", -1)),
+                        str(entry.get("status", "")),
+                    )
+                    if md_rows[mname] != exp_tuple:
+                        errors.append(
+                            f"verification_summary.md row for '{mname}' {md_rows[mname]} "
+                            f"disagrees with verification_summary.json {exp_tuple}"
+                        )
+                        summary_ok = False
+
         summary_details = (
-            f"{summary_data.get('passed_lemmas', 0)}/{summary_data.get('total_lemmas', 0)} lemmas PASS "
-            f"across {summary_data.get('models_count', 0)} models"
+            f"{passed_lemmas}/{total_lemmas} lemmas PASS "
+            f"across {models_count} models (JSON/MD synced)"
         )
     checks.append({
         "check": "Formal Verification Summary Snapshot",

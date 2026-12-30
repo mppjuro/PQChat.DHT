@@ -74,6 +74,9 @@ free secret_group_msg_post_leave: bitstring [private].
 (* --- Correspondence Events for Group Message Authenticity --- *)
 event AliceSentGroupMsg(bitstring, bitstring, bitstring, bitstring). (* target, groupId, senderMemberId, msg *)
 event BobRecvGroupMsg(bitstring, bitstring, bitstring, bitstring).
+event BobSentGroupMsgEpoch2(bitstring, bitstring, bitstring, bitstring, bitstring).
+event CharlieRecvGroupMsgEpoch2(bitstring, bitstring, bitstring, bitstring, bitstring).
+event DepartedMemberMsgAccepted(bitstring, bitstring, bitstring, bitstring).
 
 (* ============================================================================== *)
 (* SECURITY QUERIES                                                               *)
@@ -82,7 +85,7 @@ event BobRecvGroupMsg(bitstring, bitstring, bitstring, bitstring).
 (* Lemma 7.1: Secrecy of senderGroupChainKey transmitted in frame 0x06 over 1-on-1 Hybrid Channel *)
 query attacker(secret_sender_group_chain_key).
 
-(* Lemma 7.2: Authenticity of Group Messages with AAD Binding (target || groupId || senderMemberId) *)
+(* Lemma 7.2: Authenticity of Group Messages with AAD Binding (target || groupId || senderMemberId || epoch) *)
 query target_x: bitstring, g_id: bitstring, sender_id: bitstring, msg: bitstring;
   inj-event(BobRecvGroupMsg(target_x, g_id, sender_id, msg)) ==>
   inj-event(AliceSentGroupMsg(target_x, g_id, sender_id, msg)).
@@ -92,6 +95,22 @@ query attacker(secret_group_msg_pre_leave).
 
 (* Lemma 7.4: Post-Compromise Security (PCS) / Post-Leave Secrecy of Group Messages in Epoch + 1 *)
 query attacker(secret_group_msg_post_leave).
+
+(* Lemma 7.5: Epoch 2 Injective Agreement & Membership Consistency for Remaining Member Charlie *)
+query target_x: bitstring, g_id: bitstring, sender_id: bitstring, ep: bitstring, msg: bitstring;
+  inj-event(CharlieRecvGroupMsgEpoch2(target_x, g_id, sender_id, ep, msg)) ==>
+  inj-event(BobSentGroupMsgEpoch2(target_x, g_id, sender_id, ep, msg)).
+
+(* Lemma 7.6: Post-Leave Rejection — Departed member Alice cannot inject messages accepted in Epoch 2 *)
+query g_id: bitstring, departed_id: bitstring, ep: bitstring, msg: bitstring;
+  event(DepartedMemberMsgAccepted(g_id, departed_id, ep, msg)).
+
+(* Reachability Sanity Queries (expected: FALSE = reachable) *)
+query target_x: bitstring, g_id: bitstring, sender_id: bitstring, msg: bitstring;
+  event(BobRecvGroupMsg(target_x, g_id, sender_id, msg)).
+
+query target_x: bitstring, g_id: bitstring, sender_id: bitstring, ep: bitstring, msg: bitstring;
+  event(CharlieRecvGroupMsgEpoch2(target_x, g_id, sender_id, ep, msg)).
 
 (* ============================================================================== *)
 (* PROTOCOL PROCESS                                                               *)
@@ -159,8 +178,8 @@ process
   let ed_sk_grp_0 = ed_derive_sk(ed_seed_grp_0) in
   let target_grp_0 = sha1(ed_pk(ed_sk_grp_0)) in
 
-  (* AAD binding explicitly includes target, groupId, and senderMemberId *)
-  let aad_grp_0 = (target_grp_0, group_id, alice_member_id) in
+  (* AAD binding explicitly includes target, groupId, senderMemberId, and epoch *)
+  let aad_grp_0 = (target_grp_0, group_id, alice_member_id, epoch_1) in
   new iv_grp_0: bitstring;
 
   event AliceSentGroupMsg(target_grp_0, group_id, alice_member_id, secret_group_msg_pre_leave);
@@ -175,7 +194,7 @@ process
   let k_b_0 = get_msg_key(entropy_b_0) in
   let ed_seed_b_0 = get_ed_seed(entropy_b_0) in
   let target_b_0 = sha1(ed_pk(ed_derive_sk(ed_seed_b_0))) in
-  let aad_b_0 = (target_b_0, group_id, alice_member_id) in
+  let aad_b_0 = (target_b_0, group_id, alice_member_id, epoch_1) in
   let dec_grp_msg = aead_dec(k_b_0, in_iv_grp, in_c_grp, aad_b_0) in
   event BobRecvGroupMsg(target_b_0, group_id, alice_member_id, dec_grp_msg);
 
@@ -210,11 +229,35 @@ process
   let entropy_post = hkdf_expand(fresh_bob_sender_chain_key_epoch_2, TAG_GRP_STEP_POST) in
   let k_post = get_msg_key(entropy_post) in
   let ed_seed_post = get_ed_seed(entropy_post) in
-  let target_post = sha1(ed_pk(ed_derive_sk(ed_seed_post))) in
-  let aad_post = (target_post, group_id, bob_member_id) in
+  let ed_sk_post = ed_derive_sk(ed_seed_post) in
+  let target_post = sha1(ed_pk(ed_sk_post)) in
+  let aad_post = (target_post, group_id, bob_member_id, epoch_2) in
   new iv_post: bitstring;
 
+  event BobSentGroupMsgEpoch2(target_post, group_id, bob_member_id, epoch_2, secret_group_msg_post_leave);
   let c_post = aead_enc(k_post, iv_post, secret_group_msg_post_leave, aad_post) in
-  let sig_post = ed_sign(ed_derive_sk(ed_seed_post), (target_post, c_post)) in
+  let sig_post = ed_sign(ed_sk_post, (target_post, c_post)) in
 
-  out(c_dht, (target_post, c_post, iv_post, sig_post))
+  out(c_dht, (target_post, bob_member_id, epoch_2, c_post, iv_post, sig_post));
+
+  (* ---------------------------------------------------------------------------- *)
+  (* 6. Charlie receives REKEY (Epoch 2), enforces active membership, decrypts    *)
+  (* ---------------------------------------------------------------------------- *)
+  in(c_dht, (=target_rekey, in_c_rk: bitstring, in_iv_rk: bitstring));
+  let (=TYPE_GROUP_CONTROL, =SUBTYPE_REKEY, =group_id, recv_ep2: bitstring, =bob_member_id, charlie_bob_key_ep2: bitstring) =
+    aead_dec(k_1on1_bob_charlie, in_iv_rk, in_c_rk, aad_rekey) in
+  if recv_ep2 = epoch_2 then
+  let ent_c_post = hkdf_expand(charlie_bob_key_ep2, TAG_GRP_STEP_POST) in
+  let k_c_post = get_msg_key(ent_c_post) in
+  let ed_pk_c_post = ed_pk(ed_derive_sk(get_ed_seed(ent_c_post))) in
+  let target_c_post = sha1(ed_pk_c_post) in
+  in(c_dht, (=target_c_post, in_sender_ep2: bitstring, in_ep2: bitstring, in_c_post: bitstring, in_iv_post: bitstring, in_sig_post: bitstring));
+  if in_ep2 = epoch_2 && in_sender_ep2 <> alice_member_id then
+  if in_sender_ep2 = bob_member_id then
+  if ed_verify(ed_pk_c_post, (target_c_post, in_c_post), in_sig_post) = true then
+  let aad_c_post = (target_c_post, group_id, in_sender_ep2, in_ep2) in
+  let dec_c_post = aead_dec(k_c_post, in_iv_post, in_c_post, aad_c_post) in
+  if in_sender_ep2 = alice_member_id then
+    event DepartedMemberMsgAccepted(group_id, in_sender_ep2, in_ep2, dec_c_post)
+  else
+    event CharlieRecvGroupMsgEpoch2(target_c_post, group_id, in_sender_ep2, in_ep2, dec_c_post)

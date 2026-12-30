@@ -5,9 +5,9 @@
 % ============================================================================
 
 % --- Summary Macros (ASCII-letter names only) ---
-\newcommand{\pqchatProverifTotalModels}{10}
-\newcommand{\pqchatProverifTotalLemmas}{62}
-\newcommand{\pqchatProverifPassedLemmas}{62}
+\newcommand{\pqchatProverifTotalModels}{11}
+\newcommand{\pqchatProverifTotalLemmas}{86}
+\newcommand{\pqchatProverifPassedLemmas}{86}
 \newcommand{\pqchatProverifFailedLemmas}{0}
 \newcommand{\pqchatKsPoissonN}{250}
 \newcommand{\pqchatKsPoissonMeanSec}{494.71}
@@ -63,22 +63,23 @@
 \toprule
 \textbf{Model File} & \textbf{Verified Security Properties} & \textbf{Lemmas} & \textbf{Verdict} \\
 \midrule
-\texttt{pqchat\_protocol.pv} & Unified Protocol (Hybrid KEM, SAS, CoverAckProtocol, Introducer 0x0C, Resync 0x0E) & 25/25 & \textbf{PASS} \\
+\texttt{pqchat\_protocol.pv} & Unified Protocol (Hybrid KEM, SAS, Cover ACKs, Resync, SQIsign, Revocation 0x0F v2) & 27/27 & \textbf{PASS} \\
 \texttt{pqchat\_forward\_secrecy.pv} & Forward Secrecy upon Chain Compromise & 2/2 & \textbf{PASS} \\
-\texttt{pqchat\_post\_compromise.pv} & Post-Compromise Security (PCS) via 50-Message Hybrid KEM Rekey & 2/2 & \textbf{PASS} \\
-\texttt{pqchat\_replay.pv} & Anti-Replay Injective Agreement & 2/2 & \textbf{PASS} \\
-\texttt{pqchat\_group\_protocol.pv} & Group Chat Protocol (0x06), AAD Binding \& Key Rotation & 4/4 & \textbf{PASS} \\
+\texttt{pqchat\_post\_compromise.pv} & Post-Compromise Security (PCS) via Hybrid KEM Rekey \& Key Confirmation & 4/4 & \textbf{PASS} \\
+\texttt{pqchat\_replay.pv} & Anti-Replay, Selective PQSA ACK \& Epoch Consistency & 8/8 & \textbf{PASS} \\
+\texttt{pqchat\_group\_protocol.pv} & Group Chat Protocol (0x06), Epoch-Bound AAD, Post-Leave Membership \& Rotation & 8/8 & \textbf{PASS} \\
 \texttt{pqchat\_duress\_wipe.pv} & Duress Wipe \& Row-Bound V2 Storage Integrity & 12/12 & \textbf{PASS} \\
 \texttt{pqchat\_secrecy.pv} & Secrecy \& Key Confirmation (Dual Ratchet Chains) & 5/5 & \textbf{PASS} \\
-\texttt{pqchat\_unlinkability.pv} & Target Unlinkability \& 900B Real/Cover/Blind-Republish/Tombstone Indistinguishability & 1/1 & \textbf{PASS} \\
+\texttt{pqchat\_unlinkability.pv} & Target Unlinkability, Multi-Op Slot Lifecycle \& Group/Cover Equivalence & 1/1 & \textbf{PASS} \\
 \texttt{pqchat\_dht\_public\_ops\_and\_reachability.pv} & Public BEP-44 GET/PUT, Target/Value/Seq Equality, Groups, Resync 0x0E \& Reachability & 8/8 & \textbf{PASS} \\
 \texttt{pqchat\_control\_weakened\_assumption.pv} & Negative Control Model (Weakened pk Equality Check $\rightarrow$ Expected Falsification) & 1/1 & \textbf{PASS} \\
+\texttt{pqchat\_ecc\_broken.pv} & Broken-ECC PQ Security (Leaked X25519 + Ed25519, ML-KEM-512 \& Hybrid Revocation) & 10/10 & \textbf{PASS} \\
 \midrule
-\textbf{Total (10 models)} & Symbolic Dolev-Yao + Diff-Equivalence & \textbf{62/62} & \textbf{PASS} \\
+\textbf{Total (11 models)} & Symbolic Dolev-Yao + Diff-Equivalence & \textbf{86/86} & \textbf{PASS} \\
 \bottomrule
 \end{tabular}
 \begin{tablenotes}\footnotesize
-\item \texttt{pqchat\_unlinkability.pv} verifies pairwise Observational Equivalence between real messages, Poisson cover traffic, Blind Republish packets, and 900-byte tombstones. \texttt{pqchat\_protocol.pv} includes Cover-ACK read receipts and Trusted Contact Introducer (\texttt{0x0C}).
+\item \texttt{pqchat\_unlinkability.pv} verifies pairwise Observational Equivalence for real, cover, Blind Republish, tombstone, multi-operation slot lifecycles, and group sender slots. \texttt{pqchat\_ecc\_broken.pv} models full classical ECC compromise (X25519 and Ed25519).
 \end{tablenotes}
 \end{threeparttable}
 \end{table}

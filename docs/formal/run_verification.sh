@@ -4,20 +4,19 @@ set -euo pipefail
 # ==============================================================================
 # PQChat.DHT Formal Verification Suite (ProVerif 2.05)
 #
-# Formally verifies:
-#   (1) Unified Protocol: Hybrid KEM (ML-KEM-512 + X25519), MasterKey &
-#       ChainKey Secrecy, Payload Secrecy, SAS Anti-Grinding Authentication,
-#       and Bidirectional Replay Protection.
-#   (2) Secrecy & Key Confirmation (Dual Ratchet Chains & Hybrid Handshake).
-#   (3) Forward Secrecy of Past Messages after subsequent state compromise.
-#   (4) Post-Compromise Security (PCS / Self-Healing) via Hybrid KEM Rekey.
-#       (5) Anti-Replay Injective Agreement for Handshake & Data Packets.
-#   (6) Target Unlinkability, Ephemeral NodeID Rotation & 900-Byte Safe
-#       Tombstone / Cover Traffic Indistinguishability (Observational Equivalence).
-#   (7) Group Chat Protocol & Key Rotation (PCS/FS, Frame 0x06 Secrecy,
-#       and Group AAD Binding).
-#   (8) Duress Wipe, Row-Bound V2 Integrity across all tables (incl. polls/votes),
-#       and Strict V2 Anti-Downgrade Enforcement.
+# Formally verifies 11 symbolic models:
+#   (1)  Unified Protocol: Hybrid KEM, SAS, Cover ACKs, Introducer, Resync,
+#        SQIsign direct text, and hybrid KeyRevocation 0x0F v2.
+#   (2)  Secrecy & Key Confirmation (Dual Ratchet Chains & Hybrid Handshake).
+#   (3)  Forward Secrecy of Past Messages after subsequent state compromise.
+#   (4)  Post-Compromise Security (PCS / Self-Healing) via Hybrid KEM Rekey.
+#   (5)  Anti-Replay, Selective PQSA ACK & Epoch Consistency.
+#   (6)  Target Unlinkability, Slot Lifecycle & Group/Cover Indistinguishability.
+#   (7)  Group Chat Protocol, Epoch-Bound AAD, Post-Leave Membership & Rotation.
+#   (8)  Duress Wipe, Row-Bound V2 Integrity & V2 Anti-Downgrade Enforcement.
+#   (9)  Public BEP-44 Ops, Group/Resync 0x0E & Reachability Sanity Checks.
+#   (10) Negative Control Model (Weakened pk Equality -> Expected Falsification).
+#   (11) Broken-ECC Post-Quantum Security (Leaked X25519 + Ed25519).
 # ==============================================================================
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -93,7 +92,6 @@ echo " Engine:    ${PROVERIF_CMD}"
 echo " Directory: ${SCRIPT_DIR}"
 echo "=============================================================================="
 
-# Helper function to run ProVerif on a model file
 run_model() {
     local pv_file="$1"
     local full_path="${SCRIPT_DIR}/${pv_file}"
@@ -126,155 +124,58 @@ Generated: ${TIMESTAMP}
 Verifier: ProVerif 2.05 (Symbolic Dolev-Yao Protocol Analyzer)
 ==============================================================================
 
-Summary of Verified Security Lemmas:
-------------------------------------------------------------------------------
-(1) pqchat_protocol.pv (Unified Protocol & Hybrid KEM Model):
-    - Lemma 1.1: Secrecy of MasterKey
-    - Lemma 1.2: Secrecy of ChainKey A -> B
-    - Lemma 1.3: Secrecy of ChainKey B -> A
-    - Lemma 1.4: Secrecy of Message Payloads (Track A -> B)
-    - Lemma 1.5: Secrecy of Message Payloads (Track B -> A)
-    - Lemma 1.6: Secrecy of Reaction Micro-Payload (Type 0x07)
-    - Lemma 1.7: Secrecy of Location Pin Micro-Payload (Type 0x08)
-    - Lemma 1.8: Mutual Authentication & SAS Anti-Grinding Binding
-    - Lemma 1.9: Injective Message Delivery (Track A -> B)
-    - Lemma 1.10: Injective Message Delivery (Track B -> A)
-    - Lemma 1.11: Authenticity and AAD Binding of Reaction (Type 0x07)
-    - Lemma 1.12: Authenticity and AAD Binding of Location Pin (Type 0x08)
-    - Lemma 1.13: Secrecy of Compressed Micro-Doc Payload (Type 0x0C)
-    - Lemma 1.14: Secrecy of Trusted Contact Introducer Card & Seed (Type 0x0C)
-    - Lemma 1.15: Secrecy of Cover-ACK Read Receipt BaseSeq & Bitmap
-    - Lemma 1.16: Authenticity and AAD Binding of Compressed Micro-Doc (Type 0x0C)
-    - Lemma 1.17: Authenticity and Injective Contact Authentication of Introducer (Type 0x0C)
-    - Lemma 1.18: Confidentiality, Integrity, and Signature Authenticity of Cover-ACK Read Receipt
-    - Lemma 1.19: Secrecy of Ratchet Resync Counter Payload (Type 0x0E)
-    - Lemma 1.20: Secrecy of Micro-Reply Reference Header (0x5250)
-    - Lemma 1.21: Authenticity and AAD Binding of Ratchet Resync Beacon (Type 0x0E)
-    - Lemma 1.22: Authenticity and AAD Binding of Micro-Reply Header (0x5250)
-(2) pqchat_secrecy.pv (Dedicated Secrecy & Confirmation):
-    - Lemma 2.1: Secrecy of ChainKey A -> B
-    - Lemma 2.2: Secrecy of ChainKey B -> A
-    - Lemma 2.3: Secrecy of Message Payloads (Track A -> B)
-    - Lemma 2.4: Secrecy of Message Payloads (Track B -> A)
-    - Lemma 2.5: Key Confirmation Agreement
-(3) pqchat_forward_secrecy.pv (Forward Secrecy Model):
-    - Lemma 3.1: Forward Secrecy of past messages (msg_0)
-    - Lemma 3.2: Soundness of state compromise (msg_1 compromised)
-(4) pqchat_post_compromise.pv (Post-Compromise Security Model):
-    - Lemma 4.1: Post-Compromise Security of healed ChainKey
-    - Lemma 4.2: Post-Compromise Security of post-rekey message payloads
-(5) pqchat_replay.pv (Anti-Replay Injective Agreement Model):
-    - Lemma 5.1: Injective Handshake Agreement (Type 0x01)
-    - Lemma 5.2: Injective Message Delivery (Type 0x02)
-(6) pqchat_unlinkability.pv (Target, NodeID & Real/Cover/Blind-Republish/Tombstone Indistinguishability):
-    - Lemma 6.1: Observational Equivalence of Ephemeral Targets, Rotated NodeIDs, Real/Cover/Blind-Republish Packets & 900B Tombstones
-(7) pqchat_group_protocol.pv (Group Chat Protocol & Key Rotation Model):
-    - Lemma 7.1: Secrecy of senderGroupChainKey (Type 0x06 over 1-on-1 Hybrid Channel)
-    - Lemma 7.2: Authenticity of Group Messages with AAD Binding
-    - Lemma 7.3: Forward Secrecy of Past Group Messages
-    - Lemma 7.4: Post-Compromise Security (PCS) in Epoch + 1
-(8) pqchat_duress_wipe.pv (Duress Wipe & Row-Bound V2 Integrity Model):
-    - Lemma 8.1: Secrecy of SQLite Payload & Irreversibility of Master Key Erasure
-    - Lemma 8.2: Decoy Screen Activation Correspondence with Key Deletion
-    - Lemma 8.3: Secrecy of Swapped Plaintext
-    - Lemma 8.4: Non-Decryptability & Resistance to Row/Column Swap Attacks
-    - Lemma 8.5: Secrecy of Encrypted Poll Question (polls Table)
-    - Lemma 8.6: Secrecy of Encrypted Poll Vote Bitmask (poll_votes Table)
-    - Lemma 8.7: Secrecy of Legacy V1 Record Against Extraction
-    - Lemma 8.8: Resistance of Poll Records to Row/Column Swap Attacks
-    - Lemma 8.9: Resistance of Poll Vote Records to Table/Column Swap Attacks
-    - Lemma 8.10: Strict MAGIC_ROW_BOUND_V2 Enforcement & V1 Downgrade Rejection
-    - Lemma 8.11: Secrecy of Encrypted Micro-Reply Reference (messages Table)
-    - Lemma 8.12: Resistance of Micro-Reply Reference to Column Swap Attacks
-------------------------------------------------------------------------------
-
 EOF
 
-echo "[*] 1/8 Verifying Unified Protocol (pqchat_protocol.pv)..."
-echo "==============================================================================" >> "${REPORT_FILE}"
-echo "1. Unified Protocol Model (pqchat_protocol.pv)" >> "${REPORT_FILE}"
-echo "==============================================================================" >> "${REPORT_FILE}"
-OUT_PROTOCOL="$(run_model "pqchat_protocol.pv" 2>&1)"
-echo "${OUT_PROTOCOL}" >> "${REPORT_FILE}"
+PROVERIF_FAILED=0
 
-echo "[*] 2/8 Verifying Secrecy & Confirmation (pqchat_secrecy.pv)..."
-echo "" >> "${REPORT_FILE}"
-echo "==============================================================================" >> "${REPORT_FILE}"
-echo "2. Secrecy & Confirmation Model (pqchat_secrecy.pv)" >> "${REPORT_FILE}"
-echo "==============================================================================" >> "${REPORT_FILE}"
-OUT_SECRECY="$(run_model "pqchat_secrecy.pv" 2>&1)"
-echo "${OUT_SECRECY}" >> "${REPORT_FILE}"
+execute_section() {
+    local idx="$1"
+    local total="$2"
+    local pv_file="$3"
+    local label="$4"
 
-echo "[*] 3/8 Verifying Forward Secrecy (pqchat_forward_secrecy.pv)..."
-echo "" >> "${REPORT_FILE}"
-echo "==============================================================================" >> "${REPORT_FILE}"
-echo "3. Forward Secrecy Model (pqchat_forward_secrecy.pv)" >> "${REPORT_FILE}"
-echo "==============================================================================" >> "${REPORT_FILE}"
-OUT_FS="$(run_model "pqchat_forward_secrecy.pv" 2>&1)"
-echo "${OUT_FS}" >> "${REPORT_FILE}"
+    echo "[*] ${idx}/${total} Verifying ${label} (${pv_file})..."
+    {
+        echo ""
+        echo "=============================================================================="
+        echo "=== MODEL: ${pv_file} ==="
+        echo "${idx}. ${label} (${pv_file})"
+        echo "=============================================================================="
+    } >> "${REPORT_FILE}"
 
-echo "[*] 4/8 Verifying Post-Compromise Security (pqchat_post_compromise.pv)..."
-echo "" >> "${REPORT_FILE}"
-echo "==============================================================================" >> "${REPORT_FILE}"
-echo "4. Post-Compromise Security Model (pqchat_post_compromise.pv)" >> "${REPORT_FILE}"
-echo "==============================================================================" >> "${REPORT_FILE}"
-OUT_PCS="$(run_model "pqchat_post_compromise.pv" 2>&1)"
-echo "${OUT_PCS}" >> "${REPORT_FILE}"
+    local out=""
+    local rc=0
+    out="$(run_model "${pv_file}" 2>&1)" || rc=$?
+    echo "${out}" >> "${REPORT_FILE}"
+    if [[ "${rc}" -ne 0 ]]; then
+        echo "Error: ProVerif exited with status ${rc} for ${pv_file}" >> "${REPORT_FILE}"
+        echo "[-] ProVerif failed for ${pv_file} (exit code ${rc})" >&2
+        PROVERIF_FAILED=1
+    fi
+}
 
-echo "[*] 5/8 Verifying Anti-Replay Injective Agreement (pqchat_replay.pv)..."
-echo "" >> "${REPORT_FILE}"
-echo "==============================================================================" >> "${REPORT_FILE}"
-echo "5. Anti-Replay Model (pqchat_replay.pv)" >> "${REPORT_FILE}"
-echo "==============================================================================" >> "${REPORT_FILE}"
-OUT_REPLAY="$(run_model "pqchat_replay.pv" 2>&1)"
-echo "${OUT_REPLAY}" >> "${REPORT_FILE}"
+TOTAL_MODELS=11
+execute_section 1  "${TOTAL_MODELS}" "pqchat_protocol.pv"                        "Unified Protocol"
+execute_section 2  "${TOTAL_MODELS}" "pqchat_secrecy.pv"                         "Secrecy & Confirmation"
+execute_section 3  "${TOTAL_MODELS}" "pqchat_forward_secrecy.pv"                 "Forward Secrecy"
+execute_section 4  "${TOTAL_MODELS}" "pqchat_post_compromise.pv"                 "Post-Compromise Security"
+execute_section 5  "${TOTAL_MODELS}" "pqchat_replay.pv"                          "Anti-Replay, Selective PQSA & Epoch Consistency"
+execute_section 6  "${TOTAL_MODELS}" "pqchat_unlinkability.pv"                   "Target Unlinkability, Slot Lifecycle & Group/Cover Equivalence"
+execute_section 7  "${TOTAL_MODELS}" "pqchat_group_protocol.pv"                  "Group Chat Protocol, Epoch-Bound AAD & Post-Leave Rotation"
+execute_section 8  "${TOTAL_MODELS}" "pqchat_duress_wipe.pv"                     "Duress Key Erasure & Row-Bound V2 Integrity"
+execute_section 9  "${TOTAL_MODELS}" "pqchat_dht_public_ops_and_reachability.pv" "Public BEP-44 GET/PUT, Groups, Resync 0x0E & Reachability"
+execute_section 10 "${TOTAL_MODELS}" "pqchat_control_weakened_assumption.pv"     "Negative Control Model"
+execute_section 11 "${TOTAL_MODELS}" "pqchat_ecc_broken.pv"                      "Broken-ECC Post-Quantum Security"
 
-echo "[*] 6/10 Verifying Target Unlinkability & Real/Cover/Blind-Republish Equivalence (pqchat_unlinkability.pv)..."
-echo "" >> "${REPORT_FILE}"
-echo "==============================================================================" >> "${REPORT_FILE}"
-echo "=== MODEL: pqchat_unlinkability.pv ===" >> "${REPORT_FILE}"
-echo "6. Target Unlinkability & Real/Cover/Blind-Republish Indistinguishability Model (pqchat_unlinkability.pv)" >> "${REPORT_FILE}"
-echo "==============================================================================" >> "${REPORT_FILE}"
-OUT_UNLINK="$(run_model "pqchat_unlinkability.pv" 2>&1)"
-echo "${OUT_UNLINK}" >> "${REPORT_FILE}"
-
-echo "[*] 7/8 Verifying Group Chat Protocol & Key Rotation (pqchat_group_protocol.pv)..."
-echo "" >> "${REPORT_FILE}"
-echo "==============================================================================" >> "${REPORT_FILE}"
-echo "7. Group Chat Protocol & Key Rotation Model (pqchat_group_protocol.pv)" >> "${REPORT_FILE}"
-echo "==============================================================================" >> "${REPORT_FILE}"
-OUT_GROUP="$(run_model "pqchat_group_protocol.pv" 2>&1)"
-echo "${OUT_GROUP}" >> "${REPORT_FILE}"
-
-echo "[*] 8/8 Verifying Duress Key Erasure & Row-Bound V2 Integrity (pqchat_duress_wipe.pv)..."
-echo "" >> "${REPORT_FILE}"
-echo "==============================================================================" >> "${REPORT_FILE}"
-echo "8. Duress Key Erasure & Row-Bound V2 Model (pqchat_duress_wipe.pv)" >> "${REPORT_FILE}"
-echo "==============================================================================" >> "${REPORT_FILE}"
-OUT_DURESS="$(run_model "pqchat_duress_wipe.pv" 2>&1)"
-echo "${OUT_DURESS}" >> "${REPORT_FILE}"
-
-echo "[*] 9/10 Verifying Public BEP-44 GET/PUT, Groups, Resync 0x0E & Reachability (pqchat_dht_public_ops_and_reachability.pv)..."
-echo "" >> "${REPORT_FILE}"
-echo "==============================================================================" >> "${REPORT_FILE}"
-echo "=== MODEL: pqchat_dht_public_ops_and_reachability.pv ===" >> "${REPORT_FILE}"
-echo "==============================================================================" >> "${REPORT_FILE}"
-OUT_PUB="$(run_model "pqchat_dht_public_ops_and_reachability.pv" 2>&1)"
-echo "${OUT_PUB}" >> "${REPORT_FILE}"
-
-echo "[*] 10/10 Verifying Negative Control Model (pqchat_control_weakened_assumption.pv)..."
-echo "" >> "${REPORT_FILE}"
-echo "==============================================================================" >> "${REPORT_FILE}"
-echo "=== MODEL: pqchat_control_weakened_assumption.pv ===" >> "${REPORT_FILE}"
-echo "==============================================================================" >> "${REPORT_FILE}"
-OUT_CTRL="$(run_model "pqchat_control_weakened_assumption.pv" 2>&1)"
-echo "${OUT_CTRL}" >> "${REPORT_FILE}"
-
-# Dynamic per-model validation and Markdown summary generation
+# Dynamic per-model validation and synchronized Markdown + JSON summary generation
 if command -v python3 >/dev/null 2>&1; then
+    VERIFY_RC=0
     python3 "${SCRIPT_DIR}/verify_lemmas.py" "${REPORT_FILE}" \
         --summary-md "${SCRIPT_DIR}/verification_summary.md" \
-        --json "${SCRIPT_DIR}/verification_summary.json"
+        --json "${SCRIPT_DIR}/verification_summary.json" || VERIFY_RC=$?
+    if [[ "${PROVERIF_FAILED}" -ne 0 || "${VERIFY_RC}" -ne 0 ]]; then
+        exit 1
+    fi
 else
     echo "[-] python3 not found, please install python3 for automated lemma verification."
     exit 1

@@ -62,6 +62,8 @@ const TAG_ACK_AES: bitstring.
 const ACK_MAGIC: bitstring.
 const SACK_MAGIC: bitstring.
 const SACK_MASK_STEP1_ONLY: bitstring.
+const TAG_EPOCH_0: bitstring.
+const TAG_EPOCH_1: bitstring.
 
 (* --- Channels --- *)
 free c_dht: channel.             (* Public DHT network where Dolev-Yao attacker can replay packets *)
@@ -74,6 +76,10 @@ event MessageSent(bitstring, bitstring, bitstring).
 event MessageAccepted(bitstring, bitstring, bitstring).
 event BobAcceptedMsg(bitstring, bitstring).
 event AliceConfirmedDelivered(bitstring, bitstring).
+event AliceFalseConfirmedSkippedSlot(bitstring, bitstring).
+event AliceSentEpochMsg(bitstring, bitstring, bitstring).
+event BobAcceptedEpochMsg(bitstring, bitstring, bitstring).
+event OldEpochAcceptedInNewEpoch(bitstring, bitstring).
 
 (* ============================================================================== *)
 (* SECURITY QUERIES                                                               *)
@@ -91,6 +97,24 @@ query target: bitstring, seq: bitstring, msg: bitstring;
       Alice cannot confirm a slot delivered unless Bob actually accepted that slot. *)
 query target: bitstring, seq: bitstring;
   inj-event(AliceConfirmedDelivered(target, seq)) ==> inj-event(BobAcceptedMsg(target, seq)).
+
+(* 4. Missing skipped slot step 0 is never falsely confirmed under lookahead PQSA *)
+query target: bitstring, seq: bitstring;
+  event(AliceFalseConfirmedSkippedSlot(target, seq)).
+
+(* 5. Epoch Consistency: Bob in epoch 1 accepts only epoch 1 frames and rejects epoch 0 replays *)
+query target: bitstring, ep: bitstring, msg: bitstring;
+  inj-event(BobAcceptedEpochMsg(target, ep, msg)) ==> inj-event(AliceSentEpochMsg(target, ep, msg)).
+
+query target: bitstring, ep: bitstring;
+  event(OldEpochAcceptedInNewEpoch(target, ep)).
+
+(* 6. Reachability sanity checks (expected: FALSE = reachable) *)
+query target: bitstring, seq: bitstring;
+  event(AliceConfirmedDelivered(target, seq)).
+
+query target: bitstring, ep: bitstring, msg: bitstring;
+  event(BobAcceptedEpochMsg(target, ep, msg)).
 
 (* ============================================================================== *)
 (* PROTOCOL PROCESSES                                                             *)
@@ -151,15 +175,32 @@ let processAlice =
   event MessageSent(target_2, seq_1, payload_1);
   out(c_dht, (target_2, c_1, iv_1, sig_1));
 
-  (* Alice verifies selective Cover-ACK (PQSA) anchored at contiguous base seq_0, confirming only seq_1. *)
-  let ack_ed_pk_1 = ed_pk(ed_derive_sk(hmac(msg_key_1, (TAG_ACK, seq_1)))) in
-  let ack_target_1 = sha1(ack_ed_pk_1) in
-  let ack_aes_1 = hmac(msg_key_1, (TAG_ACK_AES, seq_1)) in
-  in(c_dht, (=ack_target_1, ack_ct_1: bitstring, ack_iv_1: bitstring, ack_sig_1: bitstring));
-  if ed_verify(ack_ed_pk_1, (ack_target_1, ack_ct_1), ack_sig_1) = true then
-  let (=ACK_MAGIC, =seq_1, =SACK_MAGIC, =seq_0, =SACK_MASK_STEP1_ONLY) =
-    aead_dec(ack_aes_1, ack_iv_1, ack_ct_1, (ack_target_1, TAG_ACK)) in
-  event AliceConfirmedDelivered(target_2, seq_1).
+  (
+    (* Alice verifies selective Cover-ACK (PQSA) anchored at contiguous base seq_0, confirming only seq_1. *)
+    let ack_ed_pk_1 = ed_pk(ed_derive_sk(hmac(msg_key_1, (TAG_ACK, seq_1)))) in
+    let ack_target_1 = sha1(ack_ed_pk_1) in
+    let ack_aes_1 = hmac(msg_key_1, (TAG_ACK_AES, seq_1)) in
+    in(c_dht, (=ack_target_1, ack_ct_1: bitstring, ack_iv_1: bitstring, ack_sig_1: bitstring));
+    if ed_verify(ack_ed_pk_1, (ack_target_1, ack_ct_1), ack_sig_1) = true then
+    let (=ACK_MAGIC, =seq_1, =SACK_MAGIC, ack_base_seq: bitstring, ack_mask: bitstring) =
+      aead_dec(ack_aes_1, ack_iv_1, ack_ct_1, (ack_target_1, TAG_ACK)) in
+    if ack_base_seq = seq_0 && ack_mask = SACK_MASK_STEP1_ONLY then
+      event AliceConfirmedDelivered(target_2, seq_1)
+    else
+      event AliceFalseConfirmedSkippedSlot(target_1, seq_0)
+  ) | (
+    (* Epoch 1 post-rekey message bound to TAG_EPOCH_1 in AAD *)
+    let entropy_e1 = hkdf_expand(get_next_chain(entropy_1), (TAG_EPOCH_1, seq_1)) in
+    let msg_key_e1 = get_msg_key(entropy_e1) in
+    let ed_sk_e1 = ed_derive_sk(get_ed_seed(entropy_e1)) in
+    let target_e1 = sha1(ed_pk(ed_sk_e1)) in
+    new payload_e1: bitstring;
+    new iv_e1: bitstring;
+    let c_e1 = aead_enc(msg_key_e1, iv_e1, (TAG_EPOCH_1, payload_e1), (target_e1, TAG_A2B, TAG_EPOCH_1)) in
+    let sig_e1 = ed_sign(ed_sk_e1, (target_e1, c_e1)) in
+    event AliceSentEpochMsg(target_e1, TAG_EPOCH_1, payload_e1);
+    out(c_dht, (target_e1, TAG_EPOCH_1, c_e1, iv_e1, sig_e1))
+  ).
 
 let processBob =
   in(c_qr, (pk_kem_A: kem_pkey, pk_x_A: x_pkey, seed_init: bitstring));
@@ -220,6 +261,21 @@ let processBob =
     let ack_ct_1 = aead_enc(ack_aes_1, ack_iv_1, (ACK_MAGIC, seq_1, SACK_MAGIC, seq_0, SACK_MASK_STEP1_ONLY), (ack_target_1, TAG_ACK)) in
     let ack_sig_1 = ed_sign(ack_ed_sk_1, (ack_target_1, ack_ct_1)) in
     out(c_dht, (ack_target_1, ack_ct_1, ack_iv_1, ack_sig_1))
+  ) | (
+    (* Bob in epoch 1 accepts only TAG_EPOCH_1 frames and rejects TAG_EPOCH_0 replays *)
+    let entropy_e1_b = hkdf_expand(get_next_chain(entropy_1), (TAG_EPOCH_1, seq_1)) in
+    let msg_key_e1_b = get_msg_key(entropy_e1_b) in
+    let ed_pk_e1_b = ed_pk(ed_derive_sk(get_ed_seed(entropy_e1_b))) in
+    let target_e1_b = sha1(ed_pk_e1_b) in
+    in(c_dht, (=target_e1_b, recv_ep: bitstring, in_c_e1: bitstring, in_iv_e1: bitstring, in_sig_e1: bitstring));
+    if recv_ep = TAG_EPOCH_1 then
+    if ed_verify(ed_pk_e1_b, (target_e1_b, in_c_e1), in_sig_e1) = true then
+    let (inner_ep: bitstring, dec_e1: bitstring) =
+      aead_dec(msg_key_e1_b, in_iv_e1, in_c_e1, (target_e1_b, TAG_A2B, TAG_EPOCH_1)) in
+    if inner_ep = TAG_EPOCH_1 then
+      event BobAcceptedEpochMsg(target_e1_b, inner_ep, dec_e1)
+    else
+      event OldEpochAcceptedInNewEpoch(target_e1_b, inner_ep)
   ).
 
 process

@@ -651,7 +651,7 @@ Ratio:        50%             25%            50%           12.5%           50%  
 
 ## 11. Formal Security Verification (docs/formal/)
 
-The ten [ProVerif models](formal/README.md) cover symbolic pairing, secrecy, replay protection, authenticated frame fields, group rekeying, selected at-rest properties and the direct text SQIsign correspondence. The [generated summary](formal/verification_summary.md) records 63 expected outcomes, including the deliberately falsified negative control.
+The eleven [ProVerif models](formal/README.md) cover symbolic pairing, secrecy, replay protection, selective PQSA ACK and epoch consistency, authenticated frame fields, group rekeying and post-leave membership enforcement, selected at-rest properties, direct text SQIsign correspondence, and broken-ECC post-quantum resilience (`pqchat_ecc_broken.pv`). The [generated summary](formal/verification_summary.md) records 86 expected outcomes, including reachability sanity checks and the deliberately falsified negative control.
 
 The [verification guide](verification.md) describes how to rerun the model and application checks. Real-world retention, platform scheduling and traffic correlation are examined separately in the [research guide](research.md).
 

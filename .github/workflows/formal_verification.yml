@@ -67,6 +67,15 @@ jobs:
       - name: Run Formal Verification Suite (All ProVerif Models + Reachability & Control)
         run: bash docs/formal/run_verification.sh
 
+      - name: Run Formal Conformance & Summary Consistency Check
+        run: python3 docs/formal/check_conformance.py --append-github-summary
+
+      - name: Verify Checked-In Summaries Match Live ProVerif Output
+        run: git diff --exit-code docs/formal/verification_summary.json docs/formal/verification_summary.md
+
+      - name: Run Formal Verifier Regression Tests
+        run: python3 -m unittest tests/test_verify_lemmas.py -v
+
       - name: Publish Formal Verification Summary to GitHub Job Summary
         if: always()
         run: |
@@ -93,4 +102,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: proverif-verification-report
-          path: docs/formal/report.txt
+          path: |
+            docs/formal/report.txt
+            docs/formal/verification_summary.json
+            docs/formal/verification_summary.md

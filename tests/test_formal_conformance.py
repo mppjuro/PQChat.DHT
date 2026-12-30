@@ -25,7 +25,45 @@ class FormalConformanceAndWorkflowTests(unittest.TestCase):
     def test_formal_conformance_passes(self):
         report = check_formal_conformance(REPO_ROOT)
         self.assertEqual(report["overall_status"], "PASS", f"Formal conformance failures: {report['errors']}")
-        self.assertEqual(report["models_count"], 10)
+        self.assertEqual(report["models_count"], 11)
+
+    def test_formal_conformance_detects_summary_drift_and_empty_model(self):
+        import shutil
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            shutil.copytree(REPO_ROOT / "docs" / "formal", tmp_root / "docs" / "formal")
+            # Symlink Kotlin/tools/scripts trees so only formal summaries differ
+            for rel in ("app", "tools", "scripts", "tests"):
+                os_src = REPO_ROOT / rel
+                if os_src.exists():
+                    (tmp_root / rel).symlink_to(os_src)
+
+            md_path = tmp_root / "docs" / "formal" / "verification_summary.md"
+            orig_md = md_path.read_text(encoding="utf-8")
+            drifted_md = orig_md.replace("PASS", "PASS", 1)
+            drifted_md = drifted_md.replace("queries verified across 11 models", "queries verified across 10 models")
+            md_path.write_text(drifted_md, encoding="utf-8")
+            drift_report = check_formal_conformance(tmp_root)
+            self.assertEqual(drift_report["overall_status"], "FAIL")
+            self.assertTrue(any("does not match verification_summary.json" in e for e in drift_report["errors"]))
+
+            # Restore MD and corrupt JSON with a zero-lemma model
+            md_path.write_text(orig_md, encoding="utf-8")
+            json_path = tmp_root / "docs" / "formal" / "verification_summary.json"
+            data = json.loads(json_path.read_text(encoding="utf-8"))
+            data["models"][0]["total_lemmas"] = 0
+            data["models"][0]["passed_lemmas"] = 0
+            json_path.write_text(json.dumps(data), encoding="utf-8")
+            empty_report = check_formal_conformance(tmp_root)
+            self.assertEqual(empty_report["overall_status"], "FAIL")
+            self.assertTrue(any("total_lemmas <= 0" in e for e in empty_report["errors"]))
+
+    def test_formal_verification_workflow_runs_conformance_and_verifier_tests(self):
+        wf_text = (REPO_ROOT / ".github" / "workflows" / "formal_verification.yml").read_text(encoding="utf-8")
+        self.assertIn("check_conformance.py", wf_text)
+        self.assertIn("git diff --exit-code docs/formal/verification_summary.json docs/formal/verification_summary.md", wf_text)
+        self.assertIn("tests/test_verify_lemmas.py", wf_text)
 
     def test_formal_conformance_cli_accepts_json_out(self):
         with tempfile.TemporaryDirectory() as tmp:

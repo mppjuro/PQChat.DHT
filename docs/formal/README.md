@@ -19,7 +19,7 @@ The protocol combines:
 * **Database Row-Bound AEAD (`MAGIC_ROW_BOUND_V2`):** SQLite database encryption where AAD strictly binds to $\text{table} \parallel \text{id} \parallel \text{column}$, mathematically defeating row/column swap attacks.
 * **Duress Hardware Key Purge:** Cryptographic deletion of Android Keystore master keys (`KeystoreCrypto.deleteMasterKey`) and deterministic activation of Decoy Notes mode upon duress PIN entry.
 
-The suite checks 63 outcomes across ten models, including public BEP-44 reachability and the expected falsification in the negative control.
+The suite checks 86 outcomes across eleven models, including broken-ECC post-quantum resilience, public BEP-44 reachability, selective PQSA ACK and epoch consistency, post-leave group membership enforcement, and the expected falsification in the negative control.
 
 ### (1) Secrecy
 * **Secrecy of Master Key and Ratchet Chains (`pqchat_protocol.pv`, `pqchat_secrecy.pv`):**
@@ -52,39 +52,41 @@ The suite checks 63 outcomes across ten models, including public BEP-44 reachabi
   * When an adversary obtains physical access to device RAM at step $i=1$ and learns $ChainKey_1$, the one-way property of HKDF-SHA512 guarantees that $ChainKey_0$ cannot be computed backward; message $msg_0$ remains fully secret.
 
 ### (4) Post-Compromise Security / PCS (Self-Healing State)
-* **Secrecy Recovery after Hybrid KEM Rotation (`pqchat_post_compromise.pv`):**
+* **Secrecy Recovery & Key Confirmation after Hybrid KEM Rotation (`pqchat_post_compromise.pv`):**
   * `Query not attacker(secret_new_chain_key[]) is true`
   * `Query not attacker(secret_msg_post_rekey[]) is true`
-  * Even if an adversary completely compromises the chain state ($ChainKey_{old}$), following an asymmetric hybrid ML-KEM-512 + X25519 rekey (Type `0x03` offer + Type `0x04` response), injecting a fresh secret:
+  * `Query event(AliceAcceptedRekey(ep, pkk, pkx, ct, eph)) ==> event(BobConfirmedRekey(ep, pkk, pkx, ct, eph)) is true`
+  * `Query not event(AliceAcceptedRekey(ep, pkk, pkx, ct, eph)) is false` (reachability sanity check)
+  * Even if an adversary completely compromises the chain state ($ChainKey_{old}$), following an asymmetric hybrid ML-KEM-512 + X25519 rekey (Type `0x03` offer + Type `0x04` response) with transcript-bound key confirmation, injecting a fresh secret:
     $$ChainKey_{new} \leftarrow \text{HKDF-Extract}(ChainKey_{old}, SS_{rekey}^{hybrid})$$
     restores full secrecy of subsequent session keys and all future messages.
 
-### (5) Replay Resistance & Injective Delivery
-* **Injective Packet Delivery (`pqchat_replay.pv` and `pqchat_protocol.pv`):**
+### (5) Replay Resistance, Selective PQSA ACK & Epoch Consistency
+* **Injective Packet Delivery & Lookahead Safety (`pqchat_replay.pv` and `pqchat_protocol.pv`):**
   * `Query inj-event(HandshakeAccepted(target, ct, pkx, salt)) ==> inj-event(HandshakeSent(target, ct, pkx, salt)) is true`
-  * `Query inj-event(BobRecvMsg(target, seq, msg)) ==> inj-event(AliceSentMsg(target, seq, msg)) is true`
-  * `Query inj-event(AliceRecvReply(target, seq, msg)) ==> inj-event(BobSentReply(target, seq, msg)) is true`
-  * `Query inj-event(BobRecvReaction(target, seq, emoji)) ==> inj-event(AliceSentReaction(target, seq, emoji)) is true`
-  * `Query inj-event(AliceRecvLocationPin(target, seq, loc)) ==> inj-event(BobSentLocationPin(target, seq, loc)) is true`
-  * No packet in the DHT can be accepted more than once, guaranteed by key-hopping targets $\text{Target}_i = \text{SHA-1}(pk_i)$, fresh IVs, AAD context binding, sequence windows, and slot sanitization via tombstones.
+  * `Query inj-event(MessageAccepted(target, seq, msg)) ==> inj-event(MessageSent(target, seq, msg)) is true`
+  * `Query inj-event(AliceConfirmedDelivered(target, seq)) ==> inj-event(BobAcceptedMsg(target, seq)) is true`
+  * `Query not event(AliceFalseConfirmedSkippedSlot(target, seq)) is true` (missing step 0 under lookahead is never falsely confirmed)
+  * `Query inj-event(BobAcceptedEpochMsg(target, ep, msg)) ==> inj-event(AliceSentEpochMsg(target, ep, msg)) is true`
+  * `Query not event(OldEpochAcceptedInNewEpoch(target, ep)) is true` (old-epoch frames rejected after epoch transition)
+  * Reachability sanity checks for `AliceConfirmedDelivered` and `BobAcceptedEpochMsg` both evaluate to `false` (reachable).
 
-### (6) Unlinkability and Tombstone Indistinguishability
+### (6) Unlinkability, Multi-Op Slot Lifecycle and Tombstone Indistinguishability
 * **Observational Equivalence (`pqchat_unlinkability.pv`):**
   * `Query Observational equivalence is true`
   * DHT nodes observing queries to $\text{Target}_i = \text{SHA-1}(pk_i)$ cannot distinguish queries of session $(Alice, Bob)$ from queries of session $(Charlie, Dave)$ (Metadata-Free Rendezvous).
   * Ephemeral leaf `myNodeId` rotations emitted across network interface transitions (Wi-Fi / LTE / Tor circuits) remain unlinkable across sessions.
-  * The rigid 900-byte Tombstone record (CSPRNG noise) written upon message receipt is mathematically indistinguishable from normal 900-byte AES-256-GCM ciphertexts, Blind Republish frames, and 900-byte Poisson cover traffic dummy packets.
+  * Real messages, Poisson cover packets, Blind Republish frames, 900-byte tombstones, full same-slot lifecycles (`Publish SEQ_1` → `Blind Republish SEQ_1` → `Tombstone SEQ_2` vs cover lifecycle), and group sender slots are pairwise observationally indistinguishable on the DHT wire.
 
-### (7) Group Chat Protocol and Key Rotation (Group Protocol & PCS/FS)
-* **Secrecy of Group Sender Chain Key (`pqchat_group_protocol.pv`):**
+### (7) Group Chat Protocol, Epoch-Bound AAD & Post-Leave Enforcement
+* **Secrecy, Authenticity, Epoch Rotation & Membership (`pqchat_group_protocol.pv`):**
   * `Query not attacker(secret_sender_group_chain_key[]) is true`
-  * Distribution of the group sender chain key in Type `0x06` frame (`TYPE_GROUP_CONTROL`, subtype `0x01` INVITE / `0x02` REKEY) over a 1-on-1 hybrid channel (ML-KEM-512 + X25519) guarantees full secrecy against a Dolev-Yao network adversary.
-* **Authenticity of Group Messages with AAD Context Binding:**
   * `Query inj-event(BobRecvGroupMsg(target_x, g_id, sender_id, msg)) ==> inj-event(AliceSentGroupMsg(target_x, g_id, sender_id, msg)) is true`
-  * AAD context binding $AAD = \text{Target} \parallel GroupID \parallel SenderMemberID$ in AES-256-GCM prevents sender spoofing, group substitution, or target slot swapping.
-* **Forward Secrecy and Post-Compromise Security (PCS) in Groups:**
-  * `Query not attacker(secret_group_msg_pre_leave[]) is true` (Forward Secrecy: prior group messages remain secret after a member leaves).
-  * `Query not attacker(secret_group_msg_post_leave[]) is true` (Post-Compromise Security: messages transmitted in new epoch $groupEpoch + 1$ after member leave `GROUP_SUBTYPE_LEAVE` and key rotation are secret from the former group member).
+  * `Query not attacker(secret_group_msg_pre_leave[]) is true` (Forward Secrecy)
+  * `Query not attacker(secret_group_msg_post_leave[]) is true` (Post-Compromise Security in $groupEpoch + 1$)
+  * `Query inj-event(CharlieRecvGroupMsgEpoch2(target_x, g_id, sender_id, ep, msg)) ==> inj-event(BobSentGroupMsgEpoch2(target_x, g_id, sender_id, ep, msg)) is true`
+  * `Query not event(DepartedMemberMsgAccepted(g_id, departed_id, ep, msg)) is true` (departed member rejected in epoch 2)
+  * Reachability sanity checks for `BobRecvGroupMsg` and `CharlieRecvGroupMsgEpoch2` both evaluate to `false` (reachable).
 
 ### (8) Duress Hardware Key Purge & Row-Bound V2 Integrity (`pqchat_duress_wipe.pv`)
 * **Secrecy of Database Ciphertexts & Master Key Erasure Irreversibility:**
@@ -106,10 +108,14 @@ The suite checks 63 outcomes across ten models, including public BEP-44 reachabi
   * Room `KeystoreConverters` reject legacy V1 (`0x51`) and unheaded raw ciphertext downgrades.
 
 ### (9) Public BEP-44 Ops & Reachability Sanity (`pqchat_dht_public_ops_and_reachability.pv`)
-* Models public BEP-44 `get`/`put` operations, `target`/`value`/`seq` equality checks, group messaging, and Type `0x0E` ratchet resync alongside 3 non-vacuous reachability sanity checks proving authentication events (`not event(...) is false`) are actually reachable (`8/8` PASS).
+* Models public BEP-44 `get`/`put` operations, `target`/`value`/`seq` equality checks, group messaging, and Type `0x0E` ratchet resync alongside 3 non-vacuous reachability sanity checks proving authentication events (`not event(...) is false`) are actually reachable (`8/8` PASS, zero ProVerif rebound warnings).
 
 ### (10) Negative Control Falsification (`pqchat_control_weakened_assumption.pv`)
 * Deliberately weakens the `pk == expected_pk` check on BEP-44 probe verification so ProVerif **must falsify** authentication (`1/1` PASS), proving the formal model is non-vacuous and catches broken assumptions.
+
+### (11) Broken-ECC Post-Quantum Security (`pqchat_ecc_broken.pv`)
+* Models a quantum adversary (Shor's algorithm / HNDL) that compromises **all classical ECC keys**: handshake `X25519`, rekey `X25519` (modeled both by leaking all `sk_x_*` keys onto `c_pub` and defining `x_broken_ss(pkA, pkB)` as publicly computable from the public keys), ephemeral BEP-44 `Ed25519` slot signing keys, and the classical `Ed25519` `KeyRevocation` key (`ed_sk_rev_A`).
+* Proves `secret_master_key_pq`, `secret_chain_A2B_pq`, `secret_chain_B2A_pq`, `secret_msg_A2B_pq`, and `secret_msg_post_rekey_pq` remain confidential solely via `ML-KEM-512` + `AES-256-GCM`, hybrid `0x0F v2` KeyRevocation (`Ed25519 + SQIsign Level III`) remains unforgeable despite leaked `Ed25519`, and all 4 honest protocol milestones (`AliceFinishedBrokenEcc`, `BobRecvMsgBrokenEcc`, `AliceAcceptedRekeyBrokenEcc`, `BobAcceptedRevocationBrokenEcc`) are reachable (`10/10` PASS).
 
 ---
 
@@ -117,36 +123,51 @@ The suite checks 63 outcomes across ten models, including public BEP-44 reachabi
 
 | File | Description and Verified Properties |
 | :--- | :--- |
-| `pqchat_protocol.pv` | Master key and chains, bidirectional AAD, SAS binding, micro-payloads, trusted introduction, cover receipts, ratchet resynchronization, micro-reply authenticity, tombstones, and the optional SQIsign verified-text correspondence. (**26/26**) |
+| `pqchat_protocol.pv` | Master key and chains, bidirectional AAD, SAS binding, micro-payloads, trusted introduction, cover receipts, ratchet resynchronization, micro-reply authenticity, tombstones, optional SQIsign verified-text correspondence, and hybrid `0x0F v2` KeyRevocation. (**27/27**) |
 | `pqchat_secrecy.pv` | **Dedicated Secrecy & Key Confirmation Model:** Verification of $ChainKey_{A \to B}, ChainKey_{B \to A}$, payload secrecy, and injective agreement with hybrid X25519 + ML-KEM-512 handshake. (**5/5**) |
 | `pqchat_forward_secrecy.pv` | **Forward Secrecy Model:** Formal proof protecting past messages upon compromise of subsequent chain states in device RAM. (**2/2**) |
-| `pqchat_post_compromise.pv` | **Post-Compromise Security (PCS) Model:** Formal proof of self-healing state recovery following hybrid X25519 + ML-KEM-512 rotation. (**2/2**) |
-| `pqchat_replay.pv` | **Anti-Replay Model:** Proof of injective packet acceptance for handshake and data transmission with slot invalidation. (**2/2**) |
-| `pqchat_unlinkability.pv` | **Unlinkability & Tombstones Model:** Observational equivalence (`diff-equivalence`) for target hopping, ephemeral `myNodeId` rotation, and indistinguishability of 900-byte real, cover, Blind Republish, and tombstone frames. (**1/1**) |
-| `pqchat_group_protocol.pv` | **Group Chat Protocol & Key Rotation Model:** Secrecy of group sender key distribution in `0x06` frame via 1-on-1 channel (ML-KEM-512 + X25519), authenticity of group messages with AAD binding ($Target \parallel GroupID \parallel SenderMemberID$), and Forward Secrecy / PCS upon member departure ($groupEpoch + 1$). (**4/4**) |
+| `pqchat_post_compromise.pv` | **Post-Compromise Security (PCS) Model:** Self-healing state recovery following hybrid X25519 + ML-KEM-512 rotation with key confirmation and reachability check. (**4/4**) |
+| `pqchat_replay.pv` | **Anti-Replay, Selective PQSA & Epoch Consistency Model:** Injective handshake/data agreement, selective PQSA ACK soundness without confirming skipped slot 0, epoch-1 AAD binding, old-epoch rejection, and 2 reachability sanity checks. (**8/8**) |
+| `pqchat_unlinkability.pv` | **Unlinkability, Slot Lifecycle & Group/Cover Equivalence Model:** Observational equivalence (`diff-equivalence`) for target hopping, ephemeral `myNodeId` rotation, real/cover/Blind-Republish/tombstone packets, full same-slot publish → republish → tombstone lifecycle, and group sender slots. (**1/1**) |
+| `pqchat_group_protocol.pv` | **Group Chat Protocol, Epoch-Bound AAD & Post-Leave Enforcement Model:** Secrecy of group sender key in `0x06`, epoch-bound group AAD, forward secrecy / PCS in $groupEpoch + 1$, Charlie epoch-2 verification, departed-member rejection, and 2 reachability sanity checks. (**8/8**) |
 | `pqchat_duress_wipe.pv` | **Duress Wipe & Row-Bound V2 Model:** Master key erasure irreversibility, decoy mode activation correspondence, row/column swap resistance across encrypted tables (`messages`, `polls`, `poll_votes`, including micro-reply references) with AAD binding ($AAD = table \parallel id \parallel col$), and strict `MAGIC_ROW_BOUND_V2` anti-downgrade enforcement. (**12/12**) |
 | `pqchat_dht_public_ops_and_reachability.pv` | **Public BEP-44 & Reachability Model:** Public BEP-44 GET/PUT target/value/seq equality, group & `0x0E` resync, plus reachability sanity queries confirming authentication events are reachable. (**8/8**) |
 | `pqchat_control_weakened_assumption.pv` | **Negative Control Model:** Deliberately omits `pk == expected_pk` verification and expects falsification to prove non-vacuity. (**1/1**) |
-| `verify_lemmas.py` | Dynamic Python verifier parsing live ProVerif output across all 10 models, checking required lemma patterns, and generating `verification_summary.md` & `verification_summary.json` with Kotlin/JVM traceability. |
-| `run_verification.sh` | Shell script automating execution of proofs in ProVerif across all 10 models, invoking `verify_lemmas.py`, and generating `report.txt`. |
-| [`verification_summary.md`](verification_summary.md) | Generated traceability table and verdict for the checked-in models. |
+| `pqchat_ecc_broken.pv` | **Broken-ECC Post-Quantum Security Model:** Leaks all classical X25519 (handshake & rekey, modeled as publicly computable from public keys) and Ed25519 (BEP-44 slot & revocation) keys; verifies ML-KEM-512 secrecy, post-rekey healing, hybrid `0x0F v2` KeyRevocation unforgeability, and 4 reachability sanity checks. (**10/10**) |
+| `verify_lemmas.py` | Fail-closed dynamic Python verifier parsing live ProVerif output across all 11 models, enforcing complete model coverage, rejecting empty models/missing models/syntax errors/unrecognized `RESULT` lines/`cannot be proved`, using a strict expected-false allowlist, and generating synchronized `verification_summary.md` & `verification_summary.json`. |
+| `check_conformance.py` | Static conformance verifier asserting canonical `MODEL` headers, zero JSON/Markdown summary drift, per-model non-empty passing verdicts, Kotlin/Python symbol & test linkage, and cross-layer protocol constants. |
+| `run_verification.sh` | Shell script automating execution of proofs in ProVerif across all 11 models with canonical `=== MODEL: <file>.pv ===` headers, invoking `verify_lemmas.py`, propagating non-zero exit codes, and generating `report.txt`. |
+| [`verification_summary.md`](verification_summary.md) | Generated traceability table and verdict for the checked-in models (`86/86` across 11 models). |
 | `report.txt` | Full Dolev-Yao verification report generated by ProVerif. |
-
-> **Timing & Traffic-Analysis Boundary:** ProVerif verifies symbolic cryptographic properties under the Dolev-Yao model and abstracts away wall-clock timing. Empirical timing, burstiness, group-size (`2..10`), and Android Doze resistance are evaluated separately in [`docs/measurements/blinded_private_dht_experiment.md`](../measurements/blinded_private_dht_experiment.md).
 
 ---
 
-## 3. Running Formal Verification
+## 3. Formal Assumptions & ProVerif Boundaries
 
-The CI workflow runs the models with **ProVerif 2.05**.
+ProVerif verifies **symbolic cryptographic properties** under the Dolev-Yao model. Each model states its explicit observer assumptions in [`verification_summary.json`](verification_summary.json). In addition, the following properties are **outside** the scope of ProVerif and must be evaluated through other methods:
+
+* **Wall-Clock Timing, Burstiness & Android Doze:** ProVerif abstracts away packet timestamps, queue delays, exponential inter-arrival times ($\lambda$), and Doze maintenance windows. Traffic-analysis resistance is measured empirically in [`docs/measurements/blinded_private_dht_experiment.md`](../measurements/blinded_private_dht_experiment.md).
+* **IP-Layer Peer Pairing:** Symbolic target unlinkability (`pqchat_unlinkability.pv`) covers DHT wire payloads and ephemeral `SHA-1(pk_i)` addresses only. Preventing IP-level correlation requires fail-closed Tor routing.
+* **Computational Reductions & Concrete Security Parameters:** ProVerif treats `ML-KEM-512`, `AES-256-GCM`, `HKDF-SHA512`, and `SQIsign Level III` (experimental NIST Round 3 candidate) as ideal black-box algebraic primitives rather than concrete hardness reductions.
+* **Outer BEP-44 Availability / DoS Under Broken Ed25519:** In `pqchat_ecc_broken.pv`, leaking `Ed25519` proves that message confidentiality, AEAD integrity, and hybrid `0x0F v2` revocation authenticity survive classical ECC compromise, but does not prevent a quantum attacker from overwriting or censoring outer BEP-44 DHT slots.
+* **Implementation & Side-Channel Bugs:** Memory zeroization, Kotlin/JVM runtime behavior, Room/Keystore exception paths, power/timing side channels, and physical OS compromises are not modeled in ProVerif and are addressed by unit/Robolectric tests, static analysis, and fuzzing.
+* **Persistent Device Key Retention:** `pqchat_protocol.pv` notes that `ackRatchetKey` and `slotEdSeed` are retained in encrypted Room rows while needed for delivery/ACK tracking; bounds on forward secrecy after device seizure are documented in [`docs/PROTOCOL.md`](../PROTOCOL.md).
+
+---
+
+## 4. Running Formal Verification
+
+The CI workflow (`.github/workflows/formal_verification.yml`) runs all 11 models with **ProVerif 2.05**, runs `check_conformance.py`, checks that checked-in `verification_summary.json`/`.md` match live ProVerif output, and runs `tests/test_verify_lemmas.py`.
 
 ```bash
 bash docs/formal/run_verification.sh
+python3 docs/formal/check_conformance.py
+python3 -m unittest tests/test_verify_lemmas.py -v
 ```
 
-The script automatically:
-1. Detects ProVerif binaries in PATH, `/usr/local/bin`, WSL Ubuntu, or compiles from Inria sources in Linux/CI environments.
-2. Executes symbolic analysis across each of the 10 `.pv` models.
-3. Invokes `verify_lemmas.py` to check the model results and emit `verification_summary.md` and `verification_summary.json`.
+The runner script automatically:
+1. Detects ProVerif binaries in PATH, `/usr/local/bin`, WSL Ubuntu, or compiles verified ProVerif 2.05 from source in Linux/CI environments.
+2. Executes symbolic analysis across each of the 11 `.pv` models with canonical `=== MODEL: <file>.pv ===` headers.
+3. Invokes `verify_lemmas.py` in strict fail-closed mode to validate every required lemma, reachability sanity check, and negative control falsification, emitting synchronized `verification_summary.md` and `verification_summary.json`.
 4. Generates a detailed verification report in `docs/formal/report.txt`.
-5. Returns exit code `0` when all queries pass.
+5. Returns exit code `0` only when all 11 models and all 86 queries pass with zero syntax or parser errors.

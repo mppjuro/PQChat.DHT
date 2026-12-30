@@ -84,6 +84,10 @@ query ep: bitstring, pkk: kem_pkey, pkx: x_pkey, ct: kem_ct, eph: x_pkey;
   event(AliceAcceptedRekey(ep, pkk, pkx, ct, eph)) ==>
   event(BobConfirmedRekey(ep, pkk, pkx, ct, eph)).
 
+(* Reachability Sanity Query (expected: FALSE = reachable) *)
+query ep: bitstring, pkk: kem_pkey, pkx: x_pkey, ct: kem_ct, eph: x_pkey;
+  event(AliceAcceptedRekey(ep, pkk, pkx, ct, eph)).
+
 (* ============================================================================== *)
 (* PROTOCOL PROCESS                                                               *)
 (* ============================================================================== *)

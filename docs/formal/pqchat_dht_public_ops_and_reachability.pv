@@ -52,14 +52,14 @@ query attacker(secret_group_payload).
 query attacker(secret_resync_state).
 query t: bitstring, p: pkey, s: bitstring, v: bitstring;
       inj-event(DhtGetVerified(t, p, s, v)) ==> inj-event(DhtPutIssued(t, p, s, v)).
-query t: bitstring, gid: bitstring, sid: bitstring, m: bitstring;
-      inj-event(GroupFrameAccepted(t, gid, sid, m)) ==> inj-event(GroupFrameSent(t, gid, sid, m)).
+query t: bitstring, gid: bitstring, s_id: bitstring, m: bitstring;
+      inj-event(GroupFrameAccepted(t, gid, s_id, m)) ==> inj-event(GroupFrameSent(t, gid, s_id, m)).
 query t: bitstring, s: bitstring, st: bitstring;
       inj-event(Resync0x0EAccepted(t, s, st)) ==> inj-event(Resync0x0ESent(t, s, st)).
 
 (* Authentication Event Reachability Sanity Queries (expected: FALSE = reachable!) *)
 query t: bitstring, p: pkey, s: bitstring, v: bitstring; event(DhtGetVerified(t, p, s, v)).
-query t: bitstring, gid: bitstring, sid: bitstring, m: bitstring; event(GroupFrameAccepted(t, gid, sid, m)).
+query t: bitstring, gid: bitstring, s_id: bitstring, m: bitstring; event(GroupFrameAccepted(t, gid, s_id, m)).
 query t: bitstring, s: bitstring, st: bitstring; event(Resync0x0EAccepted(t, s, st)).
 
 let Sender(sk_grp: skey, k_grp: key, gid: bitstring, sid: bitstring, sk_resync: skey, k_resync: key) =
@@ -109,10 +109,10 @@ process
   new sk_grp: skey;
   new k_grp: key;
   new gid: bitstring;
-  new sid: bitstring;
+  new sender_id: bitstring;
   new sk_resync: skey;
   new k_resync: key;
   (
-    Sender(sk_grp, k_grp, gid, sid, sk_resync, k_resync) |
-    Receiver(pk(sk_grp), k_grp, gid, sid, pk(sk_resync), k_resync)
+    Sender(sk_grp, k_grp, gid, sender_id, sk_resync, k_resync) |
+    Receiver(pk(sk_grp), k_grp, gid, sender_id, pk(sk_resync), k_resync)
   )

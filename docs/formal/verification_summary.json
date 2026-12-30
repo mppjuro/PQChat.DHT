@@ -1,8 +1,8 @@
 {
   "overall_status": "PASS",
-  "models_count": 10,
-  "total_lemmas": 66,
-  "passed_lemmas": 66,
+  "models_count": 11,
+  "total_lemmas": 86,
+  "passed_lemmas": 86,
   "failed_lemmas": 0,
   "models": [
     {
@@ -39,6 +39,27 @@
       "failures": []
     },
     {
+      "model": "pqchat_secrecy.pv",
+      "title": "Secrecy & Key Confirmation (Dual Ratchet Chains)",
+      "status": "PASS",
+      "total_lemmas": 5,
+      "passed_lemmas": 5,
+      "failed_lemmas": 0,
+      "reachability_checks_passed": 0,
+      "control_falsifications_passed": 0,
+      "kotlin_functions": [
+        "RatchetChain.kt::deriveSlot",
+        "HandshakeManager.kt::bobProcessQr/aliceFinalize"
+      ],
+      "jvm_tests": [
+        "CryptoEngineTest",
+        "MlKemKatAndUniquenessTest"
+      ],
+      "observer_assumptions": "Dolev-Yao passive/active network observer; uncompromised endpoint key material.",
+      "timing_experiment": "docs/measurements/blinded_private_dht_experiment.md",
+      "failures": []
+    },
+    {
       "model": "pqchat_forward_secrecy.pv",
       "title": "Forward Secrecy upon Chain Compromise",
       "status": "PASS",
@@ -62,10 +83,10 @@
       "model": "pqchat_post_compromise.pv",
       "title": "Post-Compromise Security (PCS) via 50-Message Hybrid KEM Rekey & Key Confirmation",
       "status": "PASS",
-      "total_lemmas": 3,
-      "passed_lemmas": 3,
+      "total_lemmas": 4,
+      "passed_lemmas": 4,
       "failed_lemmas": 0,
-      "reachability_checks_passed": 0,
+      "reachability_checks_passed": 1,
       "control_falsifications_passed": 0,
       "kotlin_functions": [
         "RekeyCoordinator.kt::createRekeyOffer/processOfferAndCreateResponse/processResponse/buildRekeyTranscript",
@@ -81,33 +102,60 @@
     },
     {
       "model": "pqchat_replay.pv",
-      "title": "Anti-Replay Injective Agreement",
+      "title": "Anti-Replay Injective Agreement, Selective PQSA ACK & Epoch Consistency",
       "status": "PASS",
-      "total_lemmas": 3,
-      "passed_lemmas": 3,
+      "total_lemmas": 8,
+      "passed_lemmas": 8,
+      "failed_lemmas": 0,
+      "reachability_checks_passed": 2,
+      "control_falsifications_passed": 0,
+      "kotlin_functions": [
+        "SlidingWindowBitmap.kt::markReceived",
+        "Bep44MutableStorage.kt::updateHighestVerifiedSeq",
+        "CoverAckProtocol.kt::createAckPayload/parseAckPayload"
+      ],
+      "jvm_tests": [
+        "ChunkTransferResumptionTest",
+        "AdversarialDhtSecurityTest",
+        "CoverTrafficAckTest"
+      ],
+      "observer_assumptions": "Active Dolev-Yao adversary replaying or reordering BEP-44 records across lookahead gaps and epochs.",
+      "timing_experiment": "docs/measurements/blinded_private_dht_experiment.md",
+      "failures": []
+    },
+    {
+      "model": "pqchat_unlinkability.pv",
+      "title": "Target Unlinkability, Multi-Op Slot Lifecycle & Group/Real/Cover/Republish/Tombstone Equivalence",
+      "status": "PASS",
+      "total_lemmas": 1,
+      "passed_lemmas": 1,
       "failed_lemmas": 0,
       "reachability_checks_passed": 0,
       "control_falsifications_passed": 0,
       "kotlin_functions": [
-        "SlidingWindowBitmap.kt::markReceived",
-        "Bep44MutableStorage.kt::updateHighestVerifiedSeq"
+        "RatchetChain.kt::deriveSlot/deriveGroupRecipientSlot",
+        "BinaryFrameCodec.kt::packAeadFrame/createTombstonePayload/packGroupAeadFrame",
+        "BlindRepublishPool.kt::verifyAndAdd/sampleRandomEntry"
       ],
       "jvm_tests": [
-        "ChunkTransferResumptionTest",
-        "AdversarialDhtSecurityTest"
+        "StrictPoissonTrafficShapingTest",
+        "CoverTrafficAckTest",
+        "RepublishAndKeepaliveTest",
+        "AdversarialDhtSecurityTest",
+        "GroupChatCryptoTest"
       ],
-      "observer_assumptions": "Active Dolev-Yao adversary replaying or reordering BEP-44 records.",
+      "observer_assumptions": "Symbolic Dolev-Yao equivalence over 900B BEP-44 packets (real, cover, Blind Republish, tombstone, publish->republish->tombstone lifecycle, and group sender slots) and SHA-1(pk_i) targets only; wall-clock timing, burstiness, and Doze window alignment are evaluated empirically in docs/measurements/blinded_private_dht_experiment.md.",
       "timing_experiment": "docs/measurements/blinded_private_dht_experiment.md",
       "failures": []
     },
     {
       "model": "pqchat_group_protocol.pv",
-      "title": "Group Chat Protocol (0x06), AAD Binding & Key Rotation",
+      "title": "Group Chat Protocol (0x06), Epoch-Bound AAD, Post-Leave Membership & Key Rotation",
       "status": "PASS",
-      "total_lemmas": 4,
-      "passed_lemmas": 4,
+      "total_lemmas": 8,
+      "passed_lemmas": 8,
       "failed_lemmas": 0,
-      "reachability_checks_passed": 0,
+      "reachability_checks_passed": 2,
       "control_falsifications_passed": 0,
       "kotlin_functions": [
         "BinaryFrameCodec.kt::packGroupAeadFrame",
@@ -119,7 +167,7 @@
         "GroupChatRepositoryTest",
         "GroupChatCryptoTest"
       ],
-      "observer_assumptions": "Active DHT adversary plus revoked/departed group member after epoch rotation.",
+      "observer_assumptions": "Active DHT adversary plus revoked/departed group member after epoch rotation and membership exclusion.",
       "timing_experiment": "docs/measurements/blinded_private_dht_experiment.md",
       "failures": []
     },
@@ -141,51 +189,6 @@
       ],
       "observer_assumptions": "Physical device seizure after Duress PIN entry; attacker can inspect/swap SQLite rows.",
       "timing_experiment": "N/A (at-rest storage model)",
-      "failures": []
-    },
-    {
-      "model": "pqchat_secrecy.pv",
-      "title": "Secrecy & Key Confirmation (Dual Ratchet Chains)",
-      "status": "PASS",
-      "total_lemmas": 5,
-      "passed_lemmas": 5,
-      "failed_lemmas": 0,
-      "reachability_checks_passed": 0,
-      "control_falsifications_passed": 0,
-      "kotlin_functions": [
-        "RatchetChain.kt::deriveSlot",
-        "HandshakeManager.kt::bobProcessQr/aliceFinalize"
-      ],
-      "jvm_tests": [
-        "CryptoEngineTest",
-        "MlKemKatAndUniquenessTest"
-      ],
-      "observer_assumptions": "Dolev-Yao passive/active network observer; uncompromised endpoint key material.",
-      "timing_experiment": "docs/measurements/blinded_private_dht_experiment.md",
-      "failures": []
-    },
-    {
-      "model": "pqchat_unlinkability.pv",
-      "title": "Target Unlinkability & 900B Real/Cover/Blind-Republish/Tombstone Indistinguishability",
-      "status": "PASS",
-      "total_lemmas": 1,
-      "passed_lemmas": 1,
-      "failed_lemmas": 0,
-      "reachability_checks_passed": 0,
-      "control_falsifications_passed": 0,
-      "kotlin_functions": [
-        "RatchetChain.kt::deriveSlot",
-        "BinaryFrameCodec.kt::packAeadFrame/createTombstonePayload",
-        "BlindRepublishPool.kt::verifyAndAdd/sampleRandomEntry"
-      ],
-      "jvm_tests": [
-        "StrictPoissonTrafficShapingTest",
-        "CoverTrafficAckTest",
-        "RepublishAndKeepaliveTest",
-        "AdversarialDhtSecurityTest"
-      ],
-      "observer_assumptions": "Symbolic Dolev-Yao equivalence over 900B BEP-44 packets (real, cover, Blind Republish, tombstone) and SHA-1(pk_i) targets only; wall-clock timing, burstiness, and Doze window alignment are evaluated empirically in docs/measurements/blinded_private_dht_experiment.md.",
-      "timing_experiment": "docs/measurements/blinded_private_dht_experiment.md",
       "failures": []
     },
     {
@@ -230,6 +233,32 @@
       ],
       "observer_assumptions": "Control check: deliberately drops pk == expected_pk; ProVerif MUST falsify authentication to prove model non-vacuity.",
       "timing_experiment": "N/A (control falsification model)",
+      "failures": []
+    },
+    {
+      "model": "pqchat_ecc_broken.pv",
+      "title": "Broken-ECC Post-Quantum Security (Leaked X25519 + Ed25519, ML-KEM-512 & Hybrid Revocation)",
+      "status": "PASS",
+      "total_lemmas": 10,
+      "passed_lemmas": 10,
+      "failed_lemmas": 0,
+      "reachability_checks_passed": 4,
+      "control_falsifications_passed": 0,
+      "kotlin_functions": [
+        "HybridKemEngine.kt::encapsulate/decapsulate/buildCombinerInfo",
+        "RekeyCoordinator.kt::createRekeyOffer/processOfferAndCreateResponse/processResponse",
+        "BinaryFrameCodec.kt::encodeKeyRevocationV2/verifyKeyRevocationSignature",
+        "KeyRevocationManager.kt::registerHybridRecoveryBinding/completePendingEpochTransition"
+      ],
+      "jvm_tests": [
+        "CryptoEngineTest",
+        "MlKemKatAndUniquenessTest",
+        "ChatRepositoryRekeyIntegrationTest",
+        "SqiSignKatAndRevocationV2Test",
+        "KeyRevocationV2PersistenceAndRsTest"
+      ],
+      "observer_assumptions": "Quantum adversary (Shor/HNDL) leaks all classical X25519 (handshake/rekey) and Ed25519 (BEP-44 slot and revocation) private keys onto public channel; relies on ML-KEM-512 + AES-256-GCM + SQIsign Level III (experimental NIST Round 3 candidate). Outer BEP-44 availability/DoS is excluded.",
+      "timing_experiment": "docs/measurements/blinded_private_dht_experiment.md",
       "failures": []
     }
   ]

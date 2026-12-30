@@ -1,0 +1,319 @@
+(* ============================================================================== *)
+(* PQChat.DHT Protocol — Broken-ECC Post-Quantum Security Model (ProVerif 2.05)   *)
+(*                                                                                *)
+(* Models a quantum adversary (Shor's algorithm / HNDL) that compromises ALL      *)
+(* classical elliptic-curve private keys:                                         *)
+(*   - Handshake X25519 keys (sk_x_A, sk_x_B) leaked onto public channel c_pub    *)
+(*   - Rekey X25519 keys (sk_x_rekey_A, sk_x_rekey_B) leaked onto c_pub           *)
+(*   - Ephemeral BEP-44 Ed25519 slot signing keys (ed_sk_0, ed_sk_post) leaked    *)
+(*   - Classical Ed25519 KeyRevocation signing key (ed_sk_rev_A) leaked           *)
+(*                                                                                *)
+(* Proves that solely via ML-KEM-512 (FIPS 203) + HKDF-SHA512 + AES-256-GCM       *)
+(* and SQIsign Level III (experimental NIST Round 3 candidate) recovery keys:     *)
+(*   1. MasterKey, ChainKey_A2B, ChainKey_B2A remain confidential.                *)
+(*   2. Message payloads (pre-rekey and post-rekey) remain confidential.          *)
+(*   3. Hybrid KeyRevocation 0x0F v2 remains unforgeable despite compromised      *)
+(*      Ed25519 revocation key (requires both Ed25519 and SQIsign verification).  *)
+(*   4. All honest protocol milestones are reachable (non-vacuity sanity checks). *)
+(*                                                                                *)
+(* Limitations: Outer BEP-44 Ed25519 availability / DoS under broken Ed25519 is   *)
+(* NOT prevented by this symbolic model (DHT relays may accept forged overwrites  *)
+(* if they rely solely on BEP-44 signatures; confidentiality & AEAD authenticity  *)
+(* remain protected).                                                             *)
+(* ============================================================================== *)
+
+type kem_skey.
+type kem_pkey.
+type kem_ct.
+type x_skey.
+type x_pkey.
+type ed_skey.
+type ed_pkey.
+type sqi_skey.
+type sqi_pkey.
+
+(* --- Post-Quantum ML-KEM-512 (FIPS 203) --- *)
+fun kem_pk(kem_skey): kem_pkey.
+fun kem_encap_ct(kem_pkey, bitstring): kem_ct.
+fun kem_encap_ss(kem_pkey, bitstring): bitstring [private].
+reduc forall sk: kem_skey, r: bitstring;
+  kem_decap(sk, kem_encap_ct(kem_pk(sk), r)) = kem_encap_ss(kem_pk(sk), r).
+
+(* --- Classical X25519 (RFC 7748) — COMPLETELY BROKEN IN THIS MODEL --- *)
+(* Modeled both by leaking all X25519 secret keys on c_pub AND by defining     *)
+(* x_broken_ss as a public constructor of the public keys (stronger quantum   *)
+(* adversary; avoids redundant commutative-DH Horn-clause blowup in ProVerif).*)
+fun x_pk(x_skey): x_pkey.
+fun x_broken_ss(x_pkey, x_pkey): bitstring.
+letfun x_ecdh_ab(a: x_skey, pb: x_pkey) = x_broken_ss(x_pk(a), pb).
+letfun x_ecdh_ba(b: x_skey, pa: x_pkey) = x_broken_ss(pa, x_pk(b)).
+
+(* --- Hybrid Secret Combiner bound to (pk_kem, pk_x, ct_kem, pk_x_eph) --- *)
+fun hybrid_combine(bitstring, bitstring, kem_pkey, x_pkey, kem_ct, x_pkey): bitstring.
+
+(* --- Classical Ed25519 — COMPROMISED IN THIS MODEL --- *)
+fun ed_pk(ed_skey): ed_pkey.
+fun ed_derive_sk(bitstring): ed_skey.
+fun ed_sign(ed_skey, bitstring): bitstring.
+reduc forall sk: ed_skey, m: bitstring;
+  ed_verify(ed_pk(sk), m, ed_sign(sk, m)) = true.
+
+(* --- Experimental SQIsign Level III (NIST Round 3 Candidate) --- *)
+fun sqi_pk(sqi_skey): sqi_pkey.
+fun sqi_sign(sqi_skey, bitstring): bitstring.
+reduc forall sk: sqi_skey, m: bitstring;
+  sqi_verify(sqi_pk(sk), m, sqi_sign(sk, m)) = true.
+
+(* --- Hash, HMAC, HKDF & Key Derivation --- *)
+fun sha1(ed_pkey): bitstring.
+fun sha512(bitstring): bitstring.
+fun hmac(bitstring, bitstring): bitstring.
+fun hkdf_extract(bitstring, bitstring): bitstring.
+fun hkdf_expand(bitstring, bitstring): bitstring.
+fun get_msg_key(bitstring): bitstring.
+fun get_ed_seed(bitstring): bitstring.
+fun get_next_chain(bitstring): bitstring.
+
+(* --- AEAD (AES-256-GCM) with Context-Bound AAD --- *)
+fun aead_enc(bitstring, bitstring, bitstring, bitstring): bitstring.
+reduc forall k: bitstring, iv: bitstring, pt: bitstring, aad: bitstring;
+  aead_dec(k, iv, aead_enc(k, iv, pt, aad), aad) = pt.
+
+(* --- Protocol Constants --- *)
+const TAG_RENDEZVOUS: bitstring.
+const TAG_KEY_CONFIRM: bitstring.
+const TAG_A2B: bitstring.
+const TAG_B2A: bitstring.
+const TAG_STEP_0: bitstring.
+const TAG_REKEY_STEP: bitstring.
+const TAG_REKEY_SS: bitstring.
+const TAG_REKEY_CONFIRM: bitstring.
+const TAG_REVOCATION_V2: bitstring.
+const TAG_CANARY_MK: bitstring.
+const TAG_CANARY_A2B: bitstring.
+const TAG_CANARY_B2A: bitstring.
+
+(* --- Channels --- *)
+free c_pub: channel.                  (* Public DHT channel + leaked classical ECC keys *)
+free c_qr: channel [private].         (* Authentic out-of-band QR pairing channel *)
+free c_rev_bind: channel [private].   (* SAS-authenticated recovery key binding channel *)
+
+(* --- Post-Quantum Secrecy Canaries & Payloads --- *)
+free secret_master_key_pq: bitstring [private].
+free secret_chain_A2B_pq: bitstring [private].
+free secret_chain_B2A_pq: bitstring [private].
+free secret_msg_A2B_pq: bitstring [private].
+free secret_msg_post_rekey_pq: bitstring [private].
+
+(* --- Protocol Events --- *)
+event AliceFinishedBrokenEcc(kem_pkey, bitstring).
+event BobRecvMsgBrokenEcc(bitstring, bitstring).
+event AliceAcceptedRekeyBrokenEcc(bitstring, kem_pkey, kem_ct).
+event AliceIssuedRevocationBrokenEcc(ed_pkey, sqi_pkey, bitstring, bitstring, bitstring).
+event BobAcceptedRevocationBrokenEcc(ed_pkey, sqi_pkey, bitstring, bitstring, bitstring).
+
+(* ============================================================================== *)
+(* SECURITY QUERIES (UNDER COMPLETE X25519 + Ed25519 COMPROMISE)                  *)
+(* ============================================================================== *)
+
+(* 1. Post-quantum secrecy of handshake & ratchet keys *)
+query attacker(secret_master_key_pq).
+query attacker(secret_chain_A2B_pq).
+query attacker(secret_chain_B2A_pq).
+
+(* 2. Post-quantum secrecy of direct and post-rekey payloads *)
+query attacker(secret_msg_A2B_pq).
+query attacker(secret_msg_post_rekey_pq).
+
+(* 3. Unforgeability of hybrid KeyRevocation 0x0F v2 even when Ed25519 key is leaked *)
+query edPk: ed_pkey, sqiPk: sqi_pkey, revEp: bitstring, newEp: bitstring, newPkHash: bitstring;
+  event(BobAcceptedRevocationBrokenEcc(edPk, sqiPk, revEp, newEp, newPkHash)) ==>
+  event(AliceIssuedRevocationBrokenEcc(edPk, sqiPk, revEp, newEp, newPkHash)).
+
+(* 4. Non-vacuity reachability sanity queries (expected: FALSE = reachable) *)
+query pkk: kem_pkey, s: bitstring; event(AliceFinishedBrokenEcc(pkk, s)).
+query t: bitstring, m: bitstring; event(BobRecvMsgBrokenEcc(t, m)).
+query ep: bitstring, pkk: kem_pkey, ct: kem_ct; event(AliceAcceptedRekeyBrokenEcc(ep, pkk, ct)).
+query edPk: ed_pkey, sqiPk: sqi_pkey, revEp: bitstring, newEp: bitstring, newPkHash: bitstring;
+  event(BobAcceptedRevocationBrokenEcc(edPk, sqiPk, revEp, newEp, newPkHash)).
+
+(* ============================================================================== *)
+(* PROTOCOL PROCESS                                                               *)
+(* ============================================================================== *)
+
+process
+  (* -------------------------------------------------------------------------- *)
+  (* Phase 1: Hybrid Handshake with ALL X25519 private keys leaked on c_pub     *)
+  (* -------------------------------------------------------------------------- *)
+  new sk_kem_A: kem_skey;
+  let pk_kem_A = kem_pk(sk_kem_A) in
+  new sk_x_A: x_skey;
+  let pk_x_A = x_pk(sk_x_A) in
+  new seed_init: bitstring;
+
+  (* Adversary breaks X25519 completely: Alice's secret key is leaked! *)
+  out(c_pub, sk_x_A);
+
+  (* -------------------------------------------------------------------------- *)
+  (* Phase 4 Key Material Setup: Hybrid 0x0F v2 Revocation (Ed25519 leaked)     *)
+  (* -------------------------------------------------------------------------- *)
+  new ed_sk_rev_A: ed_skey;
+  let ed_pk_rev_A = ed_pk(ed_sk_rev_A) in
+  new sqi_sk_rev_A: sqi_skey;
+  let sqi_pk_rev_A = sqi_pk(sqi_sk_rev_A) in
+
+  (* Adversary completely breaks Alice's classical Ed25519 revocation key! *)
+  out(c_pub, ed_sk_rev_A);
+
+  (
+    out(c_qr, (pk_kem_A, pk_x_A, seed_init))
+  ) | (
+    out(c_rev_bind, (ed_pk_rev_A, sqi_pk_rev_A))
+  ) | (
+    (* --- Alice --- *)
+    let target_0 = sha1(ed_pk(ed_derive_sk(hmac(seed_init, TAG_RENDEZVOUS)))) in
+    in(c_pub, (=target_0, ct_kem_B: kem_ct, pk_x_B: x_pkey, salt: bitstring, confirm_tag: bitstring));
+
+    let ss_kem_A = kem_decap(sk_kem_A, ct_kem_B) in
+    let ss_ecdh_A = x_ecdh_ab(sk_x_A, pk_x_B) in
+    let ss_hybrid_A = hybrid_combine(ss_ecdh_A, ss_kem_A, pk_kem_A, pk_x_A, ct_kem_B, pk_x_B) in
+    let transcript_A = (pk_kem_A, pk_x_A, ct_kem_B, pk_x_B, seed_init, salt) in
+    let master_key_A = hkdf_expand(hkdf_extract(salt, ss_hybrid_A), sha512(transcript_A)) in
+    let expected_confirm = hkdf_expand(master_key_A, TAG_KEY_CONFIRM) in
+
+    if confirm_tag = expected_confirm then
+    event AliceFinishedBrokenEcc(pk_kem_A, seed_init);
+
+    let chain_A2B_A = hkdf_expand(master_key_A, TAG_A2B) in
+    let chain_B2A_A = hkdf_expand(master_key_A, TAG_B2A) in
+
+    (* Secrecy canaries encrypted under handshake-derived keys *)
+    new iv_mk: bitstring;
+    new iv_a2b: bitstring;
+    new iv_b2a: bitstring;
+    out(c_pub, aead_enc(master_key_A, iv_mk, secret_master_key_pq, TAG_CANARY_MK));
+    out(c_pub, aead_enc(chain_A2B_A, iv_a2b, secret_chain_A2B_pq, TAG_CANARY_A2B));
+    out(c_pub, aead_enc(chain_B2A_A, iv_b2a, secret_chain_B2A_pq, TAG_CANARY_B2A));
+
+    (* Phase 2: Send message 0 on A -> B with ephemeral Ed25519 key LEAKED *)
+    let ent_0 = hkdf_expand(chain_A2B_A, TAG_STEP_0) in
+    let msg_key_0 = get_msg_key(ent_0) in
+    let next_chain_A = get_next_chain(ent_0) in
+    let ed_sk_0 = ed_derive_sk(get_ed_seed(ent_0)) in
+    let ed_pk_0 = ed_pk(ed_sk_0) in
+    let target_msg_0 = sha1(ed_pk_0) in
+
+    (* Adversary breaks BEP-44 outer Ed25519 slot key! *)
+    out(c_pub, ed_sk_0);
+
+    new iv_0: bitstring;
+    let c_0 = aead_enc(msg_key_0, iv_0, secret_msg_A2B_pq, (target_msg_0, TAG_A2B)) in
+    let sig_0 = ed_sign(ed_sk_0, (target_msg_0, c_0)) in
+    out(c_pub, (target_msg_0, c_0, iv_0, sig_0));
+
+    (* Phase 3: Post-compromise rekey under broken X25519 (next_chain_A leaked after step 0 zeroized!) *)
+    out(c_pub, next_chain_A);
+    new rekey_epoch: bitstring;
+    new sk_kem_rekey_A: kem_skey;
+    let pk_kem_rekey_A = kem_pk(sk_kem_rekey_A) in
+    new sk_x_rekey_A: x_skey;
+    let pk_x_rekey_A = x_pk(sk_x_rekey_A) in
+
+    (* Adversary breaks rekey X25519 key! *)
+    out(c_pub, sk_x_rekey_A);
+    out(c_pub, (rekey_epoch, pk_kem_rekey_A, pk_x_rekey_A));
+
+    in(c_pub, (=rekey_epoch, recv_ct_rekey: kem_ct, recv_pk_x_rekey_B: x_pkey, recv_rekey_confirm: bitstring));
+    let ss_kem_rk_A = kem_decap(sk_kem_rekey_A, recv_ct_rekey) in
+    let ss_x_rk_A = x_ecdh_ab(sk_x_rekey_A, recv_pk_x_rekey_B) in
+    let ss_hyb_rk_A = hybrid_combine(
+      ss_x_rk_A, ss_kem_rk_A, pk_kem_rekey_A, pk_x_rekey_A, recv_ct_rekey, recv_pk_x_rekey_B
+    ) in
+    let tr_rk_A = (TAG_REKEY_STEP, rekey_epoch, pk_kem_rekey_A, pk_x_rekey_A, recv_ct_rekey, recv_pk_x_rekey_B) in
+    let exp_rk_confirm = hkdf_expand(ss_hyb_rk_A, (TAG_REKEY_CONFIRM, tr_rk_A)) in
+    if recv_rekey_confirm = exp_rk_confirm then
+    event AliceAcceptedRekeyBrokenEcc(rekey_epoch, pk_kem_rekey_A, recv_ct_rekey);
+
+    let bound_ss_rk_A = hkdf_expand(ss_hyb_rk_A, (TAG_REKEY_SS, tr_rk_A)) in
+    let new_chain_A = hkdf_extract(next_chain_A, bound_ss_rk_A) in
+    let ent_post = hkdf_expand(new_chain_A, TAG_REKEY_STEP) in
+    let msg_key_post = get_msg_key(ent_post) in
+    let ed_sk_post = ed_derive_sk(get_ed_seed(ent_post)) in
+    let target_post = sha1(ed_pk(ed_sk_post)) in
+
+    (* Adversary breaks post-rekey BEP-44 Ed25519 slot key as well! *)
+    out(c_pub, ed_sk_post);
+
+    new iv_post: bitstring;
+    let c_post = aead_enc(msg_key_post, iv_post, secret_msg_post_rekey_pq, (target_post, TAG_A2B)) in
+    let sig_post = ed_sign(ed_sk_post, (target_post, c_post)) in
+    out(c_pub, (target_post, c_post, iv_post, sig_post));
+
+    (* Phase 4: Alice issues Hybrid KeyRevocation 0x0F v2 (Ed25519 + SQIsign Level III) *)
+    new rev_epoch: bitstring;
+    new new_epoch: bitstring;
+    new new_pk_hash: bitstring;
+    let rev_payload = (TAG_REVOCATION_V2, ed_pk_rev_A, sqi_pk_rev_A, rev_epoch, new_epoch, new_pk_hash) in
+    let rev_ed_sig = ed_sign(ed_sk_rev_A, rev_payload) in
+    let rev_sqi_sig = sqi_sign(sqi_sk_rev_A, rev_payload) in
+    event AliceIssuedRevocationBrokenEcc(ed_pk_rev_A, sqi_pk_rev_A, rev_epoch, new_epoch, new_pk_hash);
+    out(c_pub, (rev_payload, rev_ed_sig, rev_sqi_sig))
+  ) | (
+    (* --- Bob --- *)
+    in(c_qr, (b_pk_kem_A: kem_pkey, b_pk_x_A: x_pkey, b_seed_init: bitstring));
+    new r_kem_B: bitstring;
+    let ct_kem_B = kem_encap_ct(b_pk_kem_A, r_kem_B) in
+    let ss_kem_B = kem_encap_ss(b_pk_kem_A, r_kem_B) in
+    new sk_x_B: x_skey;
+    let pk_x_B = x_pk(sk_x_B) in
+
+    (* Adversary breaks Bob's handshake X25519 secret key! *)
+    out(c_pub, sk_x_B);
+
+    let ss_ecdh_B = x_ecdh_ba(sk_x_B, b_pk_x_A) in
+    let ss_hybrid_B = hybrid_combine(ss_ecdh_B, ss_kem_B, b_pk_kem_A, b_pk_x_A, ct_kem_B, pk_x_B) in
+    new salt_B: bitstring;
+    let transcript_B = (b_pk_kem_A, b_pk_x_A, ct_kem_B, pk_x_B, b_seed_init, salt_B) in
+    let master_key_B = hkdf_expand(hkdf_extract(salt_B, ss_hybrid_B), sha512(transcript_B)) in
+    let confirm_tag_B = hkdf_expand(master_key_B, TAG_KEY_CONFIRM) in
+    let target_0_B = sha1(ed_pk(ed_derive_sk(hmac(b_seed_init, TAG_RENDEZVOUS)))) in
+    out(c_pub, (target_0_B, ct_kem_B, pk_x_B, salt_B, confirm_tag_B));
+
+    (* Receive message 0 (Ed25519 slot key is compromised; AEAD protects content) *)
+    let chain_A2B_B = hkdf_expand(master_key_B, TAG_A2B) in
+    let ent_0_B = hkdf_expand(chain_A2B_B, TAG_STEP_0) in
+    let msg_key_0_B = get_msg_key(ent_0_B) in
+    let ed_pk_0_B = ed_pk(ed_derive_sk(get_ed_seed(ent_0_B))) in
+    let target_msg_0_B = sha1(ed_pk_0_B) in
+    in(c_pub, (=target_msg_0_B, in_c_0: bitstring, in_iv_0: bitstring, in_sig_0: bitstring));
+    if ed_verify(ed_pk_0_B, (target_msg_0_B, in_c_0), in_sig_0) = true then
+    let dec_msg_0 = aead_dec(msg_key_0_B, in_iv_0, in_c_0, (target_msg_0_B, TAG_A2B)) in
+    event BobRecvMsgBrokenEcc(target_msg_0_B, dec_msg_0);
+
+    (* Respond to post-compromise rekey with Bob's X25519 secret key leaked! *)
+    in(c_pub, (b_rk_ep: bitstring, b_pk_kem_rk: kem_pkey, b_pk_x_rk: x_pkey));
+    new r_rk_B: bitstring;
+    let ct_rk_B = kem_encap_ct(b_pk_kem_rk, r_rk_B) in
+    let ss_kem_rk_B = kem_encap_ss(b_pk_kem_rk, r_rk_B) in
+    new sk_x_rekey_B: x_skey;
+    let pk_x_rekey_B = x_pk(sk_x_rekey_B) in
+
+    (* Adversary breaks Bob's rekey X25519 key! *)
+    out(c_pub, sk_x_rekey_B);
+
+    let ss_x_rk_B = x_ecdh_ba(sk_x_rekey_B, b_pk_x_rk) in
+    let ss_hyb_rk_B = hybrid_combine(
+      ss_x_rk_B, ss_kem_rk_B, b_pk_kem_rk, b_pk_x_rk, ct_rk_B, pk_x_rekey_B
+    ) in
+    let tr_rk_B = (TAG_REKEY_STEP, b_rk_ep, b_pk_kem_rk, b_pk_x_rk, ct_rk_B, pk_x_rekey_B) in
+    let rk_confirm_B = hkdf_expand(ss_hyb_rk_B, (TAG_REKEY_CONFIRM, tr_rk_B)) in
+    out(c_pub, (b_rk_ep, ct_rk_B, pk_x_rekey_B, rk_confirm_B));
+
+    (* Verify Hybrid KeyRevocation 0x0F v2 requiring BOTH Ed25519 and SQIsign *)
+    in(c_rev_bind, (bound_ed_pk: ed_pkey, bound_sqi_pk: sqi_pkey));
+    in(c_pub, (in_rev_payload: bitstring, in_ed_sig: bitstring, in_sqi_sig: bitstring));
+    let (=TAG_REVOCATION_V2, =bound_ed_pk, =bound_sqi_pk, in_rev_ep: bitstring, in_new_ep: bitstring, in_new_hash: bitstring) = in_rev_payload in
+    if ed_verify(bound_ed_pk, in_rev_payload, in_ed_sig) = true then
+    if sqi_verify(bound_sqi_pk, in_rev_payload, in_sqi_sig) = true then
+    event BobAcceptedRevocationBrokenEcc(bound_ed_pk, bound_sqi_pk, in_rev_ep, in_new_ep, in_new_hash)
+  )
