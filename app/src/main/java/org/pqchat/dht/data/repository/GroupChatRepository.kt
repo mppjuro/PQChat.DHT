@@ -166,10 +166,10 @@ internal class GroupChatRepository(
                         if (ctx.isStrictPoissonShaping()) {
                             if (ctx.queuedGroupControlRetransmits.add(controlTaskId)) {
                                 ctx.enqueueCodedFrame(
-                                    target = targetCopy,
-                                    frame = frameCopy,
+                                    target = targetCopy.copyOf(),
+                                    frame = frameCopy.copyOf(),
                                     seq = DhtClient.DEFAULT_MUTABLE_SEQ,
-                                    seed = seedCopy,
+                                    seed = seedCopy.copyOf(),
                                     skipLocalStore = true,
                                     contactId = null,
                                     packetClass = PacketClass.URGENT_CONTROL,
@@ -219,10 +219,10 @@ internal class GroupChatRepository(
             val ok = if (ctx.isStrictPoissonShaping()) {
                 if (ctx.queuedGroupControlRetransmits.add(task.taskId)) {
                     ctx.enqueueCodedFrame(
-                        target = task.slotTarget,
-                        frame = task.payload,
+                        target = task.slotTarget.copyOf(),
+                        frame = task.payload.copyOf(),
                         seq = retransmitSeq,
-                        seed = task.slotEdSeed,
+                        seed = task.slotEdSeed.copyOf(),
                         skipLocalStore = true,
                         seqNum = task.seqNum,
                         contactId = task.contactId,
@@ -638,12 +638,12 @@ internal class GroupChatRepository(
                 contactId = contactId,
                 controlSubType = BinaryFrameCodec.GROUP_SUBTYPE_INVITE,
                 groupEpoch = groupEpoch,
-                targetAck = targetAck,
-                ackRatchetKey = slot.msgKey,
+                targetAck = targetAck.copyOf(),
+                ackRatchetKey = slot.msgKey.copyOf(),
                 seqNum = contact.counterOut,
-                slotTarget = slot.target,
+                slotTarget = slot.target.copyOf(),
                 slotEdSeed = slot.edPrivateKeySeed.copyOf(),
-                payload = frame
+                payload = frame.copyOf()
             )
             ctx.onRepublishTaskUpdated?.invoke()
         }
@@ -657,8 +657,8 @@ internal class GroupChatRepository(
                 )
             }
             val outboundFrame = OutboundPoissonFrame(
-                target = slot.target,
-                payload = frame,
+                target = slot.target.copyOf(),
+                payload = frame.copyOf(),
                 seq = DhtClient.DEFAULT_MUTABLE_SEQ,
                 salt = null,
                 sk = slot.edPrivateKeySeed.copyOf(),
@@ -1067,12 +1067,12 @@ internal class GroupChatRepository(
                 contactId = contactId,
                 controlSubType = controlSubType,
                 groupEpoch = groupEpoch,
-                targetAck = targetAck,
-                ackRatchetKey = slot.msgKey,
+                targetAck = targetAck.copyOf(),
+                ackRatchetKey = slot.msgKey.copyOf(),
                 seqNum = contact.counterOut,
-                slotTarget = slot.target,
+                slotTarget = slot.target.copyOf(),
                 slotEdSeed = slot.edPrivateKeySeed.copyOf(),
-                payload = frame
+                payload = frame.copyOf()
             )
             ctx.onRepublishTaskUpdated?.invoke()
         }
@@ -1086,8 +1086,8 @@ internal class GroupChatRepository(
                 )
             }
             val outboundFrame = OutboundPoissonFrame(
-                target = slot.target,
-                payload = frame,
+                target = slot.target.copyOf(),
+                payload = frame.copyOf(),
                 seq = DhtClient.DEFAULT_MUTABLE_SEQ,
                 salt = null,
                 sk = slot.edPrivateKeySeed.copyOf(),
@@ -1241,12 +1241,12 @@ internal class GroupChatRepository(
                 contactId = contactId,
                 controlSubType = BinaryFrameCodec.GROUP_SUBTYPE_KEY_BUNDLE,
                 groupEpoch = groupEpoch,
-                targetAck = targetAck,
-                ackRatchetKey = slot.msgKey,
+                targetAck = targetAck.copyOf(),
+                ackRatchetKey = slot.msgKey.copyOf(),
                 seqNum = contact.counterOut,
-                slotTarget = slot.target,
+                slotTarget = slot.target.copyOf(),
                 slotEdSeed = slot.edPrivateKeySeed.copyOf(),
-                payload = frame
+                payload = frame.copyOf()
             )
             ctx.onRepublishTaskUpdated?.invoke()
         }
@@ -1260,8 +1260,8 @@ internal class GroupChatRepository(
                 )
             }
             val outboundFrame = OutboundPoissonFrame(
-                target = slot.target,
-                payload = frame,
+                target = slot.target.copyOf(),
+                payload = frame.copyOf(),
                 seq = DhtClient.DEFAULT_MUTABLE_SEQ,
                 salt = null,
                 sk = slot.edPrivateKeySeed.copyOf(),

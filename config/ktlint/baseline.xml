@@ -1453,10 +1453,10 @@
     <file name="src/main/java/org/pqchat/dht/traffic/PollingWorker.kt">
         <error line="3" column="1" severity="error" message="Imports must be ordered in lexicographic order without any empty lines in-between" source="standard:import-ordering" />
         <error line="41" column="62" severity="error" message="Function body should be replaced with body expression" source="standard:function-expression-body" />
-        <error line="304" column="65" severity="error" message="Function body should be replaced with body expression" source="standard:function-expression-body" />
-        <error line="313" column="64" severity="error" message="Function body should be replaced with body expression" source="standard:function-expression-body" />
-        <error line="486" column="53" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
-        <error line="532" column="62" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="308" column="65" severity="error" message="Function body should be replaced with body expression" source="standard:function-expression-body" />
+        <error line="317" column="64" severity="error" message="Function body should be replaced with body expression" source="standard:function-expression-body" />
+        <error line="490" column="53" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
+        <error line="536" column="62" severity="error" message="Argument should be on a separate line (unless all arguments can fit a single line)" source="standard:argument-list-wrapping" />
     </file>
     <file name="src/main/java/org/pqchat/dht/traffic/RepublishPolicy.kt">
         <error line="9" column="20" severity="error" message="Unnecessary long whitespace" source="standard:no-multi-spaces" />

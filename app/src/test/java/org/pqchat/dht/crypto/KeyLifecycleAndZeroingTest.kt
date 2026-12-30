@@ -648,4 +648,21 @@ class KeyLifecycleAndZeroingTest {
         assertTrue(allZero(control.payload))
         repo.close()
     }
+
+    @Test
+    fun republishTaskOwnsDefensiveCopiesOfCallerBuffers() {
+        val target = ByteArray(20) { 1 }
+        val payload = ByteArray(900) { 2 }
+        val seed = ByteArray(32) { 3 }
+        val first = PollingWorker.RepublishTask(-5001L, "c1", target, payload, seed)
+        val replacement = PollingWorker.RepublishTask(-5001L, "c1", target, payload, seed)
+        PollingWorker.registerRepublishTask(first)
+        PollingWorker.registerRepublishTask(replacement)
+        PollingWorker.unregisterRepublishTask(-5001L)?.zeroSensitiveMemory()
+        assertTrue(allZero(first.payload) || !allZero(payload))
+        assertTrue(payload.all { it == 2.toByte() })
+        assertTrue(target.all { it == 1.toByte() })
+        assertTrue(seed.all { it == 3.toByte() })
+        PollingWorker.clearRepublishTasks()
+    }
 }

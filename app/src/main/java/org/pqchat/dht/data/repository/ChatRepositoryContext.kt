@@ -437,8 +437,8 @@ internal class ChatRepositoryContext(
     /** Group IDs queued per contact for sender-key rotation after releasing the contact lock. */
     val pendingPostUnlockGroupLeaveRotations = ConcurrentHashMap<String, MutableSet<String>>()
 
-    /** Monotonically decreasing synthetic task ID generator for pending group control records. */
-    val nextControlTaskId = AtomicLong(-1000L)
+    /** Monotonically decreasing process-wide synthetic task ID generator for pending group control records. */
+    val nextControlTaskId: AtomicLong = globalControlTaskId
 
     /** Guard preventing concurrent execution of `RepublishAndPollingCoordinator.pollConstantBatch`. */
     val isPollingBatch = AtomicBoolean(false)
@@ -1281,5 +1281,10 @@ internal class ChatRepositoryContext(
                 memberKeys.forEach { it.chainKey.fill(0) }
             }
         }
+    }
+
+    /** Shared process-wide identifiers for [ChatRepositoryContext]. */
+    companion object {
+        private val globalControlTaskId = AtomicLong(-1000L)
     }
 }

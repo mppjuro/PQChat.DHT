@@ -126,8 +126,6 @@ class PollingWorker(
      *
      * @property messageId Room database message ID (negative values denote group control frames).
      * @property contactId Recipient contact or group identifier.
-     * @property target 20-byte BEP 44 DHT target hash.
-     * @property payload 900-byte encrypted wire frame bytes.
      * @property seq Monotonic BEP 44 sequence number.
      * @property initialSentTimestamp Epoch timestamp in milliseconds of the original send attempt.
      * @property lastRepublishedTimestamp Epoch timestamp in milliseconds of the most recent republish.
@@ -138,8 +136,8 @@ class PollingWorker(
     class RepublishTask(
         val messageId: Long,
         val contactId: String,
-        val target: ByteArray,
-        val payload: ByteArray,
+        target: ByteArray,
+        payload: ByteArray,
         edPrivateKeySeed: ByteArray,
         val seq: Long = DhtClient.DEFAULT_MUTABLE_SEQ,
         val initialSentTimestamp: Long = System.currentTimeMillis(),
@@ -148,6 +146,12 @@ class PollingWorker(
         val maxRetries: Int = 40,
         var currentAttempts: Int = 0
     ) {
+        /** Defensive copy of the 20-byte BEP 44 DHT target hash. */
+        val target: ByteArray = target.copyOf()
+
+        /** Defensive copy of the 900-byte encrypted wire frame bytes. */
+        val payload: ByteArray = payload.copyOf()
+
         /** Defensive copy of the 32-byte Ed25519 private key seed used to re-sign the BEP 44 item. */
         val edPrivateKeySeed: ByteArray = edPrivateKeySeed.copyOf()
 
