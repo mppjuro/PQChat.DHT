@@ -25,6 +25,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -32,6 +33,7 @@ import (
 	libp2p "github.com/libp2p/go-libp2p"
 	dht "github.com/libp2p/go-libp2p-kad-dht"
 	record "github.com/libp2p/go-libp2p-record"
+	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -477,12 +479,73 @@ func encodeKadEmptyResponse(msgType int, key []byte) []byte {
 	return out.Bytes()
 }
 
+func loadOrCreateIdentity(identityFile string) (crypto.PrivKey, error) {
+	if strings.TrimSpace(identityFile) == "" {
+		return nil, nil
+	}
+	raw, err := os.ReadFile(identityFile)
+	if err == nil {
+		return crypto.UnmarshalPrivateKey(raw)
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("read identity file %q: %w", identityFile, err)
+	}
+	priv, _, err := crypto.GenerateEd25519Key(rand.Reader)
+	if err != nil {
+		return nil, fmt.Errorf("generate Ed25519 identity: %w", err)
+	}
+	encoded, err := crypto.MarshalPrivateKey(priv)
+	if err != nil {
+		return nil, fmt.Errorf("marshal Ed25519 identity: %w", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(identityFile), 0o700); err != nil {
+		return nil, fmt.Errorf("create identity directory: %w", err)
+	}
+	if err := os.WriteFile(identityFile, encoded, 0o600); err != nil {
+		return nil, fmt.Errorf("write identity file %q: %w", identityFile, err)
+	}
+	return priv, nil
+}
+
 func startGoLibp2pHost(ctx context.Context, listenHost string, listenPort int, bootstrapAddr string) (host.Host, *dht.IpfsDHT, error) {
-	h, err := libp2p.New(
+	return startGoLibp2pHostWithOptions(ctx, listenHost, listenPort, bootstrapAddr, "", "", 1)
+}
+
+func startGoLibp2pHostWithOptions(
+	ctx context.Context,
+	listenHost string,
+	listenPort int,
+	bootstrapCSV string,
+	identityFile string,
+	announceAddr string,
+	bootstrapRetries int,
+) (host.Host, *dht.IpfsDHT, error) {
+	opts := []libp2p.Option{
 		libp2p.ListenAddrStrings(fmt.Sprintf("/ip4/%s/tcp/%d", listenHost, listenPort)),
 		libp2p.Security(noise.ID, noise.New),
 		libp2p.Security(libp2ptls.ID, libp2ptls.New),
-	)
+	}
+	priv, err := loadOrCreateIdentity(identityFile)
+	if err != nil {
+		return nil, nil, err
+	}
+	if priv != nil {
+		opts = append(opts, libp2p.Identity(priv))
+	}
+	if strings.TrimSpace(announceAddr) != "" {
+		ann, err := ma.NewMultiaddr(strings.TrimSpace(announceAddr))
+		if err != nil {
+			return nil, nil, fmt.Errorf("invalid announce multiaddr %q: %w", announceAddr, err)
+		}
+		opts = append(opts, libp2p.AddrsFactory(func(addrs []ma.Multiaddr) []ma.Multiaddr {
+			out := make([]ma.Multiaddr, 0, len(addrs)+1)
+			out = append(out, ann)
+			out = append(out, addrs...)
+			return out
+		}))
+	}
+
+	h, err := libp2p.New(opts...)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -501,20 +564,59 @@ func startGoLibp2pHost(ctx context.Context, listenHost string, listenPort int, b
 		return nil, nil, err
 	}
 
-	if bootstrapAddr != "" {
-		maddr, err := ma.NewMultiaddr(bootstrapAddr)
-		if err != nil {
-			_ = h.Close()
-			return nil, nil, err
+	var bootstrapAddrs []string
+	for _, token := range strings.Split(bootstrapCSV, ",") {
+		trimmed := strings.TrimSpace(token)
+		if trimmed != "" {
+			bootstrapAddrs = append(bootstrapAddrs, trimmed)
 		}
-		pinfo, err := peer.AddrInfoFromP2pAddr(maddr)
-		if err != nil {
-			_ = h.Close()
-			return nil, nil, err
+	}
+	if len(bootstrapAddrs) > 0 {
+		attempts := bootstrapRetries
+		if attempts < 1 {
+			attempts = 1
 		}
-		if err := h.Connect(ctx, *pinfo); err != nil {
+		connectedCount := 0
+		var lastErr error
+		for _, addrStr := range bootstrapAddrs {
+			maddr, err := ma.NewMultiaddr(addrStr)
+			if err != nil {
+				lastErr = fmt.Errorf("parse bootstrap multiaddr %q: %w", addrStr, err)
+				continue
+			}
+			pinfo, err := peer.AddrInfoFromP2pAddr(maddr)
+			if err != nil {
+				lastErr = fmt.Errorf("parse bootstrap peer info %q: %w", addrStr, err)
+				continue
+			}
+			connected := false
+			for attempt := 1; attempt <= attempts; attempt++ {
+				if err := h.Connect(ctx, *pinfo); err == nil {
+					connected = true
+					break
+				} else {
+					lastErr = err
+				}
+				if attempt < attempts {
+					timer := time.NewTimer(time.Second)
+					select {
+					case <-ctx.Done():
+						timer.Stop()
+						_ = h.Close()
+						return nil, nil, ctx.Err()
+					case <-timer.C:
+					}
+				}
+			}
+			if connected {
+				connectedCount++
+			} else {
+				log.Printf("warning: failed to connect to bootstrap peer %s after %d attempts: %v", addrStr, attempts, lastErr)
+			}
+		}
+		if connectedCount == 0 {
 			_ = h.Close()
-			return nil, nil, err
+			return nil, nil, fmt.Errorf("failed to connect to any configured bootstrap peer: %w", lastErr)
 		}
 	}
 	if err := kad.Bootstrap(ctx); err != nil {
@@ -702,7 +804,10 @@ func main() {
 	listenHost := flag.String("listen-host", "127.0.0.1", "TCP listen host for go-libp2p and wire bridge")
 	libp2pPort := flag.Int("libp2p-port", 0, "go-libp2p TCP listen port")
 	bridgePort := flag.Int("bridge-port", 41001, "Android Libp2pKademliaTransport wire bridge port")
-	bootstrap := flag.String("bootstrap", "", "Bootstrap peer multiaddr")
+	bootstrap := flag.String("bootstrap", "", "Comma-separated bootstrap peer multiaddrs")
+	identityFile := flag.String("identity-file", "", "Optional path to persist Ed25519 libp2p private key (0600)")
+	announceAddr := flag.String("announce-addr", "", "Optional public multiaddr prepended via AddrsFactory")
+	bootstrapRetries := flag.Int("bootstrap-retries", 5, "Connection retry attempts per bootstrap peer")
 	selfCheck := flag.Bool("self-check", false, "Run go-libp2p multi-peer self-check and exit")
 	flag.Parse()
 
@@ -716,7 +821,15 @@ func main() {
 		return
 	}
 
-	h, kad, err := startGoLibp2pHost(ctx, *listenHost, *libp2pPort, *bootstrap)
+	h, kad, err := startGoLibp2pHostWithOptions(
+		ctx,
+		*listenHost,
+		*libp2pPort,
+		*bootstrap,
+		*identityFile,
+		*announceAddr,
+		*bootstrapRetries,
+	)
 	if err != nil {
 		log.Fatalf("failed to start go-libp2p host: %v", err)
 	}

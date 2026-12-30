@@ -55,6 +55,24 @@ on:
         required: false
         default: "0.50"
         type: string
+      protocol_version:
+        description: "Campaign protocol version ('2' = WholeRecordCoding+AEAD+same-seq+waves; '1' = legacy)"
+        required: false
+        default: "2"
+        type: choice
+        options:
+          - "2"
+          - "1"
+      launch_waves:
+        description: "Number of staggered launch waves for independent cohorts (default: 4)"
+        required: false
+        default: "4"
+        type: string
+      wave_spacing_hours:
+        description: "Hours between staggered launch waves (default: 6)"
+        required: false
+        default: "6"
+        type: string
       open_pr_to_main:
         description: "Open PR archiving finalized results into docs/measurements/"
         required: false
@@ -124,6 +142,9 @@ jobs:
           INPUT_LIBP2P_PEERS: ${{ inputs.libp2p_peers }}
           SECRET_LIBP2P_PEERS: ${{ secrets.LIBP2P_PERSISTENT_PEERS }}
           MIN_INITIAL_PUBLISH_RATE: ${{ inputs.min_initial_publish_rate }}
+          PROTOCOL_VERSION: ${{ inputs.protocol_version }}
+          LAUNCH_WAVES: ${{ inputs.launch_waves }}
+          WAVE_SPACING_HOURS: ${{ inputs.wave_spacing_hours }}
           DHT_PROBE_MASTER_SEED: ${{ secrets.DHT_PROBE_MASTER_SEED }}
         run: |
           if [ -z "$DHT_PROBE_MASTER_SEED" ]; then
@@ -216,6 +237,9 @@ jobs:
                 --transports "$TRANSPORTS" \
                 --environment "$ENVIRONMENT" \
                 --min-initial-publish-rate "$MIN_INITIAL_PUBLISH_RATE" \
+                --protocol-version "$PROTOCOL_VERSION" \
+                --launch-waves "$LAUNCH_WAVES" \
+                --wave-spacing-hours "$WAVE_SPACING_HOURS" \
                 $LIBP2P_ARGS \
                 --github-output "$GITHUB_OUTPUT"
               ;;

@@ -21,6 +21,7 @@ import hashlib
 import json
 import math
 import os
+import random
 import secrets
 import statistics
 import sys
@@ -40,8 +41,14 @@ try:
         MockDhtCluster,
         _is_private_or_loopback_host,
         bencode,
+        classify_probe_error,
         derive_probe_material,
         ed25519,
+    )
+    from tools.dht_harness.whole_record_coding import (
+        WholeRecordCoding,
+        pack_probe_aead_frame,
+        unpack_probe_aead_frame,
     )
 except ImportError:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -56,8 +63,14 @@ except ImportError:
         MockDhtCluster,
         _is_private_or_loopback_host,
         bencode,
+        classify_probe_error,
         derive_probe_material,
         ed25519,
+    )
+    from tools.dht_harness.whole_record_coding import (
+        WholeRecordCoding,
+        pack_probe_aead_frame,
+        unpack_probe_aead_frame,
     )
 
 
@@ -83,7 +96,12 @@ FORBIDDEN_STATE_KEYS: Tuple[str, ...] = (
     "secret_key",
 )
 
-#: CSV schema for periodic slot/message availability observations.
+#: Legacy Tier 4 longitudinal campaign protocol version (v1).
+PROTOCOL_VERSION_V1: int = 1
+#: Methodologically hardened Tier 4 campaign protocol version (v2: WholeRecordCoding + AEAD + same-seq + waves).
+PROTOCOL_VERSION_V2: int = 2
+
+#: CSV schema for periodic slot/message availability observations (v2 fields appended for v1 compatibility).
 OBSERVATION_CSV_FIELDS: List[str] = [
     "campaign_id",
     "data_source",
@@ -109,9 +127,18 @@ OBSERVATION_CSV_FIELDS: List[str] = [
     "peer_count",
     "nodes_responded",
     "error",
+    "protocol_version",
+    "wave_id",
+    "error_category",
+    "rs_threshold_met",
+    "rs_decoded_ok",
+    "aead_verified_ok",
+    "e2e_delivered",
+    "actual_bytes_sent",
+    "actual_queries_sent",
 ]
 
-#: CSV schema for owner and BlindRepublishPool republish operations.
+#: CSV schema for owner and BlindRepublishPool republish operations (v2 fields appended for v1 compatibility).
 REPUBLISH_CSV_FIELDS: List[str] = [
     "campaign_id",
     "data_source",
@@ -132,6 +159,12 @@ REPUBLISH_CSV_FIELDS: List[str] = [
     "bytes_sent",
     "queries_sent",
     "error",
+    "protocol_version",
+    "wave_id",
+    "actual_bytes_sent",
+    "actual_queries_sent",
+    "estimated_bytes_sent",
+    "estimated_queries_sent",
 ]
 
 #: Default minimum initial publish success rate required before activating a campaign.
@@ -165,7 +198,7 @@ class CohortSpec:
 
     #: Unique identifier of the cohort.
     cohort_id: str
-    #: Republishing strategy: ``none``, ``owner``, or ``blind_pool``.
+    #: Republishing strategy: ``none``, ``owner``, ``owner_refresh_same_seq``, or ``blind_pool``.
     strategy: str
     #: Republish interval in hours (0.0 for control cohorts without republishing).
     republish_interval_hours: float
@@ -177,7 +210,7 @@ class CohortSpec:
     description: str
 
 
-#: Default suite of cohorts for Tier 4 thesis campaigns.
+#: Default suite of cohorts for Tier 4 thesis campaigns (v1 compatibility).
 DEFAULT_COHORTS: Tuple[CohortSpec, ...] = (
     CohortSpec("control_single", "none", 0.0, 1, 1, "Control (no republish, 1-of-1)"),
     CohortSpec("control_rs_2of3", "none", 0.0, 2, 3, "Control (no republish, RS 2-of-3)"),
@@ -193,6 +226,24 @@ DEFAULT_COHORTS: Tuple[CohortSpec, ...] = (
     CohortSpec("blind_pool_2h", "blind_pool", 2.0, 1, 1, "BlindRepublishPool every 2 h"),
     CohortSpec("blind_pool_6h", "blind_pool", 6.0, 1, 1, "BlindRepublishPool every 6 h"),
     CohortSpec("owner_2h_rs_2of3", "owner", 2.0, 2, 3, "Owner republish 2 h + RS 2-of-3"),
+    CohortSpec("blind_pool_2h_rs_2of3", "blind_pool", 2.0, 2, 3, "BlindRepublishPool 2 h + RS 2-of-3"),
+)
+
+#: Default suite of cohorts for Tier 4 v2 campaigns including Android-faithful same-seq refresh.
+DEFAULT_COHORTS_V2: Tuple[CohortSpec, ...] = (
+    CohortSpec("control_single", "none", 0.0, 1, 1, "Control (no republish, 1-of-1)"),
+    CohortSpec("control_rs_2of3", "none", 0.0, 2, 3, "Control (no republish, RS 2-of-3)"),
+    CohortSpec("control_rs_3of5", "none", 0.0, 3, 5, "Control (no republish, RS 3-of-5)"),
+    CohortSpec("owner_same_seq_40m", "owner_refresh_same_seq", 2.0 / 3.0, 1, 1, "Owner same-seq refresh 40 min (equal budget to 2h RS 2/3)"),
+    CohortSpec("owner_same_seq_1h", "owner_refresh_same_seq", 1.0, 1, 1, "Owner same-seq refresh every 1 h"),
+    CohortSpec("owner_same_seq_2h", "owner_refresh_same_seq", 2.0, 1, 1, "Owner same-seq refresh every 2 h"),
+    CohortSpec("owner_same_seq_6h", "owner_refresh_same_seq", 6.0, 1, 1, "Owner same-seq refresh every 6 h"),
+    CohortSpec("owner_same_seq_2h_rs_2of3", "owner_refresh_same_seq", 2.0, 2, 3, "Owner same-seq refresh 2 h + RS 2-of-3"),
+    CohortSpec("owner_2h", "owner", 2.0, 1, 1, "Legacy owner republish (seq+1) every 2 h"),
+    CohortSpec("owner_2h_rs_2of3", "owner", 2.0, 2, 3, "Legacy owner republish (seq+1) 2 h + RS 2-of-3"),
+    CohortSpec("blind_pool_1h", "blind_pool", 1.0, 1, 1, "BlindRepublishPool every 1 h"),
+    CohortSpec("blind_pool_2h", "blind_pool", 2.0, 1, 1, "BlindRepublishPool every 2 h"),
+    CohortSpec("blind_pool_6h", "blind_pool", 6.0, 1, 1, "BlindRepublishPool every 6 h"),
     CohortSpec("blind_pool_2h_rs_2of3", "blind_pool", 2.0, 2, 3, "BlindRepublishPool 2 h + RS 2-of-3"),
 )
 
@@ -263,11 +314,15 @@ def validate_campaign_transport_config(
             )
 
 
-def select_cohorts(cohort_ids: Optional[Sequence[str]] = None) -> List[CohortSpec]:
-    """Select cohort specifications, defaulting to the complete ``DEFAULT_COHORTS`` suite."""
+def select_cohorts(
+    cohort_ids: Optional[Sequence[str]] = None,
+    protocol_version: int = PROTOCOL_VERSION_V1,
+) -> List[CohortSpec]:
+    """Select cohort specs from v1 or v2 defaults; explicit IDs resolve across the combined catalog."""
     if not cohort_ids:
-        return list(DEFAULT_COHORTS)
+        return list(DEFAULT_COHORTS_V2 if protocol_version >= PROTOCOL_VERSION_V2 else DEFAULT_COHORTS)
     by_id = {c.cohort_id: c for c in DEFAULT_COHORTS}
+    by_id.update({c.cohort_id: c for c in DEFAULT_COHORTS_V2})
     selected: List[CohortSpec] = []
     for cid in cohort_ids:
         if cid not in by_id:
@@ -589,6 +644,14 @@ class SimulatedDhtBackend:
         self.decay_rate_per_hour: float = float(decay_rate_per_hour)
         #: In-memory simulated slot dictionary keyed by 20-byte target hash.
         self._records: Dict[bytes, Dict[str, Any]] = {}
+        #: Simulated wire bytes written during the most recent PUT call.
+        self._last_put_bytes_sent: int = 0
+        #: Simulated query count during the most recent PUT call.
+        self._last_put_queries_sent: int = 0
+
+    def get_last_put_io_stats(self) -> Tuple[int, int]:
+        """Return ``(bytes_sent, queries_sent)`` for the most recent simulated PUT."""
+        return self._last_put_bytes_sent, self._last_put_queries_sent
 
     async def start(self) -> None:
         """No-op startup hook matching live client lifecycle."""
@@ -599,6 +662,22 @@ class SimulatedDhtBackend:
     async def bootstrap(self) -> int:
         """Return a fixed healthy simulated peer count."""
         return 12
+
+    async def put_record_detailed(
+        self,
+        target: bytes,
+        pk: bytes,
+        sk: bytes,
+        v: bytes,
+        seq: int,
+        salt: Optional[bytes] = None,
+        timestamp_utc: Optional[datetime] = None,
+    ) -> Tuple[bool, float, int, int, int]:
+        """Store or update a simulated slot record and return wire IO telemetry."""
+        sig = ed25519.sign(sk, bencode.encode_bep44_sign_data(v, seq, salt=salt))
+        return await self.put_presigned_record_detailed(
+            target=target, pk=pk, sig=sig, v=v, seq=seq, salt=salt, timestamp_utc=timestamp_utc
+        )
 
     async def put_record(
         self,
@@ -622,6 +701,26 @@ class SimulatedDhtBackend:
             timestamp_utc=timestamp_utc,
         )
 
+    async def put_presigned_record_detailed(
+        self,
+        target: bytes,
+        pk: bytes,
+        sig: bytes,
+        v: bytes,
+        seq: int,
+        salt: Optional[bytes] = None,
+        timestamp_utc: Optional[datetime] = None,
+    ) -> Tuple[bool, float, int, int, int]:
+        """Store a presigned record in simulated memory and report simulated wire bytes/queries."""
+        ok, latency_ms, stored = await self.put_presigned_record(
+            target=target, pk=pk, sig=sig, v=v, seq=seq, salt=salt, timestamp_utc=timestamp_utc
+        )
+        queries = max(1, stored)
+        bytes_sent = queries * ESTIMATED_PUT_WIRE_BYTES
+        self._last_put_bytes_sent = bytes_sent
+        self._last_put_queries_sent = queries
+        return ok, latency_ms, stored, bytes_sent, queries
+
     async def put_presigned_record(
         self,
         target: bytes,
@@ -636,6 +735,8 @@ class SimulatedDhtBackend:
         ts = timestamp_utc or datetime.now(timezone.utc)
         existing = self._records.get(target)
         if existing is not None and seq < int(existing["seq"]):
+            self._last_put_bytes_sent = ESTIMATED_GET_QUERY_BYTES
+            self._last_put_queries_sent = 1
             return False, 4.0, 0
         self._records[target] = {
             "pk": pk,
@@ -647,7 +748,53 @@ class SimulatedDhtBackend:
             "updated_at": ts,
             "evicted": False,
         }
+        self._last_put_bytes_sent = 6 * ESTIMATED_PUT_WIRE_BYTES
+        self._last_put_queries_sent = 6
         return True, 18.5, 6
+
+    async def get_record_detailed(
+        self,
+        target: bytes,
+        expected_pk: bytes,
+        expected_payload: Optional[bytes] = None,
+        expected_payload_sha256: Optional[str] = None,
+        min_seq: int = 1,
+        expected_salt: Optional[bytes] = None,
+        now_utc: Optional[datetime] = None,
+    ) -> Tuple[bool, float, int, int, str, int, Optional[bytes], int, int]:
+        """Retrieve a simulated record returning payload, observed seq, error code, and wire IO counts."""
+        queries_sent = 8
+        bytes_sent = queries_sent * ESTIMATED_GET_QUERY_BYTES
+        rec = self._records.get(target)
+        if rec is None or rec.get("evicted"):
+            return False, 14.0, -1, 0, "VALUE_NOT_FOUND", -1, None, bytes_sent, queries_sent
+        if rec["pk"] != expected_pk:
+            return False, 14.0, int(rec["seq"]), 0, "KEY_MISMATCH", int(rec["seq"]), None, bytes_sent, queries_sent
+        if expected_salt is not None and rec.get("salt") != expected_salt:
+            return False, 14.0, int(rec["seq"]), 0, "SALT_MISMATCH", int(rec["seq"]), None, bytes_sent, queries_sent
+
+        ref_now = now_utc or datetime.now(timezone.utc)
+        age_hours = max(0.0, (ref_now - rec["updated_at"]).total_seconds() / 3600.0)
+        # Deterministic per-target lifetime modifier derived from target hash.
+        jitter_factor = 0.5 + (int.from_bytes(target[:2], "big") / 65535.0)
+        effective_ttl = self.ttl_hours * jitter_factor
+        if age_hours > effective_ttl:
+            rec["evicted"] = True
+            return False, 22.0, 8, 4, "RETENTION_EXPIRED", -1, None, bytes_sent, queries_sent
+
+        obs_seq = int(rec["seq"])
+        v = rec["v"]
+        exact_ok = expected_payload is None or v == expected_payload
+        hash_ok = expected_payload_sha256 is None or rec["sha256"] == expected_payload_sha256.lower()
+        if obs_seq < min_seq:
+            reason = "SEQ_TOO_LOW" if (exact_ok and hash_ok) else "STALE_VALID_SEQ"
+            return False, 14.0, obs_seq, 4, reason, obs_seq, v, bytes_sent, queries_sent
+        if not exact_ok:
+            return False, 14.0, obs_seq, 4, "PAYLOAD_MISMATCH", obs_seq, v, bytes_sent, queries_sent
+        if not hash_ok:
+            return False, 14.0, obs_seq, 4, "PAYLOAD_HASH_MISMATCH", obs_seq, v, bytes_sent, queries_sent
+
+        return True, 21.0 + min(age_hours * 1.5, 40.0), 8, 6, "", obs_seq, v, bytes_sent, queries_sent
 
     async def get_record(
         self,
@@ -660,28 +807,40 @@ class SimulatedDhtBackend:
         now_utc: Optional[datetime] = None,
     ) -> Tuple[bool, float, int, int, str]:
         """Retrieve a simulated record, applying deterministic TTL expiry beyond ``ttl_hours``."""
-        rec = self._records.get(target)
-        if rec is None or rec.get("evicted"):
-            return False, 14.0, -1, 0, "not_found"
-        if rec["pk"] != expected_pk or int(rec["seq"]) < min_seq:
-            return False, 14.0, int(rec["seq"]), 0, "seq_or_pk_mismatch"
-        if expected_salt is not None and rec.get("salt") != expected_salt:
-            return False, 14.0, int(rec["seq"]), 0, "salt_mismatch"
-        if expected_payload is not None and rec["v"] != expected_payload:
-            return False, 14.0, int(rec["seq"]), 0, "payload_mismatch"
-        if expected_payload_sha256 is not None and rec["sha256"] != expected_payload_sha256:
-            return False, 14.0, int(rec["seq"]), 0, "sha256_mismatch"
+        ok, lat, p_cnt, n_resp, err, _seq, _val, _bs, _qs = await self.get_record_detailed(
+            target=target,
+            expected_pk=expected_pk,
+            expected_payload=expected_payload,
+            expected_payload_sha256=expected_payload_sha256,
+            min_seq=min_seq,
+            expected_salt=expected_salt,
+            now_utc=now_utc,
+        )
+        return ok, lat, p_cnt, n_resp, err
 
-        ref_now = now_utc or datetime.now(timezone.utc)
-        age_hours = max(0.0, (ref_now - rec["updated_at"]).total_seconds() / 3600.0)
-        # Deterministic per-target lifetime modifier derived from target hash.
-        jitter_factor = 0.5 + (int.from_bytes(target[:2], "big") / 65535.0)
-        effective_ttl = self.ttl_hours * jitter_factor
-        if age_hours > effective_ttl:
-            rec["evicted"] = True
-            return False, 22.0, 8, 4, "expired_ttl"
 
-        return True, 21.0 + min(age_hours * 1.5, 40.0), 8, 6, ""
+def _derive_v2_message_material(
+    master_seed: bytes,
+    campaign_id: str,
+    cohort_id: str,
+    transport: str,
+    wave_id: str,
+    record_id: int,
+) -> Tuple[bytes, bytes, bytes, bytes, bytes, bytes, int]:
+    """
+    Deterministically derive ``(base_seed, base_pk, base_sk, base_target, msg_key, frame_iv, rng_seed)``
+    for one Tier-4 v2 message without persisting any private key material to ``campaign_state.json``.
+    """
+    base_tag = f"v2|{campaign_id}|{cohort_id}|{transport}|{wave_id}|r{record_id}"
+    base_seed = hashlib.sha256(master_seed + f"|slot|{base_tag}".encode("utf-8")).digest()
+    base_pk, base_sk = ed25519.generate_keypair(base_seed)
+    base_target = ed25519.compute_target(base_pk, salt=None)
+    msg_key = hashlib.sha256(master_seed + f"|aead|{base_tag}".encode("utf-8")).digest()
+    frame_iv = hashlib.sha256(master_seed + f"|iv|{base_tag}".encode("utf-8")).digest()[:12]
+    rng_seed = int.from_bytes(
+        hashlib.sha256(master_seed + f"|wrcrng|{base_tag}".encode("utf-8")).digest()[:8], "big"
+    )
+    return base_seed, base_pk, base_sk, base_target, msg_key, frame_iv, rng_seed
 
 
 def _default_cohort_records(
@@ -691,77 +850,176 @@ def _default_cohort_records(
     cohorts: Sequence[CohortSpec],
     transports: Sequence[str],
     cohort_size: int,
+    protocol_version: int = PROTOCOL_VERSION_V1,
+    launch_waves: int = 1,
+    wave_spacing_hours: float = 6.0,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Build initial slot descriptors and runtime secrets without placing seeds in state JSON."""
     public_slots: List[Dict[str, Any]] = []
     runtime_slots: List[Dict[str, Any]] = []
+    n_waves = max(1, int(launch_waves))
 
     for cohort in cohorts:
-        next_republish: Optional[str] = None
-        if cohort.strategy in ("owner", "blind_pool") and cohort.republish_interval_hours > 0.0:
-            next_republish = format_utc(start_utc + timedelta(hours=cohort.republish_interval_hours))
-
         for transport in transports:
             for record_id in range(cohort_size):
+                wave_idx = record_id % n_waves if n_waves > 1 else 0
+                wave_id = f"w{wave_idx}"
+                publish_dt = start_utc + timedelta(hours=wave_idx * float(wave_spacing_hours))
+                publish_iso = format_utc(publish_dt)
+                next_republish: Optional[str] = None
+                if (
+                    cohort.strategy in ("owner", "owner_refresh_same_seq", "blind_pool")
+                    and cohort.republish_interval_hours > 0.0
+                ):
+                    next_republish = format_utc(publish_dt + timedelta(hours=cohort.republish_interval_hours))
                 msg_id = f"{cohort.cohort_id}:{transport}:r{record_id}"
-                for slot_index in range(cohort.rs_n):
-                    seed, pk, sk, target, salt = derive_campaign_slot_material(
+
+                if protocol_version >= PROTOCOL_VERSION_V2:
+                    base_seed, base_pk, base_sk, base_target, msg_key, frame_iv, rng_seed = _derive_v2_message_material(
                         master_seed=master_seed,
                         campaign_id=campaign_id,
                         cohort_id=cohort.cohort_id,
                         transport=transport,
+                        wave_id=wave_id,
                         record_id=record_id,
-                        slot_index=slot_index,
                     )
-                    payload = build_slot_payload(
-                        campaign_id=campaign_id,
-                        cohort_id=cohort.cohort_id,
-                        transport=transport,
-                        record_id=record_id,
-                        slot_index=slot_index,
+                    logical_frame = pack_probe_aead_frame(
+                        msg_key=msg_key,
+                        base_target=base_target,
+                        msg_id=msg_id,
+                        seq_num=1,
+                        timestamp_sec=int(publish_dt.timestamp()),
+                        iv=frame_iv,
+                    )
+                    logical_sha = hashlib.sha256(logical_frame).hexdigest()
+                    write_shards = WholeRecordCoding.encode_record(
+                        frame=logical_frame,
+                        base_target=base_target,
+                        base_seed=base_seed,
                         seq=1,
+                        data_shards=cohort.rs_k,
+                        total_shards=cohort.rs_n,
+                        deterministic_rng=random.Random(rng_seed),
                     )
-                    payload_sha256 = hashlib.sha256(payload).hexdigest()
-                    salt_hex = salt.hex() if salt else ""
-                    sign_bytes = bencode.encode_bep44_sign_data(payload, 1, salt=salt if salt else None)
-                    presigned_sig = ed25519.sign(sk, sign_bytes)
-
-                    public_slot: Dict[str, Any] = {
-                        "cohort_id": cohort.cohort_id,
-                        "strategy": cohort.strategy,
-                        "republish_interval_hours": cohort.republish_interval_hours,
-                        "rs_k": cohort.rs_k,
-                        "rs_n": cohort.rs_n,
-                        "transport": transport,
-                        "record_id": record_id,
-                        "msg_id": msg_id,
-                        "slot_index": slot_index,
-                        "target_hex": target.hex(),
-                        "pk_hex": pk.hex(),
-                        "salt_hex": salt_hex,
-                        "current_seq": 1,
-                        "expected_sha256": payload_sha256,
-                        "next_republish_utc": next_republish,
-                        "initial_publish_ok": False,
-                    }
-                    if cohort.strategy == "blind_pool":
-                        # Public presigned envelope/payload for blind third-party republishers.
-                        public_slot["presigned_payload_b64"] = base64.b64encode(payload).decode("ascii")
-                        public_slot["presigned_sig_hex"] = presigned_sig.hex()
-
-                    runtime_slots.append(
-                        {
-                            "slot_key": f"{msg_id}:{slot_index}",
-                            "pk": pk,
-                            "sk": sk,
-                            "target": target,
-                            "salt": salt if salt else None,
-                            "initial_payload": payload,
-                            "presigned_sig": presigned_sig,
-                            "seed_len": len(seed),
+                    for ws in write_shards:
+                        pk_s = ws.public_key
+                        _pk_chk, sk_s = ed25519.generate_keypair(ws.signing_seed)
+                        payload = ws.value
+                        target = ws.target
+                        payload_sha256 = hashlib.sha256(payload).hexdigest()
+                        sign_bytes = bencode.encode_bep44_sign_data(payload, 1, salt=None)
+                        presigned_sig = ed25519.sign(sk_s, sign_bytes)
+                        public_slot: Dict[str, Any] = {
+                            "cohort_id": cohort.cohort_id,
+                            "strategy": cohort.strategy,
+                            "republish_interval_hours": cohort.republish_interval_hours,
+                            "rs_k": cohort.rs_k,
+                            "rs_n": cohort.rs_n,
+                            "transport": transport,
+                            "record_id": record_id,
+                            "msg_id": msg_id,
+                            "slot_index": ws.index,
+                            "target_hex": target.hex(),
+                            "base_target_hex": base_target.hex(),
+                            "logical_frame_sha256": logical_sha,
+                            "pk_hex": pk_s.hex(),
+                            "salt_hex": "",
+                            "current_seq": 1,
+                            "expected_sha256": payload_sha256,
+                            "next_republish_utc": next_republish,
+                            "initial_publish_ok": False,
+                            "protocol_version": protocol_version,
+                            "wave_id": wave_id,
+                            "publish_scheduled_utc": publish_iso,
+                            "published": (wave_idx == 0),
                         }
-                    )
-                    public_slots.append(public_slot)
+                        if cohort.strategy == "blind_pool":
+                            public_slot["presigned_payload_b64"] = base64.b64encode(payload).decode("ascii")
+                            public_slot["presigned_sig_hex"] = presigned_sig.hex()
+
+                        runtime_slots.append(
+                            {
+                                "slot_key": f"{msg_id}:{ws.index}",
+                                "pk": pk_s,
+                                "sk": sk_s,
+                                "target": target,
+                                "salt": None,
+                                "initial_payload": payload,
+                                "presigned_sig": presigned_sig,
+                                "seed_len": len(ws.signing_seed),
+                                "wave_idx": wave_idx,
+                                "published": (wave_idx == 0),
+                                "base_target": base_target,
+                                "base_seed": base_seed,
+                                "msg_key": msg_key,
+                            }
+                        )
+                        public_slots.append(public_slot)
+                else:
+                    for slot_index in range(cohort.rs_n):
+                        seed, pk, sk, target, salt = derive_campaign_slot_material(
+                            master_seed=master_seed,
+                            campaign_id=campaign_id,
+                            cohort_id=cohort.cohort_id,
+                            transport=transport,
+                            record_id=record_id,
+                            slot_index=slot_index,
+                        )
+                        payload = build_slot_payload(
+                            campaign_id=campaign_id,
+                            cohort_id=cohort.cohort_id,
+                            transport=transport,
+                            record_id=record_id,
+                            slot_index=slot_index,
+                            seq=1,
+                        )
+                        payload_sha256 = hashlib.sha256(payload).hexdigest()
+                        salt_hex = salt.hex() if salt else ""
+                        sign_bytes = bencode.encode_bep44_sign_data(payload, 1, salt=salt if salt else None)
+                        presigned_sig = ed25519.sign(sk, sign_bytes)
+
+                        public_slot = {
+                            "cohort_id": cohort.cohort_id,
+                            "strategy": cohort.strategy,
+                            "republish_interval_hours": cohort.republish_interval_hours,
+                            "rs_k": cohort.rs_k,
+                            "rs_n": cohort.rs_n,
+                            "transport": transport,
+                            "record_id": record_id,
+                            "msg_id": msg_id,
+                            "slot_index": slot_index,
+                            "target_hex": target.hex(),
+                            "pk_hex": pk.hex(),
+                            "salt_hex": salt_hex,
+                            "current_seq": 1,
+                            "expected_sha256": payload_sha256,
+                            "next_republish_utc": next_republish,
+                            "initial_publish_ok": False,
+                            "protocol_version": PROTOCOL_VERSION_V1,
+                            "wave_id": wave_id,
+                            "publish_scheduled_utc": publish_iso,
+                            "published": (wave_idx == 0),
+                        }
+                        if cohort.strategy == "blind_pool":
+                            # Public presigned envelope/payload for blind third-party republishers.
+                            public_slot["presigned_payload_b64"] = base64.b64encode(payload).decode("ascii")
+                            public_slot["presigned_sig_hex"] = presigned_sig.hex()
+
+                        runtime_slots.append(
+                            {
+                                "slot_key": f"{msg_id}:{slot_index}",
+                                "pk": pk,
+                                "sk": sk,
+                                "target": target,
+                                "salt": salt if salt else None,
+                                "initial_payload": payload,
+                                "presigned_sig": presigned_sig,
+                                "seed_len": len(seed),
+                                "wave_idx": wave_idx,
+                                "published": (wave_idx == 0),
+                            }
+                        )
+                        public_slots.append(public_slot)
 
     return public_slots, runtime_slots
 
@@ -877,30 +1135,82 @@ def _reconstruct_runtime_slot(
     campaign_id: str,
     master_seed: Optional[bytes],
 ) -> Dict[str, Any]:
-    """Recompute signing keys or presigned envelope for a persisted public slot."""
+    """Recompute signing keys, AEAD keys, or presigned envelope for a persisted public slot."""
     salt = bytes.fromhex(public_slot["salt_hex"]) if public_slot.get("salt_hex") else None
     target = bytes.fromhex(public_slot["target_hex"])
     pk = bytes.fromhex(public_slot["pk_hex"])
+    proto_ver = int(public_slot.get("protocol_version") or PROTOCOL_VERSION_V1)
+    wave_id = str(public_slot.get("wave_id") or "w0")
+    sk = b""
+    base_seed = b""
+    base_target = bytes.fromhex(public_slot["base_target_hex"]) if public_slot.get("base_target_hex") else b""
+    msg_key = b""
+    initial_payload: Optional[bytes] = None
 
     if master_seed is not None:
-        _, derived_pk, sk, derived_target, derived_salt = derive_campaign_slot_material(
-            master_seed=master_seed,
-            campaign_id=campaign_id,
-            cohort_id=public_slot["cohort_id"],
-            transport=public_slot["transport"],
-            record_id=int(public_slot["record_id"]),
-            slot_index=int(public_slot["slot_index"]),
-        )
-        if derived_pk != pk or derived_target != target:
-            raise ValueError(f"Derived key mismatch for slot {public_slot['msg_id']}#{public_slot['slot_index']}")
-        salt = derived_salt if derived_salt else None
-    else:
-        sk = b""
+        if proto_ver >= PROTOCOL_VERSION_V2:
+            base_seed, _base_pk, _base_sk, derived_base_target, msg_key, frame_iv, rng_seed = _derive_v2_message_material(
+                master_seed=master_seed,
+                campaign_id=campaign_id,
+                cohort_id=public_slot["cohort_id"],
+                transport=public_slot["transport"],
+                wave_id=wave_id,
+                record_id=int(public_slot["record_id"]),
+            )
+            if base_target and derived_base_target != base_target:
+                raise ValueError(f"Base target mismatch for v2 slot {public_slot['msg_id']}")
+            base_target = derived_base_target
+            slot_idx = int(public_slot["slot_index"])
+            derived_seed, derived_target = WholeRecordCoding.derive_shard_address(base_target, base_seed, slot_idx)
+            derived_pk, sk = ed25519.generate_keypair(derived_seed)
+            if derived_pk != pk or derived_target != target:
+                raise ValueError(f"Derived v2 key mismatch for slot {public_slot['msg_id']}#{slot_idx}")
+            pub_ts = int(parse_utc(public_slot["publish_scheduled_utc"]).timestamp()) if public_slot.get("publish_scheduled_utc") else 0
+            logical_frame = pack_probe_aead_frame(
+                msg_key=msg_key,
+                base_target=base_target,
+                msg_id=public_slot["msg_id"],
+                seq_num=1,
+                timestamp_sec=pub_ts,
+                iv=frame_iv,
+            )
+            shards = WholeRecordCoding.encode_record(
+                frame=logical_frame,
+                base_target=base_target,
+                base_seed=base_seed,
+                seq=1,
+                data_shards=int(public_slot["rs_k"]),
+                total_shards=int(public_slot["rs_n"]),
+                deterministic_rng=random.Random(rng_seed),
+            )
+            initial_payload = shards[slot_idx].value
+            salt = None
+        else:
+            _, derived_pk, sk, derived_target, derived_salt = derive_campaign_slot_material(
+                master_seed=master_seed,
+                campaign_id=campaign_id,
+                cohort_id=public_slot["cohort_id"],
+                transport=public_slot["transport"],
+                record_id=int(public_slot["record_id"]),
+                slot_index=int(public_slot["slot_index"]),
+            )
+            if derived_pk != pk or derived_target != target:
+                raise ValueError(f"Derived key mismatch for slot {public_slot['msg_id']}#{public_slot['slot_index']}")
+            salt = derived_salt if derived_salt else None
+            if public_slot.get("strategy") == "owner_refresh_same_seq":
+                initial_payload = build_slot_payload(
+                    campaign_id=campaign_id,
+                    cohort_id=public_slot["cohort_id"],
+                    transport=public_slot["transport"],
+                    record_id=int(public_slot["record_id"]),
+                    slot_index=int(public_slot["slot_index"]),
+                    seq=1,
+                )
 
     payload = (
         base64.b64decode(public_slot["presigned_payload_b64"])
         if public_slot.get("presigned_payload_b64")
-        else None
+        else initial_payload
     )
     presigned_sig = (
         bytes.fromhex(public_slot["presigned_sig_hex"])
@@ -914,7 +1224,150 @@ def _reconstruct_runtime_slot(
         "salt": salt,
         "payload": payload,
         "presigned_sig": presigned_sig,
+        "base_target": base_target,
+        "base_seed": base_seed,
+        "msg_key": msg_key,
     }
+
+
+def _supports_detailed_put(client: Any) -> bool:
+    """Return True when ``put_record_detailed`` will not bypass a subclass override of ``put_record``."""
+    if not hasattr(client, "put_record_detailed"):
+        return False
+    if isinstance(client, SimulatedDhtBackend):
+        return type(client).put_record is SimulatedDhtBackend.put_record and (
+            type(client).put_presigned_record is SimulatedDhtBackend.put_presigned_record
+        )
+    return True
+
+
+def _supports_detailed_get(client: Any) -> bool:
+    """Return True when ``get_record_detailed`` will not bypass a subclass override of ``get_record``."""
+    if not hasattr(client, "get_record_detailed"):
+        return False
+    if isinstance(client, SimulatedDhtBackend):
+        return type(client).get_record is SimulatedDhtBackend.get_record
+    return True
+
+
+async def _call_put_record(
+    client: Any,
+    environment: str,
+    target: bytes,
+    pk: bytes,
+    sk: bytes,
+    v: bytes,
+    seq: int,
+    salt: Optional[bytes],
+    timestamp_utc: datetime,
+) -> Tuple[bool, float, int, Optional[int], Optional[int]]:
+    """Invoke PUT on ``client`` and return ``(ok, latency_ms, stored, actual_bytes, actual_queries)``."""
+    if _supports_detailed_put(client):
+        if environment == "simulated":
+            ok, lat, stored, bs, qs = await client.put_record_detailed(
+                target, pk, sk, v, seq, salt=salt, timestamp_utc=timestamp_utc
+            )
+        else:
+            ok, lat, stored, bs, qs = await client.put_record_detailed(
+                target, pk, sk, v, seq, salt=salt
+            )
+        return bool(ok), float(lat), int(stored), int(bs), int(qs)
+
+    if environment == "simulated":
+        ok, lat, stored = await client.put_record(target, pk, sk, v, seq, salt=salt, timestamp_utc=timestamp_utc)
+    else:
+        ok, lat, stored = await client.put_record(target, pk, sk, v, seq, salt=salt)
+    if hasattr(client, "get_last_put_io_stats"):
+        bs, qs = client.get_last_put_io_stats()
+        return bool(ok), float(lat), int(stored), int(bs), int(qs)
+    return bool(ok), float(lat), int(stored), None, None
+
+
+async def _call_put_presigned_record(
+    client: Any,
+    environment: str,
+    target: bytes,
+    pk: bytes,
+    sig: bytes,
+    v: bytes,
+    seq: int,
+    salt: Optional[bytes],
+    timestamp_utc: datetime,
+) -> Tuple[bool, float, int, Optional[int], Optional[int]]:
+    """Invoke presigned PUT on ``client`` and return ``(ok, latency_ms, stored, actual_bytes, actual_queries)``."""
+    if _supports_detailed_put(client):
+        if environment == "simulated":
+            ok, lat, stored, bs, qs = await client.put_presigned_record_detailed(
+                target, pk, sig, v, seq, salt=salt, timestamp_utc=timestamp_utc
+            )
+        else:
+            ok, lat, stored, bs, qs = await client.put_presigned_record_detailed(
+                target, pk, sig, v, seq, salt=salt
+            )
+        return bool(ok), float(lat), int(stored), int(bs), int(qs)
+
+    if environment == "simulated":
+        ok, lat, stored = await client.put_presigned_record(
+            target, pk, sig, v, seq, salt=salt, timestamp_utc=timestamp_utc
+        )
+    else:
+        ok, lat, stored = await client.put_presigned_record(target, pk, sig, v, seq, salt=salt)
+    if hasattr(client, "get_last_put_io_stats"):
+        bs, qs = client.get_last_put_io_stats()
+        return bool(ok), float(lat), int(stored), int(bs), int(qs)
+    return bool(ok), float(lat), int(stored), None, None
+
+
+async def _call_get_record(
+    client: Any,
+    environment: str,
+    target: bytes,
+    expected_pk: bytes,
+    expected_payload_sha256: str,
+    min_seq: int,
+    expected_salt: Optional[bytes],
+    now_utc: datetime,
+) -> Tuple[bool, float, int, int, str, int, Optional[bytes], Optional[int], Optional[int]]:
+    """Invoke GET on ``client`` returning ``(alive, lat, peers, resp, err, seq_obs, payload, actual_bytes, actual_queries)``."""
+    if _supports_detailed_get(client):
+        if environment == "simulated":
+            ok, lat, peers, resp, err, seq_obs, payload, bs, qs = await client.get_record_detailed(
+                target,
+                expected_pk,
+                expected_payload_sha256=expected_payload_sha256,
+                min_seq=min_seq,
+                expected_salt=expected_salt,
+                now_utc=now_utc,
+            )
+        else:
+            ok, lat, peers, resp, err, seq_obs, payload, bs, qs = await client.get_record_detailed(
+                target,
+                expected_pk,
+                expected_payload_sha256=expected_payload_sha256,
+                min_seq=min_seq,
+                expected_salt=expected_salt,
+            )
+        return bool(ok), float(lat), int(peers), int(resp), str(err), int(seq_obs), payload, int(bs), int(qs)
+
+    if environment == "simulated":
+        ok, lat, peers, resp, err = await client.get_record(
+            target,
+            expected_pk,
+            expected_payload_sha256=expected_payload_sha256,
+            min_seq=min_seq,
+            expected_salt=expected_salt,
+            now_utc=now_utc,
+        )
+    else:
+        ok, lat, peers, resp, err = await client.get_record(
+            target,
+            expected_pk,
+            expected_payload_sha256=expected_payload_sha256,
+            min_seq=min_seq,
+            expected_salt=expected_salt,
+        )
+    seq_obs = min_seq if ok else -1
+    return bool(ok), float(lat), int(peers), int(resp), str(err), seq_obs, None, None, None
 
 
 async def start_campaign(
@@ -934,15 +1387,20 @@ async def start_campaign(
     clients_override: Optional[Dict[str, Any]] = None,
     min_initial_publish_rate: float = DEFAULT_MIN_INITIAL_PUBLISH_RATE,
     max_concurrency: int = DEFAULT_MAX_CONCURRENCY,
+    protocol_version: int = PROTOCOL_VERSION_V1,
+    launch_waves: int = 1,
+    wave_spacing_hours: float = 6.0,
 ) -> Dict[str, Any]:
-    """Initialize a longitudinal campaign, publish initial cohorts, enforce fail-fast, and write state + CSVs."""
+    """Initialize a longitudinal campaign, publish wave-0 cohorts, enforce fail-fast, and write state + CSVs."""
     start_dt = now_utc or datetime.now(timezone.utc)
+    proto_ver = max(PROTOCOL_VERSION_V1, int(protocol_version))
+    n_waves = max(1, int(launch_waves))
     cid = campaign_id or f"dht-study-{start_dt.strftime('%Y%m%dT%H%M%SZ')}-{secrets.token_hex(3)}"
     transports = resolve_transports(transports_arg)
     if clients_override is None:
         validate_campaign_transport_config(environment, transports, libp2p_peers)
     data_sources = {t: resolve_transport_data_source(environment, t) for t in transports}
-    cohorts = select_cohorts(cohort_ids)
+    cohorts = select_cohorts(cohort_ids, protocol_version=proto_ver)
     master_seed = (
         bytes.fromhex(master_seed_hex)
         if master_seed_hex
@@ -956,8 +1414,14 @@ async def start_campaign(
         cohorts=cohorts,
         transports=transports,
         cohort_size=cohort_size,
+        protocol_version=proto_ver,
+        launch_waves=n_waves,
+        wave_spacing_hours=wave_spacing_hours,
     )
 
+    wave0_pairs = [
+        (ps, rs) for ps, rs in zip(public_slots, runtime_slots) if bool(ps.get("published", True))
+    ]
     limiter = AsyncRateLimiter(qps=qps)
     concurrency = max(1, int(max_concurrency))
     sem = asyncio.Semaphore(concurrency)
@@ -970,7 +1434,7 @@ async def start_campaign(
         libp2p_peers=libp2p_peers,
     )
 
-    total_slots = len(public_slots)
+    total_slots = len(wave0_pairs)
     progress_step = 50
     done_count = 0
     ok_total = 0
@@ -994,13 +1458,20 @@ async def start_campaign(
             ok = False
             latency_ms = 0.0
             stored = 0
+            actual_bytes: Optional[int] = None
+            actual_queries: Optional[int] = None
             try:
-                if environment == "simulated":
-                    ok, latency_ms, stored = await client.put_record(
-                        target, pk, sk, payload, 1, salt=salt, timestamp_utc=start_dt
-                    )
-                else:
-                    ok, latency_ms, stored = await client.put_record(target, pk, sk, payload, 1, salt=salt)
+                ok, latency_ms, stored, actual_bytes, actual_queries = await _call_put_record(
+                    client=client,
+                    environment=environment,
+                    target=target,
+                    pk=pk,
+                    sk=sk,
+                    v=payload,
+                    seq=1,
+                    salt=salt,
+                    timestamp_utc=start_dt,
+                )
             except Exception as exc:
                 err_msg = str(exc)
 
@@ -1014,7 +1485,8 @@ async def start_campaign(
                     f"[start] published {done_count}/{total_slots} slots (ok={ok_total}, concurrency={concurrency})",
                     flush=True,
                 )
-            repub_row = {
+            est_queries = max(1, stored)
+            repub_row: Dict[str, Any] = {
                 "campaign_id": cid,
                 "data_source": slot_source,
                 "event_utc": format_utc(start_dt),
@@ -1031,11 +1503,17 @@ async def start_campaign(
                 "success": int(bool(ok)),
                 "latency_ms": f"{latency_ms:.2f}",
                 "nodes_stored": stored,
-                "bytes_sent": ESTIMATED_PUT_WIRE_BYTES,
-                "queries_sent": max(1, stored),
+                "bytes_sent": actual_bytes if actual_bytes is not None else ESTIMATED_PUT_WIRE_BYTES,
+                "queries_sent": actual_queries if actual_queries is not None else est_queries,
                 "error": err_msg,
+                "protocol_version": proto_ver,
+                "wave_id": pub_slot.get("wave_id", "w0"),
+                "actual_bytes_sent": "" if actual_bytes is None else actual_bytes,
+                "actual_queries_sent": "" if actual_queries is None else actual_queries,
+                "estimated_bytes_sent": ESTIMATED_PUT_WIRE_BYTES,
+                "estimated_queries_sent": est_queries,
             }
-            obs_row = {
+            obs_row: Dict[str, Any] = {
                 "campaign_id": cid,
                 "data_source": slot_source,
                 "probe_utc": format_utc(start_dt),
@@ -1060,15 +1538,22 @@ async def start_campaign(
                 "peer_count": stored,
                 "nodes_responded": stored,
                 "error": err_msg,
+                "protocol_version": proto_ver,
+                "wave_id": pub_slot.get("wave_id", "w0"),
+                "error_category": classify_probe_error(err_msg, bool(ok)),
+                "rs_threshold_met": int(bool(ok)) if pub_slot["rs_k"] == 1 else 0,
+                "rs_decoded_ok": (int(bool(ok)) if pub_slot["rs_k"] == 1 else 0) if proto_ver >= PROTOCOL_VERSION_V2 else "",
+                "aead_verified_ok": (int(bool(ok)) if pub_slot["rs_k"] == 1 else 0) if proto_ver >= PROTOCOL_VERSION_V2 else "",
+                "e2e_delivered": (int(bool(ok)) if pub_slot["rs_k"] == 1 else 0) if proto_ver >= PROTOCOL_VERSION_V2 else "",
+                "actual_bytes_sent": "" if actual_bytes is None else actual_bytes,
+                "actual_queries_sent": "" if actual_queries is None else actual_queries,
             }
             return repub_row, obs_row
 
     republish_rows: List[Dict[str, Any]] = []
     observation_rows: List[Dict[str, Any]] = []
     try:
-        pairs = await asyncio.gather(
-            *(_publish_one(pub_slot, run_slot) for pub_slot, run_slot in zip(public_slots, runtime_slots))
-        )
+        pairs = await asyncio.gather(*(_publish_one(ps, rs) for ps, rs in wave0_pairs))
         for repub_row, obs_row in pairs:
             republish_rows.append(repub_row)
             observation_rows.append(obs_row)
@@ -1077,10 +1562,10 @@ async def start_campaign(
             for client in clients.values():
                 client.close()
 
-    # Fail-fast guard: abort startup before persisting state if initial publish rate is below threshold.
+    # Fail-fast guard: abort startup before persisting state if wave-0 initial publish rate < threshold.
     initial_publish_summary: Dict[str, Dict[str, Any]] = {}
     for transport_name in transports:
-        t_slots = [s for s in public_slots if s["transport"] == transport_name]
+        t_slots = [ps for ps, _rs in wave0_pairs if ps["transport"] == transport_name]
         ok_cnt = sum(1 for s in t_slots if s["initial_publish_ok"])
         tot_cnt = len(t_slots)
         rate = (ok_cnt / tot_cnt) if tot_cnt else 0.0
@@ -1098,21 +1583,30 @@ async def start_campaign(
                 "Campaign was NOT activated."
             )
 
-    # Recompute initial msg_recoverable across multi-slot RS cohorts.
+    # Recompute initial msg_recoverable and v2 verification flags across multi-slot RS cohorts.
     msg_alive_counts: Dict[str, int] = {}
     for row in observation_rows:
         if row["alive"]:
             msg_alive_counts[row["msg_id"]] = msg_alive_counts.get(row["msg_id"], 0) + 1
     for row in observation_rows:
         alive_cnt = msg_alive_counts.get(row["msg_id"], 0)
+        met = int(alive_cnt >= int(row["rs_k"]))
         row["slots_alive"] = alive_cnt
-        row["msg_recoverable"] = int(alive_cnt >= int(row["rs_k"]))
+        row["msg_recoverable"] = met
+        row["rs_threshold_met"] = met
+        if proto_ver >= PROTOCOL_VERSION_V2:
+            row["rs_decoded_ok"] = met
+            row["aead_verified_ok"] = met
+            row["e2e_delivered"] = met
 
     end_dt = start_dt + timedelta(days=float(duration_days))
     next_sample_dt = start_dt + timedelta(minutes=float(sample_interval_minutes))
 
     state: Dict[str, Any] = {
-        "schema_version": 2,
+        "schema_version": 2 if proto_ver == PROTOCOL_VERSION_V1 else 3,
+        "protocol_version": proto_ver,
+        "launch_waves": n_waves,
+        "wave_spacing_hours": float(wave_spacing_hours),
         "active": True,
         "status": "running",
         "campaign_id": cid,
@@ -1175,6 +1669,7 @@ async def tick_campaign(
 
     assert state is not None
     cid = state["campaign_id"]
+    proto_ver = int(state.get("protocol_version") or PROTOCOL_VERSION_V1)
     environment = state.get("environment", "live")
     transports = state.get("transports", ["bep44"])
     state_sources = state.get("data_sources") or {
@@ -1197,8 +1692,12 @@ async def tick_campaign(
         master_seed = bytes.fromhex(master_seed_hex)
     elif env_seed:
         master_seed = resolve_master_seed(env_var="DHT_PROBE_MASTER_SEED")
-    elif environment == "simulated" and any(s.get("strategy") == "owner" for s in state["slots"]):
-        raise RuntimeError("DHT_PROBE_MASTER_SEED is required to derive owner republish keys")
+    elif environment == "simulated" and any(
+        s.get("strategy") in ("owner", "owner_refresh_same_seq")
+        or not bool(s.get("published", True))
+        for s in state["slots"]
+    ):
+        raise RuntimeError("DHT_PROBE_MASTER_SEED is required to derive owner/wave keys")
 
     limiter = AsyncRateLimiter(qps=qps)
     concurrency = max(1, int(max_concurrency))
@@ -1215,12 +1714,30 @@ async def tick_campaign(
     observation_rows: List[Dict[str, Any]] = []
     republish_rows: List[Dict[str, Any]] = []
     msg_slots_alive: Dict[str, int] = {}
+    msg_v2_samples: Dict[str, List[Dict[str, Any]]] = {}
+    msg_v2_meta: Dict[str, Dict[str, Any]] = {}
+    v2_material_cache: Dict[str, Tuple[bytes, bytes, bytes, bytes, bytes, bytes, bytes]] = {}
 
-    total_probe_slots = len(state["slots"])
+    def _get_v2_material(pub_slot: Dict[str, Any]) -> Tuple[bytes, bytes, bytes, bytes, bytes, bytes, bytes]:
+        assert master_seed is not None
+        msg_id = pub_slot["msg_id"]
+        if msg_id not in v2_material_cache:
+            v2_material_cache[msg_id] = _derive_v2_message_material(
+                master_seed=master_seed,
+                campaign_id=cid,
+                cohort_id=pub_slot["cohort_id"],
+                transport=pub_slot["transport"],
+                wave_id=str(pub_slot.get("wave_id") or "w0"),
+                record_id=int(pub_slot["record_id"]),
+            )
+        return v2_material_cache[msg_id]
+
+    published_slots = [pub_slot for pub_slot in state["slots"] if bool(pub_slot.get("published", True))]
+    total_probe_slots = len(published_slots)
     probed_count = 0
     alive_total = 0
 
-    async def _probe_one(pub_slot: Dict[str, Any]) -> Tuple[str, bool, Dict[str, Any]]:
+    async def _probe_one(pub_slot: Dict[str, Any]) -> Tuple[str, bool, Dict[str, Any], Optional[Dict[str, Any]]]:
         nonlocal probed_count, alive_total
         async with sem:
             await limiter.wait()
@@ -1229,35 +1746,44 @@ async def tick_campaign(
             transport_name = pub_slot["transport"]
             slot_source = state_sources.get(transport_name, resolve_transport_data_source(environment, transport_name))
             client = clients[transport_name]
-            rt = _reconstruct_runtime_slot(pub_slot, cid, master_seed=None)
+            salt = bytes.fromhex(pub_slot["salt_hex"]) if pub_slot.get("salt_hex") else None
+            target = bytes.fromhex(pub_slot["target_hex"])
+            pk = bytes.fromhex(pub_slot["pk_hex"])
             alive = False
             latency_ms = 0.0
             peer_count = 0
             nodes_resp = 0
             err_msg = ""
+            seq_obs = -1
+            payload_bytes: Optional[bytes] = None
+            actual_bytes: Optional[int] = None
+            actual_queries: Optional[int] = None
 
             try:
-                if environment == "simulated":
-                    alive, latency_ms, peer_count, nodes_resp, err_msg = await client.get_record(
-                        rt["target"],
-                        rt["pk"],
-                        expected_payload_sha256=pub_slot["expected_sha256"],
-                        min_seq=int(pub_slot["current_seq"]),
-                        expected_salt=rt["salt"],
-                        now_utc=probe_dt,
-                    )
-                else:
-                    alive, latency_ms, peer_count, nodes_resp, err_msg = await client.get_record(
-                        rt["target"],
-                        rt["pk"],
-                        expected_payload_sha256=pub_slot["expected_sha256"],
-                        min_seq=int(pub_slot["current_seq"]),
-                        expected_salt=rt["salt"],
-                    )
+                (
+                    alive,
+                    latency_ms,
+                    peer_count,
+                    nodes_resp,
+                    err_msg,
+                    seq_obs,
+                    payload_bytes,
+                    actual_bytes,
+                    actual_queries,
+                ) = await _call_get_record(
+                    client=client,
+                    environment=environment,
+                    target=target,
+                    expected_pk=pk,
+                    expected_payload_sha256=pub_slot["expected_sha256"],
+                    min_seq=int(pub_slot["current_seq"]),
+                    expected_salt=salt,
+                    now_utc=probe_dt,
+                )
             except Exception as exc:
                 err_msg = str(exc)
 
-            seq_obs = int(pub_slot["current_seq"]) if alive else -1
+            err_cat = classify_probe_error(err_msg, alive)
             probed_count += 1
             if alive:
                 alive_total += 1
@@ -1267,7 +1793,24 @@ async def tick_campaign(
                     flush=True,
                 )
 
-            obs_row = {
+            slot_sample: Optional[Dict[str, Any]] = None
+            if proto_ver >= PROTOCOL_VERSION_V2 and alive and payload_bytes is not None and master_seed is not None:
+                base_seed, _bpk, _bsk, base_target, msg_key, _iv, _rng = _get_v2_material(pub_slot)
+                slot_sample = {
+                    "slot_index": int(pub_slot["slot_index"]),
+                    "payload": payload_bytes,
+                    "pk": pk,
+                    "seq": int(seq_obs),
+                    "salt": salt,
+                    "base_target": base_target,
+                    "base_seed": base_seed,
+                    "msg_key": msg_key,
+                    "logical_frame_sha256": str(pub_slot.get("logical_frame_sha256") or ""),
+                    "rs_k": int(pub_slot["rs_k"]),
+                    "rs_n": int(pub_slot["rs_n"]),
+                }
+
+            obs_row: Dict[str, Any] = {
                 "campaign_id": cid,
                 "data_source": slot_source,
                 "probe_utc": format_utc(probe_dt),
@@ -1292,15 +1835,32 @@ async def tick_campaign(
                 "peer_count": peer_count,
                 "nodes_responded": nodes_resp,
                 "error": err_msg,
+                "protocol_version": proto_ver,
+                "wave_id": str(pub_slot.get("wave_id") or "w0"),
+                "error_category": err_cat,
+                "rs_threshold_met": 0,
+                "rs_decoded_ok": "",
+                "aead_verified_ok": "",
+                "e2e_delivered": "",
+                "actual_bytes_sent": "" if actual_bytes is None else actual_bytes,
+                "actual_queries_sent": "" if actual_queries is None else actual_queries,
             }
-            return pub_slot["msg_id"], bool(alive), obs_row
+            return pub_slot["msg_id"], bool(alive), obs_row, slot_sample
 
     due_slots = [
         pub_slot
+        for pub_slot in published_slots
+        if action != "finalize_due"
+        and pub_slot.get("strategy", "none") in ("owner", "owner_refresh_same_seq", "blind_pool")
+        and is_republish_due(pub_slot.get("next_republish_utc"), check_utc)
+    ]
+    due_wave_slots = [
+        pub_slot
         for pub_slot in state["slots"]
         if action != "finalize_due"
-        and pub_slot.get("strategy", "none") in ("owner", "blind_pool")
-        and is_republish_due(pub_slot.get("next_republish_utc"), check_utc)
+        and not bool(pub_slot.get("published", True))
+        and pub_slot.get("publish_scheduled_utc")
+        and parse_utc(pub_slot["publish_scheduled_utc"]) <= check_utc
     ]
     total_repub_slots = len(due_slots)
     repub_done = 0
@@ -1320,47 +1880,96 @@ async def tick_campaign(
             ok = False
             latency_ms = 0.0
             stored = 0
+            actual_bytes: Optional[int] = None
+            actual_queries: Optional[int] = None
             err_msg = ""
             seq_used = int(pub_slot["current_seq"])
 
             try:
-                if strategy == "owner":
+                if strategy == "owner_refresh_same_seq":
+                    if not rt["sk"] or rt["payload"] is None:
+                        raise RuntimeError("owner_refresh_same_seq requires DHT_PROBE_MASTER_SEED")
+                    # Re-PUT the immutable original payload at its fixed seq (matches Android outbox semantics).
+                    ok, latency_ms, stored, actual_bytes, actual_queries = await _call_put_record(
+                        client=client,
+                        environment=environment,
+                        target=rt["target"],
+                        pk=rt["pk"],
+                        sk=rt["sk"],
+                        v=rt["payload"],
+                        seq=seq_used,
+                        salt=rt["salt"],
+                        timestamp_utc=event_dt,
+                    )
+                elif strategy == "owner":
                     if not rt["sk"]:
                         raise RuntimeError("Owner republish requires DHT_PROBE_MASTER_SEED")
                     seq_used = int(pub_slot["current_seq"]) + 1
-                    new_payload = build_slot_payload(
-                        campaign_id=cid,
-                        cohort_id=pub_slot["cohort_id"],
-                        transport=transport_name,
-                        record_id=int(pub_slot["record_id"]),
-                        slot_index=int(pub_slot["slot_index"]),
-                        seq=seq_used,
-                    )
-                    if environment == "simulated":
-                        ok, latency_ms, stored = await client.put_record(
-                            rt["target"], rt["pk"], rt["sk"], new_payload, seq_used, salt=rt["salt"], timestamp_utc=event_dt
+                    new_logical_sha = ""
+                    if proto_ver >= PROTOCOL_VERSION_V2:
+                        base_seed, _bpk, _bsk, base_target, msg_key, frame_iv, rng_seed = _get_v2_material(pub_slot)
+                        pub_ts = int(parse_utc(pub_slot["publish_scheduled_utc"]).timestamp()) if pub_slot.get("publish_scheduled_utc") else int(event_dt.timestamp())
+                        logical_frame = pack_probe_aead_frame(
+                            msg_key=msg_key,
+                            base_target=base_target,
+                            msg_id=pub_slot["msg_id"],
+                            seq_num=seq_used,
+                            timestamp_sec=pub_ts,
+                            iv=frame_iv,
                         )
+                        new_logical_sha = hashlib.sha256(logical_frame).hexdigest()
+                        shards = WholeRecordCoding.encode_record(
+                            frame=logical_frame,
+                            base_target=base_target,
+                            base_seed=base_seed,
+                            seq=seq_used,
+                            data_shards=int(pub_slot["rs_k"]),
+                            total_shards=int(pub_slot["rs_n"]),
+                            deterministic_rng=random.Random(rng_seed),
+                        )
+                        new_payload = shards[int(pub_slot["slot_index"])].value
                     else:
-                        ok, latency_ms, stored = await client.put_record(
-                            rt["target"], rt["pk"], rt["sk"], new_payload, seq_used, salt=rt["salt"]
+                        new_payload = build_slot_payload(
+                            campaign_id=cid,
+                            cohort_id=pub_slot["cohort_id"],
+                            transport=transport_name,
+                            record_id=int(pub_slot["record_id"]),
+                            slot_index=int(pub_slot["slot_index"]),
+                            seq=seq_used,
                         )
+                    ok, latency_ms, stored, actual_bytes, actual_queries = await _call_put_record(
+                        client=client,
+                        environment=environment,
+                        target=rt["target"],
+                        pk=rt["pk"],
+                        sk=rt["sk"],
+                        v=new_payload,
+                        seq=seq_used,
+                        salt=rt["salt"],
+                        timestamp_utc=event_dt,
+                    )
                     if ok:
                         pub_slot["current_seq"] = seq_used
                         pub_slot["expected_sha256"] = hashlib.sha256(new_payload).hexdigest()
+                        if new_logical_sha:
+                            pub_slot["logical_frame_sha256"] = new_logical_sha
                 else:
                     # BlindRepublishPool re-broadcasts the original presigned payload + signature.
                     presigned_payload = rt["payload"]
                     presigned_sig = rt["presigned_sig"]
                     if not presigned_payload or not presigned_sig:
                         raise RuntimeError("Missing presigned payload/signature for blind_pool slot")
-                    if environment == "simulated":
-                        ok, latency_ms, stored = await client.put_presigned_record(
-                            rt["target"], rt["pk"], presigned_sig, presigned_payload, seq_used, salt=rt["salt"], timestamp_utc=event_dt
-                        )
-                    else:
-                        ok, latency_ms, stored = await client.put_presigned_record(
-                            rt["target"], rt["pk"], presigned_sig, presigned_payload, seq_used, salt=rt["salt"]
-                        )
+                    ok, latency_ms, stored, actual_bytes, actual_queries = await _call_put_presigned_record(
+                        client=client,
+                        environment=environment,
+                        target=rt["target"],
+                        pk=rt["pk"],
+                        sig=presigned_sig,
+                        v=presigned_payload,
+                        seq=seq_used,
+                        salt=rt["salt"],
+                        timestamp_utc=event_dt,
+                    )
             except Exception as exc:
                 err_msg = str(exc)
 
@@ -1379,6 +1988,7 @@ async def tick_campaign(
                     f"[tick] republished {repub_done}/{total_repub_slots} slots (ok={repub_ok}, concurrency={concurrency})",
                     flush=True,
                 )
+            est_queries = max(1, stored)
             return {
                 "campaign_id": cid,
                 "data_source": slot_source,
@@ -1396,31 +2006,239 @@ async def tick_campaign(
                 "success": int(bool(ok)),
                 "latency_ms": f"{latency_ms:.2f}",
                 "nodes_stored": stored,
-                "bytes_sent": ESTIMATED_PUT_WIRE_BYTES,
-                "queries_sent": max(1, stored),
+                "bytes_sent": actual_bytes if actual_bytes is not None else ESTIMATED_PUT_WIRE_BYTES,
+                "queries_sent": actual_queries if actual_queries is not None else est_queries,
                 "error": err_msg,
+                "protocol_version": proto_ver,
+                "wave_id": str(pub_slot.get("wave_id") or "w0"),
+                "actual_bytes_sent": "" if actual_bytes is None else actual_bytes,
+                "actual_queries_sent": "" if actual_queries is None else actual_queries,
+                "estimated_bytes_sent": ESTIMATED_PUT_WIRE_BYTES,
+                "estimated_queries_sent": est_queries,
             }
 
-    try:
-        # Phase 1: Probe every tracked slot BEFORE republishing to observe true pre-renewal survival.
-        probe_results = await asyncio.gather(*(_probe_one(pub_slot) for pub_slot in state["slots"]))
-        for msg_id, alive, obs_row in probe_results:
-            if alive:
-                msg_slots_alive[msg_id] = msg_slots_alive.get(msg_id, 0) + 1
-            observation_rows.append(obs_row)
+    async def _publish_wave_slot(pub_slot: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        async with sem:
+            await limiter.wait()
+            event_dt = datetime.now(timezone.utc) if now_utc is None else check_utc
+            elapsed_h = max(0.0, (event_dt - start_dt).total_seconds() / 3600.0)
+            transport_name = pub_slot["transport"]
+            slot_source = state_sources.get(transport_name, resolve_transport_data_source(environment, transport_name))
+            client = clients[transport_name]
+            rt = _reconstruct_runtime_slot(pub_slot, cid, master_seed)
+            ok = False
+            latency_ms = 0.0
+            stored = 0
+            actual_bytes: Optional[int] = None
+            actual_queries: Optional[int] = None
+            err_msg = ""
+            try:
+                if not rt["sk"] or rt["payload"] is None:
+                    raise RuntimeError("Wave initial publish requires DHT_PROBE_MASTER_SEED")
+                ok, latency_ms, stored, actual_bytes, actual_queries = await _call_put_record(
+                    client=client,
+                    environment=environment,
+                    target=rt["target"],
+                    pk=rt["pk"],
+                    sk=rt["sk"],
+                    v=rt["payload"],
+                    seq=1,
+                    salt=rt["salt"],
+                    timestamp_utc=event_dt,
+                )
+            except Exception as exc:
+                err_msg = str(exc)
 
-        # Phase 2: Execute due republishes (owner and BlindRepublishPool) strictly AFTER probing.
+            pub_slot["published"] = True
+            pub_slot["initial_publish_ok"] = bool(ok)
+            pub_slot["last_put_utc"] = format_utc(event_dt)
+            if pub_slot.get("strategy") in ("owner", "owner_refresh_same_seq", "blind_pool") and float(pub_slot.get("republish_interval_hours", 0.0)) > 0.0:
+                pub_slot["next_republish_utc"] = format_utc(
+                    event_dt + timedelta(hours=float(pub_slot["republish_interval_hours"]))
+                )
+            est_queries = max(1, stored)
+            repub_row: Dict[str, Any] = {
+                "campaign_id": cid,
+                "data_source": slot_source,
+                "event_utc": format_utc(event_dt),
+                "elapsed_hours": f"{elapsed_h:.4f}",
+                "cohort_id": pub_slot["cohort_id"],
+                "strategy": "initial_publish",
+                "republish_interval_hours": pub_slot["republish_interval_hours"],
+                "transport": transport_name,
+                "record_id": pub_slot["record_id"],
+                "msg_id": pub_slot["msg_id"],
+                "slot_index": pub_slot["slot_index"],
+                "target_hex": pub_slot["target_hex"],
+                "new_seq": 1,
+                "success": int(bool(ok)),
+                "latency_ms": f"{latency_ms:.2f}",
+                "nodes_stored": stored,
+                "bytes_sent": actual_bytes if actual_bytes is not None else ESTIMATED_PUT_WIRE_BYTES,
+                "queries_sent": actual_queries if actual_queries is not None else est_queries,
+                "error": err_msg,
+                "protocol_version": proto_ver,
+                "wave_id": str(pub_slot.get("wave_id") or "w0"),
+                "actual_bytes_sent": "" if actual_bytes is None else actual_bytes,
+                "actual_queries_sent": "" if actual_queries is None else actual_queries,
+                "estimated_bytes_sent": ESTIMATED_PUT_WIRE_BYTES,
+                "estimated_queries_sent": est_queries,
+            }
+            obs_row: Dict[str, Any] = {
+                "campaign_id": cid,
+                "data_source": slot_source,
+                "probe_utc": format_utc(event_dt),
+                "scheduled_utc": format_utc(scheduled_dt),
+                "elapsed_hours": f"{elapsed_h:.4f}",
+                "sample_index": sample_index,
+                "cohort_id": pub_slot["cohort_id"],
+                "strategy": pub_slot["strategy"],
+                "republish_interval_hours": pub_slot["republish_interval_hours"],
+                "rs_k": pub_slot["rs_k"],
+                "rs_n": pub_slot["rs_n"],
+                "transport": transport_name,
+                "record_id": pub_slot["record_id"],
+                "msg_id": pub_slot["msg_id"],
+                "slot_index": pub_slot["slot_index"],
+                "target_hex": pub_slot["target_hex"],
+                "alive": int(bool(ok)),
+                "slots_alive": int(bool(ok)),
+                "msg_recoverable": int(bool(ok)) if int(pub_slot["rs_k"]) == 1 else 0,
+                "latency_ms": f"{latency_ms:.2f}",
+                "seq_observed": 1 if ok else -1,
+                "peer_count": stored,
+                "nodes_responded": stored,
+                "error": err_msg,
+                "protocol_version": proto_ver,
+                "wave_id": str(pub_slot.get("wave_id") or "w0"),
+                "error_category": classify_probe_error(err_msg, bool(ok)),
+                "rs_threshold_met": int(bool(ok)) if int(pub_slot["rs_k"]) == 1 else 0,
+                "rs_decoded_ok": (int(bool(ok)) if int(pub_slot["rs_k"]) == 1 else 0) if proto_ver >= PROTOCOL_VERSION_V2 else "",
+                "aead_verified_ok": (int(bool(ok)) if int(pub_slot["rs_k"]) == 1 else 0) if proto_ver >= PROTOCOL_VERSION_V2 else "",
+                "e2e_delivered": (int(bool(ok)) if int(pub_slot["rs_k"]) == 1 else 0) if proto_ver >= PROTOCOL_VERSION_V2 else "",
+                "actual_bytes_sent": "" if actual_bytes is None else actual_bytes,
+                "actual_queries_sent": "" if actual_queries is None else actual_queries,
+            }
+            return repub_row, obs_row
+
+    wave_obs_rows: List[Dict[str, Any]] = []
+    try:
+        # Phase 1: Probe every already-published slot BEFORE republishing to observe true pre-renewal survival.
+        if published_slots:
+            probe_results = await asyncio.gather(*(_probe_one(pub_slot) for pub_slot in published_slots))
+            for msg_id, alive, obs_row, slot_sample in probe_results:
+                if alive:
+                    msg_slots_alive[msg_id] = msg_slots_alive.get(msg_id, 0) + 1
+                if slot_sample is not None:
+                    msg_v2_samples.setdefault(msg_id, []).append(slot_sample)
+                if msg_id not in msg_v2_meta:
+                    msg_v2_meta[msg_id] = {
+                        "rs_k": int(obs_row["rs_k"]),
+                        "rs_n": int(obs_row["rs_n"]),
+                    }
+                observation_rows.append(obs_row)
+
+        # Phase 2a: Execute due republishes (owner, owner_refresh_same_seq, BlindRepublishPool) strictly AFTER probing.
         if due_slots:
             republish_rows.extend(await asyncio.gather(*(_republish_one(pub_slot) for pub_slot in due_slots)))
+
+        # Phase 2b: Publish any newly due staggered wave cohorts.
+        if due_wave_slots:
+            wave_pairs = await asyncio.gather(*(_publish_wave_slot(pub_slot) for pub_slot in due_wave_slots))
+            for w_repub, w_obs in wave_pairs:
+                republish_rows.append(w_repub)
+                wave_obs_rows.append(w_obs)
     finally:
         if own_clients:
             for client in clients.values():
                 client.close()
 
+    # Evaluate separated v2 metrics (threshold vs real RS decode vs AEAD vs E2E) per message.
+    msg_v2_outcomes: Dict[str, Tuple[Any, Any, Any]] = {}
+    if proto_ver >= PROTOCOL_VERSION_V2:
+        for msg_id, meta in msg_v2_meta.items():
+            alive_cnt = msg_slots_alive.get(msg_id, 0)
+            samples = msg_v2_samples.get(msg_id, [])
+            if alive_cnt == 0:
+                msg_v2_outcomes[msg_id] = (0, 0, 0)
+                continue
+            if not samples:
+                # Master seed unavailable or client did not return raw payloads; leave unverified flags empty.
+                msg_v2_outcomes[msg_id] = ("", "", "")
+                continue
+            rs_k = meta["rs_k"]
+            rs_n = meta["rs_n"]
+            first = samples[0]
+            expected_logical_sha = first["logical_frame_sha256"]
+            recovered_frame: Optional[bytes] = None
+            if rs_n == 1:
+                candidate = first["payload"]
+                if not expected_logical_sha or hashlib.sha256(candidate).hexdigest() == expected_logical_sha:
+                    recovered_frame = candidate
+            else:
+                decoded_shards = []
+                for s in samples:
+                    dec = WholeRecordCoding.decode_shard(
+                        base_target=s["base_target"],
+                        base_seed=s["base_seed"],
+                        index=s["slot_index"],
+                        value=s["payload"],
+                        pk=s["pk"],
+                        sig=None,  # Ed25519 signature was already verified by get_record_detailed.
+                        seq=s["seq"],
+                        salt=s["salt"],
+                    )
+                    if dec is not None:
+                        decoded_shards.append(dec)
+                if len(decoded_shards) >= rs_k:
+                    rec = WholeRecordCoding.recover_record(decoded_shards)
+                    if rec is not None:
+                        candidate_frame, _rec_seq, _used_parity = rec
+                        if not expected_logical_sha or hashlib.sha256(candidate_frame).hexdigest() == expected_logical_sha:
+                            recovered_frame = candidate_frame
+            if recovered_frame is None:
+                msg_v2_outcomes[msg_id] = (0, 0, 0)
+            else:
+                aead_ok, decoded_msg_id = unpack_probe_aead_frame(
+                    msg_key=first["msg_key"],
+                    base_target=first["base_target"],
+                    frame=recovered_frame,
+                )
+                msg_v2_outcomes[msg_id] = (
+                    1,
+                    int(bool(aead_ok)),
+                    int(bool(aead_ok and decoded_msg_id == msg_id)),
+                )
+
     for row in observation_rows:
-        cnt = msg_slots_alive.get(row["msg_id"], 0)
+        msg_id = row["msg_id"]
+        cnt = msg_slots_alive.get(msg_id, 0)
+        met = int(cnt >= int(row["rs_k"]))
         row["slots_alive"] = cnt
-        row["msg_recoverable"] = int(cnt >= int(row["rs_k"]))
+        row["msg_recoverable"] = met
+        row["rs_threshold_met"] = met
+        if proto_ver >= PROTOCOL_VERSION_V2:
+            rs_dec, aead_v, e2e_d = msg_v2_outcomes.get(msg_id, ("", "", ""))
+            row["rs_decoded_ok"] = rs_dec
+            row["aead_verified_ok"] = aead_v
+            row["e2e_delivered"] = e2e_d
+
+    if wave_obs_rows:
+        wave_alive: Dict[str, int] = {}
+        for row in wave_obs_rows:
+            if row["alive"]:
+                wave_alive[row["msg_id"]] = wave_alive.get(row["msg_id"], 0) + 1
+        for row in wave_obs_rows:
+            cnt = wave_alive.get(row["msg_id"], 0)
+            met = int(cnt >= int(row["rs_k"]))
+            row["slots_alive"] = cnt
+            row["msg_recoverable"] = met
+            row["rs_threshold_met"] = met
+            if proto_ver >= PROTOCOL_VERSION_V2:
+                row["rs_decoded_ok"] = met
+                row["aead_verified_ok"] = met
+                row["e2e_delivered"] = met
+        observation_rows.extend(wave_obs_rows)
 
     append_csv_rows(state_dir / "republish_events.csv", REPUBLISH_CSV_FIELDS, republish_rows)
     append_csv_rows(state_dir / "observations.csv", OBSERVATION_CSV_FIELDS, observation_rows)
@@ -1446,6 +2264,7 @@ async def tick_campaign(
         "sample_index": sample_index,
         "observations_written": len(observation_rows),
         "republishes_written": len(republish_rows),
+        "wave_slots_launched": len(due_wave_slots),
     }
 
 
@@ -1593,6 +2412,25 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     p_start.add_argument("--bootstrap-nodes", default="", help="Comma-separated BEP-44 host:port list")
     p_start.add_argument("--libp2p-peers", default="", help="Comma-separated persistent libp2p bridge host:port list")
+    p_start.add_argument(
+        "--protocol-version",
+        type=int,
+        choices=[PROTOCOL_VERSION_V1, PROTOCOL_VERSION_V2],
+        default=PROTOCOL_VERSION_V2,
+        help="Campaign protocol version (default: 2; 1 preserves legacy probes)",
+    )
+    p_start.add_argument(
+        "--launch-waves",
+        type=int,
+        default=1,
+        help="Number of staggered launch waves for independent cohorts (default: 1)",
+    )
+    p_start.add_argument(
+        "--wave-spacing-hours",
+        type=float,
+        default=6.0,
+        help="Spacing in hours between staggered launch waves (default: 6.0)",
+    )
     p_start.add_argument("--github-output", default=None)
 
     p_tick = sub.add_parser("tick", help="Run a scheduled cron tick if due")
@@ -1666,9 +2504,23 @@ def main(argv: Optional[List[str]] = None) -> int:
                 libp2p_peers=_parse_host_port_list(args.libp2p_peers),
                 min_initial_publish_rate=float(args.min_initial_publish_rate),
                 max_concurrency=int(args.max_concurrency),
+                protocol_version=int(args.protocol_version),
+                launch_waves=int(args.launch_waves),
+                wave_spacing_hours=float(args.wave_spacing_hours),
             )
         )
-        print(json.dumps({"campaign_id": state["campaign_id"], "status": state["status"], "slots": len(state["slots"])}, indent=2))
+        print(
+            json.dumps(
+                {
+                    "campaign_id": state["campaign_id"],
+                    "status": state["status"],
+                    "protocol_version": state.get("protocol_version", PROTOCOL_VERSION_V1),
+                    "launch_waves": state.get("launch_waves", 1),
+                    "slots": len(state["slots"]),
+                },
+                indent=2,
+            )
+        )
         if args.github_output:
             _write_github_outputs(Path(args.github_output), {"campaign_id": state["campaign_id"], "active": "true"})
         return 0

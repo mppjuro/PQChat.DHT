@@ -1,0 +1,84 @@
+# 3-node persistent go-libp2p Kad-DHT cluster for comparative Tier 4 campaigns
+# (Mainline BEP-44 vs. libp2p Kademlia). See DEPLOY_PERSISTENT_PEERS.md for setup.
+
+services:
+  peer1:
+    build: .
+    container_name: pqchat-libp2p-peer1
+    restart: unless-stopped
+    command:
+      - "--listen-host=0.0.0.0"
+      - "--libp2p-port=4001"
+      - "--bridge-port=41001"
+      - "--identity-file=/var/lib/pqchat-libp2p/identity.key"
+      - "--announce-addr=${PEER1_ANNOUNCE_ADDR:-}"
+    ports:
+      - "4001:4001"
+      - "41001:41001"
+    volumes:
+      - peer1_data:/var/lib/pqchat-libp2p
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 41001"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  peer2:
+    build: .
+    container_name: pqchat-libp2p-peer2
+    restart: unless-stopped
+    depends_on:
+      peer1:
+        condition: service_healthy
+    command:
+      - "--listen-host=0.0.0.0"
+      - "--libp2p-port=4002"
+      - "--bridge-port=41002"
+      - "--identity-file=/var/lib/pqchat-libp2p/identity.key"
+      - "--announce-addr=${PEER2_ANNOUNCE_ADDR:-}"
+      - "--bootstrap=${PEER2_BOOTSTRAP:-}"
+      - "--bootstrap-retries=10"
+    ports:
+      - "4002:4002"
+      - "41002:41002"
+    volumes:
+      - peer2_data:/var/lib/pqchat-libp2p
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 41002"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  peer3:
+    build: .
+    container_name: pqchat-libp2p-peer3
+    restart: unless-stopped
+    depends_on:
+      peer1:
+        condition: service_healthy
+    command:
+      - "--listen-host=0.0.0.0"
+      - "--libp2p-port=4003"
+      - "--bridge-port=41003"
+      - "--identity-file=/var/lib/pqchat-libp2p/identity.key"
+      - "--announce-addr=${PEER3_ANNOUNCE_ADDR:-}"
+      - "--bootstrap=${PEER3_BOOTSTRAP:-}"
+      - "--bootstrap-retries=10"
+    ports:
+      - "4003:4003"
+      - "41003:41003"
+    volumes:
+      - peer3_data:/var/lib/pqchat-libp2p
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 41003"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+volumes:
+  peer1_data:
+  peer2_data:
+  peer3_data:

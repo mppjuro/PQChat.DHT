@@ -4,7 +4,10 @@
 from __future__ import annotations
 
 import asyncio
+import csv
+import hashlib
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -17,6 +20,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from tools.dht_harness.research_campaign import (
     OBSERVATION_CSV_FIELDS,
+    PROTOCOL_VERSION_V2,
     REPUBLISH_CSV_FIELDS,
     SimulatedDhtBackend,
     advance_next_republish_utc,
@@ -35,12 +39,21 @@ from tools.dht_harness.research_campaign import (
     tick_campaign,
     validate_campaign_transport_config,
 )
+from tools.dht_harness.whole_record_coding import (
+    WholeRecordCoding,
+    pack_probe_aead_frame,
+    unpack_probe_aead_frame,
+)
 from tools.republish_study import (
     analyze_longitudinal_campaign,
+    compute_block_bootstrap_ci95,
     compute_interval_censored_km,
+    compute_rs_recovery_latency_ms,
+    compute_transient_drop_and_recovery_stats,
     estimate_minimum_republish_intervals,
     extract_interval_censored_lifetimes,
 )
+from tools.testbed import ed25519
 
 
 class ResearchCampaignSchedulerTests(unittest.TestCase):
@@ -674,6 +687,272 @@ class ResearchCampaignSurvivalAndEndToEndTests(unittest.TestCase):
             self.assertEqual(client._next_tx(), b"\x00\x0d")
 
         asyncio.run(_check_limiter_and_tx())
+
+
+class Tier4MethodologicalV2Tests(unittest.TestCase):
+    """Tests for Prompt 7 Tier 4 v2 WholeRecordCoding, AEAD, same-seq, waves, and v1 compatibility."""
+
+    def test_whole_record_coding_profiles_and_tamper_rejection(self):
+        base_seed = b"\x22" * 32
+        base_pk, _ = ed25519.generate_keypair(base_seed)
+        base_target = ed25519.compute_target(base_pk)
+        msg_key = b"\x33" * 32
+        frame = pack_probe_aead_frame(
+            msg_key, base_target, "coh:bep44:r7", seq_num=1, timestamp_sec=1700000000, iv=b"\x11" * 12
+        )
+        self.assertEqual(len(frame), 900)
+        ok, decoded_id = unpack_probe_aead_frame(msg_key, base_target, frame)
+        self.assertTrue(ok)
+        self.assertEqual(decoded_id, "coh:bep44:r7")
+
+        # 1/1 profile
+        s1 = WholeRecordCoding.encode_record(frame, base_target, base_seed, seq=1, data_shards=1, total_shards=1)
+        self.assertEqual(len(s1), 1)
+        self.assertEqual(s1[0].value, frame)
+
+        # 2/3 profile missing shard 0
+        s23 = WholeRecordCoding.encode_record(frame, base_target, base_seed, seq=1, data_shards=2, total_shards=3)
+        dec23 = [
+            WholeRecordCoding.decode_shard(base_target, base_seed, ws.index, ws.value, ws.public_key, None, 1)
+            for ws in s23[1:]
+        ]
+        self.assertTrue(all(d is not None for d in dec23))
+        rec23 = WholeRecordCoding.recover_record(dec23)
+        self.assertIsNotNone(rec23)
+        self.assertEqual(rec23[0], frame)
+        self.assertTrue(rec23[2])
+
+        # 3/5 profile missing shards 0 and 2
+        s35 = WholeRecordCoding.encode_record(frame, base_target, base_seed, seq=1, data_shards=3, total_shards=5)
+        kept = [s35[1], s35[3], s35[4]]
+        dec35 = [
+            WholeRecordCoding.decode_shard(base_target, base_seed, ws.index, ws.value, ws.public_key, None, 1)
+            for ws in kept
+        ]
+        rec35 = WholeRecordCoding.recover_record(dec35)
+        self.assertIsNotNone(rec35)
+        self.assertEqual(rec35[0], frame)
+        self.assertTrue(rec35[2])
+
+        # Tampered shard, wrong AEAD key, wrong base_target must fail closed
+        tampered = bytearray(s23[1].value)
+        tampered[-1] ^= 0xFF
+        self.assertIsNone(
+            WholeRecordCoding.decode_shard(base_target, base_seed, 1, bytes(tampered), s23[1].public_key, None, 1)
+        )
+        ok_bad_key, err_bad_key = unpack_probe_aead_frame(b"\x44" * 32, base_target, frame)
+        self.assertFalse(ok_bad_key)
+        self.assertEqual(err_bad_key, "AEAD_DECRYPT_FAILED")
+        ok_bad_tgt, err_bad_tgt = unpack_probe_aead_frame(msg_key, b"\x55" * 20, frame)
+        self.assertFalse(ok_bad_tgt)
+        self.assertEqual(err_bad_tgt, "AEAD_DECRYPT_FAILED")
+
+    def test_rs_recovery_latency_and_transient_miss_censoring(self):
+        # Failed shard at 5 ms must never mask true 2/3 recovery latency of 50 ms.
+        slot_rows = [
+            {"alive": "1", "latency_ms": "20.0"},
+            {"alive": "1", "latency_ms": "50.0"},
+            {"alive": "0", "latency_ms": "5.0"},
+        ]
+        self.assertEqual(compute_rs_recovery_latency_ms(slot_rows, rs_k=2), 50.0)
+        self.assertIsNone(compute_rs_recovery_latency_ms(slot_rows, rs_k=3))
+
+        # Single-tick transient miss (1 -> 0 -> 1) must be right-censored, not treated as expiry.
+        rows = [
+            {"cohort_id": "c", "transport": "bep44", "wave_id": "w0", "msg_id": "m1", "elapsed_hours": "0.0", "msg_recoverable": "1", "alive": "1", "slot_index": "0"},
+            {"cohort_id": "c", "transport": "bep44", "wave_id": "w0", "msg_id": "m1", "elapsed_hours": "1.0", "msg_recoverable": "0", "alive": "0", "slot_index": "0"},
+            {"cohort_id": "c", "transport": "bep44", "wave_id": "w0", "msg_id": "m1", "elapsed_hours": "2.0", "msg_recoverable": "1", "alive": "1", "slot_index": "0"},
+            # Staggered wave w1 starting at t=2.0 and experiencing sustained 2-miss loss at age 1.0 -> 2.0
+            {"cohort_id": "c", "transport": "bep44", "wave_id": "w1", "msg_id": "m2", "elapsed_hours": "2.0", "msg_recoverable": "1", "alive": "1", "slot_index": "0"},
+            {"cohort_id": "c", "transport": "bep44", "wave_id": "w1", "msg_id": "m2", "elapsed_hours": "3.0", "msg_recoverable": "0", "alive": "0", "slot_index": "0"},
+            {"cohort_id": "c", "transport": "bep44", "wave_id": "w1", "msg_id": "m2", "elapsed_hours": "4.0", "msg_recoverable": "0", "alive": "0", "slot_index": "0"},
+        ]
+        intervals, init_fails = extract_interval_censored_lifetimes(rows, use_message_recovery=True, min_consecutive_misses=2)
+        self.assertEqual(init_fails, 0)
+        self.assertEqual(intervals[0], (2.0, float("inf"), True))
+        self.assertEqual(intervals[1], (0.0, 1.0, False))
+
+        stats = compute_transient_drop_and_recovery_stats(rows, use_message_recovery=True)
+        self.assertEqual(stats["transient_single_miss_events"], 1)
+        self.assertEqual(stats["recovered_events"], 1)
+        self.assertEqual(stats["sustained_loss_events"], 1)
+
+        ci_lo, ci_hi = compute_block_bootstrap_ci95([0.5, 1.0, 1.0, 0.75], n_boot=200, seed=42)
+        self.assertGreaterEqual(ci_lo, 0.5)
+        self.assertLessEqual(ci_hi, 1.0)
+
+    def test_v2_end_to_end_same_seq_waves_four_metrics_and_five_tables(self):
+        seed_hex = "abcdef0123456789" * 4
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            t0 = datetime(2026, 7, 1, 0, 0, tzinfo=timezone.utc)
+            backend = SimulatedDhtBackend(ttl_hours=3.5)
+            state = asyncio.run(
+                start_campaign(
+                    state_dir=state_dir,
+                    duration_days=0.25,
+                    sample_interval_minutes=60.0,
+                    cohort_size=2,
+                    transports_arg="bep44",
+                    environment="simulated",
+                    campaign_id="v2-e2e-camp",
+                    master_seed_hex=seed_hex,
+                    qps=1000.0,
+                    cohort_ids=[
+                        "control_single",
+                        "control_rs_2of3",
+                        "owner_same_seq_2h",
+                        "owner_same_seq_2h_rs_2of3",
+                        "blind_pool_2h",
+                        "blind_pool_2h_rs_2of3",
+                    ],
+                    now_utc=t0,
+                    clients_override={"bep44": backend},
+                    protocol_version=PROTOCOL_VERSION_V2,
+                    launch_waves=2,
+                    wave_spacing_hours=1.0,
+                )
+            )
+            self.assertEqual(state["protocol_version"], PROTOCOL_VERSION_V2)
+            self.assertEqual(state["launch_waves"], 2)
+            same_seq_before = {
+                s["target_hex"]: (s["current_seq"], s["expected_sha256"])
+                for s in state["slots"]
+                if s["strategy"] == "owner_refresh_same_seq"
+            }
+
+            wave1_launched = 0
+            for hour in range(1, 7):
+                res = asyncio.run(
+                    tick_campaign(
+                        state_dir=state_dir,
+                        now_utc=t0 + timedelta(hours=hour),
+                        master_seed_hex=seed_hex,
+                        clients_override={"bep44": backend},
+                    )
+                )
+                wave1_launched += int(res.get("wave_slots_launched", 0))
+            self.assertGreater(wave1_launched, 0, "Staggered wave 1 must launch during tick")
+
+            final_state = json.loads((state_dir / "campaign_state.json").read_text(encoding="utf-8"))
+            for s in final_state["slots"]:
+                if s["strategy"] == "owner_refresh_same_seq":
+                    self.assertEqual(
+                        (s["current_seq"], s["expected_sha256"]),
+                        same_seq_before[s["target_hex"]],
+                    )
+                    self.assertEqual(s["current_seq"], 1)
+
+            summary = finalize_campaign(state_dir=state_dir, generate_plots=False)
+            self.assertEqual(summary["protocol_version"], PROTOCOL_VERSION_V2)
+            by_cid = {c["cohort_id"]: c for c in summary["cohorts"]}
+            for cid in ("owner_same_seq_2h", "owner_same_seq_2h_rs_2of3", "blind_pool_2h_rs_2of3"):
+                entry = by_cid[cid]
+                self.assertIsNotNone(entry["rs_aead_verified_rate"])
+                self.assertIsNotNone(entry["e2e_delivery_rate"])
+                self.assertIsNotNone(entry["actual_bytes_per_day_per_msg"])
+                self.assertIsNotNone(entry["actual_queries_per_day_per_msg"])
+                self.assertIn("w0", entry["wave_breakdown"])
+                self.assertIn("w1", entry["wave_breakdown"])
+                self.assertGreater(entry["rs_aead_verified_rate"], 0.9)
+                self.assertGreater(entry["e2e_delivery_rate"], 0.9)
+            self.assertIn("equal_budget_comparisons", summary)
+            self.assertGreater(len(summary["equal_budget_comparisons"]), 0)
+
+            out_dir = state_dir / "results" / "v2-e2e-camp"
+            for name in (
+                "table_control_ttl_distribution.tex",
+                "table_republish_scenarios.tex",
+                "table_min_republish_thresholds.tex",
+                "table_four_metrics_and_errors.tex",
+                "table_equal_budget_comparison.tex",
+            ):
+                self.assertTrue((out_dir / name).exists(), f"Missing generated table {name}")
+
+    def test_analyze_longitudinal_campaign_v1_backward_compatibility(self):
+        v1_obs_fields = [
+            "campaign_id", "data_source", "probe_utc", "scheduled_utc", "elapsed_hours",
+            "sample_index", "cohort_id", "strategy", "republish_interval_hours", "rs_k", "rs_n",
+            "transport", "record_id", "msg_id", "slot_index", "target_hex", "alive", "slots_alive",
+            "msg_recoverable", "latency_ms", "seq_observed", "peer_count", "nodes_responded", "error",
+        ]
+        v1_rep_fields = [
+            "campaign_id", "data_source", "event_utc", "elapsed_hours", "cohort_id", "strategy",
+            "republish_interval_hours", "transport", "record_id", "msg_id", "slot_index",
+            "target_hex", "new_seq", "success", "latency_ms", "nodes_stored", "bytes_sent",
+            "queries_sent", "error",
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            state = {
+                "schema_version": 2,
+                "active": False,
+                "status": "completed",
+                "campaign_id": "legacy-v1-camp",
+                "environment": "live",
+                "data_sources": {"bep44": "LIVE_MAINLINE_BEP44"},
+                "start_utc": "2026-12-26T00:00:00Z",
+                "end_utc": "2026-12-27T00:00:00Z",
+                "completed_utc": "2026-12-27T00:00:00Z",
+                "duration_days": 1.0,
+                "sample_interval_minutes": 30.0,
+                "transports": ["bep44"],
+                "slots": [],
+            }
+            (state_dir / "campaign_state.json").write_text(json.dumps(state), encoding="utf-8")
+            with (state_dir / "observations.csv").open("w", encoding="utf-8", newline="") as fh:
+                w = csv.DictWriter(fh, fieldnames=v1_obs_fields)
+                w.writeheader()
+                w.writerow({
+                    "campaign_id": "legacy-v1-camp", "data_source": "LIVE_MAINLINE_BEP44",
+                    "probe_utc": "2026-12-26T00:00:00Z", "scheduled_utc": "2026-12-26T00:00:00Z",
+                    "elapsed_hours": "0.0", "sample_index": "0", "cohort_id": "control_single",
+                    "strategy": "none", "republish_interval_hours": "0.0", "rs_k": "1", "rs_n": "1",
+                    "transport": "bep44", "record_id": "0", "msg_id": "m0", "slot_index": "0",
+                    "target_hex": "aa" * 20, "alive": "1", "slots_alive": "1", "msg_recoverable": "1",
+                    "latency_ms": "120.0", "seq_observed": "1", "peer_count": "10", "nodes_responded": "8", "error": "",
+                })
+                w.writerow({
+                    "campaign_id": "legacy-v1-camp", "data_source": "LIVE_MAINLINE_BEP44",
+                    "probe_utc": "2026-12-26T01:00:00Z", "scheduled_utc": "2026-12-26T01:00:00Z",
+                    "elapsed_hours": "1.0", "sample_index": "1", "cohort_id": "control_single",
+                    "strategy": "none", "republish_interval_hours": "0.0", "rs_k": "1", "rs_n": "1",
+                    "transport": "bep44", "record_id": "0", "msg_id": "m0", "slot_index": "0",
+                    "target_hex": "aa" * 20, "alive": "1", "slots_alive": "1", "msg_recoverable": "1",
+                    "latency_ms": "140.0", "seq_observed": "1", "peer_count": "10", "nodes_responded": "8", "error": "",
+                })
+            with (state_dir / "republish_events.csv").open("w", encoding="utf-8", newline="") as fh:
+                w = csv.DictWriter(fh, fieldnames=v1_rep_fields)
+                w.writeheader()
+                w.writerow({
+                    "campaign_id": "legacy-v1-camp", "data_source": "LIVE_MAINLINE_BEP44",
+                    "event_utc": "2026-12-26T00:00:00Z", "elapsed_hours": "0.0",
+                    "cohort_id": "control_single", "strategy": "initial_publish",
+                    "republish_interval_hours": "0.0", "transport": "bep44", "record_id": "0",
+                    "msg_id": "m0", "slot_index": "0", "target_hex": "aa" * 20, "new_seq": "1",
+                    "success": "1", "latency_ms": "200.0", "nodes_stored": "6", "bytes_sent": "1280",
+                    "queries_sent": "6", "error": "",
+                })
+
+            out_dir = state_dir / "out"
+            summary = analyze_longitudinal_campaign(state_dir, out_dir)
+            self.assertEqual(summary["protocol_version"], 1)
+            c = summary["cohorts"][0]
+            self.assertEqual(c["availability_rate"], 1.0)
+            self.assertIsNone(c["rs_decoded_rate"])
+            self.assertIsNone(c["rs_aead_verified_rate"])
+            self.assertIsNone(c["e2e_delivery_rate"])
+            self.assertIsNone(c["actual_bytes_per_day_per_msg"])
+            self.assertIsNone(c["actual_queries_per_day_per_msg"])
+            self.assertGreater(c["estimated_bytes_per_day_per_msg"], 0.0)
+            for name in (
+                "table_control_ttl_distribution.tex",
+                "table_republish_scenarios.tex",
+                "table_min_republish_thresholds.tex",
+                "table_four_metrics_and_errors.tex",
+                "table_equal_budget_comparison.tex",
+            ):
+                self.assertTrue((out_dir / name).exists())
 
 
 if __name__ == "__main__":

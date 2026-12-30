@@ -339,6 +339,112 @@ class TestDhtRetentionCli(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_detailed_bep44_and_pql1_verifiers_and_error_classification(self):
+        """Detailed verifiers must report STALE_VALID_SEQ/SEQ_TOO_LOW before payload hash mismatches."""
+        seed = os.urandom(32)
+        pk, sk = ed25519.generate_keypair(seed)
+        target = ed25519.compute_target(pk)
+        old_payload = os.urandom(cli.FRAME_PAYLOAD_BYTES)
+        new_payload = os.urandom(cli.FRAME_PAYLOAD_BYTES)
+        old_sha = hashlib.sha256(old_payload).hexdigest()
+        new_sha = hashlib.sha256(new_payload).hexdigest()
+
+        sig_old_s1 = ed25519.sign(sk, bencode.encode_bep44_sign_data(old_payload, 1))
+        sig_new_s1 = ed25519.sign(sk, bencode.encode_bep44_sign_data(new_payload, 1))
+        sig_new_s2 = ed25519.sign(sk, bencode.encode_bep44_sign_data(new_payload, 2))
+        sig_old_s2 = ed25519.sign(sk, bencode.encode_bep44_sign_data(old_payload, 2))
+        bad_sig = bytes([sig_new_s2[0] ^ 0xFF]) + sig_new_s2[1:]
+
+        # BEP-44 detailed checks
+        ok, reason, seq, body = cli.verify_bep44_probe_response_detailed(
+            {b"r": {b"v": new_payload, b"k": pk, b"seq": 2, b"sig": sig_new_s2}},
+            target, pk, expected_payload_sha256=new_sha, min_seq=2,
+        )
+        self.assertTrue(ok)
+        self.assertEqual((reason, seq, body), ("OK", 2, new_payload))
+
+        ok, reason, seq, body = cli.verify_bep44_probe_response_detailed(
+            {b"r": {b"v": old_payload, b"k": pk, b"seq": 1, b"sig": sig_old_s1}},
+            target, pk, expected_payload_sha256=new_sha, min_seq=2,
+        )
+        self.assertFalse(ok)
+        self.assertEqual((reason, seq, body), ("STALE_VALID_SEQ", 1, old_payload))
+
+        ok, reason, seq, body = cli.verify_bep44_probe_response_detailed(
+            {b"r": {b"v": new_payload, b"k": pk, b"seq": 1, b"sig": sig_new_s1}},
+            target, pk, expected_payload_sha256=new_sha, min_seq=2,
+        )
+        self.assertFalse(ok)
+        self.assertEqual((reason, seq, body), ("SEQ_TOO_LOW", 1, new_payload))
+
+        ok, reason, seq, body = cli.verify_bep44_probe_response_detailed(
+            {b"r": {b"v": old_payload, b"k": pk, b"seq": 2, b"sig": sig_old_s2}},
+            target, pk, expected_payload_sha256=new_sha, min_seq=2,
+        )
+        self.assertFalse(ok)
+        self.assertEqual((reason, seq), ("PAYLOAD_HASH_MISMATCH", 2))
+        self.assertEqual(body, old_payload)
+
+        ok, reason, seq, body = cli.verify_bep44_probe_response_detailed(
+            {b"r": {b"v": new_payload, b"k": pk, b"seq": 2, b"sig": bad_sig}},
+            target, pk, expected_payload_sha256=new_sha, min_seq=2,
+        )
+        self.assertFalse(ok)
+        self.assertEqual((reason, seq, body), ("SIGNATURE_INVALID", 2, None))
+
+        # PQL1 detailed checks
+        pql_ok = cli.encode_pql1_envelope(new_payload, 2, pk, sig_new_s2)
+        ok, reason, seq, body = cli.verify_pql1_envelope_detailed(
+            pql_ok, target, pk, expected_payload_sha256=new_sha, min_seq=2
+        )
+        self.assertTrue(ok)
+        self.assertEqual((reason, seq, body), ("OK", 2, new_payload))
+
+        pql_stale = cli.encode_pql1_envelope(old_payload, 1, pk, sig_old_s1)
+        ok, reason, seq, body = cli.verify_pql1_envelope_detailed(
+            pql_stale, target, pk, expected_payload_sha256=new_sha, min_seq=2
+        )
+        self.assertFalse(ok)
+        self.assertEqual((reason, seq, body), ("STALE_VALID_SEQ", 1, old_payload))
+
+        pql_low = cli.encode_pql1_envelope(new_payload, 1, pk, sig_new_s1)
+        ok, reason, seq, body = cli.verify_pql1_envelope_detailed(
+            pql_low, target, pk, expected_payload_sha256=new_sha, min_seq=2
+        )
+        self.assertFalse(ok)
+        self.assertEqual((reason, seq, body), ("SEQ_TOO_LOW", 1, new_payload))
+
+        pql_mismatch = cli.encode_pql1_envelope(old_payload, 2, pk, sig_old_s2)
+        ok, reason, seq, body = cli.verify_pql1_envelope_detailed(
+            pql_mismatch, target, pk, expected_payload=new_payload, expected_payload_sha256=new_sha, min_seq=2
+        )
+        self.assertFalse(ok)
+        self.assertEqual((reason, seq), ("PAYLOAD_MISMATCH", 2))
+        self.assertEqual(body, old_payload)
+
+        ok, reason, seq, body = cli.verify_pql1_envelope_detailed(
+            pql_mismatch, target, pk, expected_payload_sha256=new_sha, min_seq=2
+        )
+        self.assertFalse(ok)
+        self.assertEqual((reason, seq), ("PAYLOAD_HASH_MISMATCH", 2))
+
+        pql_forged = cli.encode_pql1_envelope(new_payload, 2, pk, bad_sig)
+        ok, reason, seq, body = cli.verify_pql1_envelope_detailed(
+            pql_forged, target, pk, expected_payload_sha256=old_sha, min_seq=2
+        )
+        self.assertFalse(ok)
+        self.assertEqual((reason, seq, body), ("SIGNATURE_INVALID", 2, None))
+
+        # All 7 canonical error categories
+        self.assertEqual(cli.classify_probe_error("", True), "OK")
+        self.assertEqual(cli.classify_probe_error("STALE_VALID_SEQ", False), "STALE_VALID_SEQ")
+        self.assertEqual(cli.classify_probe_error("SEQ_TOO_LOW", False), "STALE_VALID_SEQ")
+        self.assertEqual(cli.classify_probe_error("PAYLOAD_HASH_MISMATCH", False), "PAYLOAD_HASH_MISMATCH")
+        self.assertEqual(cli.classify_probe_error("VALUE_NOT_FOUND", False), "RECORD_MISSING")
+        self.assertEqual(cli.classify_probe_error("AMBIGUOUS_TIMEOUT", False), "TIMEOUT")
+        self.assertEqual(cli.classify_probe_error("SIGNATURE_INVALID", False), "SIGNATURE_OR_KEY_ERROR")
+        self.assertEqual(cli.classify_probe_error("UNEXPECTED_CODE", False), "OTHER_ERROR")
+
 
 if __name__ == "__main__":
     unittest.main()

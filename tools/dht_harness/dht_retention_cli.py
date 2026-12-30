@@ -197,6 +197,115 @@ def _is_routable_peer(ip: str, port: int, allow_private: bool = False) -> bool:
     return True
 
 
+def classify_probe_error(error: str, alive: bool) -> str:
+    """Map a raw BEP-44 or libp2p probe error code into a canonical analysis category."""
+    if alive:
+        return "OK"
+    code = (error or "").strip()
+    upper = code.upper()
+    if upper in ("", "NONE", "OK"):
+        return "OK"
+    if upper in ("STALE_VALID_SEQ", "SEQ_TOO_LOW"):
+        return "STALE_VALID_SEQ"
+    if upper in ("PAYLOAD_HASH_MISMATCH", "PAYLOAD_MISMATCH"):
+        return "PAYLOAD_HASH_MISMATCH"
+    if upper in ("VALUE_NOT_FOUND", "RETENTION_EXPIRED", "NOT_FOUND", "EXPIRED_TTL"):
+        return "RECORD_MISSING"
+    if upper in ("AMBIGUOUS_TIMEOUT", "NO_PEERS", "LIBP2P_UNAVAILABLE") or "TIMEOUT" in upper:
+        return "TIMEOUT"
+    if upper in (
+        "SIGNATURE_INVALID",
+        "KEY_MISMATCH",
+        "TARGET_MISMATCH",
+        "SALT_MISMATCH",
+        "MISSING_OR_INVALID_SIG",
+        "MISSING_OR_INVALID_KEY",
+    ):
+        return "SIGNATURE_OR_KEY_ERROR"
+    return "OTHER_ERROR"
+
+
+def verify_bep44_probe_response_detailed(
+    response: Any,
+    expected_target: bytes,
+    expected_pk: bytes,
+    expected_payload: Optional[bytes] = None,
+    expected_payload_sha256: Optional[str] = None,
+    min_seq: int = 1,
+    expected_salt: Optional[bytes] = None,
+) -> Tuple[bool, str, int, Optional[bytes]]:
+    """
+    Strictly verify a BEP-44 GET response, returning ``(ok, reason, seq_observed, payload_or_none)``.
+
+    Verifies Ed25519 signature and ``seq < min_seq`` *before* flagging payload hash mismatches so
+    authentic older signed records are reported as ``STALE_VALID_SEQ`` (different payload) or
+    ``SEQ_TOO_LOW`` (same payload) rather than ``PAYLOAD_HASH_MISMATCH``.
+    """
+    if expected_payload is None and expected_payload_sha256 is None:
+        raise ValueError("Either expected_payload or expected_payload_sha256 must be provided")
+
+    if not isinstance(response, dict):
+        return False, "MALFORMED_RESPONSE", -1, None
+    body = _bget(response, "r")
+    if not isinstance(body, dict):
+        return False, "MISSING_RESPONSE_BODY", -1, None
+
+    v = _bget(body, "v")
+    if v is None:
+        return False, "VALUE_NOT_FOUND", -1, None
+    if not isinstance(v, bytes) or len(v) != FRAME_PAYLOAD_BYTES:
+        return False, "PAYLOAD_LENGTH_MISMATCH", -1, None
+
+    k = _bget(body, "k")
+    if not isinstance(k, bytes) or len(k) != 32:
+        return False, "MISSING_OR_INVALID_KEY", -1, None
+    if k != expected_pk:
+        return False, "KEY_MISMATCH", -1, None
+
+    resp_salt = _bget(body, "salt")
+    if isinstance(resp_salt, bytes) and len(resp_salt) > 0:
+        if expected_salt is not None and resp_salt != expected_salt:
+            return False, "SALT_MISMATCH", -1, None
+        salt_bytes: Optional[bytes] = resp_salt
+    else:
+        # Per BEP-44, responders omit 'salt' from GET responses; bind target and signature
+        # against the caller's expected_salt instead.
+        salt_bytes = expected_salt if (expected_salt is not None and len(expected_salt) > 0) else None
+
+    computed_target = ed25519.compute_target(k, salt_bytes)
+    if computed_target != expected_target:
+        return False, "TARGET_MISMATCH", -1, None
+
+    seq = _bget(body, "seq")
+    if isinstance(seq, bool) or not isinstance(seq, int):
+        return False, "MISSING_OR_INVALID_SEQ", -1, None
+
+    sig = _bget(body, "sig")
+    if not isinstance(sig, bytes) or len(sig) != 64:
+        return False, "MISSING_OR_INVALID_SIG", seq, None
+
+    sign_data = bencode.encode_bep44_sign_data(v, seq, salt_bytes)
+    if not ed25519.verify(k, sign_data, sig):
+        return False, "SIGNATURE_INVALID", seq, None
+
+    payload_exact_ok = expected_payload is None or v == expected_payload
+    payload_hash_ok = (
+        expected_payload_sha256 is None
+        or hashlib.sha256(v).hexdigest() == expected_payload_sha256.lower()
+    )
+    payload_matches = payload_exact_ok and payload_hash_ok
+
+    if seq < min_seq:
+        return False, ("SEQ_TOO_LOW" if payload_matches else "STALE_VALID_SEQ"), seq, v
+
+    if not payload_exact_ok:
+        return False, "PAYLOAD_MISMATCH", seq, v
+    if not payload_hash_ok:
+        return False, "PAYLOAD_HASH_MISMATCH", seq, v
+
+    return True, "OK", seq, v
+
+
 def verify_bep44_probe_response(
     response: Any,
     expected_target: bytes,
@@ -210,63 +319,16 @@ def verify_bep44_probe_response(
     Strictly verifies a BEP 44 GET response against expected target, public key,
     probe payload content, sequence number, optional salt, and Ed25519 signature.
     """
-    if expected_payload is None and expected_payload_sha256 is None:
-        raise ValueError("Either expected_payload or expected_payload_sha256 must be provided")
-
-    if not isinstance(response, dict):
-        return False, "MALFORMED_RESPONSE"
-    body = _bget(response, "r")
-    if not isinstance(body, dict):
-        return False, "MISSING_RESPONSE_BODY"
-
-    v = _bget(body, "v")
-    if v is None:
-        return False, "VALUE_NOT_FOUND"
-    if not isinstance(v, bytes) or len(v) != FRAME_PAYLOAD_BYTES:
-        return False, "PAYLOAD_LENGTH_MISMATCH"
-
-    k = _bget(body, "k")
-    if not isinstance(k, bytes) or len(k) != 32:
-        return False, "MISSING_OR_INVALID_KEY"
-    if k != expected_pk:
-        return False, "KEY_MISMATCH"
-
-    resp_salt = _bget(body, "salt")
-    if isinstance(resp_salt, bytes) and len(resp_salt) > 0:
-        if expected_salt is not None and resp_salt != expected_salt:
-            return False, "SALT_MISMATCH"
-        salt_bytes: Optional[bytes] = resp_salt
-    else:
-        # Per BEP-44, responders omit 'salt' from GET responses; bind target and signature
-        # against the caller's expected_salt instead.
-        salt_bytes = expected_salt if (expected_salt is not None and len(expected_salt) > 0) else None
-
-    computed_target = ed25519.compute_target(k, salt_bytes)
-    if computed_target != expected_target:
-        return False, "TARGET_MISMATCH"
-
-    if expected_payload is not None and v != expected_payload:
-        return False, "PAYLOAD_MISMATCH"
-    if expected_payload_sha256 is not None:
-        actual_sha = hashlib.sha256(v).hexdigest()
-        if actual_sha != expected_payload_sha256.lower():
-            return False, "PAYLOAD_HASH_MISMATCH"
-
-    seq = _bget(body, "seq")
-    if isinstance(seq, bool) or not isinstance(seq, int):
-        return False, "MISSING_OR_INVALID_SEQ"
-    if seq < min_seq:
-        return False, "SEQ_TOO_LOW"
-
-    sig = _bget(body, "sig")
-    if not isinstance(sig, bytes) or len(sig) != 64:
-        return False, "MISSING_OR_INVALID_SIG"
-
-    sign_data = bencode.encode_bep44_sign_data(v, seq, salt_bytes)
-    if not ed25519.verify(k, sign_data, sig):
-        return False, "SIGNATURE_INVALID"
-
-    return True, "OK"
+    ok, reason, _seq, _payload = verify_bep44_probe_response_detailed(
+        response=response,
+        expected_target=expected_target,
+        expected_pk=expected_pk,
+        expected_payload=expected_payload,
+        expected_payload_sha256=expected_payload_sha256,
+        min_seq=min_seq,
+        expected_salt=expected_salt,
+    )
+    return ok, reason
 
 
 def assert_no_private_seeds_in_state(state_payload: dict) -> None:
@@ -359,6 +421,14 @@ class LiveDhtClient:
         self.protocol = None
         #: Monotonic 16-bit transaction ID counter for outbound KRPC queries.
         self._tx_counter = random.randint(1, 1000)
+        #: Wire bytes transmitted during the most recent PUT operation.
+        self._last_put_bytes_sent = 0
+        #: KRPC queries transmitted during the most recent PUT operation.
+        self._last_put_queries_sent = 0
+
+    def get_last_put_io_stats(self) -> Tuple[int, int]:
+        """Return ``(bytes_sent, queries_sent)`` from the most recent PUT call."""
+        return self._last_put_bytes_sent, self._last_put_queries_sent
 
     async def start(self):
         """Create and bind the local UDP datagram endpoint."""
@@ -527,6 +597,8 @@ class LiveDhtClient:
                 "responded": 0,
                 "hops": 0,
                 "tokens": [],
+                "bytes_sent": 0,
+                "queries_sent": 0,
                 "last_failure_reason": "NO_PEERS",
             }
 
@@ -541,6 +613,8 @@ class LiveDhtClient:
         tokens: Dict[Tuple[str, int], Tuple[bytes, bytes]] = {}
         found = False
         hops_executed = 0
+        bytes_sent = 0
+        queries_sent = 0
         last_failure_reason = "RETENTION_EXPIRED"
 
         for hop in range(1, hop_limit + 1):
@@ -571,8 +645,12 @@ class LiveDhtClient:
                 queried.add(addr)
 
             hops_executed = hop
+            get_args = {b"id": self.node_id, b"target": target}
+            per_query_bytes = len(bencode.bencode({b"t": b"\x00\x00", b"y": b"q", b"q": b"get", b"a": get_args}))
+            queries_sent += len(batch)
+            bytes_sent += per_query_bytes * len(batch)
             get_tasks = [
-                self.send_query(addr, b"get", {b"id": self.node_id, b"target": target})
+                self.send_query(addr, b"get", get_args)
                 for addr, _ in batch
             ]
             results = await asyncio.gather(*get_tasks, return_exceptions=True)
@@ -623,8 +701,24 @@ class LiveDhtClient:
             "responded": len(responded_peers),
             "hops": hops_executed,
             "tokens": [(addr, tok) for addr, tok, _ in sorted_tokens],
+            "bytes_sent": bytes_sent,
+            "queries_sent": queries_sent,
             "last_failure_reason": last_failure_reason,
         }
+
+    async def put_record_detailed(
+        self,
+        target: bytes,
+        pk: bytes,
+        sk: bytes,
+        v: bytes,
+        seq: int,
+        salt: Optional[bytes] = None,
+    ) -> Tuple[bool, float, int, int, int]:
+        """Sign and perform BEP-44 mutable PUT, returning ``(ok, rtt_ms, stored, bytes_sent, queries_sent)``."""
+        sign_data = bencode.encode_bep44_sign_data(v, seq, salt)
+        sig = ed25519.sign(sk, sign_data)
+        return await self.put_presigned_record_detailed(target=target, pk=pk, sig=sig, v=v, seq=seq, salt=salt)
 
     async def put_record(
         self,
@@ -636,11 +730,12 @@ class LiveDhtClient:
         salt: Optional[bytes] = None,
     ) -> Tuple[bool, float, int]:
         """Signs and performs BEP 44 mutable PUT across closest nodes."""
-        sign_data = bencode.encode_bep44_sign_data(v, seq, salt)
-        sig = ed25519.sign(sk, sign_data)
-        return await self.put_presigned_record(target=target, pk=pk, sig=sig, v=v, seq=seq, salt=salt)
+        ok, rtt_ms, stored, _bytes_sent, _queries_sent = await self.put_record_detailed(
+            target=target, pk=pk, sk=sk, v=v, seq=seq, salt=salt
+        )
+        return ok, rtt_ms, stored
 
-    async def put_presigned_record(
+    async def put_presigned_record_detailed(
         self,
         target: bytes,
         pk: bytes,
@@ -648,11 +743,13 @@ class LiveDhtClient:
         v: bytes,
         seq: int,
         salt: Optional[bytes] = None,
-    ) -> Tuple[bool, float, int]:
-        """Perform iterative BEP 44 mutable PUT using a pre-computed Ed25519 signature."""
+    ) -> Tuple[bool, float, int, int, int]:
+        """Perform iterative BEP-44 PUT using a precomputed signature, returning wire byte and query totals."""
         t0 = time.time()
         if not self.routing_table:
-            return False, 0.0, 0
+            self._last_put_bytes_sent = 0
+            self._last_put_queries_sent = 0
+            return False, 0.0, 0, 0, 0
 
         lookup = await self.iterative_get_lookup(
             target=target,
@@ -661,10 +758,14 @@ class LiveDhtClient:
             max_hops=self.max_hops,
             collect_tokens=True,
         )
+        bytes_sent = int(lookup.get("bytes_sent", 0))
+        queries_sent = int(lookup.get("queries_sent", 0))
         peers_with_token: List[Tuple[Tuple[str, int], bytes]] = lookup["tokens"][: max(self.k, 8)]
 
         if not peers_with_token:
-            return False, (time.time() - t0) * 1000.0, 0
+            self._last_put_bytes_sent = bytes_sent
+            self._last_put_queries_sent = queries_sent
+            return False, (time.time() - t0) * 1000.0, 0, bytes_sent, queries_sent
 
         put_tasks = []
         for addr, token in peers_with_token:
@@ -678,12 +779,104 @@ class LiveDhtClient:
             }
             if salt:
                 put_args[b"salt"] = salt
+            bytes_sent += len(bencode.bencode({b"t": b"\x00\x00", b"y": b"q", b"q": b"put", b"a": put_args}))
+            queries_sent += 1
             put_tasks.append(self.send_query(addr, b"put", put_args))
         put_results = await asyncio.gather(*put_tasks, return_exceptions=True)
         rtt_ms = (time.time() - t0) * 1000.0
 
+        self._last_put_bytes_sent = bytes_sent
+        self._last_put_queries_sent = queries_sent
         successes = sum(1 for r in put_results if isinstance(r, dict) and _bcontains(r, "r"))
-        return successes > 0, rtt_ms, successes
+        return successes > 0, rtt_ms, successes, bytes_sent, queries_sent
+
+    async def put_presigned_record(
+        self,
+        target: bytes,
+        pk: bytes,
+        sig: bytes,
+        v: bytes,
+        seq: int,
+        salt: Optional[bytes] = None,
+    ) -> Tuple[bool, float, int]:
+        """Perform iterative BEP 44 mutable PUT using a pre-computed Ed25519 signature."""
+        ok, rtt_ms, stored, _bytes_sent, _queries_sent = await self.put_presigned_record_detailed(
+            target=target, pk=pk, sig=sig, v=v, seq=seq, salt=salt
+        )
+        return ok, rtt_ms, stored
+
+    async def get_record_detailed(
+        self,
+        target: bytes,
+        expected_pk: bytes,
+        expected_payload: Optional[bytes] = None,
+        expected_payload_sha256: Optional[str] = None,
+        min_seq: int = 1,
+        expected_salt: Optional[bytes] = None,
+    ) -> Tuple[bool, float, int, int, str, int, Optional[bytes], int, int]:
+        """
+        Perform iterative BEP-44 GET returning full verification, payload, and wire IO telemetry.
+
+        Returns ``(ok, rtt_ms, queried, responded, reason, seq_observed, payload_bytes, bytes_sent, queries_sent)``.
+        """
+        t0 = time.time()
+        if not self.routing_table:
+            return False, 0.0, 0, 0, "NO_PEERS", -1, None, 0, 0
+
+        captured: Dict[str, Any] = {"seq": -1, "payload": None}
+
+        def _verify_callback(resp: Any, _addr: Tuple[str, int]) -> Tuple[bool, str]:
+            ok, reason, obs_seq, payload_val = verify_bep44_probe_response_detailed(
+                response=resp,
+                expected_target=target,
+                expected_pk=expected_pk,
+                expected_payload=expected_payload,
+                expected_payload_sha256=expected_payload_sha256,
+                min_seq=min_seq,
+                expected_salt=expected_salt,
+            )
+            if ok:
+                captured["seq"] = obs_seq
+                captured["payload"] = payload_val
+            elif payload_val is not None and obs_seq >= captured["seq"]:
+                captured["seq"] = obs_seq
+                captured["payload"] = payload_val
+            return ok, reason
+
+        lookup = await self.iterative_get_lookup(
+            target=target,
+            k=self.k,
+            alpha=self.alpha,
+            max_hops=self.max_hops,
+            stop_on_valid=_verify_callback,
+            collect_tokens=False,
+        )
+        rtt_ms = (time.time() - t0) * 1000.0
+        bytes_sent = int(lookup.get("bytes_sent", 0))
+        queries_sent = int(lookup.get("queries_sent", 0))
+        if lookup["found"]:
+            return (
+                True,
+                rtt_ms,
+                lookup["queried"],
+                lookup["responded"],
+                "NONE",
+                int(captured["seq"]),
+                captured["payload"],
+                bytes_sent,
+                queries_sent,
+            )
+        return (
+            False,
+            rtt_ms,
+            lookup["queried"],
+            lookup["responded"],
+            lookup["last_failure_reason"],
+            int(captured["seq"]),
+            captured["payload"],
+            bytes_sent,
+            queries_sent,
+        )
 
     async def get_record(
         self,
@@ -698,33 +891,15 @@ class LiveDhtClient:
         Perform iterative BEP 44 mutable GET and strictly verify expected target,
         public key, probe payload content, sequence number, optional salt, and Ed25519 signature.
         """
-        t0 = time.time()
-        if not self.routing_table:
-            return False, 0.0, 0, 0, "NO_PEERS"
-
-        def _verify_callback(resp: Any, _addr: Tuple[str, int]) -> Tuple[bool, str]:
-            return verify_bep44_probe_response(
-                response=resp,
-                expected_target=target,
-                expected_pk=expected_pk,
-                expected_payload=expected_payload,
-                expected_payload_sha256=expected_payload_sha256,
-                min_seq=min_seq,
-                expected_salt=expected_salt,
-            )
-
-        lookup = await self.iterative_get_lookup(
+        ok, rtt_ms, queried, responded, reason, _seq, _payload, _bytes, _queries = await self.get_record_detailed(
             target=target,
-            k=self.k,
-            alpha=self.alpha,
-            max_hops=self.max_hops,
-            stop_on_valid=_verify_callback,
-            collect_tokens=False,
+            expected_pk=expected_pk,
+            expected_payload=expected_payload,
+            expected_payload_sha256=expected_payload_sha256,
+            min_seq=min_seq,
+            expected_salt=expected_salt,
         )
-        rtt_ms = (time.time() - t0) * 1000.0
-        if lookup["found"]:
-            return True, rtt_ms, lookup["queried"], lookup["responded"], "NONE"
-        return False, rtt_ms, lookup["queried"], lookup["responded"], lookup["last_failure_reason"]
+        return ok, rtt_ms, queried, responded, reason
 
 
 #: Default public libp2p bootstrap TCP endpoints matching ``Libp2pKademliaTransport``.
@@ -793,6 +968,63 @@ def encode_pql1_envelope(v: bytes, seq: int, pk: bytes, sig: bytes, salt: Option
     )
 
 
+def verify_pql1_envelope_detailed(
+    raw: bytes,
+    expected_target: bytes,
+    expected_pk: bytes,
+    expected_payload: Optional[bytes] = None,
+    expected_payload_sha256: Optional[str] = None,
+    min_seq: int = 1,
+    expected_salt: Optional[bytes] = None,
+) -> Tuple[bool, str, int, Optional[bytes]]:
+    """
+    Decode and strictly verify a ``PQL1`` signed record envelope, returning
+    ``(ok, reason, seq_observed, payload_or_none)``.
+
+    Verifies Ed25519 signature and ``seq < min_seq`` *before* payload hash comparison so authentic
+    older signed versions are classified as ``STALE_VALID_SEQ`` or ``SEQ_TOO_LOW``.
+    """
+    min_len = 4 + 8 + 32 + 64 + 2 + 2 + FRAME_PAYLOAD_BYTES
+    if len(raw) < min_len or len(raw) > min_len + 64:
+        return False, "INVALID_ENVELOPE_LENGTH", -1, None
+    if raw[:4] != PQL1_MAGIC:
+        return False, "INVALID_PQL1_MAGIC", -1, None
+    seq = struct.unpack(">q", raw[4:12])[0]
+    pk = raw[12:44]
+    if pk != expected_pk:
+        return False, "KEY_MISMATCH", seq, None
+    sig = raw[44:108]
+    salt_len = struct.unpack(">H", raw[108:110])[0]
+    if salt_len > 64 or 110 + salt_len + 2 > len(raw):
+        return False, "INVALID_SALT_LENGTH", seq, None
+    salt_b = raw[110:110 + salt_len] if salt_len > 0 else None
+    if expected_salt is not None and salt_b != expected_salt:
+        return False, "SALT_MISMATCH", seq, None
+    v_len = struct.unpack(">H", raw[110 + salt_len:112 + salt_len])[0]
+    if v_len != FRAME_PAYLOAD_BYTES or 112 + salt_len + v_len != len(raw):
+        return False, "PAYLOAD_LENGTH_MISMATCH", seq, None
+    v = raw[112 + salt_len:]
+    if ed25519.compute_target(pk, salt_b) != expected_target:
+        return False, "TARGET_MISMATCH", seq, None
+    if not ed25519.verify(pk, bencode.encode_bep44_sign_data(v, seq, salt_b), sig):
+        return False, "SIGNATURE_INVALID", seq, None
+
+    payload_exact_ok = expected_payload is None or v == expected_payload
+    payload_hash_ok = (
+        expected_payload_sha256 is None
+        or hashlib.sha256(v).hexdigest() == expected_payload_sha256.lower()
+    )
+    payload_matches = payload_exact_ok and payload_hash_ok
+
+    if seq < min_seq:
+        return False, ("SEQ_TOO_LOW" if payload_matches else "STALE_VALID_SEQ"), seq, v
+    if not payload_exact_ok:
+        return False, "PAYLOAD_MISMATCH", seq, v
+    if not payload_hash_ok:
+        return False, "PAYLOAD_HASH_MISMATCH", seq, v
+    return True, "OK", seq, v
+
+
 def verify_pql1_envelope(
     raw: bytes,
     expected_target: bytes,
@@ -803,37 +1035,16 @@ def verify_pql1_envelope(
     expected_salt: Optional[bytes] = None,
 ) -> Tuple[bool, str]:
     """Decode and strictly verify a ``PQL1`` signed record envelope."""
-    min_len = 4 + 8 + 32 + 64 + 2 + 2 + FRAME_PAYLOAD_BYTES
-    if len(raw) < min_len or len(raw) > min_len + 64:
-        return False, "INVALID_ENVELOPE_LENGTH"
-    if raw[:4] != PQL1_MAGIC:
-        return False, "INVALID_PQL1_MAGIC"
-    seq = struct.unpack(">q", raw[4:12])[0]
-    if seq < min_seq:
-        return False, "SEQ_TOO_LOW"
-    pk = raw[12:44]
-    if pk != expected_pk:
-        return False, "KEY_MISMATCH"
-    sig = raw[44:108]
-    salt_len = struct.unpack(">H", raw[108:110])[0]
-    if salt_len > 64 or 110 + salt_len + 2 > len(raw):
-        return False, "INVALID_SALT_LENGTH"
-    salt_b = raw[110:110 + salt_len] if salt_len > 0 else None
-    if expected_salt is not None and salt_b != expected_salt:
-        return False, "SALT_MISMATCH"
-    v_len = struct.unpack(">H", raw[110 + salt_len:112 + salt_len])[0]
-    if v_len != FRAME_PAYLOAD_BYTES or 112 + salt_len + v_len != len(raw):
-        return False, "PAYLOAD_LENGTH_MISMATCH"
-    v = raw[112 + salt_len:]
-    if ed25519.compute_target(pk, salt_b) != expected_target:
-        return False, "TARGET_MISMATCH"
-    if expected_payload is not None and v != expected_payload:
-        return False, "PAYLOAD_MISMATCH"
-    if expected_payload_sha256 is not None and hashlib.sha256(v).hexdigest() != expected_payload_sha256.lower():
-        return False, "PAYLOAD_HASH_MISMATCH"
-    if not ed25519.verify(pk, bencode.encode_bep44_sign_data(v, seq, salt_b), sig):
-        return False, "SIGNATURE_INVALID"
-    return True, "OK"
+    ok, reason, _seq, _payload = verify_pql1_envelope_detailed(
+        raw=raw,
+        expected_target=expected_target,
+        expected_pk=expected_pk,
+        expected_payload=expected_payload,
+        expected_payload_sha256=expected_payload_sha256,
+        min_seq=min_seq,
+        expected_salt=expected_salt,
+    )
+    return ok, reason
 
 
 def _parse_kad_get_value(rpc_bytes: bytes) -> Optional[bytes]:
@@ -912,6 +1123,14 @@ class LiveLibp2pProbeClient:
         self.timeout = timeout
         #: Reachable peer endpoints verified during bootstrap probing.
         self.active_peers: List[Tuple[str, int]] = []
+        #: Wire bytes transmitted during the most recent PUT call.
+        self._last_put_bytes_sent = 0
+        #: Stream RPC queries transmitted during the most recent PUT call.
+        self._last_put_queries_sent = 0
+
+    def get_last_put_io_stats(self) -> Tuple[int, int]:
+        """Return ``(bytes_sent, queries_sent)`` from the most recent libp2p PUT call."""
+        return self._last_put_bytes_sent, self._last_put_queries_sent
 
     async def start(self) -> None:
         """Initialize client state before probing libp2p endpoints."""
@@ -920,6 +1139,17 @@ class LiveLibp2pProbeClient:
     def close(self) -> None:
         """Release any transient peer state held by the libp2p probe client."""
         self.active_peers = []
+
+    @staticmethod
+    def _framed_stream_tx_bytes(rpc_payload: bytes) -> int:
+        """Return exact bytes written for one multistream + kad + RPC exchange."""
+        ms_hdr = (LIBP2P_MULTISTREAM + "\n").encode("utf-8")
+        kad_hdr = (LIBP2P_KAD + "\n").encode("utf-8")
+        return (
+            len(_encode_uvarint(len(ms_hdr))) + len(ms_hdr)
+            + len(_encode_uvarint(len(kad_hdr))) + len(kad_hdr)
+            + len(_encode_uvarint(len(rpc_payload))) + len(rpc_payload)
+        )
 
     async def _send_kad_rpc(self, peer: Tuple[str, int], rpc_payload: bytes) -> Optional[bytes]:
         """Open a TCP stream, negotiate ``/ipfs/kad/1.0.0``, send ``rpc_payload``, and read the reply."""
@@ -979,6 +1209,35 @@ class LiveLibp2pProbeClient:
         ]
         return len(self.active_peers)
 
+    async def put_presigned_record_detailed(
+        self,
+        target: bytes,
+        pk: bytes,
+        sig: bytes,
+        v: bytes,
+        seq: int,
+        salt: Optional[bytes] = None,
+    ) -> Tuple[bool, float, int, int, int]:
+        """Publish a pre-signed ``PQL1`` record and return ``(ok, rtt_ms, stored_peers, bytes_sent, queries_sent)``."""
+        t0 = time.time()
+        peers = self.active_peers or self.peers
+        if not peers:
+            self._last_put_bytes_sent = 0
+            self._last_put_queries_sent = 0
+            return False, 0.0, 0, 0, 0
+        kad_key = b"/pqchat/bep44/" + target.hex().encode("ascii")
+        envelope = encode_pql1_envelope(v=v, seq=seq, pk=pk, sig=sig, salt=salt)
+        record_msg = _proto_bytes(1, kad_key) + _proto_bytes(2, envelope)
+        rpc = _proto_varint(1, 0) + _proto_bytes(2, kad_key) + _proto_bytes(3, record_msg)
+        bytes_sent = self._framed_stream_tx_bytes(rpc) * len(peers)
+        queries_sent = len(peers)
+        results = await asyncio.gather(*(self._send_kad_rpc(p, rpc) for p in peers), return_exceptions=True)
+        rtt_ms = (time.time() - t0) * 1000.0
+        ok_count = sum(1 for r in results if isinstance(r, bytes) and _parse_kad_get_value(r) is not None)
+        self._last_put_bytes_sent = bytes_sent
+        self._last_put_queries_sent = queries_sent
+        return ok_count > 0, rtt_ms, len(peers), bytes_sent, queries_sent
+
     async def put_presigned_record(
         self,
         target: bytes,
@@ -989,18 +1248,23 @@ class LiveLibp2pProbeClient:
         salt: Optional[bytes] = None,
     ) -> Tuple[bool, float, int]:
         """Publish a pre-signed ``PQL1`` record to reachable libp2p Kademlia peers."""
-        t0 = time.time()
-        peers = self.active_peers or self.peers
-        if not peers:
-            return False, 0.0, 0
-        kad_key = b"/pqchat/bep44/" + target.hex().encode("ascii")
-        envelope = encode_pql1_envelope(v=v, seq=seq, pk=pk, sig=sig, salt=salt)
-        record_msg = _proto_bytes(1, kad_key) + _proto_bytes(2, envelope)
-        rpc = _proto_varint(1, 0) + _proto_bytes(2, kad_key) + _proto_bytes(3, record_msg)
-        results = await asyncio.gather(*(self._send_kad_rpc(p, rpc) for p in peers), return_exceptions=True)
-        rtt_ms = (time.time() - t0) * 1000.0
-        ok_count = sum(1 for r in results if isinstance(r, bytes) and _parse_kad_get_value(r) is not None)
-        return ok_count > 0, rtt_ms, len(peers)
+        ok, rtt_ms, peer_cnt, _bytes_sent, _queries_sent = await self.put_presigned_record_detailed(
+            target=target, pk=pk, sig=sig, v=v, seq=seq, salt=salt
+        )
+        return ok, rtt_ms, peer_cnt
+
+    async def put_record_detailed(
+        self,
+        target: bytes,
+        pk: bytes,
+        sk: bytes,
+        v: bytes,
+        seq: int,
+        salt: Optional[bytes] = None,
+    ) -> Tuple[bool, float, int, int, int]:
+        """Sign and publish a ``PQL1`` record, returning wire byte and query totals."""
+        sig = ed25519.sign(sk, bencode.encode_bep44_sign_data(v, seq, salt))
+        return await self.put_presigned_record_detailed(target=target, pk=pk, sig=sig, v=v, seq=seq, salt=salt)
 
     async def put_record(
         self,
@@ -1012,8 +1276,62 @@ class LiveLibp2pProbeClient:
         salt: Optional[bytes] = None,
     ) -> Tuple[bool, float, int]:
         """Sign and publish a ``PQL1`` record to reachable libp2p Kademlia peers."""
-        sig = ed25519.sign(sk, bencode.encode_bep44_sign_data(v, seq, salt))
-        return await self.put_presigned_record(target=target, pk=pk, sig=sig, v=v, seq=seq, salt=salt)
+        ok, rtt_ms, peer_cnt, _bytes_sent, _queries_sent = await self.put_record_detailed(
+            target=target, pk=pk, sk=sk, v=v, seq=seq, salt=salt
+        )
+        return ok, rtt_ms, peer_cnt
+
+    async def get_record_detailed(
+        self,
+        target: bytes,
+        expected_pk: bytes,
+        expected_payload: Optional[bytes] = None,
+        expected_payload_sha256: Optional[str] = None,
+        min_seq: int = 1,
+        expected_salt: Optional[bytes] = None,
+    ) -> Tuple[bool, float, int, int, str, int, Optional[bytes], int, int]:
+        """Fetch and verify a ``PQL1`` record, returning payload, sequence, and wire IO counts."""
+        t0 = time.time()
+        peers = self.active_peers or self.peers
+        if not peers:
+            return False, 0.0, 0, 0, "LIBP2P_UNAVAILABLE", -1, None, 0, 0
+        kad_key = b"/pqchat/bep44/" + target.hex().encode("ascii")
+        rpc = _proto_varint(1, 1) + _proto_bytes(2, kad_key)
+        bytes_sent = self._framed_stream_tx_bytes(rpc) * len(peers)
+        queries_sent = len(peers)
+        results = await asyncio.gather(*(self._send_kad_rpc(p, rpc) for p in peers), return_exceptions=True)
+        rtt_ms = (time.time() - t0) * 1000.0
+
+        responded = 0
+        last_reason = "RETENTION_EXPIRED"
+        best_seq = -1
+        best_payload: Optional[bytes] = None
+        for r in results:
+            if not isinstance(r, bytes) or len(r) == 0:
+                continue
+            responded += 1
+            raw_val = _parse_kad_get_value(r)
+            if raw_val is None:
+                continue
+            ok, reason, obs_seq, payload_val = verify_pql1_envelope_detailed(
+                raw=raw_val,
+                expected_target=target,
+                expected_pk=expected_pk,
+                expected_payload=expected_payload,
+                expected_payload_sha256=expected_payload_sha256,
+                min_seq=min_seq,
+                expected_salt=expected_salt,
+            )
+            if ok:
+                return True, rtt_ms, len(peers), responded, "NONE", obs_seq, payload_val, bytes_sent, queries_sent
+            if payload_val is not None and obs_seq >= best_seq:
+                best_seq = obs_seq
+                best_payload = payload_val
+            last_reason = reason
+
+        if responded == 0:
+            return False, rtt_ms, len(peers), 0, "AMBIGUOUS_TIMEOUT", -1, None, bytes_sent, queries_sent
+        return False, rtt_ms, len(peers), responded, last_reason, best_seq, best_payload, bytes_sent, queries_sent
 
     async def get_record(
         self,
@@ -1025,40 +1343,15 @@ class LiveLibp2pProbeClient:
         expected_salt: Optional[bytes] = None,
     ) -> Tuple[bool, float, int, int, str]:
         """Fetch and strictly verify a ``PQL1`` record from reachable libp2p Kademlia peers."""
-        t0 = time.time()
-        peers = self.active_peers or self.peers
-        if not peers:
-            return False, 0.0, 0, 0, "LIBP2P_UNAVAILABLE"
-        kad_key = b"/pqchat/bep44/" + target.hex().encode("ascii")
-        rpc = _proto_varint(1, 1) + _proto_bytes(2, kad_key)
-        results = await asyncio.gather(*(self._send_kad_rpc(p, rpc) for p in peers), return_exceptions=True)
-        rtt_ms = (time.time() - t0) * 1000.0
-
-        responded = 0
-        last_reason = "RETENTION_EXPIRED"
-        for r in results:
-            if not isinstance(r, bytes) or len(r) == 0:
-                continue
-            responded += 1
-            raw_val = _parse_kad_get_value(r)
-            if raw_val is None:
-                continue
-            ok, reason = verify_pql1_envelope(
-                raw=raw_val,
-                expected_target=target,
-                expected_pk=expected_pk,
-                expected_payload=expected_payload,
-                expected_payload_sha256=expected_payload_sha256,
-                min_seq=min_seq,
-                expected_salt=expected_salt,
-            )
-            if ok:
-                return True, rtt_ms, len(peers), responded, "NONE"
-            last_reason = reason
-
-        if responded == 0:
-            return False, rtt_ms, len(peers), 0, "AMBIGUOUS_TIMEOUT"
-        return False, rtt_ms, len(peers), responded, last_reason
+        ok, rtt_ms, peer_cnt, responded, reason, _seq, _payload, _bytes, _queries = await self.get_record_detailed(
+            target=target,
+            expected_pk=expected_pk,
+            expected_payload=expected_payload,
+            expected_payload_sha256=expected_payload_sha256,
+            min_seq=min_seq,
+            expected_salt=expected_salt,
+        )
+        return ok, rtt_ms, peer_cnt, responded, reason
 
 
 class MockDhtCluster:

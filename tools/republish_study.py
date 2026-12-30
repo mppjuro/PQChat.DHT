@@ -578,15 +578,164 @@ def _linear_interp_quantile(curve: Sequence[Dict[str, float]], target_survival: 
     return None
 
 
+def compute_rs_recovery_latency_ms(
+    slot_rows: Sequence[Dict[str, Any]],
+    rs_k: int,
+) -> Optional[float]:
+    """
+    Compute concurrent RS recovery latency as the ``rs_k``-th smallest alive shard latency.
+
+    Returns ``None`` when fewer than ``rs_k`` alive shards report a positive latency.
+    Failed shards are intentionally excluded so they can never under-report recovery time.
+    """
+    k = max(1, int(rs_k))
+    alive_latencies: List[float] = []
+    for row in slot_rows:
+        alive = int(float(row.get("alive", 0) or 0))
+        lat = float(row.get("latency_ms", 0.0) or 0.0)
+        if alive == 1 and lat > 0.0:
+            alive_latencies.append(lat)
+    if len(alive_latencies) < k:
+        return None
+    alive_latencies.sort()
+    return float(alive_latencies[k - 1])
+
+
+def compute_block_bootstrap_ci95(
+    block_values: Sequence[float],
+    n_boot: int = 1000,
+    seed: int = 42,
+) -> Tuple[float, float]:
+    """
+    Compute a deterministic 95% bootstrap CI by resampling independent message/wave blocks.
+    """
+    vals = [float(v) for v in block_values]
+    if not vals:
+        return 0.0, 0.0
+    if len(vals) == 1:
+        return vals[0], vals[0]
+    rng = random.Random(int(seed))
+    n = len(vals)
+    boot_means: List[float] = []
+    for _ in range(max(1, int(n_boot))):
+        total = 0.0
+        for _ in range(n):
+            total += vals[rng.randrange(n)]
+        boot_means.append(total / n)
+    boot_means.sort()
+    return _percentile(boot_means, 0.025), _percentile(boot_means, 0.975)
+
+
+def _fallback_error_category(error: str, alive: int) -> str:
+    """Classify legacy v1 probe error strings when ``error_category`` is absent."""
+    if alive == 1:
+        return "OK"
+    text = (error or "").upper()
+    if not text:
+        return "RECORD_MISSING"
+    if "STALE_VALID_SEQ" in text or "SEQ_TOO_LOW" in text:
+        return "STALE_VALID_SEQ"
+    if "PAYLOAD_HASH_MISMATCH" in text or "PAYLOAD_MISMATCH" in text:
+        return "PAYLOAD_HASH_MISMATCH"
+    if "TIMEOUT" in text or "TIMED OUT" in text:
+        return "TIMEOUT"
+    if "NO_RECORD" in text or "NOT_FOUND" in text or "MISSING" in text or "EXPIRED" in text:
+        return "RECORD_MISSING"
+    if "SIG" in text or "PK_TARGET" in text or "SALT" in text or "KEY" in text:
+        return "SIGNATURE_OR_KEY_ERROR"
+    return "OTHER_ERROR"
+
+
+def compute_transient_drop_and_recovery_stats(
+    observation_rows: Sequence[Dict[str, Any]],
+    use_message_recovery: bool = True,
+) -> Dict[str, Any]:
+    """
+    Quantify transient GET misses versus sustained losses across longitudinal timelines.
+    """
+    grouped: Dict[Tuple[str, ...], List[Dict[str, Any]]] = defaultdict(list)
+    for row in observation_rows:
+        if use_message_recovery:
+            key: Tuple[str, ...] = (
+                str(row.get("cohort_id", "")),
+                str(row.get("transport", "")),
+                str(row.get("wave_id", "w0")),
+                str(row.get("msg_id", "")),
+            )
+        else:
+            key = (
+                str(row.get("cohort_id", "")),
+                str(row.get("transport", "")),
+                str(row.get("wave_id", "w0")),
+                str(row.get("msg_id", "")),
+                str(row.get("slot_index", "0")),
+            )
+        grouped[key].append(row)
+
+    alive_field = "msg_recoverable" if use_message_recovery else "alive"
+    total_drops = 0
+    recovered_drops = 0
+    transient_single_misses = 0
+    sustained_losses = 0
+    trailing_single_misses = 0
+
+    for _, group_rows in sorted(grouped.items()):
+        by_sample: Dict[float, int] = {}
+        for row in group_rows:
+            t = float(row.get("elapsed_hours", 0.0) or 0.0)
+            flag = int(float(row.get(alive_field, 0) or 0))
+            by_sample[t] = max(by_sample.get(t, 0), flag) if use_message_recovery else flag
+        timeline = sorted(by_sample.items(), key=lambda pair: pair[0])
+        if not timeline:
+            continue
+
+        seen_alive = False
+        miss_run_len = 0
+        for _, flag in timeline:
+            if flag == 1:
+                if seen_alive and miss_run_len > 0:
+                    recovered_drops += 1
+                    if miss_run_len == 1:
+                        transient_single_misses += 1
+                    else:
+                        sustained_losses += 1
+                    miss_run_len = 0
+                seen_alive = True
+            elif seen_alive:
+                if miss_run_len == 0:
+                    total_drops += 1
+                miss_run_len += 1
+
+        if seen_alive and miss_run_len > 0:
+            if miss_run_len == 1:
+                trailing_single_misses += 1
+            else:
+                sustained_losses += 1
+
+    return {
+        "subjects": len(grouped),
+        "total_drop_events": total_drops,
+        "recovered_events": recovered_drops,
+        "recovery_rate": round((recovered_drops / total_drops) if total_drops else 0.0, 6),
+        "transient_single_miss_events": transient_single_misses,
+        "sustained_loss_events": sustained_losses,
+        "trailing_single_miss_subjects": trailing_single_misses,
+    }
+
+
 def extract_interval_censored_lifetimes(
     observation_rows: Sequence[Dict[str, Any]],
     use_message_recovery: bool = True,
+    min_consecutive_misses: int = 2,
 ) -> Tuple[List[Tuple[float, float, bool]], int]:
     """
     Convert longitudinal probe rows into ``(L, R, is_right_censored)`` lifetimes.
 
     When ``use_message_recovery`` is True, evaluates each Reed-Solomon message via
     ``msg_recoverable``; otherwise evaluates individual DHT slots via ``alive``.
+    Requires ``min_consecutive_misses`` consecutive misses before declaring permanent
+    loss so transient single-tick GET misses are right-censored rather than treated
+    as irreversible expiration.
     Returns ``(intervals, initial_publish_failures)``.
     """
     grouped: Dict[Tuple[str, ...], List[Dict[str, Any]]] = defaultdict(list)
@@ -595,12 +744,14 @@ def extract_interval_censored_lifetimes(
             key: Tuple[str, ...] = (
                 str(row.get("cohort_id", "")),
                 str(row.get("transport", "")),
+                str(row.get("wave_id", "w0")),
                 str(row.get("msg_id", "")),
             )
         else:
             key = (
                 str(row.get("cohort_id", "")),
                 str(row.get("transport", "")),
+                str(row.get("wave_id", "w0")),
                 str(row.get("msg_id", "")),
                 str(row.get("slot_index", "0")),
             )
@@ -609,8 +760,10 @@ def extract_interval_censored_lifetimes(
     intervals: List[Tuple[float, float, bool]] = []
     initial_failures = 0
     alive_field = "msg_recoverable" if use_message_recovery else "alive"
+    threshold = max(1, int(min_consecutive_misses))
 
-    for _, group_rows in sorted(grouped.items()):
+    for group_key, group_rows in sorted(grouped.items()):
+        wave_id = group_key[2]
         # Collapse duplicate rows per message-sample timestamp when evaluating message level.
         by_sample: Dict[float, int] = {}
         for row in group_rows:
@@ -618,26 +771,31 @@ def extract_interval_censored_lifetimes(
             flag = int(float(row.get(alive_field, 0)))
             by_sample[t] = max(by_sample.get(t, 0), flag) if use_message_recovery else flag
 
-        timeline = sorted(by_sample.items(), key=lambda pair: pair[0])
-        if not timeline:
+        raw_timeline = sorted(by_sample.items(), key=lambda pair: pair[0])
+        if not raw_timeline:
             continue
-        t0, a0 = timeline[0]
-        if a0 == 0 and t0 <= 1e-6:
+        t0, a0 = raw_timeline[0]
+        if a0 == 0 and (wave_id != "w0" or t0 <= 1e-6):
             initial_failures += 1
             continue
 
-        last_alive_t = t0 if a0 == 1 else 0.0
+        # Measure survival as age since each wave's own launch timestamp.
+        timeline = [(max(0.0, t - t0), a) for t, a in raw_timeline]
+        last_alive_t = timeline[0][0] if a0 == 1 else 0.0
         first_lost_t: Optional[float] = None
+        miss_run: List[float] = []
         for t, a in timeline:
-            if a == 1 and first_lost_t is None:
+            if a == 1:
                 last_alive_t = t
-            elif a == 0 and t > last_alive_t and first_lost_t is None:
-                first_lost_t = t
-                break
+                miss_run.clear()
+            elif t > last_alive_t:
+                miss_run.append(t)
+                if len(miss_run) >= threshold:
+                    first_lost_t = miss_run[0]
+                    break
 
         if first_lost_t is None:
-            max_t = timeline[-1][0]
-            intervals.append((max(last_alive_t, max_t), math.inf, True))
+            intervals.append((last_alive_t, math.inf, True))
         else:
             intervals.append((last_alive_t, first_lost_t, False))
 
@@ -849,12 +1007,87 @@ def estimate_minimum_republish_intervals(
     return recommendations
 
 
+def compute_equal_budget_comparisons(
+    cohort_summaries: Sequence[Dict[str, Any]],
+    budget_tolerance_ratio: float = 0.15,
+) -> List[Dict[str, Any]]:
+    """
+    Identify pairs of cohorts within the same transport sharing an approximately equal wire budget.
+    """
+    by_transport: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for entry in cohort_summaries:
+        by_transport[str(entry["transport"])].append(entry)
+
+    comparisons: List[Dict[str, Any]] = []
+    for transport, items in sorted(by_transport.items()):
+        ordered = sorted(items, key=lambda c: str(c["cohort_id"]))
+        for idx in range(len(ordered)):
+            a = ordered[idx]
+            for jdx in range(idx + 1, len(ordered)):
+                b = ordered[jdx]
+                act_a = a.get("actual_bytes_per_day_per_msg")
+                act_b = b.get("actual_bytes_per_day_per_msg")
+                if act_a is not None and act_b is not None:
+                    cost_a = float(act_a)
+                    cost_b = float(act_b)
+                    cost_basis = "actual"
+                else:
+                    cost_a = float(a.get("estimated_bytes_per_day_per_msg", a.get("bytes_per_day_per_msg", 0.0)))
+                    cost_b = float(b.get("estimated_bytes_per_day_per_msg", b.get("bytes_per_day_per_msg", 0.0)))
+                    cost_basis = "estimated"
+                denom = max(cost_a, cost_b)
+                if denom <= 0.0:
+                    continue
+                rel_diff = abs(cost_a - cost_b) / denom
+                if rel_diff <= float(budget_tolerance_ratio):
+                    e2e_a = a.get("e2e_delivery_rate")
+                    e2e_b = b.get("e2e_delivery_rate")
+                    comparisons.append(
+                        {
+                            "transport": transport,
+                            "cohort_a": a["cohort_id"],
+                            "cohort_b": b["cohort_id"],
+                            "cost_basis": cost_basis,
+                            "cost_a_bytes_per_day": round(cost_a, 2),
+                            "cost_b_bytes_per_day": round(cost_b, 2),
+                            "relative_diff": round(rel_diff, 4),
+                            "avail_a": float(a["availability_rate"]),
+                            "avail_b": float(b["availability_rate"]),
+                            "delta_avail_a_minus_b": round(float(a["availability_rate"]) - float(b["availability_rate"]), 6),
+                            "e2e_a": e2e_a,
+                            "e2e_b": e2e_b,
+                        }
+                    )
+    return comparisons
+
+
+def _parse_opt_int(raw: Any) -> Optional[int]:
+    """Parse an optional CSV integer cell, returning ``None`` when blank."""
+    text = str(raw).strip() if raw is not None else ""
+    if not text:
+        return None
+    return int(float(text))
+
+
+def _parse_opt_float(raw: Any) -> Optional[float]:
+    """Parse an optional CSV float cell, returning ``None`` when blank."""
+    text = str(raw).strip() if raw is not None else ""
+    if not text:
+        return None
+    return float(text)
+
+
 def analyze_longitudinal_campaign(
     state_dir: Path | str,
     output_dir: Optional[Path | str] = None,
 ) -> Dict[str, Any]:
     """
     Analyze a Tier 4 longitudinal DHT campaign and generate manifest, LaTeX tables, and reports.
+
+    Maintains full backward compatibility with v1 CSVs and ``campaign_state.json`` files:
+    when v2-only columns (``rs_decoded_ok``, ``aead_verified_ok``, ``e2e_delivered``,
+    ``actual_bytes_sent``, ``actual_queries_sent``) are absent or empty, the corresponding
+    aggregate fields return ``None``.
     """
     base_dir = Path(state_dir)
     out_dir = Path(output_dir) if output_dir else (base_dir / "results")
@@ -866,6 +1099,7 @@ def analyze_longitudinal_campaign(
 
     state = json.loads(state_path.read_text(encoding="utf-8"))
     campaign_id = str(state["campaign_id"])
+    protocol_version = int(state.get("protocol_version") or 1)
     obs_bytes = obs_path.read_bytes() if obs_path.exists() else b""
     rep_bytes = rep_path.read_bytes() if rep_path.exists() else b""
     obs_sha = hashlib.sha256(obs_bytes).hexdigest()
@@ -896,9 +1130,10 @@ def analyze_longitudinal_campaign(
         if tr and ds and tr not in state_data_sources:
             state_data_sources[tr] = ds
 
-    # Copy canonical raw CSV snapshots into output_dir if writing outside state_dir.
     manifest = {
         "campaign_id": campaign_id,
+        "protocol_version": protocol_version,
+        "launch_waves": int(state.get("launch_waves") or 1),
         "environment": state.get("environment", "live"),
         "data_sources": state_data_sources,
         "start_utc": state.get("start_utc"),
@@ -918,7 +1153,7 @@ def analyze_longitudinal_campaign(
     }
     (out_dir / "campaign_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
-    # Group observations by (cohort_id, transport).
+    # Group observations and republish events by (cohort_id, transport).
     obs_by_ct: Dict[Tuple[str, str], List[Dict[str, Any]]] = defaultdict(list)
     for row in obs_rows:
         obs_by_ct[(str(row["cohort_id"]), str(row["transport"]))].append(row)
@@ -935,34 +1170,154 @@ def analyze_longitudinal_campaign(
         rs_k = int(sample0["rs_k"])
         rs_n = int(sample0["rs_n"])
 
-        # Deduplicate to message-per-sample-index for availability rate & latency.
-        msg_samples: Dict[Tuple[str, int], Tuple[int, float]] = {}
+        # Group slot rows by (wave_id, msg_id, sample_index) for accurate 4-metric & k-th latency evaluation.
+        msg_sample_rows: Dict[Tuple[str, str, int], List[Dict[str, Any]]] = defaultdict(list)
         for row in rows:
-            m_key = (str(row["msg_id"]), int(row["sample_index"]))
-            recov = int(float(row.get("msg_recoverable", 0)))
-            lat = float(row.get("latency_ms", 0.0))
-            if m_key not in msg_samples:
-                msg_samples[m_key] = (recov, lat)
-            else:
-                prev_r, prev_l = msg_samples[m_key]
-                msg_samples[m_key] = (max(prev_r, recov), min(prev_l, lat) if recov else max(prev_l, lat))
+            wave_id = str(row.get("wave_id") or "w0")
+            m_key = (wave_id, str(row["msg_id"]), int(row["sample_index"]))
+            msg_sample_rows[m_key].append(row)
 
-        post_init = [val for (_, sidx), val in msg_samples.items() if sidx > 0]
-        eval_samples = post_init if post_init else list(msg_samples.values())
-        n_probes = len(eval_samples)
-        n_ok = sum(val[0] for val in eval_samples)
+        init_sample_by_msg: Dict[Tuple[str, str], int] = {}
+        for wave_id, msg_id, sidx in msg_sample_rows:
+            msg_key = (wave_id, msg_id)
+            if wave_id == "w0":
+                init_sample_by_msg[msg_key] = 0
+            else:
+                prev = init_sample_by_msg.get(msg_key)
+                init_sample_by_msg[msg_key] = sidx if prev is None else min(prev, sidx)
+
+        post_init_keys = [
+            k for k in msg_sample_rows if k[2] > init_sample_by_msg[(k[0], k[1])]
+        ]
+        eval_keys = post_init_keys if post_init_keys else list(msg_sample_rows.keys())
+        post_init_slot_rows = [
+            r
+            for r in rows
+            if int(r["sample_index"]) > init_sample_by_msg[(str(r.get("wave_id") or "w0"), str(r["msg_id"]))]
+        ]
+        eval_slot_rows = post_init_slot_rows if post_init_slot_rows else rows
+
+        n_slot_probes = len(eval_slot_rows)
+        n_slot_alive = sum(int(float(r.get("alive", 0) or 0)) for r in eval_slot_rows)
+        slot_avail = (n_slot_alive / n_slot_probes) if n_slot_probes else 0.0
+
+        error_breakdown: Dict[str, int] = defaultdict(int)
+        for r in eval_slot_rows:
+            alive_flag = int(float(r.get("alive", 0) or 0))
+            raw_cat = str(r.get("error_category", "")).strip()
+            cat = raw_cat if raw_cat else _fallback_error_category(str(r.get("error", "")), alive_flag)
+            error_breakdown[cat] += 1
+
+        threshold_flags: List[int] = []
+        rs_dec_flags: List[int] = []
+        aead_flags: List[int] = []
+        e2e_flags: List[int] = []
+        recovery_latencies: List[float] = []
+        block_avail: Dict[Tuple[str, str], List[int]] = defaultdict(list)
+        block_e2e: Dict[Tuple[str, str], List[int]] = defaultdict(list)
+        wave_avail: Dict[str, List[int]] = defaultdict(list)
+        wave_e2e: Dict[str, List[int]] = defaultdict(list)
+        wave_msgs: Dict[str, set[str]] = defaultdict(set)
+
+        for wave_id, msg_id, _sidx in eval_keys:
+            s_rows = msg_sample_rows[(wave_id, msg_id, _sidx)]
+            thr = max(
+                (_parse_opt_int(r.get("rs_threshold_met")) if _parse_opt_int(r.get("rs_threshold_met")) is not None else int(float(r.get("msg_recoverable", 0) or 0)))
+                for r in s_rows
+            )
+            threshold_flags.append(int(thr))
+            block_avail[(wave_id, msg_id)].append(int(thr))
+            wave_avail[wave_id].append(int(thr))
+            wave_msgs[wave_id].add(msg_id)
+
+            dec_vals = [v for r in s_rows if (v := _parse_opt_int(r.get("rs_decoded_ok"))) is not None]
+            if dec_vals:
+                rs_dec_flags.append(max(dec_vals))
+
+            aead_vals = [v for r in s_rows if (v := _parse_opt_int(r.get("aead_verified_ok"))) is not None]
+            if aead_vals:
+                aead_flags.append(max(aead_vals))
+
+            e2e_vals = [v for r in s_rows if (v := _parse_opt_int(r.get("e2e_delivered"))) is not None]
+            if e2e_vals:
+                e2e_val = max(e2e_vals)
+                e2e_flags.append(e2e_val)
+                block_e2e[(wave_id, msg_id)].append(e2e_val)
+                wave_e2e[wave_id].append(e2e_val)
+
+            k_lat = compute_rs_recovery_latency_ms(s_rows, rs_k)
+            if k_lat is not None:
+                recovery_latencies.append(k_lat)
+
+        n_probes = len(threshold_flags)
+        n_ok = sum(threshold_flags)
         avail = (n_ok / n_probes) if n_probes else 0.0
         ci_lo, ci_hi = _wilson_ci95(n_ok, n_probes)
-        latencies = sorted(val[1] for val in eval_samples if val[1] > 0.0)
 
-        intervals, init_fails = extract_interval_censored_lifetimes(rows, use_message_recovery=True)
+        rs_decoded_rate: Optional[float] = (
+            round(sum(rs_dec_flags) / len(rs_dec_flags), 6) if rs_dec_flags else None
+        )
+        rs_aead_verified_rate: Optional[float] = (
+            round(sum(aead_flags) / len(aead_flags), 6) if aead_flags else None
+        )
+        e2e_delivery_rate: Optional[float] = (
+            round(sum(e2e_flags) / len(e2e_flags), 6) if e2e_flags else None
+        )
+
+        avail_block_means = [sum(vs) / len(vs) for vs in block_avail.values() if vs]
+        avail_b_lo, avail_b_hi = compute_block_bootstrap_ci95(avail_block_means, n_boot=1000, seed=42)
+        if block_e2e:
+            e2e_block_means = [sum(vs) / len(vs) for vs in block_e2e.values() if vs]
+            e2e_b_lo, e2e_b_hi = compute_block_bootstrap_ci95(e2e_block_means, n_boot=1000, seed=42)
+            e2e_block_ci_low: Optional[float] = round(e2e_b_lo, 6)
+            e2e_block_ci_high: Optional[float] = round(e2e_b_hi, 6)
+        else:
+            e2e_block_ci_low = None
+            e2e_block_ci_high = None
+
+        latencies = sorted(recovery_latencies)
+        intervals, init_fails = extract_interval_censored_lifetimes(rows, use_message_recovery=True, min_consecutive_misses=2)
         survival = compute_interval_censored_km(intervals, max_horizon_hours=max_elapsed)
+        transient_stats = compute_transient_drop_and_recovery_stats(rows, use_message_recovery=True)
+        slot_transient_stats = compute_transient_drop_and_recovery_stats(rows, use_message_recovery=False)
 
-        # Cost accounting across republish events for this (cohort_id, transport).
+        wave_breakdown: Dict[str, Dict[str, Any]] = {}
+        for wid in sorted(wave_avail):
+            wa = wave_avail[wid]
+            we = wave_e2e.get(wid, [])
+            wave_breakdown[wid] = {
+                "n_messages": len(wave_msgs[wid]),
+                "n_probes": len(wa),
+                "availability_rate": round(sum(wa) / len(wa), 6) if wa else 0.0,
+                "e2e_delivery_rate": round(sum(we) / len(we), 6) if we else None,
+            }
+
+        # Cost accounting separating actual vs estimated wire bytes and queries.
         r_events = rep_by_ct.get((cohort_id, transport), [])
-        n_msgs = len({str(row["msg_id"]) for row in rows}) or 1
-        total_put_bytes = sum(float(e.get("bytes_sent", 0.0)) for e in r_events)
-        total_put_queries = sum(float(e.get("queries_sent", 0.0)) for e in r_events)
+        n_msgs = len({(str(row.get("wave_id") or "w0"), str(row["msg_id"])) for row in rows}) or 1
+        total_put_bytes = sum(float(e.get("bytes_sent", 0.0) or 0.0) for e in r_events)
+        total_put_queries = sum(float(e.get("queries_sent", 0.0) or 0.0) for e in r_events)
+        est_bytes_list = [
+            v if (v := _parse_opt_float(e.get("estimated_bytes_sent"))) is not None else float(e.get("bytes_sent", 0.0) or 0.0)
+            for e in r_events
+        ]
+        est_queries_list = [
+            v if (v := _parse_opt_float(e.get("estimated_queries_sent"))) is not None else float(e.get("queries_sent", 0.0) or 0.0)
+            for e in r_events
+        ]
+        actual_bytes_list = [v for e in r_events if (v := _parse_opt_float(e.get("actual_bytes_sent"))) is not None]
+        actual_queries_list = [v for e in r_events if (v := _parse_opt_float(e.get("actual_queries_sent"))) is not None]
+
+        actual_bytes_per_day: Optional[float] = (
+            round((sum(actual_bytes_list) / n_msgs) / duration_days_actual, 2)
+            if actual_bytes_list and len(actual_bytes_list) == len(r_events)
+            else None
+        )
+        actual_queries_per_day: Optional[float] = (
+            round((sum(actual_queries_list) / n_msgs) / duration_days_actual, 2)
+            if actual_queries_list and len(actual_queries_list) == len(r_events)
+            else None
+        )
         total_puts = len(r_events)
 
         cohort_summaries.append(
@@ -977,39 +1332,66 @@ def analyze_longitudinal_campaign(
                 "n_messages": n_msgs,
                 "n_probes": n_probes,
                 "initial_publish_failures": init_fails,
+                "slot_availability_rate": round(slot_avail, 6),
+                "rs_threshold_rate": round(avail, 6),
                 "availability_rate": round(avail, 6),
                 "availability_ci95_low": round(ci_lo, 6),
                 "availability_ci95_high": round(ci_hi, 6),
+                "availability_block_ci95_low": round(avail_b_lo, 6),
+                "availability_block_ci95_high": round(avail_b_hi, 6),
+                "rs_decoded_rate": rs_decoded_rate,
+                "rs_aead_verified_rate": rs_aead_verified_rate,
+                "e2e_delivery_rate": e2e_delivery_rate,
+                "e2e_block_ci95_low": e2e_block_ci_low,
+                "e2e_block_ci95_high": e2e_block_ci_high,
+                "rs_recovery_latency_p50_ms": round(_percentile(latencies, 0.50), 2),
+                "rs_recovery_latency_p95_ms": round(_percentile(latencies, 0.95), 2),
                 "latency_p50_ms": round(_percentile(latencies, 0.50), 2),
                 "latency_p95_ms": round(_percentile(latencies, 0.95), 2),
+                "error_breakdown": dict(sorted(error_breakdown.items())),
+                "transient_drop_stats": transient_stats,
+                "slot_transient_drop_stats": slot_transient_stats,
+                "wave_breakdown": wave_breakdown,
                 "bytes_per_day_per_msg": round((total_put_bytes / n_msgs) / duration_days_actual, 2),
                 "queries_per_day_per_msg": round((total_put_queries / n_msgs) / duration_days_actual, 2),
+                "actual_bytes_per_day_per_msg": actual_bytes_per_day,
+                "actual_queries_per_day_per_msg": actual_queries_per_day,
+                "estimated_bytes_per_day_per_msg": round((sum(est_bytes_list) / n_msgs) / duration_days_actual, 2),
+                "estimated_queries_per_day_per_msg": round((sum(est_queries_list) / n_msgs) / duration_days_actual, 2),
+                "actual_io_rows": len(actual_bytes_list),
+                "total_republish_rows": total_puts,
                 "puts_per_day_per_msg": round((total_puts / n_msgs) / duration_days_actual, 2),
                 "survival": survival,
             }
         )
 
     thresholds = estimate_minimum_republish_intervals(cohort_summaries)
+    equal_budget = compute_equal_budget_comparisons(cohort_summaries)
     summary: Dict[str, Any] = {
         "campaign_id": campaign_id,
+        "protocol_version": protocol_version,
         "manifest": manifest,
         "max_elapsed_hours": round(max_elapsed, 4),
         "cohorts": cohort_summaries,
         "min_republish_thresholds": thresholds,
+        "equal_budget_comparisons": equal_budget,
     }
 
     (out_dir / "campaign_analysis_summary.json").write_text(
         json.dumps(summary, indent=2) + "\n", encoding="utf-8"
     )
 
-    # Generate 3 standalone LaTeX booktabs tables + full campaign_report.tex + campaign_report.md.
+    # Generate 5 standalone LaTeX booktabs tables + full campaign_report.tex + campaign_report.md.
     def _fmt_opt(val: Optional[float], unit: str = "") -> str:
         return "---" if val is None else f"{val:.2f}{unit}"
+
+    def _fmt_pct_opt(val: Optional[float]) -> str:
+        return "---" if val is None else f"{val * 100.0:.2f}\\%"
 
     ctrl_lines = [
         "\\begin{table}[htbp]",
         "\\centering",
-        "\\caption{Control cohort packet TTL distribution without republishing (Turnbull interval-censored estimator).}",
+        "\\caption{Control cohort packet TTL distribution without republishing (Turnbull interval-censored estimator; transient single-tick misses right-censored).}",
         "\\label{tab:control-ttl}",
         "\\begin{tabular}{llrrrrrrr}",
         "\\toprule",
@@ -1033,19 +1415,21 @@ def analyze_longitudinal_campaign(
     rep_lines = [
         "\\begin{table}[htbp]",
         "\\centering",
-        "\\caption{Message availability and bandwidth cost across republishing intervals and RS redundancy levels.}",
+        "\\caption{Message availability and bandwidth cost across republishing intervals and RS redundancy levels (with block-bootstrap 95\\% CI and $k$-th shard recovery latency).}",
         "\\label{tab:republish-scenarios}",
-        "\\begin{tabular}{lllrrrrr}",
+        "\\begin{tabular}{lllrrrrrr}",
         "\\toprule",
-        "Cohort & Transport & Interval (h) & Avail. (95\\% CI) & $p_{95}$ Lat. (ms) & PUTs/day & KB/day & Queries/day \\\\",
+        "Cohort & Transport & Int. (h) & Avail. (Block CI) & $p_{95}$ RS Lat. (ms) & PUTs/d & Actual KB/d & Est. KB/d & Queries/d \\\\",
         "\\midrule",
     ]
     for c in cohort_summaries:
-        ci_str = f"{c['availability_rate']*100:.1f}\\% [{c['availability_ci95_low']*100:.1f}, {c['availability_ci95_high']*100:.1f}]"
+        ci_str = f"{c['availability_rate']*100:.1f}\\% [{c['availability_block_ci95_low']*100:.1f}, {c['availability_block_ci95_high']*100:.1f}]"
+        act_kb = "---" if c["actual_bytes_per_day_per_msg"] is None else f"{c['actual_bytes_per_day_per_msg']/1024.0:.2f}"
+        est_kb = f"{c['estimated_bytes_per_day_per_msg']/1024.0:.2f}"
         rep_lines.append(
             f"\\texttt{{{_tex_escape(c['cohort_id'])}}} & \\texttt{{{_tex_escape(c['transport'])}}} & "
-            f"{c['republish_interval_hours']:.1f} & {ci_str} & {c['latency_p95_ms']:.1f} & "
-            f"{c['puts_per_day_per_msg']:.2f} & {c['bytes_per_day_per_msg']/1024.0:.2f} & {c['queries_per_day_per_msg']:.1f} \\\\"
+            f"{c['republish_interval_hours']:.1f} & {ci_str} & {c['rs_recovery_latency_p95_ms']:.1f} & "
+            f"{c['puts_per_day_per_msg']:.2f} & {act_kb} & {est_kb} & {c['queries_per_day_per_msg']:.1f} \\\\"
         )
     rep_lines.extend(["\\bottomrule", "\\end{tabular}", "\\end{table}", ""])
     table_rep_tex = "\n".join(rep_lines)
@@ -1073,6 +1457,52 @@ def analyze_longitudinal_campaign(
     table_thr_tex = "\n".join(thr_lines)
     (out_dir / "table_min_republish_thresholds.tex").write_text(table_thr_tex, encoding="utf-8")
 
+    four_lines = [
+        "\\begin{table}[htbp]",
+        "\\centering",
+        "\\caption{Separated four-metric evaluation (slot availability, $k/n$ threshold, real RS+AEAD verification, E2E delivery) and dominant error classes.}",
+        "\\label{tab:four-metrics-errors}",
+        "\\begin{tabular}{llrrrrrr}",
+        "\\toprule",
+        "Cohort & Transport & Slot Avail. & $k/n$ Thr. & RS+AEAD & E2E Deliv. & Stale Seq & Hash Mis. \\\\",
+        "\\midrule",
+    ]
+    for c in cohort_summaries:
+        errs = c["error_breakdown"]
+        four_lines.append(
+            f"\\texttt{{{_tex_escape(c['cohort_id'])}}} & \\texttt{{{_tex_escape(c['transport'])}}} & "
+            f"{c['slot_availability_rate']*100:.2f}\\% & {c['rs_threshold_rate']*100:.2f}\\% & "
+            f"{_fmt_pct_opt(c['rs_aead_verified_rate'])} & {_fmt_pct_opt(c['e2e_delivery_rate'])} & "
+            f"{errs.get('STALE_VALID_SEQ', 0)} & {errs.get('PAYLOAD_HASH_MISMATCH', 0)} \\\\"
+        )
+    four_lines.extend(["\\bottomrule", "\\end{tabular}", "\\end{table}", ""])
+    table_four_tex = "\n".join(four_lines)
+    (out_dir / "table_four_metrics_and_errors.tex").write_text(table_four_tex, encoding="utf-8")
+
+    eq_lines = [
+        "\\begin{table}[htbp]",
+        "\\centering",
+        "\\caption{Equal-budget cohort comparisons within the same transport ($\\le 15\\%$ wire-byte difference).}",
+        "\\label{tab:equal-budget}",
+        "\\begin{tabular}{lllrrrrr}",
+        "\\toprule",
+        "Transport & Cohort A & Cohort B & Basis & KB/d (A) & KB/d (B) & Avail. A & $\\Delta$(A$-$B) \\\\",
+        "\\midrule",
+    ]
+    if equal_budget:
+        for pair in equal_budget:
+            eq_lines.append(
+                f"\\texttt{{{_tex_escape(pair['transport'])}}} & \\texttt{{{_tex_escape(pair['cohort_a'])}}} & "
+                f"\\texttt{{{_tex_escape(pair['cohort_b'])}}} & \\texttt{{{_tex_escape(pair['cost_basis'])}}} & "
+                f"{pair['cost_a_bytes_per_day']/1024.0:.2f} & {pair['cost_b_bytes_per_day']/1024.0:.2f} & "
+                f"{pair['avail_a']*100:.2f}\\% & {pair['delta_avail_a_minus_b']*100:+.2f} pp \\\\"
+            )
+    else:
+        eq_lines.append("\\multicolumn{8}{c}{No cohort pairs fell within the equal-budget tolerance.} \\\\")
+    eq_lines.extend(["\\bottomrule", "\\end{tabular}", "\\end{table}", ""])
+    table_eq_tex = "\n".join(eq_lines)
+    (out_dir / "table_equal_budget_comparison.tex").write_text(table_eq_tex, encoding="utf-8")
+
     report_tex = "\n".join(
         [
             "\\documentclass[11pt,a4paper]{article}",
@@ -1091,6 +1521,10 @@ def analyze_longitudinal_campaign(
             table_rep_tex,
             "\\section{Minimum Republishing Thresholds}",
             table_thr_tex,
+            "\\section{Four-Metric Separation and Error Taxonomy}",
+            table_four_tex,
+            "\\section{Equal-Budget Comparisons}",
+            table_eq_tex,
             "\\end{document}",
             "",
         ]
@@ -1100,6 +1534,7 @@ def analyze_longitudinal_campaign(
     md_lines = [
         f"# Longitudinal DHT Study Report: `{campaign_id}`",
         "",
+        f"- **Protocol Version:** `v{protocol_version}` (`launch_waves={manifest['launch_waves']}`)",
         f"- **Environment:** `{manifest['environment']}`",
         f"- **Data Sources:** `{json.dumps(manifest['data_sources'], sort_keys=True)}`",
         f"- **Window:** `{manifest['start_utc']}` -> `{manifest['completed_utc'] or manifest['end_utc']}` (`{max_elapsed:.2f} h` observed)",
@@ -1119,6 +1554,61 @@ def analyze_longitudinal_campaign(
             f"| `{c['cohort_id']}` | `{c['transport']}` | {s['rmst_hours']:.2f} | "
             f"{_fmt_opt(s['p50_hours'])} | {_fmt_opt(s['t_loss_5pct_hours'])} | {_fmt_opt(s['t_loss_95pct_hours'])} |"
         )
+    md_lines.extend(
+        [
+            "",
+            "## Four-Metric Separation & Error Breakdown",
+            "",
+            "| Cohort | Transport | Slot Avail. | k/n Thr. | RS+AEAD | E2E Deliv. | Block 95% CI | p95 RS Lat. (ms) | Stale Seq | Hash Mis. |",
+            "| :--- | :--- | ---: | ---: | ---: | ---: | :---: | ---: | ---: | ---: |",
+        ]
+    )
+    for c in cohort_summaries:
+        errs = c["error_breakdown"]
+        aead_s = "N/A" if c["rs_aead_verified_rate"] is None else f"{c['rs_aead_verified_rate']*100:.2f}%"
+        e2e_s = "N/A" if c["e2e_delivery_rate"] is None else f"{c['e2e_delivery_rate']*100:.2f}%"
+        md_lines.append(
+            f"| `{c['cohort_id']}` | `{c['transport']}` | {c['slot_availability_rate']*100:.2f}% | "
+            f"{c['rs_threshold_rate']*100:.2f}% | {aead_s} | {e2e_s} | "
+            f"[{c['availability_block_ci95_low']*100:.1f}%, {c['availability_block_ci95_high']*100:.1f}%] | "
+            f"{c['rs_recovery_latency_p95_ms']:.1f} | {errs.get('STALE_VALID_SEQ', 0)} | {errs.get('PAYLOAD_HASH_MISMATCH', 0)} |"
+        )
+    md_lines.extend(
+        [
+            "",
+            "## Actual vs Estimated Cost & Transient Drops",
+            "",
+            "| Cohort | Transport | Actual KB/d | Est. KB/d | Actual Q/d | Est. Q/d | Msg Drops | Recovered | Transient 1-Miss |",
+            "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ]
+    )
+    for c in cohort_summaries:
+        td = c["transient_drop_stats"]
+        act_kb_s = "N/A" if c["actual_bytes_per_day_per_msg"] is None else f"{c['actual_bytes_per_day_per_msg']/1024.0:.2f}"
+        act_q_s = "N/A" if c["actual_queries_per_day_per_msg"] is None else f"{c['actual_queries_per_day_per_msg']:.1f}"
+        md_lines.append(
+            f"| `{c['cohort_id']}` | `{c['transport']}` | {act_kb_s} | {c['estimated_bytes_per_day_per_msg']/1024.0:.2f} | "
+            f"{act_q_s} | {c['estimated_queries_per_day_per_msg']:.1f} | "
+            f"{td['total_drop_events']} | {td['recovered_events']} | {td['transient_single_miss_events']} |"
+        )
+    md_lines.extend(
+        [
+            "",
+            "## Equal-Budget Comparisons",
+            "",
+            "| Transport | Cohort A | Cohort B | Basis | KB/d (A) | KB/d (B) | Avail. A | Delta (A-B) |",
+            "| :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: |",
+        ]
+    )
+    if equal_budget:
+        for pair in equal_budget:
+            md_lines.append(
+                f"| `{pair['transport']}` | `{pair['cohort_a']}` | `{pair['cohort_b']}` | `{pair['cost_basis']}` | "
+                f"{pair['cost_a_bytes_per_day']/1024.0:.2f} | {pair['cost_b_bytes_per_day']/1024.0:.2f} | "
+                f"{pair['avail_a']*100:.2f}% | {pair['delta_avail_a_minus_b']*100:+.2f} pp |"
+            )
+    else:
+        md_lines.append("| --- | --- | --- | --- | --- | --- | --- | --- |")
     md_lines.extend(
         [
             "",

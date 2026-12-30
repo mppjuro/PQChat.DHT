@@ -1,0 +1,36 @@
+[Unit]
+Description=PQChat.DHT persistent go-libp2p Kad-DHT peer (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=pqchat-libp2p/%i
+StateDirectoryMode=0700
+Environment=LISTEN_HOST=0.0.0.0
+Environment=LIBP2P_PORT=4001
+Environment=BRIDGE_PORT=41001
+Environment=BOOTSTRAP_ADDRS=
+Environment=ANNOUNCE_ADDR=
+Environment=BOOTSTRAP_RETRIES=10
+EnvironmentFile=-/etc/pqchat-libp2p/%i.env
+ExecStart=/usr/local/bin/pqchat-libp2p-peer \
+    --listen-host=${LISTEN_HOST} \
+    --libp2p-port=${LIBP2P_PORT} \
+    --bridge-port=${BRIDGE_PORT} \
+    --identity-file=/var/lib/pqchat-libp2p/%i/identity.key \
+    --announce-addr=${ANNOUNCE_ADDR} \
+    --bootstrap=${BOOTSTRAP_ADDRS} \
+    --bootstrap-retries=${BOOTSTRAP_RETRIES}
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
