@@ -116,8 +116,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           PREV_TAG=$(git tag --list 'v*' --sort=-creatordate | head -n 1 || true)
-          if [ -n "$PREV_TAG" ] && gh release view "$PREV_TAG" >/dev/null 2>&1; then
-            gh release download "$PREV_TAG" --pattern "*.apk" --output "$RUNNER_TEMP/previous.apk" || true
+          if [ -n "$PREV_TAG" ]; then
+            gh release download "$PREV_TAG" --pattern "*.apk" --output "$RUNNER_TEMP/previous.apk"
+            test -s "$RUNNER_TEMP/previous.apk"
           fi
           if [ -s "$RUNNER_TEMP/previous.apk" ]; then
             echo "has_prev=true" >> "$GITHUB_OUTPUT"
@@ -125,10 +126,10 @@ jobs:
             echo "has_prev=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Run Lint Release & Debug Unit Tests
-        run: ./gradlew lintRelease testDebugUnitTest -DuseFakeDht=true -DrunRealDhtTests=false --console=plain
+      - name: Build test receiver, lint release and run unit tests
+        run: ./gradlew assembleDebugAndroidTest lintRelease testDebugUnitTest -DuseFakeDht=true -DrunRealDhtTests=false --console=plain
 
-      - name: Build Debug, AndroidTest & Signed Release APKs
+      - name: Build Signed Release APK
         env:
           VERSION: ${{ steps.resolve_version.outputs.version }}
           VERSION_CODE: ${{ steps.resolve_version.outputs.version_code }}
@@ -138,7 +139,6 @@ jobs:
           PQCHAT_RELEASE_KEY_ALIAS: ${{ secrets.PQCHAT_RELEASE_KEY_ALIAS }}
           PQCHAT_RELEASE_KEY_PASSWORD: ${{ secrets.PQCHAT_RELEASE_KEY_PASSWORD }}
         run: |
-          ./gradlew assembleDebug assembleDebugAndroidTest --console=plain
           : "${PQCHAT_RELEASE_KEYSTORE_BASE64:?Set PQCHAT_RELEASE_KEYSTORE_BASE64}"
           : "${PQCHAT_RELEASE_STORE_PASSWORD:?Set PQCHAT_RELEASE_STORE_PASSWORD}"
           : "${PQCHAT_RELEASE_KEY_ALIAS:?Set PQCHAT_RELEASE_KEY_ALIAS}"
@@ -206,17 +206,16 @@ jobs:
         if: always()
         uses: ./.github/actions/stop-emulators
 
-      - name: Upload Phase 1 Signed & Debug APKs
+      - name: Upload signed app and test-only invitation receiver
         uses: actions/upload-artifact@v7
         with:
           name: phase-1-apks
           path: |
             ${{ steps.resolve_version.outputs.apk_name }}
-            app/build/outputs/apk/debug/app-debug.apk
             app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
 
   phase-2-live-dht-core:
-    name: "Phase 2: Live DHT Core (Handshake, 1:1, Ratchet, Ephemeral, Reactions, Cover-ACK)"
+    name: "Phase 2: Signed app pairing, direct delivery, rekey and Cover-ACK"
     runs-on: ubuntu-latest
     needs: [phase-1-build-and-verify]
     timeout-minutes: 240
@@ -238,12 +237,6 @@ jobs:
           name: phase-1-apks
           path: build/downloaded_apks
 
-      - name: Install Built Debug APKs into Expected Gradle Paths
-        run: |
-          mkdir -p app/build/outputs/apk/debug app/build/outputs/apk/androidTest/debug
-          cp build/downloaded_apks/app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/debug/app-debug.apk
-          cp build/downloaded_apks/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
-
       - name: Set up 2 AVDs for Live Core Verification
         uses: ./.github/actions/setup-android-sdk
         with:
@@ -260,6 +253,8 @@ jobs:
           mkdir -p build/live-phase-2
           python3 tools/e2e_emulator_orchestrator.py \
             --real-dht \
+            --apk "build/downloaded_apks/${{ needs.phase-1-build-and-verify.outputs.apk_name }}" \
+            --pairing-receiver "build/downloaded_apks/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk" \
             --live-phase core \
             --nodes 2 \
             --no-fast-mode \
@@ -272,6 +267,7 @@ jobs:
         if: always()
         uses: ./.github/actions/audit-logcat
         with:
+          fail-on-missing: "true"
           logcat-dir: "build/live-phase-2"
           nodes: "2"
 
@@ -309,14 +305,10 @@ jobs:
           name: phase-1-apks
           path: build/downloaded_apks
 
-      - name: Install Built Debug APK
-        run: |
-          mkdir -p app/build/outputs/apk/debug
-          cp build/downloaded_apks/app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/debug/app-debug.apk
-
       - name: Run Live BEP-44 Remote Integration & Tor Fail-Closed JVM Checks
         run: |
           ./gradlew testDebugUnitTest -DrunRealDhtTests=true -DrunSlowTests=true \
+            --tests "org.pqchat.dht.traffic.StrictPoissonEnforcementTest" \
             --tests "org.pqchat.dht.network.tor.TorFailClosedTest" \
             --tests "org.pqchat.dht.network.tor.DhtClientTorIntegrationTest" \
             --tests "org.pqchat.dht.dht.ReedSolomonDeliveryLatencyTest" --console=plain
@@ -338,6 +330,8 @@ jobs:
           mkdir -p build/live-phase-3
           python3 tools/e2e_emulator_orchestrator.py \
             --real-dht \
+            --apk "build/downloaded_apks/${{ needs.phase-1-build-and-verify.outputs.apk_name }}" \
+            --pairing-receiver "build/downloaded_apks/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk" \
             --live-phase groups_media_privacy \
             --nodes 3 \
             --no-fast-mode \
@@ -350,6 +344,7 @@ jobs:
         if: always()
         uses: ./.github/actions/audit-logcat
         with:
+          fail-on-missing: "true"
           logcat-dir: "build/live-phase-3"
           nodes: "3"
 
@@ -365,10 +360,10 @@ jobs:
           path: |
             build/live-phase-3/
             app/build/test-results/testDebugUnitTest/*.xml
-          if-no-files-found: ignore
+          if-no-files-found: error
 
   phase-4-live-background-audit:
-    name: "Phase 4: Live DHT Doze Mode, Republishing, Security Audit & Report"
+    name: "Phase 4: Signed app Doze delivery, security audit and report"
     runs-on: ubuntu-latest
     needs: [phase-1-build-and-verify, phase-3-live-groups-media-privacy]
     timeout-minutes: 240
@@ -391,11 +386,6 @@ jobs:
         with:
           path: build/all_phases
 
-      - name: Install Built Debug APK
-        run: |
-          mkdir -p app/build/outputs/apk/debug
-          cp build/all_phases/phase-1-apks/app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/debug/app-debug.apk
-
       - name: Set up 2 AVDs for Background Doze & Republish Verification
         uses: ./.github/actions/setup-android-sdk
         with:
@@ -412,6 +402,8 @@ jobs:
           mkdir -p build/live-phase-4
           python3 tools/e2e_emulator_orchestrator.py \
             --real-dht \
+            --apk "build/all_phases/phase-1-apks/${{ needs.phase-1-build-and-verify.outputs.apk_name }}" \
+            --pairing-receiver "build/all_phases/phase-1-apks/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk" \
             --live-phase background_audit \
             --nodes 2 \
             --no-fast-mode \
@@ -426,6 +418,7 @@ jobs:
         if: always()
         uses: ./.github/actions/audit-logcat
         with:
+          fail-on-missing: "true"
           logcat-dir: "build/live-phase-4"
           nodes: "2"
 
@@ -455,7 +448,7 @@ jobs:
             build/live-phase-4/
             build/live-dht-release-report.md
             build/SHA256SUMS.txt
-          if-no-files-found: ignore
+          if-no-files-found: error
 
   publish-release:
     name: "Phase 5: Publish Tag & Signed GitHub Release"
@@ -510,7 +503,7 @@ jobs:
           cat << EOF > build/release_body.md
           ## PQChat.DHT v${VERSION}
 
-          Official **Live DHT Verified** release of **PQChat.DHT** (ML-KEM-512 + X25519 hybrid PQC, BitTorrent Mainline BEP-44 + libp2p dual-stack, Poisson traffic shaping).
+          Signed **PQChat.DHT** release. The attached report lists signed-device scenarios and separate JVM checks.
 
           - **Version:** \`v${VERSION}\` (\`versionCode=${{ needs.phase-1-build-and-verify.outputs.version_code }}\`)
           - **Commit:** \`${GITHUB_SHA}\`

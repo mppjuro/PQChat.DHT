@@ -2,9 +2,7 @@
 """
 Consolidate Tier-3 Live DHT Verification Artifacts into a Release Report.
 
-Reads phase outputs from Phases 1-4 (APK verification metadata, JUnit XML suites,
-orchestrator JSON summaries, and Logcat audit statuses), computes SHA-256 checksums,
-and generates ``live-dht-release-report.md`` plus optional ``GITHUB_STEP_SUMMARY``.
+Checks installed APK digests, phase summaries and JUnit results before writing a report and checksum.
 """
 
 from __future__ import annotations
@@ -13,9 +11,13 @@ import argparse
 import hashlib
 import json
 import xml.etree.ElementTree as ET
-from datetime import datetime, timezone
+import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import List, Optional
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from tools.release_checks import PHASE_NODES, release_steps
 
 
 def _sha256_file(path: Path) -> str:
@@ -27,93 +29,98 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _collect_junit_totals(root_dir: Path) -> Dict[str, int]:
-    """Sum tests, failures, errors, and skipped counts across JUnit XML files."""
-    totals = {"files": 0, "tests": 0, "failures": 0, "errors": 0, "skipped": 0}
-    if not root_dir.exists():
-        return totals
-    for xml_path in sorted(root_dir.rglob("*.xml")):
-        try:
-            tree = ET.parse(xml_path)
-        except ET.ParseError:
-            continue
-        root = tree.getroot()
-        suites = [root] if root.tag == "testsuite" else list(root.findall(".//testsuite"))
-        if not suites:
-            continue
-        totals["files"] += 1
-        for suite in suites:
-            totals["tests"] += int(float(suite.attrib.get("tests", 0)))
-            totals["failures"] += int(float(suite.attrib.get("failures", 0)))
-            totals["errors"] += int(float(suite.attrib.get("errors", 0)))
-            totals["skipped"] += int(float(suite.attrib.get("skipped", 0)))
-    return totals
+def _suite(path: Path) -> ET.Element:
+    """Require a complete, nonempty JUnit suite and reject explicit test failures."""
+    root = ET.parse(path).getroot()
+    cases = root.findall("testcase")
+    if root.tag != "testsuite" or not cases or len(cases) != int(root.get("tests", "-1")):
+        raise ValueError(f"Incomplete JUnit evidence: {path.name}")
+    if any(int(root.get(k, "0")) for k in ("failures", "errors")) or any(
+        case.find("failure") is not None or case.find("error") is not None for case in cases
+    ):
+        raise AssertionError(f"Test failed: {path.name}")
+    if int(root.get("skipped", "0")) or root.find(".//skipped") is not None:
+        raise ValueError(f"Skipped test in {path.name}")
+    return root
 
 
-def _collect_e2e_summaries(root_dir: Path) -> List[Dict[str, Any]]:
-    """Collect JSON phase summaries emitted by ``e2e_emulator_orchestrator.py``."""
-    summaries: List[Dict[str, Any]] = []
-    if not root_dir.exists():
-        return summaries
-    for json_path in sorted(root_dir.rglob("*summary*.json")):
-        try:
-            data = json.loads(json_path.read_text(encoding="utf-8"))
-        except Exception:
-            continue
-        if isinstance(data, dict):
-            summaries.append({"path": str(json_path), "data": data})
-    return summaries
+def _validate_results(root: Path, digest: str, commit: str) -> list[str]:
+    """Cross-check independently required assertions, XML test cases and installed APKs."""
+    seen = set()
+    rows = []
+    for path in sorted(root.rglob("e2e_summary.json")):
+        data = json.loads(path.read_text(encoding="utf-8"))
+        phase = data["live_phase"]
+        if phase not in PHASE_NODES or phase in seen:
+            raise ValueError(f"Unexpected or duplicate phase: {phase}")
+        seen.add(phase)
+        nodes = PHASE_NODES[phase]
+        hashes = data["installed_sha256"]
+        if (data["commit"] != commit or data["nodes"] != nodes or data["real_dht"] is not True
+                or data["fast_mode"] is not False or len(hashes) != nodes or set(hashes.values()) != {digest}):
+            raise ValueError(f"Invalid device or build identity: {phase}")
+        if data["overall_passed"] is not True or data["failed"] != 0 or data["missing_required"] != []:
+            raise AssertionError(f"Unsuccessful release phase: {phase}")
+        suite = _suite(path.with_name("junit-e2e.xml"))
+        cases = suite.findall("testcase")
+        passed = data["passed_steps"]
+        if len(cases) != data["total_steps"] or len(passed) != data["passed"]:
+            raise ValueError(f"Inconsistent test counts: {phase}")
+        names = {case.get("name") for case in cases if case.find("system-out") is None}
+        missing = set(release_steps(phase)) - (names & set(passed))
+        if missing:
+            raise ValueError(f"Missing mandatory assertion in {phase}: {sorted(missing)}")
+        rows.extend(f"| Signed APK ({phase}) | {step} | PASS |" for step in release_steps(phase))
+    if seen != set(PHASE_NODES):
+        raise ValueError(f"Missing release phases: {sorted(set(PHASE_NODES) - seen)}")
+
+    required = {
+        "StrictPoissonEnforcementTest": "ack receipt and tombstone emit zero writes between two Poisson ticks",
+        "TorFailClosedTest": "when Tor is enabled and proxy is unreachable, fail-closed strictly blocks clearnet UDP packets",
+        "DhtClientTorIntegrationTest": "Fail-closed behavior when Tor is enabled strictly blocks clearnet UDP leaks",
+        "ReedSolomonDeliveryLatencyTest": "pacedDeliveryAcrossProfilesOnPublicDht",
+    }
+    for name, method in required.items():
+        paths = list(root.rglob(f"TEST-*.{name}.xml"))
+        if len(paths) != 1:
+            raise ValueError(f"Expected one JVM suite for {name}")
+        suite = _suite(paths[0])
+        if not suite.get("name", "").endswith("." + name) or not any(
+            case.get("name", "").removesuffix("()") == method for case in suite.findall("testcase")
+        ):
+            raise ValueError(f"Missing mandatory JVM assertion: {method}")
+        rows.append(f"| JVM | {name} ({suite.get('tests')} tests) | PASS |")
+        if name == "ReedSolomonDeliveryLatencyTest":
+            output = suite.findtext("system-out", "").splitlines()
+            for profile in ("Off (1:1)", "2 of 3", "3 of 4", "3 of 5"):
+                prefix = f"RS_LATENCY | {profile} | Public DHT | "
+                matching = [line for line in output if line.startswith(prefix)]
+                if len(matching) != 1 or not matching[0].startswith(prefix + "1/1 |"):
+                    raise ValueError(f"Missing successful public DHT delivery: {profile}")
+                rows.append(f"| JVM, public DHT | Record delivery ({profile}) | PASS |")
+    return rows
 
 
 def build_live_release_report(
-    artifacts_dir: Path,
-    version: str,
-    version_code: str,
-    apk_path: Optional[Path] = None,
-    commit_sha: str = "",
+    artifacts_dir: Path, version: str, version_code: str, apk_path: Path, commit_sha: str
 ) -> str:
-    """Build Markdown consolidated verification report for Tier-3 Live DHT releases."""
-    junit_stats = _collect_junit_totals(artifacts_dir)
-    e2e_summaries = _collect_e2e_summaries(artifacts_dir)
-    logcat_files = sorted(artifacts_dir.rglob("*logcat*.txt")) if artifacts_dir.exists() else []
-    apk_sha = _sha256_file(apk_path) if apk_path and apk_path.is_file() else "N/A"
-    now_str = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-    lines = [
-        f"# Live DHT Release Verification Report — v{version}",
+    """Generate a report only after the release gate has accepted all evidence."""
+    if not commit_sha or not apk_path.stat().st_size:
+        raise ValueError("Missing APK or commit identity")
+    digest = _sha256_file(apk_path)
+    rows = _validate_results(artifacts_dir, digest, commit_sha)
+    return "\n".join([
+        f"# Live DHT release v{version} (versionCode {version_code})",
         "",
-        f"- **Generated (UTC):** `{now_str}`",
-        f"- **Version:** `v{version}` (`versionCode={version_code}`)",
-        f"- **Commit SHA:** `{commit_sha or 'unknown'}`",
-        f"- **Signed APK:** `{apk_path.name if apk_path else 'N/A'}`",
-        f"- **APK SHA-256:** `{apk_sha}`",
+        f"Commit `{commit_sha}`",
+        f"Signed APK `{apk_path.name}` · SHA-256 `{digest}`",
         "",
-        "## Phase Summary",
+        "Device checks ran on installed copies of the release APK with matching digests.",
+        "JVM checks run separately and do not establish device performance or anonymity.",
         "",
-        "| Phase | Scope | Verification Artifact Status |",
-        "| :--- | :--- | :--- |",
-        "| Phase 1 | Signed Release APK + Static & Upgrade Check | Verified via `verify_release_apk.py` |",
-        "| Phase 2 | Live DHT Core (Handshake, 1:1, Ratchet, Ephemeral, Reactions, Cover-ACK) | Executed against live Mainline BEP-44 + libp2p |",
-        "| Phase 3 | Live DHT Groups, Media (Png8/VectorSketch/Voice/MicroDoc + RS), Strict Poisson, Tor Fail-Closed, Duress PIN | Executed under fail-closed live & Tor assertions |",
-        "| Phase 4 | Background Doze Delivery, Republishing & Security Logcat Audit | Consolidated Logcat audit completed |",
-        "",
-        "## Aggregated Telemetry",
-        "",
-        f"- **JUnit XML Suites:** {junit_stats['files']} files, {junit_stats['tests']} tests, "
-        f"{junit_stats['failures']} failures, {junit_stats['errors']} errors, {junit_stats['skipped']} skipped",
-        f"- **Collected Device Logcats Audited:** {len(logcat_files)}",
-        f"- **E2E Orchestrator JSON Summaries:** {len(e2e_summaries)}",
-    ]
-
-    if e2e_summaries:
-        lines.extend(["", "### Orchestrator Phase Outcomes", ""])
-        for entry in e2e_summaries:
-            data = entry["data"]
-            overall = data.get("overall_passed", data.get("status", "UNKNOWN"))
-            phase = data.get("live_phase", data.get("mode", "all"))
-            lines.append(f"- `{Path(entry['path']).name}` (phase=`{phase}`): **{overall}**")
-
-    return "\n".join(lines) + "\n"
+        "| Environment | Required evidence | Result |",
+        "|---|---|---|", *rows, "",
+    ])
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -122,8 +129,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--artifacts-dir", required=True, help="Root directory containing downloaded Phase 1-4 artifacts")
     parser.add_argument("--version", required=True, help="Release version string without leading v")
     parser.add_argument("--version-code", required=True, help="Android integer versionCode")
-    parser.add_argument("--apk", default=None, help="Optional path to signed release APK")
-    parser.add_argument("--commit-sha", default="", help="Git commit SHA")
+    parser.add_argument("--apk", required=True, help="Signed release APK")
+    parser.add_argument("--commit-sha", required=True, help="Git commit SHA")
     parser.add_argument("--output", required=True, help="Output Markdown report path")
     parser.add_argument("--sha256-output", default=None, help="Optional output SHA256SUMS.txt path")
     args = parser.parse_args(argv)
@@ -150,4 +157,9 @@ def main(argv: Optional[List[str]] = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except AssertionError as error:
+        raise SystemExit(f"::error title=Release assertion failed::{error}") from error
+    except (OSError, ValueError, KeyError, TypeError, ET.ParseError) as error:
+        raise SystemExit(f"::error title=Infrastructure or incomplete evidence::{error}") from error

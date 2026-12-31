@@ -44,8 +44,10 @@ from pathlib import Path
 from typing import Callable, Dict, List, NamedTuple, Optional, Set, Tuple
 
 if __package__:
+    from .release_checks import PHASE_NODES, release_steps
     from .e2e_pairing_audit import AUDIT_MARKER, PairingAudit, pairing_payloads
 else:
+    from release_checks import PHASE_NODES, release_steps
     from e2e_pairing_audit import AUDIT_MARKER, PairingAudit, pairing_payloads
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -1038,6 +1040,30 @@ logcat -c
         dest_path.write_bytes(raw)
         return dest_path
 
+    def receive_shared_invitation(self, path: Path) -> bool:
+        """Receive a PNG via the normal Android sharesheet without capturing a protected window."""
+        package = "org.pqchat.dht.test"
+        self.checked("shell", "pm", "clear", package)
+        try:
+            if not self.click_element(test_tag="handshake_share_stego_button"):
+                return False
+            if not self.wait_for_element(text="PQ Test", timeout=15):
+                raise RuntimeError("Infrastructure: pairing receiver missing from Android sharesheet")
+            if not self.click_element(text="PQ Test", auto_scroll=False):
+                return False
+            for _ in range(20):
+                result = subprocess.run(
+                    ["adb", "-s", self.serial, "exec-out", "run-as", package, "cat", "files/pairing.png"],
+                    capture_output=True, timeout=10, check=False,
+                )
+                if result.returncode == 0 and result.stdout.startswith(b"\x89PNG"):
+                    path.write_bytes(result.stdout)
+                    return True
+                self.sleep(0.5)
+            raise RuntimeError("Infrastructure: test receiver did not stage a PNG")
+        finally:
+            self.checked("shell", "pm", "clear", package)
+
     def capture_pairing_image(self, image_path: Path) -> bool:
         """Capture the QR card to a private location outside the artifact directory."""
         from PIL import Image, ImageOps
@@ -1981,6 +2007,8 @@ class MultiEmulatorOrchestrator:
             churn_interval_seconds=churn_interval,
             churn_fraction=churn_fraction,
         )
+        #: Digests of the installed base APK keyed by independent emulator serial.
+        self.installed_hashes: Dict[str, str] = {}
         #: Chronological list of recorded test step result dictionaries.
         self.report_entries: List[Dict[str, str]] = []
         #: Directory storing redacted thesis UI screenshots.
@@ -2064,19 +2092,8 @@ class MultiEmulatorOrchestrator:
         if getattr(self.args, "network_profile", None):
             return ["SAS 8-Digit Match (alice_bob)", "Network chaos"]
         live_phase = getattr(self.args, "live_phase", "all")
-        if live_phase == "background_audit":
-            required = [
-                "SAS 8-Digit Match (alice_bob)",
-                "Post-Doze Delivery",
-            ]
-        elif live_phase == "groups_media_privacy":
-            required = [
-                "SAS 8-Digit Match (alice_bob)",
-                "Group Created by Alice",
-                "Group Emoji Reaction (0x07)",
-                "Group Location Pin (0x08)",
-                "Group Ephemeral Message (MAGIC_EPHEMERAL)",
-            ]
+        if live_phase in PHASE_NODES:
+            required = release_steps(live_phase)
         else:
             required = [
                 "SAS 8-Digit Match (alice_bob)",
@@ -2139,6 +2156,8 @@ class MultiEmulatorOrchestrator:
             tc_el = ET.SubElement(suite, "testcase")
             tc_el.set("classname", "org.pqchat.dht.e2e.MultiEmulatorOrchestrator")
             tc_el.set("name", e["step"])
+            if e["status"] == "WARN":
+                ET.SubElement(tc_el, "system-out").text = "Advisory warning"
             if e["status"] == "FAIL":
                 fail_el = ET.SubElement(tc_el, "failure")
                 fail_el.set("message", e["details"])
@@ -2201,7 +2220,11 @@ class MultiEmulatorOrchestrator:
             "passed": passes,
             "failed": fails,
             "missing_required": list(missing_required),
-            "overall_passed": fails == 0,
+            "overall_passed": fails == 0 and not missing_required,
+            "passed_steps": [e["step"] for e in self.report_entries if e["status"] == "PASS"],
+            "installed_sha256": self.installed_hashes,
+            "commit": os.environ.get("GITHUB_SHA", ""),
+            "real_dht": bool(getattr(self.args, "real_dht", False)) and not self.dry_run,
         }
         summary_path = self.output_dir / "e2e_summary.json"
         summary_path.write_text(json.dumps(summary_payload, indent=2) + "\n", encoding="utf-8")
@@ -2249,7 +2272,10 @@ class MultiEmulatorOrchestrator:
             self.dht_cluster.start()
             scenario_passed = self.run_scenario()
         except Exception as error:
-            self.log_step("FATAL_ERROR", "FAIL", f"Orchestration failed ({type(error).__name__})")
+            if str(error).startswith("Infrastructure:"):
+                self.log_step("Infrastructure", "FAIL", str(error))
+            else:
+                self.log_step("FATAL_ERROR", "FAIL", f"Orchestration failed ({type(error).__name__})")
         finally:
             try:
                 self.dht_cluster.stop()
@@ -2729,9 +2755,24 @@ class MultiEmulatorOrchestrator:
             dev.debloat()
             if not self.args.skip_install and self.args.apk:
                 apk_path = Path(self.args.apk)
-                if apk_path.exists():
+                if apk_path.is_file() and not self.dry_run:
                     print(f"[{dev.name}] Installing APK: {apk_path}", flush=True)
-                    dev.run_cmd(["install", "-r", "-t", str(apk_path)], timeout=60)
+                    code, out, _ = dev.run_cmd(["install", "-r", "-t", str(apk_path)], timeout=120)
+                    if code or "Success" not in out:
+                        raise RuntimeError(f"Infrastructure: {dev.name} APK installation failed")
+                    if getattr(self.args, "pairing_receiver", None):
+                        code, out, _ = dev.run_cmd(["install", "-r", "-t", self.args.pairing_receiver], timeout=120)
+                        if code or "Success" not in out:
+                            raise RuntimeError("Infrastructure: pairing receiver installation failed")
+                        installed = dev.checked("shell", "pm path org.pqchat.dht").strip()
+                        if not re.fullmatch(r"package:/data/app/[A-Za-z0-9._~=/+-]+/base.apk", installed):
+                            raise RuntimeError("Infrastructure: expected a single installed base APK")
+                        digest = dev.checked("shell", "sha256sum", installed[8:]).split()[0]
+                        if digest != hashlib.sha256(apk_path.read_bytes()).hexdigest():
+                            raise RuntimeError("Infrastructure: installed APK digest mismatch")
+                        self.installed_hashes[dev.serial] = digest
+                elif not self.dry_run:
+                    raise RuntimeError("Infrastructure: APK file missing")
             dev.clear_data()
             if getattr(self.args, "network_profile", None) or getattr(self.args, "transport_faults", False) or getattr(self.args, "blind_republish", False):
                 dev.checked("shell", "run-as org.pqchat.dht mkdir -p files")
@@ -3002,7 +3043,9 @@ class MultiEmulatorOrchestrator:
             return True
         with tempfile.TemporaryDirectory(prefix="pqchat-pairing-") as temporary_dir:
             image_path = Path(temporary_dir) / "pairing.png"
-            if not initiator.capture_pairing_image(image_path):
+            transfer = (initiator.receive_shared_invitation if getattr(self.args, "pairing_receiver", None)
+                        else initiator.capture_pairing_image)
+            if not transfer(image_path):
                 return False
             payloads = pairing_payloads(image_path)
             if len(payloads) != 1:
@@ -4216,6 +4259,11 @@ class MultiEmulatorOrchestrator:
                 self.bob.shell("dumpsys battery unplug")
                 self.bob.shell("dumpsys deviceidle force-idle")
                 _, idle_state, _ = self.bob.shell("dumpsys deviceidle get deep")
+                if idle_state.strip() != "IDLE":
+                    self.bob.shell("dumpsys deviceidle unforce")
+                    self.bob.shell("dumpsys battery reset")
+                    raise RuntimeError("Infrastructure: emulator did not enter deep idle")
+                self.log_step("Deep idle confirmed", "PASS", "DeviceIdleController reported IDLE")
                 print(f"[Bob] Entered Doze deep idle state: {idle_state.strip()}", flush=True)
                 self.sleep(2.0)
                 self.alice.ensure_app_foreground()
@@ -4603,7 +4651,8 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--charlie", default="emulator-5558", help="ADB serial for Charlie emulator")
     parser.add_argument("--dave", default="emulator-5560", help="ADB serial for Dave emulator")
     parser.add_argument("--nodes", type=int, default=3, choices=[2, 3, 4], help="Number of emulator nodes to test (2, 3, or 4)")
-    parser.add_argument("--apk", default="app/build/outputs/apk/debug/app-debug.apk", help="Path to app-debug.apk")
+    parser.add_argument("--pairing-receiver", help="Test-only sharesheet receiver APK for release phases")
+    parser.add_argument("--apk", default="app/build/outputs/apk/debug/app-debug.apk", help="Application APK to install and exercise")
     parser.add_argument("--output-dir", default="build/e2e-screenshots", help="Directory to save screenshots and report")
     parser.add_argument("--emulator-logs-dir", help="Directory containing emulator process logs to snapshot and audit")
     parser.add_argument("--skip-install", action="store_true", help="Skip APK install if already deployed")
@@ -4642,6 +4691,11 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
                         choices=["all", "core", "groups_media_privacy", "background_audit"],
                         help="Select sequential verification phase for Tier 3 Live DHT release testing")
     args = parser.parse_args(argv)
+    if args.live_phase in PHASE_NODES and not args.dry_run:
+        if (not args.real_dht or args.nodes != PHASE_NODES[args.live_phase] or args.skip_install
+                or not args.pairing_receiver or not Path(args.pairing_receiver).is_file()
+                or not args.apk or not Path(args.apk).is_file()):
+            parser.error("Live release phases require real DHT, the expected devices, signed APK and test receiver")
     if args.blind_republish:
         if (args.nodes != 3 or args.real_dht or args.network_profile or args.transport_faults
                 or (not args.dry_run and len({args.alice, args.bob, args.charlie}) != 3)):

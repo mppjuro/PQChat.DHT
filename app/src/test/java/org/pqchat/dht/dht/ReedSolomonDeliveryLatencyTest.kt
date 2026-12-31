@@ -87,16 +87,16 @@ class ReedSolomonDeliveryLatencyTest {
             val receiverPeers = receiver.getActivePeerCount()
             println("RS_LATENCY | Bootstrap | senderPeers=$senderPeers receiverPeers=$receiverPeers")
             assertTrue(minOf(senderPeers, receiverPeers) > 0, "Could not bootstrap two peers on the public DHT")
-            var deliveries = 0
+            val missing = mutableListOf<String>()
             profiles.forEachIndexed { index, coding ->
                 if (index > 0) delay(PUBLIC_TRIAL_GAP_MS)
                 val latency = withTimeoutOrNull(120_000) {
                     deliver(sender, receiver, coding, getTimeoutMs = 25_000)
                 }
                 report(coding, "Public DHT", listOf(latency))
-                if (latency != null) deliveries++
+                if (latency == null) missing.add(coding.label)
             }
-            assertTrue(deliveries > 0, "No test messages were delivered on the public DHT")
+            assertTrue(missing.isEmpty(), "Public DHT delivery failed for: ${missing.joinToString()}")
         } finally {
             sender.stop()
             receiver.stop()

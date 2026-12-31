@@ -36,6 +36,21 @@ def pairing_payloads(image_path: Path) -> List[bytes]:
 
     payloads = []
     with Image.open(image_path) as image:
+        # Png8Compressor stores PQST in the low bits of palette indices, MSB first.
+        if image.mode == "P":
+            import zlib
+
+            size = QR_PAYLOAD_SIZE + 10
+            pixels = image.tobytes()[:size * 8]
+            if len(pixels) == size * 8:
+                envelope = bytes(
+                    sum((pixels[i + j] & 1) << (7 - j) for j in range(8))
+                    for i in range(0, len(pixels), 8)
+                )
+                if envelope[:6] == b"PQST" + QR_PAYLOAD_SIZE.to_bytes(2, "big"):
+                    if zlib.crc32(envelope[:-4]) != int.from_bytes(envelope[-4:], "big"):
+                        return []
+                    payloads.append(envelope[6:-4])
         barcodes = zxingcpp.read_barcodes(image, formats=zxingcpp.BarcodeFormat.QRCode)
     for barcode in barcodes:
         try:
