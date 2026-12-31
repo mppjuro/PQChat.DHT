@@ -326,6 +326,7 @@ jobs:
           nodes: "3"
 
       - name: Run Live DHT Groups, Media & Privacy Phase
+        id: group_devices
         run: |
           mkdir -p build/live-phase-3
           python3 tools/e2e_emulator_orchestrator.py \
@@ -341,7 +342,7 @@ jobs:
             --output-dir build/live-phase-3
 
       - name: Audit Phase 3 Logcats
-        if: always()
+        if: always() && steps.group_devices.outcome != 'skipped'
         uses: ./.github/actions/audit-logcat
         with:
           fail-on-missing: "true"

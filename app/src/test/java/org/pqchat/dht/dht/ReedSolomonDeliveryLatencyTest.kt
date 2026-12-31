@@ -1,5 +1,8 @@
 package org.pqchat.dht.dht
 
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
@@ -73,7 +76,7 @@ class ReedSolomonDeliveryLatencyTest {
 
     @Test
     @Tag("real-dht")
-    @Timeout(value = 10, unit = TimeUnit.MINUTES)
+    @Timeout(value = 25, unit = TimeUnit.MINUTES)
     fun pacedDeliveryAcrossProfilesOnPublicDht() = runBlocking {
         val sender = DhtLeafNode(port = 0)
         val receiver = DhtLeafNode(port = 0)
@@ -90,8 +93,8 @@ class ReedSolomonDeliveryLatencyTest {
             val missing = mutableListOf<String>()
             profiles.forEachIndexed { index, coding ->
                 if (index > 0) delay(PUBLIC_TRIAL_GAP_MS)
-                val latency = withTimeoutOrNull(120_000) {
-                    deliver(sender, receiver, coding, getTimeoutMs = 25_000)
+                val latency = withTimeoutOrNull(300_000) {
+                    deliver(sender, receiver, coding, getTimeoutMs = 8_000, rounds = 4, retryDelayMs = 10_000)
                 }
                 report(coding, "Public DHT", listOf(latency))
                 if (latency == null) missing.add(coding.label)
@@ -103,16 +106,48 @@ class ReedSolomonDeliveryLatencyTest {
         }
     }
 
+    @Test
+    fun lostReplicasRequireTheSameCiphertextOnRefresh() = runBlocking {
+        for (coding in profiles) {
+            FakeDht().use { dht ->
+                val first = mutableMapOf<String, ByteArray>()
+                val latency = deliver(dht, dht, coding, rounds = 3) {
+                    first.putAll(dht.storage.mapValues { it.value.item.v.copyOf() })
+                    dht.storage.clear()
+                }
+                assertTrue(latency != null)
+                assertEquals(2 * coding.totalShards, dht.putCalls.get())
+                assertEquals(first.keys, dht.storage.keys)
+                first.forEach { (target, bytes) ->
+                    val item = dht.storage.getValue(target).item
+                    assertEquals(DhtClient.DEFAULT_MUTABLE_SEQ, item.seq)
+                    assertTrue(bytes.contentEquals(item.v))
+                }
+            }
+        }
+        FakeDht().use { sender ->
+            FakeDht().use { unreachable ->
+                assertEquals(null, deliver(sender, unreachable, AttachmentCoding.OFF, rounds = 4))
+                assertEquals(4, unreachable.getCalls.get())
+            }
+        }
+    }
+
     private suspend fun deliver(
         sender: DhtClient,
         receiver: DhtClient,
         coding: AttachmentCoding,
         getTimeoutMs: Long = 1_000,
+        rounds: Int = 1,
+        retryDelayMs: Long = 0,
         afterPublish: (ByteArray) -> Unit = {}
     ): Long? {
         val chain = CryptoUtils.secureRandomBytes(RatchetChain.CHAIN_KEY_SIZE)
-        val slot = RatchetChain.deriveSlot(chain, 0)
-        chain.fill(0)
+        val slot = try {
+            RatchetChain.deriveSlot(chain, 0)
+        } finally {
+            chain.fill(0)
+        }
         val direction = "AliceToBob"
         val message = "Reed-Solomon delivery timing"
         val seq = DhtClient.DEFAULT_MUTABLE_SEQ
@@ -124,17 +159,50 @@ class ReedSolomonDeliveryLatencyTest {
             } finally {
                 plain.fill(0)
             }
-            if (!WholeRecordCoding.put(
-                    sender, frame, slot.target, slot.edPrivateKeySeed, seq, coding.dataShards, coding.totalShards
-                )) return null
-            afterPublish(slot.target)
-            val result = WholeRecordCoding.get(
-                receiver, slot.target, slot.edPrivateKeySeed, coding != AttachmentCoding.OFF, getTimeoutMs
-            ) ?: return null
-            val decoded = BinaryFrameCodec.unpackAeadFrame(slot.msgKey, result.v, slot.target, direction)
-                .payload as BinaryFrameCodec.DecodedPayload.TextMessage
-            assertEquals(message, decoded.text)
-            return start.elapsedNow().inWholeMilliseconds
+            // A retry is still the same delivery. Randomized shard padding must not change at seq=1.
+            val shards = WholeRecordCoding.encode(frame, slot.target, slot.edPrivateKeySeed, seq, coding.dataShards, coding.totalShards)
+            try {
+                var published = false
+                for (round in 1..rounds) {
+                    if (round > 1) delay(retryDelayMs)
+                    val refresh = !published || round == 3
+                    if (refresh) {
+                        val accepted = coroutineScope {
+                            shards.map { shard ->
+                                async {
+                                    sender.putMutable(shard.target, shard.value, shard.seq, sk = shard.signingSeed, skipLocalStore = true)
+                                }
+                            }.awaitAll().count { it }
+                        }
+                        published = published || accepted >= coding.dataShards
+                        if (round == 1) afterPublish(slot.target)
+                    }
+                    val result = if (published) {
+                        WholeRecordCoding.get(
+                            receiver, slot.target, slot.edPrivateKeySeed, coding != AttachmentCoding.OFF, getTimeoutMs,
+                            skipLocalStore = true, maxMissingProbesBeforeHit = coding.totalShards - 1
+                        )
+                    } else {
+                        null
+                    }
+                    if (retryDelayMs > 0) {
+                        val outcome = when {
+                            !published -> "below threshold"
+                            result == null -> "lookup miss"
+                            else -> "record found"
+                        }
+                        println("RS_ROUND | ${coding.label} | $round | refresh=$refresh | $outcome |")
+                    }
+                    if (result == null) continue
+                    val decoded = BinaryFrameCodec.unpackAeadFrame(slot.msgKey, result.v, slot.target, direction)
+                        .payload as BinaryFrameCodec.DecodedPayload.TextMessage
+                    assertEquals(message, decoded.text)
+                    return start.elapsedNow().inWholeMilliseconds
+                }
+                return null
+            } finally {
+                shards.forEach { it.close() }
+            }
         } finally {
             slot.msgKey.fill(0)
             slot.edPrivateKeySeed.fill(0)

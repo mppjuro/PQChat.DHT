@@ -95,9 +95,17 @@ def _validate_results(root: Path, digest: str, commit: str) -> list[str]:
             for profile in ("Off (1:1)", "2 of 3", "3 of 4", "3 of 5"):
                 prefix = f"RS_LATENCY | {profile} | Public DHT | "
                 matching = [line for line in output if line.startswith(prefix)]
-                if len(matching) != 1 or not matching[0].startswith(prefix + "1/1 |"):
+                timing = matching[0].removeprefix(prefix).split(" | ") if len(matching) == 1 else []
+                attempts = [line.split(" | ") for line in output if line.startswith(f"RS_ROUND | {profile} | ")]
+                if (len(timing) != 2 or timing[0] != "1/1" or not timing[1].removesuffix(" |").isdigit()
+                        or not 1 <= len(attempts) <= 4):
                     raise ValueError(f"Missing successful public DHT delivery: {profile}")
-                rows.append(f"| JVM, public DHT | Record delivery ({profile}) | PASS |")
+                for number, attempt in enumerate(attempts, start=1):
+                    outcomes = {"record found |"} if number == len(attempts) else {"lookup miss |", "below threshold |"}
+                    if len(attempt) != 5 or attempt[2] != str(number) or attempt[4] not in outcomes:
+                        raise ValueError(f"Inconsistent public DHT attempts: {profile}")
+                elapsed = int(timing[1].removesuffix(" |"))
+                rows.append(f"| JVM, public DHT | Record delivery ({profile}), {len(attempts)} round(s), {elapsed} ms | PASS |")
     return rows
 
 
@@ -117,6 +125,7 @@ def build_live_release_report(
         "",
         "Device checks ran on installed copies of the release APK with matching digests.",
         "JVM checks run separately and do not establish device performance or anonymity.",
+        "Each public DHT profile sends one message. Latency includes polling and same-record retries (up to four rounds).",
         "",
         "| Environment | Required evidence | Result |",
         "|---|---|---|", *rows, "",

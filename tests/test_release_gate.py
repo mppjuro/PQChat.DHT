@@ -56,7 +56,7 @@ def evidence(tmp_path):
         ("DhtClientTorIntegrationTest", "Fail-closed behavior when Tor is enabled strictly blocks clearnet UDP leaks"),
         ("ReedSolomonDeliveryLatencyTest", "pacedDeliveryAcrossProfilesOnPublicDht"),
     ]:
-        output = "\n".join(f"RS_LATENCY | {p} | Public DHT | 1/1 | 25 |"
+        output = "\n".join(f"RS_ROUND | {p} | 1 | refresh=true | record found |\nRS_LATENCY | {p} | Public DHT | 1/1 | 25 |"
                            for p in ("Off (1:1)", "2 of 3", "3 of 4", "3 of 5"))
         write_suite(tmp_path / f"TEST-demo.{name}.xml", "demo." + name, [method + "()"], output)
     return lambda: build_live_release_report(tmp_path, "1", "1", apk, "revision")
@@ -66,7 +66,7 @@ def test_complete_evidence(evidence):
     assert "Deep idle confirmed" in evidence()
 
 
-@pytest.mark.parametrize("problem", ["phase", "digest", "rekey", "empty", "skip", "fail", "rs", "tor"])
+@pytest.mark.parametrize("problem", ["phase", "digest", "rekey", "empty", "skip", "fail", "rs", "missing_round", "tor"])
 def test_blocks_incomplete_release(tmp_path, evidence, problem):
     summary = tmp_path / "core/e2e_summary.json"
     junit = tmp_path / "core/junit-e2e.xml"
@@ -82,6 +82,9 @@ def test_blocks_incomplete_release(tmp_path, evidence, problem):
         tree = ET.parse(junit)
         ET.SubElement(tree.find("testcase"), "skipped" if problem == "skip" else "failure")
         tree.write(junit)
+    elif problem == "missing_round":
+        path = tmp_path / "TEST-demo.ReedSolomonDeliveryLatencyTest.xml"
+        path.write_text(path.read_text().replace("RS_ROUND | 2 of 3 | 1", "RS_ROUND | 2 of 3 | 2"))
     elif problem == "rs":
         path = tmp_path / "TEST-demo.ReedSolomonDeliveryLatencyTest.xml"
         path.write_text(path.read_text().replace("3 of 5 | Public DHT | 1/1", "3 of 5 | Public DHT | 0/1"))
@@ -89,3 +92,12 @@ def test_blocks_incomplete_release(tmp_path, evidence, problem):
         (tmp_path / "TEST-demo.TorFailClosedTest.xml").unlink()
     with pytest.raises((ValueError, AssertionError)):
         evidence()
+
+
+def test_report_counts_lookup_misses_in_delivery_time(tmp_path, evidence):
+    path = tmp_path / "TEST-demo.ReedSolomonDeliveryLatencyTest.xml"
+    path.write_text(path.read_text().replace(
+        "RS_ROUND | 3 of 5 | 1 | refresh=true | record found |",
+        "RS_ROUND | 3 of 5 | 1 | refresh=true | lookup miss |\nRS_ROUND | 3 of 5 | 2 | refresh=false | record found |",
+    ))
+    assert "Record delivery (3 of 5), 2 round(s), 25 ms" in evidence()
