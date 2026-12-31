@@ -723,7 +723,7 @@ class TransportPriorityFallbackTest {
         assertTrue(aliceRepo.sendTextMessage("bob", "hello-via-fallback"))
         assertTrue(aliceDual.lastSendResult.value?.usedFallback == true)
         bobMain.faultMode = FaultMode.NETWORK_ERROR
-        assertTrue(bobRepo.pollContactIncoming("alice"))
+        bobRepo.pollContactIncoming("alice")
         aliceMain.faultMode = FaultMode.NONE
         bobMain.faultMode = FaultMode.NONE
         delay(150L)
@@ -732,21 +732,27 @@ class TransportPriorityFallbackTest {
         val sketch = createSampleVectorSketch()
         assertTrue(aliceRepo.sendVectorSketch("bob", sketch))
         assertTrue(aliceDual.lastSendResult.value?.usedDirectLibp2p == true)
-        assertTrue(bobRepo.pollContactIncoming("alice"))
+        bobRepo.pollContactIncoming("alice")
 
         // 4. LPC-10 voice note via direct libp2p stream, then simulate direct libp2p outage -> fragmented DHT fallback
         val voiceBytes = createSampleVoiceBytes(durationMs = 1500)
         assertTrue(aliceRepo.sendVoiceNote("bob", voiceBytes, 1500))
         assertTrue(aliceDual.lastSendResult.value?.usedDirectLibp2p == true)
-        assertTrue(bobRepo.pollContactIncoming("alice"))
+        bobRepo.pollContactIncoming("alice")
 
+        assertEquals(1, bobMsgDao.messages.count { it.voiceBytes != null })
         aliceLib.directStreamEnabled = false
-        assertTrue(aliceRepo.sendVoiceNote("bob", voiceBytes, 1500))
+        val fallbackVoice = createSampleVoiceBytes(durationMs = 1200)
+        assertTrue(aliceRepo.sendVoiceNote("bob", fallbackVoice, 1200))
         val voiceFallbackRes = aliceDual.lastSendResult.value
         assertNotNull(voiceFallbackRes)
         assertTrue(voiceFallbackRes!!.usedFallback)
         assertTrue(voiceFallbackRes.usedFragmentedDhtFallback)
-        assertTrue(bobRepo.pollContactIncoming("alice"))
+        assertEquals(TransportBackend.MAINLINE_BEP44, voiceFallbackRes.finalBackend)
+        // The previous poll schedules asynchronous lookahead. Exercise the ordering where
+        // it consumes the fallback slot first, so a foreground poll can correctly return false.
+        bobRepo.checkLookaheadWindow("alice")
+        bobRepo.pollContactIncoming("alice")
 
         // 5. Multi-chunk graphic payload (>837B) via fragmented DHT fallback when direct libp2p is disabled
         val multiChunkGraphic = CryptoUtils.secureRandomBytes(ChunkingEngine.CHUNK_SIZE * 2 + 120)
@@ -755,12 +761,17 @@ class TransportPriorityFallbackTest {
         assertNotNull(imgRes)
         assertTrue(imgRes!!.usedFallback)
         assertTrue(imgRes.usedFragmentedDhtFallback)
-        assertTrue(bobRepo.pollContactIncoming("alice"))
+        bobRepo.pollContactIncoming("alice")
 
-        val deliveredMsgs = bobMsgDao.messages.filter { it.contactId == "alice" }
+        val deliveredMsgs = bobMsgDao.messages.filter { it.contactId == "alice" && !it.isOutgoing }
+        assertEquals(5, deliveredMsgs.size, "Expected exactly one message per send across both transports")
         assertTrue(deliveredMsgs.any { it.textContent?.raw == "hello-via-fallback" })
         assertTrue(deliveredMsgs.any { VectorSketchCodec.isVectorSketchWireText(it.textContent?.raw) })
-        assertEquals(2, deliveredMsgs.count { it.voiceBytes != null })
+        val voices = deliveredMsgs.filter { it.voiceBytes != null }.sortedBy { it.seqNum }
+        assertEquals(2, voices.size)
+        assertArrayEquals(voiceBytes, voices[0].rawVoiceBytes)
+        assertArrayEquals(fallbackVoice, voices[1].rawVoiceBytes)
+        assertTrue(voices[0].seqNum < voices[1].seqNum)
         assertTrue(deliveredMsgs.any { it.imageBytes?.raw?.contentEquals(multiChunkGraphic) == true })
 
         aliceInit.destroySensitiveKeys()
