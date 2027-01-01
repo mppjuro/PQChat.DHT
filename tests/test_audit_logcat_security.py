@@ -2,7 +2,7 @@
 """Unit tests for scripts/audit_logcat_security.py."""
 
 import base64
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import io
 import os
 from pathlib import Path
@@ -43,23 +43,36 @@ class AuditLogcatSecurityTest(unittest.TestCase):
             secret_hex = "a1b2c3d4" * 8
             target0_hex = "0123456789abcdef" * 2 + "deadbeef"
             qr_b64 = base64.b64encode(bytes((i * 11) % 256 for i in range(864))).decode("ascii")
-            log_file.write_text(
+            log_file.touch()
+            sample = io.StringIO(
                 f"seedInit={secret_hex}\n"
                 f"privateKey: {secret_hex}\n"
                 f"TARGET0={target0_hex}\n"
                 f"-----BEGIN PRIVATE KEY-----\n"
-                f"QR_PAYLOAD={qr_b64}\n",
-                encoding="utf-8",
+                f"QR_PAYLOAD={qr_b64}\n"
             )
             stdout_buf = io.StringIO()
-            with redirect_stdout(stdout_buf):
+            stderr_buf = io.StringIO()
+            with (
+                patch.object(Path, "open", return_value=sample),
+                redirect_stdout(stdout_buf),
+                redirect_stderr(stderr_buf),
+            ):
                 rc = auditor.main(["--input", str(log_file)])
             self.assertEqual(rc, 1)
-            output = stdout_buf.getvalue()
+            output = stdout_buf.getvalue() + stderr_buf.getvalue()
+            self.assertIn("discovered 5 finding(s)", output)
+            self.assertIn("pairing_qr_864b_base64", output)
+            self.assertIn("target0_digest", output)
             self.assertNotIn(secret_hex, output)
             self.assertNotIn(target0_hex, output)
             self.assertNotIn(qr_b64, output)
             self.assertIn("PRIVATE_KEY_OR_SEED_LEAK", output)
+
+    def test_pairing_scan_requires_a_complete_token(self):
+        token = base64.b64encode(bytes(864)).decode("ascii")
+        for value in (token[1:], "A" + token, token + "A", token + "="):
+            self.assertEqual(auditor.scan_line("QR_PAYLOAD=" + value, "logcat.txt", 1, ()), [])
 
     def test_detects_plaintext_aead_and_strictmode_violations(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -84,8 +97,14 @@ class AuditLogcatSecurityTest(unittest.TestCase):
             log_file = Path(tmpdir) / "single-avd-logcat.txt"
             summary_file = Path(tmpdir) / "step_summary.md"
             custom_secret = "Sensitive_Canary_Plaintext_Probe"
-            log_file.write_text(f"D/Leak: {custom_secret}\n", encoding="utf-8")
-            with patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary_file)}), redirect_stdout(io.StringIO()):
+            log_file.touch()
+            output = io.StringIO()
+            with (
+                patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary_file)}),
+                patch.object(Path, "open", return_value=io.StringIO(f"D/Leak: {custom_secret}\n")),
+                redirect_stdout(output),
+                redirect_stderr(output),
+            ):
                 rc = auditor.main([
                     "--input", str(log_file),
                     "--forbidden-text", custom_secret,
@@ -97,6 +116,7 @@ class AuditLogcatSecurityTest(unittest.TestCase):
             self.assertIn("### 🔒 Test Security Audit", summary_md)
             self.assertIn("PLAINTEXT_MESSAGE_LEAK", summary_md)
             self.assertNotIn(custom_secret, summary_md)
+            self.assertNotIn(custom_secret, output.getvalue())
 
     def test_exempts_android_contacts_provider_finalizer_strictmode_pair(self):
         with tempfile.TemporaryDirectory() as tmpdir:

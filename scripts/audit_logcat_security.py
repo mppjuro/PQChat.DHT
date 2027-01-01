@@ -59,7 +59,7 @@ LABELED_SECRET_RE = re.compile(
 #: Compiled regex matching logged 40-hex-character TARGET0 rendezvous digests.
 TARGET0_HEX_RE = re.compile(r"\bTARGET0\s*[:=]\s*[0-9a-fA-F]{40}\b", re.IGNORECASE)
 #: Compiled regex matching candidate Base64-encoded 864-byte pairing QR payloads.
-PAIRING_BASE64_RE = re.compile(r"(?<![A-Za-z0-9+/=])([A-Za-z0-9+/]{1150,1156}={0,2})(?![A-Za-z0-9+/=])")
+PAIRING_BASE64_RE = re.compile(r"(?<![A-Za-z0-9+/])([A-Za-z0-9+/]{1152})(?![A-Za-z0-9+/=])")
 #: Compiled regex matching Java/Android AEADBadTagException authentication failures.
 AEAD_EXCEPTION_RE = re.compile(r"\b(?:javax\.crypto\.)?AEADBadTagException\b")
 #: Compiled regex matching Android StrictMode policy violation log entries.

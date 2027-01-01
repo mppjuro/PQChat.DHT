@@ -7,6 +7,7 @@ adversary/Sybil node fraction with malicious observer logging.
 import os
 import sys
 import json
+from ipaddress import IPv4Address
 import time
 import random
 import socket
@@ -376,8 +377,21 @@ async def _handle_control_request(
             pass
 
 
+DEFAULT_BIND_HOST = "127.0.0.1"
+
+
+def _bind_address(host: str) -> str:
+    """Require one literal IPv4 address so DNS and wildcard aliases cannot widen the bind."""
+    if not isinstance(host, str):
+        raise ValueError("Expected an IPv4 address")
+    address = IPv4Address(host)
+    if address.is_unspecified or address.is_multicast or address == IPv4Address("255.255.255.255"):
+        raise ValueError("Select one local unicast IPv4 address")
+    return str(address)
+
+
 async def run_cluster_server(
-    host: str = "0.0.0.0",
+    host: str = DEFAULT_BIND_HOST,
     base_port: int = 30000,
     num_nodes: int = 50,
     advertised_ip: str = "10.0.2.2",
@@ -393,6 +407,7 @@ async def run_cluster_server(
     restrictive_nat_ttl_seconds: float = 0.0,
 ):
     """Starts an asyncio UDP server exposing all virtual DHT cluster nodes on consecutive ports."""
+    host = _bind_address(host)
     nat_ttl_ms = int(restrictive_nat_ttl_seconds * 1000) if restrictive_nat_ttl_seconds > 0 else None
     cluster = DhtCluster(
         num_nodes=num_nodes,
@@ -487,7 +502,8 @@ async def run_cluster_server(
 if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser(description="BEP 5 / BEP 44 Local DHT Cluster Server")
-    parser.add_argument("--host", default="0.0.0.0", help="Binding host")
+    parser.add_argument("--host", type=_bind_address, default=DEFAULT_BIND_HOST,
+                        help="Local IPv4 interface to bind (default: %(default)s)")
     parser.add_argument("--advertised-ip", default="10.0.2.2", help="Advertised IP in compact node info for emulators")
     parser.add_argument("--base-port", type=int, default=30000, help="Base UDP port")
     parser.add_argument("--nodes", type=int, default=50, help="Number of virtual DHT nodes")
