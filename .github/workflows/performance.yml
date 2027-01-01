@@ -1,6 +1,7 @@
 name: "Tier 5: Android delivery and resource measurements"
 
 on:
+  workflow_call: {}
   schedule:
     - cron: "15 9 * * 1"
   workflow_dispatch:
@@ -112,7 +113,7 @@ jobs:
     permissions:
       contents: read
     needs: build
-    if: github.ref == 'refs/heads/main' && (inputs.physical || (github.event_name == 'schedule' && vars.TIER5_PHONE == 'true'))
+    if: github.ref == 'refs/heads/main' && ((github.event_name == 'workflow_dispatch' && inputs.physical) || (github.event_name == 'schedule' && vars.TIER5_PHONE == 'true'))
     runs-on: [self-hosted, linux, pqchat-android-lab]
     timeout-minutes: 300
     steps:

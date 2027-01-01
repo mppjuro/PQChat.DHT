@@ -192,3 +192,17 @@ jobs:
     uses: ./.github/workflows/check_junit.yml
     with:
       tier: tier1
+
+  extended-nightly:
+    permissions:
+      contents: read
+    needs: [kotlin-unit-and-static, python-and-formal-checks, debug-apk-build, verify-jazzer-smoke]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[tier2]')
+    uses: ./.github/workflows/nightly.yml
+
+  extended-performance:
+    permissions:
+      contents: read
+    needs: [kotlin-unit-and-static, python-and-formal-checks, debug-apk-build, verify-jazzer-smoke]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[tier5]')
+    uses: ./.github/workflows/performance.yml

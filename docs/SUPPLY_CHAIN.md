@@ -17,6 +17,19 @@ restricted runner groups for additional administrator-enforced controls. Workflo
 pins identify upstream revisions. Review the upstream diff before accepting a new pin,
 including Dependabot PRs.
 
+## Extended checks on main
+
+Include `[tier2]` or `[tier5]` in a main push's head commit message to run the nightly
+matrix or the Android performance emulators on the same revision after all Tier 1 checks
+pass. Both markers can be used together. These read-only calls receive no signing secrets,
+cannot start the physical lab job and do not publish releases. Scheduled and manual runs
+remain independent. Each suite downloads only its own artifacts.
+
+The Kotlin CodeQL build uses `scripts/codeql.gradle` to select a compiler and matching
+Compose plugin supported by the extractor. Normal builds and tests use the project compiler.
+Review the override when upgrading CodeQL. The Python analysis also checks the SARIF results
+for wildcard socket bindings and cleartext storage before the job can pass.
+
 ## Release path
 
 1. A main-only job runs lint and tests, generates the test receiver and builds the unsigned

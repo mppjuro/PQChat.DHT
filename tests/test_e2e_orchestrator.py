@@ -14,6 +14,65 @@ from tools import e2e_emulator_orchestrator as e2e
 class TestE2eOrchestratorAndWorkflows(unittest.TestCase):
     """Validates strict required assertions, JUnit XML, anonymized screenshots, and CI workflow syntax."""
 
+    def test_rekey_does_not_send_more_taps_while_the_counter_catches_up(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            args = e2e.parse_args(["--nodes", "4", "--dry-run", "--output-dir", tmpdir])
+            orch = e2e.MultiEmulatorOrchestrator(args)
+            orch.alice = Mock()
+            orch.alice.find_node.return_value = (10, 10, 30, 30)
+            elapsed = [0.0]
+            orch.sleep = lambda seconds: elapsed.__setitem__(0, elapsed[0] + seconds)
+            # Reproduce the lag observed in the four-emulator run starting at TX 7.
+            states = [(1, 7), (1, 12), (1, 15), (1, 23), (1, 31), (1, 39),
+                      (1, 44), (1, 47), (1, 49), (1, 50), (2, 0), (2, 0), (2, 1)]
+            orch.alice.get_group_epoch_and_tx.side_effect = states
+            with patch.object(e2e.time, "monotonic", side_effect=lambda: elapsed[0]):
+                self.assertEqual(orch._drive_rekey_burst(7), (2, 1))
+            sends = [c.args[-1] for c in orch.alice.checked.call_args_list if c.args[2] == "text"]
+            self.assertEqual(sends, [f"R{i:02d}" for i in range(1, 45)])
+
+    def test_rekey_retries_only_the_missing_send_after_a_stall(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            args = e2e.parse_args(["--nodes", "4", "--dry-run", "--output-dir", tmpdir])
+            orch = e2e.MultiEmulatorOrchestrator(args)
+            orch.alice = Mock()
+            orch.alice.find_node.return_value = (10, 10, 30, 30)
+            elapsed = [0.0]
+            orch.sleep = lambda seconds: elapsed.__setitem__(0, elapsed[0] + seconds)
+            orch.alice.get_group_epoch_and_tx.side_effect = [(1, 50)] * 16 + [(2, 1)]
+            with patch.object(e2e.time, "monotonic", side_effect=lambda: elapsed[0]):
+                self.assertEqual(orch._drive_rekey_burst(49), (2, 1))
+            sends = [c.args[-1] for c in orch.alice.checked.call_args_list if c.args[2] == "text"]
+            self.assertEqual(sends, ["R01", "R02", "R03"])
+            self.assertGreaterEqual(elapsed[0], 15)
+
+    def test_rekey_requires_a_committed_new_epoch_send(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            args = e2e.parse_args(["--nodes", "4", "--dry-run", "--output-dir", tmpdir])
+            orch = e2e.MultiEmulatorOrchestrator(args)
+            orch.alice = Mock()
+            orch.alice.find_node.return_value = (10, 10, 30, 30)
+            orch.alice.get_group_epoch_and_tx.return_value = (2, 0)
+            elapsed = [0.0]
+            orch.sleep = lambda seconds: elapsed.__setitem__(0, elapsed[0] + seconds)
+            with patch.object(e2e.time, "monotonic", side_effect=lambda: elapsed[0]):
+                self.assertIsNone(orch._drive_rekey_burst(50))
+            self.assertLess(elapsed[0], 241)
+            self.assertEqual(orch.alice.checked.call_count, 3)
+
+    def test_no_manual_sync_blocks_all_devices_before_ui_interaction(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            args = e2e.parse_args(["--nodes", "4", "--dry-run", "--no-manual-sync", "--output-dir", tmpdir])
+            orch = e2e.MultiEmulatorOrchestrator(args)
+            for device in orch.active_devices:
+                device.dry_run = False
+                with patch.object(device, "find_node") as find, patch.object(device, "tap") as tap:
+                    self.assertFalse(device.trigger_sync())
+                    for tag in ("chat_sync_chip", "contact_list_sync_chip"):
+                        self.assertFalse(device.click_element(test_tag=tag))
+                    find.assert_not_called()
+                    tap.assert_not_called()
+
     def test_live_core_requires_standalone_receipt_before_reply_and_rekey(self):
         for receipt_after in (110, 301):
             with self.subTest(receipt_after=receipt_after), tempfile.TemporaryDirectory() as tmpdir:

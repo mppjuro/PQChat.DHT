@@ -516,6 +516,8 @@ class AdbDevice:
         self.skip_debloat = skip_debloat
         #: Total number of active emulator nodes in the orchestration.
         self.nodes_count = nodes_count
+        #: Whether the scenario permits tapping either manual synchronization control.
+        self.allow_manual_sync = True
         #: Detected device screen width in pixels.
         self.screen_width = 1080
         #: Detected device screen height in pixels.
@@ -1347,6 +1349,8 @@ logcat -c
         test_tag_suffix: Optional[str] = None
     ) -> bool:
         """Locate a UI element by tag, text, or description and tap its center."""
+        if not self.allow_manual_sync and test_tag in {"chat_sync_chip", "contact_list_sync_chip"}:
+            return False
         desc = (
             f"{test_tag_prefix or ''}*{test_tag_suffix or ''}" if (test_tag_prefix or test_tag_suffix)
             else (test_tag or text or content_desc or resource_id or "element")
@@ -1441,6 +1445,8 @@ logcat -c
         test_tag_suffix: Optional[str] = None
     ) -> bool:
         """Poll the UI hierarchy until a matching element appears or timeout expires."""
+        if not self.allow_manual_sync:
+            sync_chip_tag = None
         scale = 1.6 if getattr(self, "nodes_count", 2) >= 4 else (1.3 if getattr(self, "nodes_count", 2) == 3 else 1.0)
         effective_timeout = int(timeout * scale)
         desc = (
@@ -1525,6 +1531,8 @@ logcat -c
 
     def trigger_sync(self) -> bool:
         """Taps the appropriate sync chip (chat_sync_chip or contact_list_sync_chip) based on visible screen."""
+        if not self.allow_manual_sync:
+            return False
         if self.dry_run:
             return True
         if self.find_node(test_tag="chat_sync_chip"):
@@ -1981,6 +1989,7 @@ class MultiEmulatorOrchestrator:
 
         for dev in self.active_devices:
             dev.nodes_count = self.nodes_count
+            dev.allow_manual_sync = not getattr(args, "no_manual_sync", False)
 
         byzantine_profile = getattr(args, "byzantine_profile", "none")
         byzantine_fraction = float(getattr(args, "byzantine_fraction", 0.0))
@@ -4037,6 +4046,63 @@ class MultiEmulatorOrchestrator:
                 sc_voice_fail = dev.screencap(f"10_{dev.name.lower()}_voice_missing")
                 self.log_step(f"{dev.name} Received Voice Note (0x09)", "FAIL", f"{dev.name} did not receive 0x09 voice note within {voice_timeout}s", sc_voice_fail)
 
+    def _drive_rekey_burst(self, start_tx: int) -> Optional[Tuple[int, int]]:
+        """Drive real UI sends in bounded batches, waiting for the sender counter between batches."""
+        deadline = time.monotonic() + (360 if self.args.real_dht else 240)
+        tx = start_tx
+        attempt = 0
+        # The app commits sends asynchronously. A tap does not imply a counter advance.
+        # Send 51 crosses the epoch boundary. Avoid queuing extra old burst messages
+        # while the first new-epoch slot is still being committed.
+        max_attempts = max((51 - start_tx) * 2 + 25, 110)
+        while time.monotonic() < deadline:
+            bounds = self.alice.find_node(test_tag="chat_message_input")
+            if not bounds:
+                return None
+            x, y = (bounds[0] + bounds[2]) // 2, (bounds[1] + bounds[3]) // 2
+            send_coords = None
+            goal = min(tx + 8, 51)
+            for _ in range(goal - tx):
+                if time.monotonic() >= deadline or attempt >= max_attempts:
+                    return None
+                attempt += 1
+                self.alice.checked("shell", "input", "tap", str(x), str(y))
+                self.sleep(0.25)
+                self.alice.checked("shell", "input", "text", f"R{attempt:02d}")
+                self.sleep(0.25)
+                if send_coords is None:
+                    self.alice.invalidate_ui_cache()
+                    button = self.alice.find_node(test_tag="chat_send_button", content_desc="Send")
+                    if not button:
+                        return None
+                    send_coords = ((button[0] + button[2]) // 2, (button[1] + button[3]) // 2)
+                self.alice.checked("shell", "input", "tap", *map(str, send_coords))
+                self.sleep(0.9 if self.args.real_dht else 0.32)
+
+            self.alice.close_keyboard()
+            last_progress = time.monotonic()
+            rotating = False
+            while time.monotonic() < deadline:
+                state = self.alice.get_group_epoch_and_tx()
+                if state:
+                    epoch, observed = state
+                    if epoch == 2:
+                        if observed >= 1:
+                            return state
+                        rotating = True
+                    elif epoch != 1 or observed < tx or observed > 50 or rotating:
+                        return None
+                    elif observed > tx:
+                        tx = observed
+                        last_progress = time.monotonic()
+                        if tx >= goal:
+                            break
+                    elif time.monotonic() - last_progress >= 15:
+                        # Recover a dropped UI tap only after the observed counter has settled.
+                        break
+                self.sleep(1.0)
+        return None
+
     def _phase_8_group_50_message_auto_rekey(self, group_name: str = "PQ_MultiNode_Group"):
         """Sends burst messages via physical ADB pixel taps to trigger 50-message group auto-rekey (Epoch 2) across 3/4 emulators."""
         print(f"\n--- PHASE 8: AUTOMATIC 50-MESSAGE GROUP KEY ROTATION IN '{group_name}' ---", flush=True)
@@ -4045,108 +4111,20 @@ class MultiEmulatorOrchestrator:
             self.log_step("50-Message Auto-Rekey", "FAIL", f"Alice is not in group '{group_name}'")
             return
 
-        epoch_tx = self.alice.get_group_epoch_and_tx()
-        start_epoch, start_tx = epoch_tx if epoch_tx else (1, 8)
-        target_epoch = max(2, start_epoch + 1) if start_epoch == 1 else start_epoch
-        needed_to_cross_50 = max(1, 51 - start_tx) if start_epoch == 1 else 0
-        print(f"[Alice] Current group state: Epoch {start_epoch}, TX: {start_tx}. Sending ~{needed_to_cross_50} messages via ADB taps to trigger Epoch {target_epoch}...", flush=True)
-
-        in_bounds = (120, 2150, 880, 2280) if self.args.dry_run else self.alice.find_node(test_tag="chat_message_input")
-        if not in_bounds:
-            self.log_step("50-Message Auto-Rekey", "FAIL", "Could not locate chat_message_input bounds on Alice")
+        initial = self.alice.get_group_epoch_and_tx()
+        if not initial or initial[0] != 1 or not 0 <= initial[1] <= 50:
+            self.log_step("50-Message Auto-Rekey Triggered", "FAIL", "Missing initial epoch 1 sender state")
             return
-        in_cx = (in_bounds[0] + in_bounds[2]) // 2
-        in_cy = (in_bounds[1] + in_bounds[3]) // 2
 
-        send_coords: Optional[Tuple[int, int]] = None
-        current_epoch = start_epoch
-
-        if self.args.dry_run:
-            current_epoch = 2
-            print(f"[Alice DRY-RUN] Simulated {needed_to_cross_50} physical coordinate burst taps -> Epoch 2", flush=True)
-        else:
-            max_burst = max(needed_to_cross_50 * 2 + 25, 110)
-            burst_deadline = time.time() + (360 if self.args.real_dht else 240)
-            cur_tx = start_tx
-            prev_checked_tx = start_tx
-            stalled_checks = 0
-            for idx in range(1, max_burst + 1):
-                if time.time() >= burst_deadline:
-                    print(f"[Alice] Reached Phase 8 burst wall-clock deadline at attempt #{idx} (Epoch {current_epoch}, TX: {cur_tx})", flush=True)
-                    break
-                burst_txt = f"R{idx:02d}"
-                self.alice.shell(f"input tap {in_cx} {in_cy}")
-                self.alice.sleep(0.25)
-                self.alice.shell(f"input text {burst_txt}")
-                self.alice.sleep(0.25)
-                if send_coords is None:
-                    self.alice.invalidate_ui_cache()
-                    sb = self.alice.find_node(test_tag="chat_send_button", content_desc="Send")
-                    if sb:
-                        send_coords = ((sb[0] + sb[2]) // 2, (sb[1] + sb[3]) // 2)
-                        print(f"[Alice] Cached physical chat_send_button center at {send_coords}", flush=True)
-                    else:
-                        self.alice.click_element(test_tag="chat_send_button", content_desc="Send", auto_scroll=False)
-                if send_coords is not None:
-                    self.alice.shell(f"input tap {send_coords[0]} {send_coords[1]}")
-
-                self.sleep(0.32 if not self.args.real_dht else 0.9)
-
-                if idx >= needed_to_cross_50 or cur_tx >= 44 or (idx % 10 == 0):
-                    self.alice.close_keyboard()
-                    cur = self.alice.get_group_epoch_and_tx()
-                    if cur:
-                        current_epoch, cur_tx = cur
-                        print(f"[Alice] Rekey progress after burst #{idx}: Epoch {current_epoch}, TX: {cur_tx}", flush=True)
-                        if current_epoch >= target_epoch:
-                            break
-                        if cur_tx <= prev_checked_tx:
-                            stalled_checks += 1
-                            if stalled_checks >= 2:
-                                refreshed_in = self.alice.find_node(test_tag="chat_message_input")
-                                if refreshed_in:
-                                    in_cx = (refreshed_in[0] + refreshed_in[2]) // 2
-                                    in_cy = (refreshed_in[1] + refreshed_in[3]) // 2
-                                send_coords = None
-                                stalled_checks = 0
-                                print(f"[Alice] Refreshed input coordinates to ({in_cx}, {in_cy}) after UI stall", flush=True)
-                        else:
-                            stalled_checks = 0
-                            prev_checked_tx = cur_tx
-
-            if current_epoch < target_epoch:
-                for _ in range(4):
-                    self.sleep(1.5)
-                    cur = self.alice.get_group_epoch_and_tx()
-                    if cur:
-                        current_epoch, cur_tx = cur
-                        if current_epoch >= target_epoch:
-                            break
-
+        state = (2, 1) if self.args.dry_run else self._drive_rekey_burst(initial[1])
         sc_epoch2 = self.alice.screencap("11_alice_epoch2_rekey")
-        if current_epoch >= 2:
-            self.log_step("50-Message Auto-Rekey Triggered", "PASS", f"Alice crossed 50-message interval and auto-rotated group sender keys to Epoch {current_epoch}", sc_epoch2)
-        else:
-            self.log_step("50-Message Auto-Rekey Triggered", "FAIL", f"Alice group epoch remained {current_epoch} after 50+ message burst", sc_epoch2)
+        if not state or state[0] != 2 or state[1] < 1:
+            self.log_step("50-Message Auto-Rekey Triggered", "FAIL", "Sender did not commit the first epoch 2 message", sc_epoch2)
             return
-
-        # Wait until Alice's Epoch 2 rotation and trigger message (TX >= 1) settle before sending the verification message
-        if not self.args.dry_run:
-            settle_deadline = time.time() + 6.0
-            while time.time() < settle_deadline:
-                cur_after_rot = self.alice.get_group_epoch_and_tx()
-                if cur_after_rot and cur_after_rot[0] >= 2 and cur_after_rot[1] >= 1:
-                    break
-                self.sleep(0.5)
-
-        # Allow GroupKeySync REKEY control frames (0x06) to settle and send an explicit Epoch 2 check message
+        self.log_step("50-Message Auto-Rekey Triggered", "PASS", "Alice rotated at the 50-message boundary and committed an epoch 2 send", sc_epoch2)
         self.sleep(2.5 if not self.args.real_dht else 5.0)
-        self.alice.click_element(test_tag="chat_sync_chip", capture_on_fail=False, auto_scroll=False)
-        pre_send_tx = 0
-        if not self.args.dry_run:
-            cur_pre_send = self.alice.get_group_epoch_and_tx()
-            if cur_pre_send:
-                pre_send_tx = cur_pre_send[1]
+        self.sync_if_allowed(self.alice, auto_scroll=False)
+        pre_send_tx = state[1]
         post_rekey_msg = f"Epoch2_AutoRekey_Verified_{len(participants) + 1}N"
         self.alice.click_element(test_tag="chat_message_input", auto_scroll=False)
         self.alice.type_text(post_rekey_msg)
@@ -4154,30 +4132,22 @@ class MultiEmulatorOrchestrator:
         self.alice.click_element(test_tag="chat_send_button", content_desc="Send", auto_scroll=False)
         self.alice.close_keyboard()
         if not self.args.dry_run:
-            post_tx_deadline = time.time() + 15.0
-            retapped_send = False
-            cur_post_send = None
-            while time.time() < post_tx_deadline:
-                cur_post_send = self.alice.get_group_epoch_and_tx()
-                if cur_post_send and cur_post_send[0] >= 2 and cur_post_send[1] > pre_send_tx:
+            post_tx_deadline = time.monotonic() + 15.0
+            while time.monotonic() < post_tx_deadline:
+                current = self.alice.get_group_epoch_and_tx()
+                if current and current[0] == 2 and current[1] > pre_send_tx:
                     break
-                if not retapped_send and time.time() + 9.0 >= post_tx_deadline:
-                    pass
-                elif not retapped_send:
-                    retapped_send = True
-                    sb = self.alice.find_node(test_tag="chat_send_button", content_desc="Send")
-                    if sb:
-                        self.alice.click_element(test_tag="chat_send_button", content_desc="Send", capture_on_fail=False, auto_scroll=False)
-                        self.alice.close_keyboard()
                 self.sleep(1.0)
-            if cur_post_send:
-                print(f"[Alice] Post-rekey state after sending verification message: Epoch {cur_post_send[0]}, TX: {cur_post_send[1]}", flush=True)
-        self.alice.click_element(test_tag="chat_sync_chip", capture_on_fail=False, auto_scroll=False)
+            else:
+                self.log_step("Post-Rekey Send", "FAIL", "No sender counter advance for the verification message")
+                return
+        self.sync_if_allowed(self.alice, auto_scroll=False)
         self.sleep(2.5 if not self.args.real_dht else 6.0)
 
         # Verify every participant ingests Epoch 2 REKEY and decrypts Alice's post-rekey message
         rekey_timeout = 80 if not self.args.real_dht else 140
-        alice_tick = lambda: self.alice.click_element(test_tag="chat_sync_chip", capture_on_fail=False, auto_scroll=False)
+        manual = not getattr(self.args, "no_manual_sync", False)
+        alice_tick = (lambda: self.sync_if_allowed(self.alice, auto_scroll=False)) if manual else None
         for dev in participants:
             if not self._ensure_device_in_group_chat(dev, group_name):
                 self.log_step(f"{dev.name} Post-Rekey Decryption", "FAIL", f"{dev.name} not in group")
@@ -4187,7 +4157,7 @@ class MultiEmulatorOrchestrator:
             received_epoch2 = dev.wait_for_element(
                 text=post_rekey_msg,
                 timeout=rekey_timeout,
-                sync_chip_tag="chat_sync_chip",
+                sync_chip_tag="chat_sync_chip" if manual else None,
                 on_tick=alice_tick
             )
             sc_dev_epoch2 = dev.screencap(f"11_{dev.name.lower()}_post_rekey_epoch2")

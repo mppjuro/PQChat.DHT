@@ -1,6 +1,7 @@
 name: "Tier 2: Nightly Emulated DHT & Byzantine E2E"
 
 on:
+  workflow_call: {}
   schedule:
     - cron: "0 22 * * *"
   workflow_dispatch:
@@ -541,6 +542,7 @@ jobs:
       - name: Download All Nightly Telemetry Artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
+          pattern: tier2-*
           path: build/nightly_downloaded
 
       - name: Generate Aggregated Thesis Charts & Report

@@ -74,6 +74,25 @@ class EvidenceTests(unittest.TestCase):
         self.assertGreaterEqual(duration, 700)
         orch.bob.click_element.assert_called_once_with(test_tag="settings_pin_setup_button", auto_scroll=False)
 
+    def test_extended_runs_require_a_green_tier1_and_explicit_main_push(self):
+        workflows = Path(".github/workflows")
+        jobs = yaml.safe_load((workflows / "commit_tests.yml").read_text())["jobs"]
+        prerequisites = {key for key in jobs if not key.startswith("extended-")}
+        for name, tier in (("nightly", 2), ("performance", 5)):
+            job = jobs[f"extended-{name}"]
+            self.assertEqual(set(job["needs"]), prerequisites)
+            self.assertEqual(job["if"], "github.event_name == 'push' && github.ref == 'refs/heads/main' "
+                             f"&& contains(github.event.head_commit.message, '[tier{tier}]')")
+            self.assertEqual(job["uses"], f"./.github/workflows/{name}.yml")
+            self.assertNotIn("secrets", job)
+            workflow = yaml.safe_load((workflows / f"{name}.yml").read_text())
+            events = workflow.get("on", workflow.get(True))
+            self.assertEqual(events["workflow_call"], {})
+            self.assertIn("schedule", events)
+            self.assertIn("workflow_dispatch", events)
+        self.assertIn("github.event_name == 'workflow_dispatch' && inputs.physical",
+                      workflow["jobs"]["phone"]["if"])
+
     def test_matrix_requires_all_android_versions_and_four_party_delivery(self):
         jobs = yaml.safe_load(Path(".github/workflows/nightly.yml").read_text())["jobs"]
         matrix = jobs["android-api-matrix-e2e"]["strategy"]["matrix"]
