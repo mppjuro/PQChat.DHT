@@ -69,6 +69,8 @@ androidComponents {
     }
 }
 
+val tier5 = providers.gradleProperty("tier5").orNull == "true"
+
 android {
     namespace = "org.pqchat.dht"
     compileSdk {
@@ -84,7 +86,7 @@ android {
         versionCode = providers.gradleProperty("releaseVersionCode").map(String::toInt).getOrElse(1)
         versionName = providers.gradleProperty("releaseVersionName").getOrElse("1.0.0")
 
-        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        testInstrumentationRunner = if (tier5) "org.pqchat.dht.performance.IsolatedRunner" else "androidx.test.runner.AndroidJUnitRunner"
         testInstrumentationRunnerArguments["timeout_msec"] = "120000"
         val exactResearchMetrics = providers.gradleProperty("pqchatExactResearchMetrics").orNull == "true"
         buildConfigField("boolean", "EXACT_RESEARCH_METRICS", exactResearchMetrics.toString())
@@ -122,6 +124,7 @@ android {
     buildTypes {
         debug {
             enableUnitTestCoverage = true
+            if (tier5) applicationIdSuffix = ".tier5"
         }
         release {
             signingConfig = signingConfigs.findByName("officialRelease")
@@ -181,6 +184,10 @@ android {
     sourceSets {
         getByName("test") {
             java.directories.add("src/test/java")
+            kotlin.directories.add("src/performance/java")
+        }
+        if (tier5) {
+            getByName("androidTest").kotlin.directories.addAll(listOf("src/performance/java", "src/tier5/java"))
         }
     }
 

@@ -1,0 +1,139 @@
+name: "Tier 5: Android delivery and resource measurements"
+
+on:
+  schedule:
+    - cron: "15 9 * * 1"
+  workflow_dispatch:
+    inputs:
+      physical:
+        description: "Also measure on a dedicated, unplugged Android lab phone"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tier5-android
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-build-env
+        with:
+          setup-python: "false"
+      - name: Verify the loopback transport and build isolated APKs
+        run: |
+          ./gradlew testDebugUnitTest --tests '*DeliveryWorkloadTest' -DrunSlowTests=true -DrunRealDhtTests=false
+          ./gradlew -Ptier5=true assembleDebug assembleDebugAndroidTest
+          mkdir -p build/perf-apks
+          cp app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk build/perf-apks/
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tier5-test-apks
+          path: build/perf-apks/
+          if-no-files-found: error
+          retention-days: 2
+
+  emulator:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    strategy:
+      max-parallel: 1
+      fail-fast: false
+      matrix:
+        coding: ["off", "2of3", "3of5"]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: tier5-test-apks
+          path: lab
+      - uses: ./.github/actions/setup-android-sdk
+        with:
+          api-level: "35"
+          nodes: "1"
+      - uses: ./.github/actions/launch-emulators
+        with:
+          nodes: "1"
+      - name: Collect paired Android workload trials
+        env:
+          ANDROID_SERIAL: emulator-5554
+        run: |
+          adb install -t lab/app-debug.apk
+          adb install -t lab/app-debug-androidTest.apk
+          python3 scripts/tier5.py emulator --coding "${{ matrix.coding }}"
+      - uses: ./.github/actions/stop-emulators
+        if: always()
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: tier5-shard-${{ matrix.coding }}
+          path: build/tier5/*.jsonl
+          if-no-files-found: error
+
+  report:
+    needs: emulator
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: tier5-shard-*
+          merge-multiple: true
+          path: build/tier5
+      - run: |
+          python3 scripts/tier5.py emulator
+          cat build/tier5/emulator.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tier5-emulator
+          path: build/tier5/
+          if-no-files-found: error
+
+  phone:
+    needs: build
+    if: github.ref == 'refs/heads/main' && (inputs.physical || (github.event_name == 'schedule' && vars.TIER5_PHONE == 'true'))
+    runs-on: [self-hosted, linux, pqchat-android-lab]
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: tier5-test-apks
+          path: lab
+      - name: Run the identical matrix with physical battery counters
+        run: |
+          set -euo pipefail
+          test -n "${ANDROID_SERIAL:-}"
+          test -z "$(adb shell pm path org.pqchat.dht.tier5)"
+          test -z "$(adb shell pm path org.pqchat.dht.tier5.test)"
+          adb install -t lab/app-debug.apk
+          trap 'adb uninstall org.pqchat.dht.tier5' EXIT
+          adb install -t lab/app-debug-androidTest.apk
+          trap 'adb uninstall org.pqchat.dht.tier5.test; adb uninstall org.pqchat.dht.tier5' EXIT
+          for coding in off 2of3 3of5; do
+            python3 scripts/tier5.py physical --coding "$coding"
+          done
+          python3 scripts/tier5.py physical
+          cat build/tier5/physical.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: tier5-physical
+          path: build/tier5/
+          if-no-files-found: error
