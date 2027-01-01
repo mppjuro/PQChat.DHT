@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import os
+import re
 from pathlib import Path
 import tempfile
 import unittest
@@ -188,3 +189,14 @@ class ThesisTests(unittest.TestCase):
         self.assertIn(r"\toprule", path.with_suffix(".tex").read_text())
         self.assertTrue(path.with_suffix(".pdf").read_bytes().startswith(b"%PDF-"))
         self.assertTrue(path.with_suffix(".png").read_bytes().startswith(b"\x89PNG"))
+
+    def test_comparison_cites_existing_bibliography_entries(self):
+        docs = Path("docs")
+        tex = (docs / "comparative_analysis.tex").read_text(encoding="utf-8")
+        bib = (docs / "thesis_sources.bib").read_text(encoding="utf-8")
+        keys = re.findall(r"^@\w+\{(\w+),", bib, re.MULTILINE)
+        self.assertEqual(len(keys), len(set(keys)))
+        self.assertTrue({"nist203", "nist204", "bep5", "bep44", "trilemma", "loopix", "umkRules"} <= set(keys))
+        cited = {key for group in re.findall(r"\\cite\{([^}]+)\}", tex) for key in group.split(",")}
+        self.assertFalse(cited - set(keys))
+        self.assertTrue({"pqSource", "signalAndroid", "briarNetwork", "simplexSource", "sessionSource"} <= cited)

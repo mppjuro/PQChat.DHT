@@ -253,7 +253,8 @@ def collect(root: Path, out: Path) -> None:
     write_json(out / "proverif.json", report)
     collect_campaign(runs["campaign"], out)
 
-    for name in ("architecture.md", "message_flows.md", "thesis_statistical_results.tex"):
+    for name in ("architecture.md", "message_flows.md", "thesis_statistical_results.tex", "thesis_sources.bib",
+                 "comparative_analysis.tex", "COMPARATIVE_ANALYSIS.md", "THESIS_CONTRIBUTIONS.md"):
         shutil.copyfile(root / "docs" / name, out / name)
     shutil.copyfile(root / "scripts/thesis_report.py", out / "reproduce.py")
     (out / "requirements.txt").write_text("".join(

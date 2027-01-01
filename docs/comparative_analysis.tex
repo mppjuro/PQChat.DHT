@@ -1,0 +1,48 @@
+% Preamble: \usepackage{booktabs,tabularx,array} and \usepackage[hyphens]{url}
+% Include with \input{comparative_analysis.tex}. Use the accompanying thesis_sources.bib.
+\begin{table}[htbp]
+\centering
+\small
+\setlength{\tabcolsep}{3pt}
+\renewcommand{\arraystretch}{1.2}
+\caption{Private messaging on Android, 2 January 2027.}
+\label{tab:pqchat-android-comparison}
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{.17\linewidth}*{3}{>{\raggedright\arraybackslash}X}@{}}
+\toprule
+Client and license & Identity, infrastructure and offline storage & Key agreement, metadata and groups & Energy and delivery evidence \\
+\midrule
+PQChat.DHT\newline GPL v3
+& Local invitation. Mainline DHT or libp2p. Retention and refresh determine availability.
+& ML-KEM-512 with X25519. Padded slots, optional Tor and group sender epochs.
+& Loopback trials on Android emulators. No physical battery results from that run.\newline\cite{pqSource,pqEvidence}\\
+\addlinespace
+Signal\newline AGPL v3
+& Service queues per device. Phone signup or optional paid Android beta login without a number.\newline\cite{signalRegistration,signalBeta,signalDelivery}
+& PQXDH and Triple Ratchet. Sealed Sender and private groups.\newline\cite{signalPQ,signalSender,signalGroups}
+& Background restrictions can delay receipt. No matched battery trace.\newline\cite{signalAndroid,signalPower}\\
+\addlinespace
+Briar\newline GPL v3 or later
+& Local account. Direct Wi-Fi, Bluetooth or Tor. Mailbox enables asynchronous delivery.\newline\cite{briarNetwork,briarUser}
+& Tor for internet links. Threaded private groups. PQ deployment unverified in these guides.
+& Power policy limits internet availability. Android battery use is a documented concern.\newline\cite{briarLicense,briarPower}\\
+\addlinespace
+SimpleX\newline Chat\newline AGPL v3
+& No global user ID. Selectable relays temporarily hold encrypted messages.\newline\cite{simplexSource,simplexRelay}
+& PQ ratchet for direct chats. Per-connection queues. Group fan-out by member.\newline\cite{simplexPQ,simplexKEM,simplexGroups}
+& Always-on service or periodic checks trade energy against detection delay.\newline\cite{simplexPower}\\
+\addlinespace
+Session\newline GPL v3
+& Account ID without a phone or email. Replicated storage on a swarm.\newline\cite{sessionSource,sessionId,sessionNetwork}
+& Onion requests and encrypted groups. The specification lists PQ support as planned.\newline\cite{sessionProtocol}
+& Background polling or FCM notifications. No matched energy or latency trace.\newline\cite{sessionPower}\\
+\bottomrule
+\end{tabularx}
+
+\smallskip
+\begin{minipage}{\linewidth}
+\footnotesize
+PQ denotes post-quantum support for the named operation. The comparison makes no claim of
+system-wide quantum resistance. Only the PQChat.DHT row includes a project experiment.
+The available evidence cannot establish a cross-client performance ranking.
+\end{minipage}
+\end{table}
