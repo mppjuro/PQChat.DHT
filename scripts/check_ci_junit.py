@@ -104,6 +104,7 @@ if __name__ == "__main__":
     parser.add_argument("root", type=Path)
     args = parser.parse_args()
     if args.tier == "tier1":
-        require(args.root / "tier1-junit-smoke", "TEST-*.JazzerFuzzTest.xml", {"JazzerFuzzTest": SMOKE})
+        # download-artifact places a single matching artifact directly under path.
+        require(args.root, "TEST-*.JazzerFuzzTest.xml", {"JazzerFuzzTest": SMOKE})
     else:
         check_nightly(args.root)

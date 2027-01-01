@@ -1,5 +1,7 @@
 """Regression coverage for the CI evidence gate and offline process restart."""
 
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -16,6 +18,12 @@ class EvidenceTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
+
+    def test_single_artifact_extracted_into_download_root(self):
+        path = self.root / "TEST-org.pqchat.dht.dht.fuzz.JazzerFuzzTest.xml"
+        cases = "".join(f'<testcase classname="JazzerFuzzTest" name="{name}"/>' for name in gate.SMOKE)
+        path.write_text(f'<testsuite tests="5">{cases}</testsuite>')
+        subprocess.run([sys.executable, "-m", "scripts.check_ci_junit", "tier1", str(self.root)], check=True)
 
     def test_require_named_cases_in_the_right_class(self):
         expected = {"Suite": {"one"}}

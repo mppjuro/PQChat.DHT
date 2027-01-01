@@ -279,6 +279,16 @@ jobs:
           with-tor: "true"
           output-dir: "build/local-dht-stack"
 
+      # API 26 denies CHANGE_WIFI_STATE to the shell user. Only the disposable
+      # receiver emulator needs privileged adbd. The app keeps its normal UID.
+      - name: Enable network controls on the API 26 receiver emulator
+        if: matrix.api_level == '26'
+        timeout-minutes: 2
+        run: |
+          adb -s emulator-5556 root
+          adb -s emulator-5556 wait-for-device
+          test "$(adb -s emulator-5556 shell id -u | tr -d '\r')" = 0
+
       - name: Run Emulated-DHT Physical UI E2E + Monkey Fuzzing + Doze (API ${{ matrix.api_level }})
         timeout-minutes: 45
         run: |
@@ -301,6 +311,7 @@ jobs:
             --output-dir "build/e2e-api-${{ matrix.api_level }}"
 
       - name: Collect instrumentation and E2E JUnit
+        if: always()
         uses: actions/upload-artifact@v7
         with:
           name: tier2-junit-api-${{ matrix.api_level }}
@@ -437,6 +448,7 @@ jobs:
             --output-dir "build/e2e-${{ matrix.mode }}"
 
       - name: Collect multi-emulator JUnit
+        if: always()
         uses: actions/upload-artifact@v7
         with:
           name: tier2-junit-${{ matrix.mode }}
