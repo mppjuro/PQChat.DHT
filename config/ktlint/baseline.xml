@@ -1996,7 +1996,6 @@
         <error line="122" column="1" severity="error" message="Unexpected indentation (12) (should be 16)" source="standard:indent" />
         <error line="123" column="1" severity="error" message="Unexpected indentation (12) (should be 16)" source="standard:indent" />
         <error line="714" column="58" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
-        <error line="1011" column="47" severity="error" message="Missing { ... }" source="standard:multiline-if-else" />
     </file>
     <file name="src/main/java/org/pqchat/dht/ui/screens/SettingsScreen.kt">
         <error line="3" column="1" severity="error" message="Imports must be ordered in lexicographic order without any empty lines in-between" source="standard:import-ordering" />

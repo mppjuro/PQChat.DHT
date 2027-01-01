@@ -1010,24 +1010,26 @@ fun HandshakeScreen(
                     }
                 },
                 dismissButton = {
-                    if (restoredPeer == null) OutlinedButton(
-                        onClick = {
-                            val targetId = completedState.contactId
-                            viewModel.confirmHandshakeWithoutVerification(targetId)
-                            contactName = ""
-                            qrBase64Input = ""
-                            onSuccess(targetId)
-                        },
-                        colors = ButtonDefaults.outlinedButtonColors(
-                            contentColor = AmberWarning
-                        ),
-                        border = BorderStroke(1.dp, AmberWarning.copy(alpha = 0.6f)),
-                        shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("handshake_confirm_unverified_button")
-                    ) {
-                        Text("Continue without verification", fontWeight = FontWeight.Normal)
+                    if (restoredPeer == null) {
+                        OutlinedButton(
+                            onClick = {
+                                val targetId = completedState.contactId
+                                viewModel.confirmHandshakeWithoutVerification(targetId)
+                                contactName = ""
+                                qrBase64Input = ""
+                                onSuccess(targetId)
+                            },
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                contentColor = AmberWarning
+                            ),
+                            border = BorderStroke(1.dp, AmberWarning.copy(alpha = 0.6f)),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("handshake_confirm_unverified_button")
+                        ) {
+                            Text("Continue without verification", fontWeight = FontWeight.Normal)
+                        }
                     }
                 },
                 containerColor = DarkSurface
