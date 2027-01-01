@@ -20,9 +20,9 @@ All telemetry data, CSV files, and charts maintain a strict distinction between 
 
 | Network Environment | Source | Trials | Success Rate | PUT p50 | PUT p90 | PUT p99 | GET p50 | GET p90 | GET p99 | TOTAL p50 | TOTAL p90 | TOTAL p99 | Avg. Retransmissions |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Wi-Fi (Stable)** | **MEASURED** | 100 | **74.0%** | 1236.0 ms | 1243.0 ms | 4031.7 ms | 6124.0 ms | 6742.6 ms | 6953.8 ms | **7154.5 ms** | 8109.6 ms | 8659.3 ms | 0.00 |
-| **Mobile LTE** | **MEASURED** | 100 | **75.0%** | 898.0 ms | 1246.0 ms | 4034.1 ms | 5330.0 ms | 6682.2 ms | 6950.0 ms | **6573.0 ms** | 7823.4 ms | 9512.0 ms | 0.00 |
-| **Restrictive NAT/CGNAT** | **MEASURED** | 100 | **73.0%** | 477.0 ms | 1120.4 ms | 1205.8 ms | 6000.0 ms | 6864.0 ms | 7090.0 ms | **6420.0 ms** | 7656.0 ms | 8151.5 ms | 0.27 |
+| **Profile K=8 / 3s (Wi-Fi cfg, no tc netem)** | **MEASURED** | 100 | **74.0%** | 1236.0 ms | 1243.0 ms | 4031.7 ms | 6124.0 ms | 6742.6 ms | 6953.8 ms | **7154.5 ms** | 8109.6 ms | 8659.3 ms | 0.00 |
+| **Profile K=16 / 4.5s (LTE cfg, no tc netem)** | **MEASURED** | 100 | **75.0%** | 898.0 ms | 1246.0 ms | 4034.1 ms | 5330.0 ms | 6682.2 ms | 6950.0 ms | **6573.0 ms** | 7823.4 ms | 9512.0 ms | 0.00 |
+| **Profile K=16 / 5s (NAT cfg, no tc netem)** | **MEASURED** | 100 | **73.0%** | 477.0 ms | 1120.4 ms | 1205.8 ms | 6000.0 ms | 6864.0 ms | 7090.0 ms | **6420.0 ms** | 7656.0 ms | 8151.5 ms | 0.27 |
 
 ### 1.2. Data Retention across 1–24h Horizons (Measurement Status)
 
@@ -92,12 +92,12 @@ The table gives the sample counts for the model and live Mainline DHT measuremen
 
 | Network Environment (Profile) | Data Source | Trials | Delivery Success Rate | Retransmissions (Average) | Total RTT $p_{50}$ (Median) | Total RTT $p_{90}$ | Total RTT $p_{99}$ (Tail) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Stable Wi-Fi** | SIMULATED | 1000 | **100.0%** | 0.03 | **56.1 ms** | 70.8 ms | 457.9 ms |
-| **Stable Wi-Fi** | **MEASURED** | 100 | **74.0%** | 0.00 | **7154.5 ms** | 8109.6 ms | 8659.3 ms |
-| **Mobile LTE** | SIMULATED | 1000 | **99.9%** | 0.07 | **156.7 ms** | 438.4 ms | 759.3 ms |
-| **Mobile LTE** | **MEASURED** | 100 | **75.0%** | 0.00 | **6573.0 ms** | 7823.4 ms | 9512.0 ms |
-| **Restrictive NAT / CGNAT** | SIMULATED | 1000 | **97.8%** | 0.16 | **313.1 ms** | 766.9 ms | 1200.0 ms |
-| **Restrictive NAT / CGNAT** | **MEASURED** | 100 | **73.0%** | 0.27 | **6420.0 ms** | 7656.0 ms | 8151.5 ms |
+| **Profile K=8 / 3s (no tc netem)** | SIMULATED | 1000 | **100.0%** | 0.03 | **56.1 ms** | 70.8 ms | 457.9 ms |
+| **Profile K=8 / 3s (no tc netem)** | **MEASURED** | 100 | **74.0%** | 0.00 | **7154.5 ms** | 8109.6 ms | 8659.3 ms |
+| **Profile K=16 / 4.5s (no tc netem)** | SIMULATED | 1000 | **99.9%** | 0.07 | **156.7 ms** | 438.4 ms | 759.3 ms |
+| **Profile K=16 / 4.5s (no tc netem)** | **MEASURED** | 100 | **75.0%** | 0.00 | **6573.0 ms** | 7823.4 ms | 9512.0 ms |
+| **Profile K=16 / 5s (no tc netem)** | SIMULATED | 1000 | **97.8%** | 0.16 | **313.1 ms** | 766.9 ms | 1200.0 ms |
+| **Profile K=16 / 5s (no tc netem)** | **MEASURED** | 100 | **73.0%** | 0.27 | **6420.0 ms** | 7656.0 ms | 8151.5 ms |
 
 ### Latency Distribution and Model Comparison Takeaways:
 1. **Single-Hop UDP vs Full Kademlia Routing:** In the simulation model (evaluating link and radio modem delay), median latency ranges from 56–313 ms. In the live public Mainline DHT (MEASURED), median loopback latency is 6420–7154 ms. This gap reflects multi-hop Kademlia lookup routing, acquiring BEP 44 write tokens from a quorum of $K$ nodes, and wide-area KRPC packet propagation. Note that CI profile runs adjust `replicationK` and `getTimeout` on a single runner without kernel `tc netem` shaping.

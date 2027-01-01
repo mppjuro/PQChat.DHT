@@ -1,0 +1,27 @@
+name: Thesis reproducibility
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch: {}
+
+permissions: {}
+
+jobs:
+  verify-documents:
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-build-env
+        with:
+          cache-gradle: "false"
+          pip-requirements: "scripts/requirements-research.txt tools/threat_sim/requirements.txt"
+      - name: Verify measured Markdown tables and the full generated LaTeX chapter
+        run: python3 scripts/check_thesis_artifacts.py

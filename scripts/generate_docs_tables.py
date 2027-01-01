@@ -88,7 +88,8 @@ def compute_ci95(values: List[float]) -> Tuple[float, float]:
 
 
 def generate_dht_retention_tables(
-    repo_root: str, update_file: bool = True, measured_csv_path: Optional[str] = None
+    repo_root: str, update_file: bool = True, measured_csv_path: Optional[str] = None,
+    output_markdown_path: Optional[str] = None,
 ) -> str:
     """Parses measured loopback CSV telemetry and optionally injects retention tables into docs/dht_retention_report.md."""
     csv_path = measured_csv_path
@@ -96,7 +97,7 @@ def generate_dht_retention_tables(
         csv_path = os.path.join(repo_root, "docs", "measurements", "loopback_all.csv")
         if not os.path.isfile(csv_path):
             csv_path = os.path.join(repo_root, "docs", "metrics_dht_loopback_measured.csv")
-    md_path = os.path.join(repo_root, "docs", "dht_retention_report.md")
+    md_path = output_markdown_path or os.path.join(repo_root, "docs", "dht_retention_report.md")
 
     if not os.path.isfile(csv_path):
         print(f"[WARN] Measured loopback CSV missing: {csv_path}")
@@ -229,6 +230,8 @@ def generate_dht_retention_tables(
             r"(### 1\.1\. Latency and Delivery Success Results Table \(MEASURED\)\s*\n\n)(?:\|.*?\n)+",
             re.MULTILINE
         )
+        if len(sec1_pattern.findall(content)) != 1:
+            raise ValueError(f"Expected one sec1 block in {md_path}")
         content = sec1_pattern.sub(lambda match: match[1] + sec1_table_text + "\n", content)
 
         # Replace Section 4 Table
@@ -236,6 +239,8 @@ def generate_dht_retention_tables(
             r"(^## 4\. Latency and Delivery Success (?:Measurement )?Results: SIMULATED vs MEASURED\s*\n\n[^\n]+\n\n)(?:\|.*?\n)+",
             re.MULTILINE
         )
+        if len(sec4_pattern.findall(content)) != 1:
+            raise ValueError(f"Expected one sec4 block in {md_path}")
         content = sec4_pattern.sub(lambda match: match[1] + sec4_table_text + "\n", content)
 
         # Update Reference Measurement Timestamp dynamically from measured CSV epochs
@@ -279,6 +284,8 @@ def generate_dht_retention_tables(
                 r"(### Latency Distribution and Model Comparison Takeaways:\s*\n)(?:[1-3]\. .*\n)+",
                 re.MULTILINE,
             )
+            if len(takeaways_pattern.findall(content)) != 1:
+                raise ValueError(f"Expected one takeaways block in {md_path}")
             content = takeaways_pattern.sub(lambda match: match[1] + takeaways_text + "\n", content)
 
             panel_a_line = (
@@ -301,12 +308,14 @@ def generate_dht_retention_tables(
     return sec1_table_text
 
 
-def generate_threat_model_tables(repo_root: str, update_file: bool = True) -> str:
+def generate_threat_model_tables(
+    repo_root: str, update_file: bool = True, output_markdown_path: Optional[str] = None,
+) -> str:
     """Aggregates measured testbed correlation CSV metrics and optionally updates docs/threat_model.md."""
     csv_path = os.path.join(repo_root, "docs", "measurements", "metrics_testbed_correlation.csv")
     if not os.path.isfile(csv_path):
         csv_path = os.path.join(repo_root, "docs", "metrics_testbed_correlation.csv")
-    md_path = os.path.join(repo_root, "docs", "threat_model.md")
+    md_path = output_markdown_path or os.path.join(repo_root, "docs", "threat_model.md")
 
     if not os.path.isfile(csv_path):
         print(f"[WARN] Testbed correlation CSV missing: {csv_path}")
@@ -334,16 +343,16 @@ def generate_threat_model_tables(repo_root: str, update_file: bool = True) -> st
     scenario_order = [
         ("BASELINE", "**Baseline (No Defense)**", "100.0%", "Confirmed"),
         ("JITTER", "**+ Polling Jitter (±30%)**", "98.4%", "Confirmed"),
-        ("0PUT_SYNTHETIC", "**+ Decoy GETs (Synthetic 0-PUT)**", "98.4% (filtered out)", "Confirmed"),
+        ("0PUT_SYNTHETIC", "**+ Decoy GETs (Synthetic 0-PUT)**", "98.4% (filtered)", "Confirmed"),
         ("DELAYED_PUT", "**+ Delayed PUT & Populated Decoys**", "14.8%", "Confirmed"),
         ("FULL_DEFENSE", "**Full Defense (+ Poisson 1/480s)**", "**5.2%**", "Confirmed"),
         ("STORING_NODE_NO_DEFENSE", "**Storing Node (No Defense)**", "100.0%", "Confirmed"),
         ("STORING_NODE_FULL_DEFENSE", "**Storing Node (Full Defense)**", "**12.0%**", "Confirmed"),
-        ("VPN_FULL_DEFENSE", "**Full Defense + VPN / Tor**", "**4.0% (Random $1/N$)**", "Confirmed (IP does not expose client)")
+        ("VPN_FULL_DEFENSE", "**Full Defense + VPN / Tor**", "**4.0% (Random $1/N$)**", "Confirmed (IP does not reveal client)")
     ]
 
     table_lines = [
-        "| Defense Posture / Scenario | Top-1 Accuracy [SIMULATED] | Top-1 Accuracy [MEASURED] | Shannon Entropy [MEASURED] | Empirical Candidate Set Size | Validation Status |",
+        "| Defense Posture / Scenario | Top-1 Accuracy [SIMULATED] | Top-1 Accuracy [MEASURED] | Shannon Entropy [MEASURED] | Real Candidate Set Size | Validation Status |",
         "| :--- | :---: | :---: | :---: | :---: | :---: |"
     ]
 
@@ -351,6 +360,10 @@ def generate_threat_model_tables(repo_root: str, update_file: bool = True) -> st
         data = posture_data.get(p_key)
         if data and data["top1"]:
             mean_acc, ci_acc = compute_ci95(data["top1"])
+            # A large observed difference must not silently become a confirmation on refresh.
+            if p_key in {"DELAYED_PUT", "FULL_DEFENSE", "STORING_NODE_FULL_DEFENSE"}:
+                if mean_acc * 100 - ci_acc * 100 > float(sim_acc.strip("*%")):
+                    status = "Diverged (Simulator Optimistic)"
             mean_ent, ci_ent = compute_ci95(data["entropy"])
             mean_cand = _mean(data["candidates"])
 
@@ -358,7 +371,7 @@ def generate_threat_model_tables(repo_root: str, update_file: bool = True) -> st
             if p_key == "BASELINE":
                 acc_str = f"{mean_acc*100:.1f}%"
             elif p_key == "0PUT_SYNTHETIC":
-                acc_str = f"{mean_acc*100:.1f}% (filtered out)"
+                acc_str = f"{mean_acc*100:.1f}% (filtered)"
             elif p_key == "VPN_FULL_DEFENSE":
                 acc_str = f"**{mean_acc*100:.1f}% (Random $1/N$)**"
             elif mean_acc < 0.20:
@@ -384,9 +397,11 @@ def generate_threat_model_tables(repo_root: str, update_file: bool = True) -> st
             content = f.read()
 
         table_pattern = re.compile(
-            r"(#### B\. Results Comparison: Probabilistic Simulator vs Real Traffic Testbed\s*\n\n)(?:\|.*?\n)+",
+            r"(#### B\. Results? Comparison: Probabilistic Simulator vs Real[- ]Traffic Testbed\s*\n\n)(?:\|.*?\n)+",
             re.MULTILINE
         )
+        if len(table_pattern.findall(content)) != 1:
+            raise ValueError(f"Expected one table block in {md_path}")
         content = table_pattern.sub(lambda match: match[1] + table_text + "\n", content)
 
         with open(md_path, "w", encoding="utf-8") as f:
