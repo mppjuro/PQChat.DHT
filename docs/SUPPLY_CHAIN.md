@@ -30,6 +30,36 @@ Compose plugin supported by the extractor. Normal builds and tests use the proje
 Review the override when upgrading CodeQL. The Python analysis also checks the SARIF results
 for wildcard socket bindings and cleartext storage before the job can pass.
 
+## Thesis reproducibility
+
+On pushes to main and on pull requests, CI regenerates the statistical LaTeX chapter,
+the loopback tables and derived summaries in the retention report, and the measured
+testbed comparison in the threat model. The generator rejects missing or duplicate
+table anchors. Run `python scripts/check_thesis_artifacts.py` from the checkout.
+To review a change in the data, run it again with `--refresh` and inspect the diff.
+Use the generated macros and tables for quantitative claims. Unmarked prose, hand-written
+tables outside these sections and external thesis sources require separate review.
+
+After the release and the research campaign are complete, run **Thesis reproducibility**
+on main with the successful Actions run IDs for Tier 1, Tier 2, ProVerif, Tier 3 and
+campaign finalization. Use the same ID for the first two if Tier 1 invoked the full nightly
+matrix. Code tests, formal verification and the signed APK must share the selected SHA.
+Only a completed Tier 4 archive can come from an earlier revision. Its separate commit
+and source run are preserved in the manifest. The collector reads no live campaign branch
+and never starts, stops or finalizes a campaign.
+
+The manual job checks archive digests, the release checksum and APK signature, JUnit
+coverage of the planned scenarios, the formal summary and the QR and SAS pixel masks.
+It emits one `thesis-reproducibility-bundle` with a versioned manifest, synthetic
+emulator images, architecture diagrams, test summaries and cohort statistics.
+It excludes logcat, JUnit output text, raw campaign files, peer addresses and study
+identifiers. The manifest maps each output to its producer and checksum. Treat a
+download from a different source as untrusted. From the extracted trusted directory,
+run `python -m pip install -r requirements.txt && python reproduce.py` to regenerate
+the PDF, PNG and LaTeX results without network measurements or participant data.
+Threshold availability and verified delivery are separate outcomes. Results are
+grouped by environment and transport. A missing E2E rate is reported as unavailable.
+
 ## Release path
 
 1. A main-only job runs lint and tests, generates the test receiver and builds the unsigned

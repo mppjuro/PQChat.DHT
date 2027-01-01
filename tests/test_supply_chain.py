@@ -40,6 +40,10 @@ def test_explicit_job_privileges_and_pr_isolation():
                 assert permissions == {"contents": "write"}
             elif name == "attest-release":
                 assert permissions == {"id-token": "write", "attestations": "write"}
+            elif name == "thesis-bundle":
+                assert path.name == "thesis_artifacts.yml"
+                assert permissions == {"contents": "read", "actions": "read"}
+                assert job["if"] == "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'"
             elif name == "codeql":
                 assert "github.event_name != 'pull_request'" in job["if"]
                 assert permissions == {"contents": "read", "security-events": "write"}

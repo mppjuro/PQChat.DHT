@@ -79,6 +79,27 @@ jobs:
             grep -q 'failures="0"' "$xml" && grep -q 'errors="0"' "$xml"
           done
 
+      - name: Record exact JVM test toolchain
+        run: |
+          python3 - <<'PY'
+          import json, platform, re, subprocess
+          from pathlib import Path
+          java = subprocess.check_output(["java", "-XshowSettings:properties", "-version"],
+                                         stderr=subprocess.STDOUT, text=True)
+          gradle = subprocess.check_output(["./gradlew", "--version"], text=True)
+          versions = {
+              "jdk": re.search(r"java\.runtime\.version = (\S+)", java)[1],
+              "gradle": re.search(r"^Gradle (\S+)", gradle, re.M)[1],
+              "python": platform.python_version(),
+          }
+          Path("toolchain.json").write_text(json.dumps(versions), encoding="utf-8")
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: tier1-toolchain
+          path: toolchain.json
+          if-no-files-found: error
+
       - name: Summarize JaCoCo Coverage to Step Summary
         run: |
           mkdir -p build

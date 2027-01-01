@@ -7,6 +7,7 @@ import shutil
 import sys
 import tempfile
 
+#: Project root containing the versioned documents and input data.
 ROOT = Path(__file__).resolve().parents[1]
 if __package__ in (None, ""):
     sys.path.insert(0, str(ROOT))
@@ -60,5 +61,11 @@ def verify_outputs(docs: Path, generated: list[Path], refresh: bool = False) -> 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--refresh", action="store_true", help="Update tracked generated tables for review")
-    check_documents(ROOT, parser.parse_args().refresh)
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--refresh", action="store_true", help="Update tracked generated tables for review")
+    modes.add_argument("--bundle", type=Path, help="Build a new verified directory from GitHub Actions inputs")
+    args = parser.parse_args()
+    check_documents(ROOT, args.refresh)
+    if args.bundle:
+        from scripts.thesis_bundle import collect
+        collect(ROOT, args.bundle)

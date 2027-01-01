@@ -5,7 +5,28 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      tier1:
+        description: Successful commit tests run ID for main
+        type: string
+        required: true
+      tier2:
+        description: Successful nightly run ID or extended commit tests run ID
+        type: string
+        required: true
+      formal:
+        description: Successful formal verification run ID for the same SHA
+        type: string
+        required: true
+      release:
+        description: Successful signed Tier 3 release run ID for the same SHA
+        type: string
+        required: true
+      campaign:
+        description: Completed Tier 4 finalization run ID (may use an earlier SHA)
+        type: string
+        required: true
 
 permissions: {}
 
@@ -23,5 +44,45 @@ jobs:
         with:
           cache-gradle: "false"
           pip-requirements: "scripts/requirements-research.txt tools/threat_sim/requirements.txt"
+      - name: Exercise offline figure and booktabs reproduction
+        run: python3 -m unittest tests.test_thesis_artifacts.ThesisTests.test_analysis_rebuilds_without_source_traces
       - name: Verify measured Markdown tables and the full generated LaTeX chapter
         run: python3 scripts/check_thesis_artifacts.py
+
+  thesis-bundle:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    needs: verify-documents
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-build-env
+        with:
+          cache-gradle: "false"
+          pip-requirements: "scripts/requirements-research.txt tools/threat_sim/requirements.txt tools/requirements-e2e.txt"
+      - name: Install release signature verifier
+        run: |
+          if [ ! -x "$ANDROID_HOME/build-tools/36.0.0/apksigner" ]; then
+            (yes 2>/dev/null || true) | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;36.0.0"
+          fi
+      - name: Collect verified evidence and reproduce the aggregate figures
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TIER1_RUN: ${{ inputs.tier1 }}
+          TIER2_RUN: ${{ inputs.tier2 }}
+          FORMAL_RUN: ${{ inputs.formal }}
+          RELEASE_RUN: ${{ inputs.release }}
+          CAMPAIGN_RUN: ${{ inputs.campaign }}
+        run: python3 scripts/check_thesis_artifacts.py --bundle build/thesis-reproducibility-bundle
+      - name: Publish only the validated directory
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: thesis-reproducibility-bundle
+          path: build/thesis-reproducibility-bundle/
+          if-no-files-found: error
+          retention-days: 90
