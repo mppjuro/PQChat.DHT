@@ -360,6 +360,48 @@ object WholeRecordCoding {
      */
     data class Publication(val success: Boolean, val directDeliveryConfirmed: Boolean = false)
 
+    /** Publishes immutable shard bytes at their authenticated sequence, including on retries. */
+    internal suspend fun publishShard(
+        dht: DhtClient,
+        shard: WriteShard,
+        skipLocalStore: Boolean = true,
+        packetType: TransportPacketType = TransportPacketType.SMALL_TEXT
+    ): Publication {
+        val pair = Ed25519Engine.generateKeyPairFromSeed(shard.signingSeed)
+        return try {
+            val signature = Ed25519Engine.sign(
+                shard.signingSeed, Bencode.encodeBep44SignData(shard.value, shard.seq, null)
+            )
+            // A seed-based Mainline PUT can advance the outer BEP-44 sequence.
+            // That would invalidate the authenticated inner shard header.
+            if (dht is DualStackDhtClient) {
+                val result = dht.putMutablePreSignedForPacketType(
+                    target = shard.target,
+                    v = shard.value,
+                    seq = shard.seq,
+                    pk = pair.publicKey,
+                    sig = signature,
+                    skipLocalStore = skipLocalStore,
+                    packetType = packetType
+                )
+                Publication(result.success, result.success && result.usedDirectLibp2p)
+            } else {
+                Publication(
+                    dht.putMutablePreSigned(
+                        target = shard.target,
+                        v = shard.value,
+                        seq = shard.seq,
+                        pk = pair.publicKey,
+                        sig = signature,
+                        skipLocalStore = skipLocalStore
+                    )
+                )
+            }
+        } finally {
+            pair.seed.fill(0)
+        }
+    }
+
     /** Publishes one round. The caller budgets each physical shard attempt. */
     suspend fun put(
         dht: DhtClient,
@@ -407,7 +449,7 @@ object WholeRecordCoding {
                 val results = shards.map { shard ->
                     async {
                         try {
-                            write(shard.target, shard.value, shard.seq, shard.signingSeed)
+                            publishShard(dht, shard, skipLocalStore, packetType)
                         } catch (error: CancellationException) {
                             throw error
                         } catch (_: Exception) {

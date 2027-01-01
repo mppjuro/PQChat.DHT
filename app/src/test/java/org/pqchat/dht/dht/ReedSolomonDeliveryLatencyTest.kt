@@ -133,6 +133,60 @@ class ReedSolomonDeliveryLatencyTest {
         }
     }
 
+    @Test
+    fun signedShardRefreshPreservesAuthenticatedSequenceOnUdpDht() = runBlocking {
+        val previousLocalMode = DhtLeafNode.isLocalTestbedMode
+        val previousLoopbackMode = DhtLeafNode.isTestLoopbackMode
+        DhtLeafNode.isLocalTestbedMode = true
+        DhtLeafNode.isTestLoopbackMode = false
+        val sender = DhtLeafNode(port = 0, autoBootstrap = false)
+        val receiver = DhtLeafNode(port = 0, autoBootstrap = false)
+        val storage = DhtLeafNode(port = 0, autoBootstrap = false)
+        val seed = CryptoUtils.secureRandomBytes(32)
+        val keyPair = org.pqchat.dht.crypto.Ed25519Engine.generateKeyPairFromSeed(seed)
+        val target = org.pqchat.dht.crypto.Ed25519Engine.computeTarget(keyPair.publicKey)
+        keyPair.seed.fill(0)
+        val frame = CryptoUtils.secureRandomBytes(BinaryFrameCodec.MAX_FRAME_PAYLOAD_BYTES)
+        val seq = DhtClient.DEFAULT_MUTABLE_SEQ
+        try {
+            val storageAddress = InetSocketAddress("127.0.0.1", storage.initSocket().localPort)
+            storage.start()
+            for (endpoint in listOf(sender, receiver)) {
+                endpoint.initSocket()
+                endpoint.start()
+                endpoint.addPeer(storage.myNodeId, storageAddress)
+            }
+            val shards = WholeRecordCoding.encode(frame, target, seed, seq, 2, 3)
+            try {
+                repeat(2) {
+                    for (shard in shards) {
+                        assertTrue(WholeRecordCoding.publishShard(sender, shard).success)
+                        val stored = checkNotNull(storage.localMutableStore[CryptoUtils.toHex(shard.target)])
+                        assertEquals(seq, stored.seq)
+                        assertTrue(shard.value.contentEquals(stored.v))
+                    }
+                }
+                val record = checkNotNull(
+                    WholeRecordCoding.get(receiver, target, seed, true, 2_000, maxMissingProbesBeforeHit = 2)
+                )
+                assertEquals(seq, record.seq)
+                assertEquals(2, record.dataShards)
+                assertEquals(3, record.totalShards)
+                assertTrue(frame.contentEquals(record.v))
+            } finally {
+                shards.forEach { it.close() }
+            }
+        } finally {
+            seed.fill(0)
+            frame.fill(0)
+            sender.stop()
+            receiver.stop()
+            storage.stop()
+            DhtLeafNode.isLocalTestbedMode = previousLocalMode
+            DhtLeafNode.isTestLoopbackMode = previousLoopbackMode
+        }
+    }
+
     private suspend fun deliver(
         sender: DhtClient,
         receiver: DhtClient,
@@ -170,7 +224,7 @@ class ReedSolomonDeliveryLatencyTest {
                         val accepted = coroutineScope {
                             shards.map { shard ->
                                 async {
-                                    sender.putMutable(shard.target, shard.value, shard.seq, sk = shard.signingSeed, skipLocalStore = true)
+                                    WholeRecordCoding.publishShard(sender, shard).success
                                 }
                             }.awaitAll().count { it }
                         }

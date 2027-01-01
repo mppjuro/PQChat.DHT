@@ -351,16 +351,25 @@ class PoissonTrafficGenerator(
                         )
                     }
                     val first = encoded.first()
+                    // Shard zero must use the same fixed-sequence signature path as all aliases.
+                    val pair = Ed25519Engine.generateKeyPairFromSeed(first.signingSeed)
+                    val sig = try {
+                        Ed25519Engine.sign(first.signingSeed, Bencode.encodeBep44SignData(first.value, first.seq, null))
+                    } finally {
+                        pair.seed.fill(0)
+                    }
                     OutboundPoissonFrame(
                         target = first.target,
                         payload = first.value,
                         seq = first.seq,
                         salt = null,
-                        sk = first.signingSeed.copyOf(),
+                        sk = ByteArray(0),
                         skipLocalStore = true,
                         seqNum = pendingAck.seqNum,
                         contactId = pendingAck.contactId,
                         isCoverAck = true,
+                        preSignedPublicKey = pair.publicKey,
+                        preSignedSig = sig,
                         packetClass = PacketClass.BACKGROUND_COVER
                     )
                 } finally {
