@@ -4,7 +4,7 @@
 import os
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -13,6 +13,31 @@ from tools import e2e_emulator_orchestrator as e2e
 
 class TestE2eOrchestratorAndWorkflows(unittest.TestCase):
     """Validates strict required assertions, JUnit XML, anonymized screenshots, and CI workflow syntax."""
+
+    def test_live_core_requires_standalone_receipt_before_reply_and_rekey(self):
+        for receipt_after in (110, 301):
+            with self.subTest(receipt_after=receipt_after), tempfile.TemporaryDirectory() as tmpdir:
+                args = e2e.parse_args(["--real-dht", "--live-phase", "core", "--dry-run", "--output-dir", tmpdir])
+                orch = e2e.MultiEmulatorOrchestrator(args)
+                orch.args.dry_run = False
+                orch.alice, orch.bob = Mock(), Mock()
+                elapsed = [0.0]
+                orch.sleep = lambda seconds: elapsed.__setitem__(0, elapsed[0] + seconds)
+                orch.log_step = Mock()
+                orch.record_thesis_screenshot = Mock()
+                orch.alice.check_sender_cover_ack_state.side_effect = lambda: elapsed[0] >= receipt_after + 10
+                orch.alice.find_node.side_effect = lambda text: text == "TX: 2  RX: 2"
+                with patch.object(e2e.time, "monotonic", side_effect=lambda: elapsed[0]):
+                    orch._phase_2_direct_messaging_and_rekey()
+                results = {c.args[0]: c.args[1] for c in orch.log_step.call_args_list}
+                if receipt_after == 110:
+                    self.assertEqual(results["Sender Cover-ACK State"], "PASS")
+                    self.assertEqual(results["ML-KEM-512 Rekey"], "PASS")
+                    orch.bob.type_text.assert_called_once()
+                else:
+                    self.assertEqual(results["Sender Cover-ACK State"], "FAIL")
+                    orch.bob.type_text.assert_not_called()
+                    self.assertNotIn("ML-KEM-512 Rekey", results)
 
     def test_production_profile_dry_run_passes_and_emits_junit_xml(self):
         with tempfile.TemporaryDirectory() as tmpdir:

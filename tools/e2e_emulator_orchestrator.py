@@ -3109,6 +3109,20 @@ class MultiEmulatorOrchestrator:
             dev.allow_artifact_screenshots = True
         return True
 
+    def _wait_for_sender_receipt(self, timeout: int) -> bool:
+        """Observe the sender before any reply, without continuously retriggering live lookups."""
+        deadline = time.monotonic() + timeout
+        next_sync = 0.0
+        while time.monotonic() < deadline:
+            if self.alice.check_sender_cover_ack_state():
+                return True
+            if not self.args.no_manual_sync and time.monotonic() >= next_sync:
+                self.sync_if_allowed(self.bob)
+                self.sync_if_allowed(self.alice)
+                next_sync = time.monotonic() + (18.0 if self.args.real_dht else 2.0)
+            self.sleep(2.0)
+        return False
+
     def _phase_2_direct_messaging_and_rekey(self):
         """Verify bidirectional direct messaging, Cover-ACK state, and ML-KEM-512 rekey between Alice and Bob."""
         print("\n--- PHASE 2: ALICE <-> BOB DIRECT MESSAGING & ML-KEM-512 REKEY ---", flush=True)
@@ -3139,7 +3153,10 @@ class MultiEmulatorOrchestrator:
         self.sleep(1.0)
         self.bob.screencap("02_bob_direct_chat")
 
-        dm_timeout = 150 if self.args.real_dht else (75 if self.args.nodes >= 3 else 45)
+        # Observe several complete public DHT lookup rounds, including transient misses.
+        # The signed core phase must see each receipt before initiating the next exchange.
+        live_core = self.args.real_dht and self.args.live_phase == "core"
+        dm_timeout = 300 if live_core else (150 if self.args.real_dht else (75 if self.args.nodes >= 3 else 45))
         send_settle = 8.0 if self.args.real_dht else 2.0
 
         # Turn 1: Alice sends direct message to Bob
@@ -3166,24 +3183,20 @@ class MultiEmulatorOrchestrator:
         else:
             self.log_step("Alice -> Bob Direct Message", "FAIL", f"Bob did not receive '{direct_msg}' within {dm_timeout}s", sc_bob_rcv)
 
-        # Verify real Cover-ACK state on sender (Alice) after Bob's receipt
+            if live_core:
+                return
+
+        # A reply may carry a cumulative ACK. Require the standalone receipt first.
         if getattr(self.args, "verify_cover_ack", True):
-            cover_ack_timeout = 90 if no_sync else 65
-            cover_ack_start = time.time()
-            cover_ack_ok = bool(self.args.dry_run)
-            while not cover_ack_ok and (time.time() - cover_ack_start) < cover_ack_timeout:
-                if not no_sync:
-                    self.sync_if_allowed(self.bob)
-                    self.sync_if_allowed(self.alice)
-                if self.alice.check_sender_cover_ack_state():
-                    cover_ack_ok = True
-                    break
-                self.sleep(2.0)
+            cover_ack_timeout = 300 if live_core else (90 if no_sync else 65)
+            cover_ack_ok = self._wait_for_sender_receipt(cover_ack_timeout)
             sc_cover_ack = self.alice.screencap("02_alice_cover_ack_state")
             if cover_ack_ok:
                 self.log_step("Sender Cover-ACK State", "PASS", "Confirmed real Cover-ACK delivered state on sender (Alice)", sc_cover_ack)
             else:
                 self.log_step("Sender Cover-ACK State", "FAIL", f"Sender (Alice) did not observe Cover-ACK delivered state within {cover_ack_timeout}s", sc_cover_ack)
+                if live_core:
+                    return
 
         # Turn 2: Bob replies to Alice
         direct_ack = "Hello_Alice_Direct_ACK_PQC"
@@ -3207,6 +3220,8 @@ class MultiEmulatorOrchestrator:
             self.log_step("Bob -> Alice Direct ACK", "PASS", f"Alice received '{direct_ack}' via DHT", sc_alice_ack)
         else:
             self.log_step("Bob -> Alice Direct ACK", "FAIL", f"Alice did not receive '{direct_ack}' within {dm_timeout}s", sc_alice_ack)
+            if live_core:
+                return
 
         if self.args.basic:
             if rcv_ok and ack_ok:
@@ -3224,10 +3239,10 @@ class MultiEmulatorOrchestrator:
         self.sleep(2.0 if not self.args.real_dht else 4.0)
 
         if rekey_clicked:
-            rekey_sync_timeout = 75 if self.args.real_dht else 35
-            rekey_start = time.time()
+            rekey_sync_timeout = 300 if live_core else (75 if self.args.real_dht else 35)
+            rekey_start = time.monotonic()
             rekey_synced = bool(self.args.dry_run)
-            while not rekey_synced and (time.time() - rekey_start) < rekey_sync_timeout:
+            while not rekey_synced and (time.monotonic() - rekey_start) < rekey_sync_timeout:
                 bob_ready = bool(self.bob.find_node(text="TX: 2  RX: 2"))
                 if not bob_ready:
                     print("[Bob] Triggering DHT sync for rekey offer processing...", flush=True)
@@ -3255,6 +3270,8 @@ class MultiEmulatorOrchestrator:
             sc_rekey_done = self.alice.screencap("03_alice_rekey_completed")
             if rekey_synced:
                 self.log_step("ML-KEM-512 Rekey", "PASS", "PQC Rekey offer dispatched and processed over DHT", sc_rekey_done)
+            elif live_core:
+                self.log_step("ML-KEM-512 Rekey", "FAIL", f"Both devices did not confirm rekey within {rekey_sync_timeout}s", sc_rekey_done)
             else:
                 self.log_step("ML-KEM-512 Rekey", "WARN", "PQC Rekey dispatched; proceeding after sync timeout", sc_rekey_done)
         else:
