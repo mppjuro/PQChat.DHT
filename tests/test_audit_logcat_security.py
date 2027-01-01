@@ -117,6 +117,30 @@ class AuditLogcatSecurityTest(unittest.TestCase):
             findings = auditor.audit_files([log_file])
             self.assertEqual(findings, [])
 
+    def test_only_complete_contacts_boot_receiver_disk_stacks_are_exempt(self):
+        prefix = "01-01 07:27:16.988  1628  1628 D StrictMode: "
+        report = prefix + "StrictMode policy violation; ~duration=90 ms: android.os.strictmode.DiskReadViolation\n"
+        frame = prefix + "at com.android.providers.contacts.ContactsUpgradeReceiver.onReceive(ContactsUpgradeReceiver.java:55)\n"
+        end = prefix + "at com.android.internal.os.ZygoteInit.main(ZygoteInit.java:971)\n"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "logcat.txt"
+            path.write_text(report + frame + end + report.replace("DiskRead", "DiskWrite") + frame + end)
+            self.assertEqual(auditor.audit_files([path]), [])
+            for invalid in (
+                frame, frame.replace("1628", "1700") + end, frame.replace(".988", ".989") + end,
+                frame.replace("contacts.", "contacts.spoof.") + end,
+                frame + prefix + "at org.pqchat.dht.App.start(App.kt:1)\n" + end,
+            ):
+                with self.subTest(stack=invalid):
+                    path.write_text(report + invalid)
+                    self.assertEqual(auditor.audit_files([path])[0].category, "STRICT_MODE_VIOLATION")
+            without_tid = (report + frame + end).replace(" 1628  1628 D StrictMode:", "D/StrictMode( 1628):")
+            path.write_text(without_tid)
+            self.assertEqual(auditor.audit_files([path])[0].category, "STRICT_MODE_VIOLATION")
+            self.assertIn("logcat -d -v threadtime", Path(".github/actions/audit-logcat/action.yml").read_text())
+            path.write_text(report + frame + end)
+            self.assertTrue(auditor.audit_files([path], ["ContactsUpgradeReceiver"]))
+
     def test_still_flags_other_pid_or_pqchat_strictmode_violations(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             log_file = Path(tmpdir) / "single_avd_logcat.txt"

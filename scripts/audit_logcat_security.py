@@ -70,6 +70,12 @@ STRICT_MODE_RE = re.compile(
 THREADTIME_HEADER_RE = re.compile(
     r"^(?:\d{4}-)?(\d{2}-\d{2})\s+(\d{2}):(\d{2}):(\d{2})\.(\d{3})\s+(\d+)\s+(\d+)\s+[VDIWEF]\s+StrictMode:\s+"
 )
+#: AOSP Contacts boot receiver may read its preferences during a device-wide capture.
+CONTACTS_DISK_RE = re.compile(r"android\.os\.strictmode\.Disk(?:Read|Write)Violation$")
+#: Only this exact system receiver is eligible for the disk-access exception.
+CONTACTS_RECEIVER_RE = re.compile(
+    r"at com\.android\.providers\.contacts\.ContactsUpgradeReceiver\.onReceive\(ContactsUpgradeReceiver\.java:\d+\)$"
+)
 #: Narrow exemption for Android's built-in Contacts provider SQLite cursor leak during finalization.
 SYSTEM_CONTACTS_STRICTMODE_RE = re.compile(
     r"android\.os\.strictmode\.SqliteObjectLeakedViolation:.*database\s*=\s*/data/user(?:_de)?/\d+/com\.android\.providers\.contacts/"
@@ -218,11 +224,28 @@ def audit_files(
     for path in files:
         label = path.as_posix()
         exempt_contacts_finalizer: Dict[Tuple[str, str], int] = {}
+        pending_disk: Optional[AuditFinding] = None
+        disk_key = None
+        receiver = False
         with path.open("r", encoding="utf-8", errors="replace") as handle:
             for idx, line in enumerate(handle, start=1):
                 line_findings = scan_line(line, label, idx, probes)
-                if any(f.category == "STRICT_MODE_VIOLATION" for f in line_findings) and "org.pqchat.dht" not in line:
-                    tt = _parse_threadtime_strictmode_key(line)
+                tt = _parse_threadtime_strictmode_key(line)
+                if pending_disk and tt == disk_key:
+                    # Fail closed on truncated, mixed or application stacks. Remove only
+                    # the original disk finding, leaving all leak checks intact.
+                    if "org.pqchat.dht" in line or "at " not in line or idx - pending_disk.line_number > 64:
+                        pending_disk = None
+                    elif CONTACTS_RECEIVER_RE.search(line):
+                        receiver = True
+                    elif "at com.android.internal.os.ZygoteInit.main(" in line:
+                        if receiver:
+                            findings.remove(pending_disk)
+                        pending_disk = None
+                strict = next((f for f in line_findings if f.category == "STRICT_MODE_VIOLATION"), None)
+                if strict and "org.pqchat.dht" not in line:
+                    if tt and tt[0] == tt[1] and CONTACTS_DISK_RE.search(line):
+                        pending_disk, disk_key, receiver = strict, tt, False
                     if SYSTEM_CONTACTS_STRICTMODE_RE.search(line):
                         if tt is not None:
                             exempt_contacts_finalizer[(tt[0], tt[1])] = tt[2]
