@@ -622,8 +622,26 @@ class ResearchTelemetryManagerTest {
     }
 
     @Test
-    fun `test traffic shaping metrics, Kolmogorov-Smirnov test and Shannon entropy`() = runBlocking {
+    fun `remote entropy of repeated identical targets is zero under any session salt`() {
         settingsManager.setAnonymousStatsEnabled(true)
+        val manager = ResearchTelemetryManager(settingsManager = settingsManager, dhtClient = mockDhtClient, baseDir = tempDir)
+        try {
+            repeat(10) {
+                manager.recordPacketEvent(role = PacketRole.FIRST_SEND, target = ByteArray(20) { 42 })
+            }
+            val stats = manager.computeTrafficShapingStats()
+            assertEquals(10, stats.realMsgCount)
+            assertEquals(1, stats.uniqueTargetPrefixesCount)
+            assertEquals(0.0, stats.targetEntropyBits, 0.0)
+        } finally {
+            manager.stop()
+        }
+    }
+
+    @Test
+    fun `test traffic shaping metrics, Kolmogorov-Smirnov test and Shannon entropy`() = runBlocking {
+        // The local histogram bins the chosen first bytes directly. Remote salted digests can share a bin.
+        settingsManager.setLocalResearchEnabled(true)
         val manager = ResearchTelemetryManager(
             settingsManager = settingsManager,
             dhtClient = mockDhtClient,
@@ -660,10 +678,10 @@ class ResearchTelemetryManagerTest {
         assertEquals(20.0, stats.tombstonePercent, 0.01)
         assertEquals(20.0, stats.blindRepublishPercent, 0.01)
 
-        // Shannon entropy: 10 distinct prefixes uniformly distributed -> H(X) = log2(10) ~ 3.32 bits
-        assertTrue("Shannon entropy bits should be positive", stats.targetEntropyBits > 3.0)
-        assertTrue("Shannon entropy bits must not exceed theoretical 8.0 bits", stats.targetEntropyBits <= 8.0)
-        assertTrue("Entropy normalized uniformity must be between 0 and 100", stats.targetEntropyNormalized in 0.0..100.0)
+        val expectedBits = kotlin.math.log2(10.0)
+        assertEquals(10, stats.uniqueTargetPrefixesCount)
+        assertEquals(expectedBits, stats.targetEntropyBits, 1e-10)
+        assertEquals(expectedBits / 8.0 * 100.0, stats.targetEntropyNormalized, 1e-10)
 
         // KS test D statistic
         assertTrue("Kolmogorov-Smirnov D statistic must be non-negative", stats.kolmogorovSmirnovD >= 0.0)
