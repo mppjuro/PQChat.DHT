@@ -14,32 +14,29 @@ on:
           - "2"
           - "3"
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
   group: tier2-nightly-sequential
   cancel-in-progress: false
 
-env:
-  FIREBASE_PROJECT_ID: ${{ secrets.FIREBASE_PROJECT_ID }}
-  FIREBASE_APP_ID: ${{ secrets.FIREBASE_APP_ID }}
-  FIREBASE_API_KEY: ${{ secrets.FIREBASE_API_KEY }}
-
 jobs:
   slow-chaos-and-byzantine-jvm:
+    permissions:
+      contents: read
     name: "Slow, Chaos, Tor & Byzantine Loopback JVM Suites"
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Set up build environment
         uses: ./.github/actions/setup-build-env
         with:
           pip-requirements: "scripts/requirements-ci.txt scripts/requirements-research.txt"
-          google-services-json-base64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
 
       - name: Run Slow Repository, Statistical, Tor & Measurement Tests
         env:
@@ -61,14 +58,14 @@ jobs:
             --tests "org.pqchat.dht.network.transport.*" --console=plain
 
       - name: Preserve the JVM results before individual fuzz runs
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: tier2-junit-jvm
           path: app/build/test-results/testDebugUnitTest/*.xml
           if-no-files-found: error
 
       - name: Restore Jazzer Fuzz Corpus Cache
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: app/.cifuzz-corpus
           key: jazzer-corpus-${{ runner.os }}-${{ hashFiles('app/src/test/java/org/pqchat/dht/dht/fuzz/**') }}
@@ -132,7 +129,7 @@ jobs:
 
       - name: Upload Nightly JVM & Chaos Reports
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: tier2-nightly-jvm-reports
           path: |
@@ -143,6 +140,8 @@ jobs:
           if-no-files-found: ignore
 
   emulated-byzantine-dht-testbed:
+    permissions:
+      contents: read
     name: "Local Emulated BEP-44 + libp2p Byzantine DHT Testbed"
     needs: [slow-chaos-and-byzantine-jvm]
     if: always() && !cancelled()
@@ -150,7 +149,9 @@ jobs:
     timeout-minutes: 40
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Set up Python & Build Environment
         uses: ./.github/actions/setup-build-env
@@ -196,7 +197,7 @@ jobs:
 
       - name: Upload Byzantine Harness & Testbed Artifacts
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: tier2-byzantine-testbed-reports
           path: |
@@ -209,6 +210,8 @@ jobs:
           if-no-files-found: ignore
 
   android-api-matrix-e2e:
+    permissions:
+      contents: read
     name: "Emulated DHT E2E + UI Fuzzing (API ${{ matrix.api_level }})"
     needs: [emulated-byzantine-dht-testbed]
     if: always() && !cancelled()
@@ -221,13 +224,14 @@ jobs:
         api_level: [ "26", "29", "33", "35", "36" ]
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Set up Build Environment
         uses: ./.github/actions/setup-build-env
         with:
           pip-requirements: "scripts/requirements-ci.txt tools/requirements-e2e.txt"
-          google-services-json-base64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
 
       - name: Build Debug & AndroidTest APKs
         run: |
@@ -312,7 +316,7 @@ jobs:
 
       - name: Collect instrumentation and E2E JUnit
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: tier2-junit-api-${{ matrix.api_level }}
           path: |
@@ -340,7 +344,7 @@ jobs:
 
       - name: Upload API Matrix E2E Artifacts
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: tier2-e2e-api-${{ matrix.api_level }}
           path: |
@@ -350,6 +354,8 @@ jobs:
           if-no-files-found: ignore
 
   multi-emulator-byzantine-scenarios:
+    permissions:
+      contents: read
     name: "Multi-Emulator E2E — ${{ matrix.label }}"
     needs: [android-api-matrix-e2e]
     if: always() && !cancelled()
@@ -394,13 +400,14 @@ jobs:
             extra_args: "--no-fast-mode --no-manual-sync --verify-network-loss --verify-doze-delivery"
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Set up Build Environment
         uses: ./.github/actions/setup-build-env
         with:
           pip-requirements: "scripts/requirements-ci.txt tools/requirements-e2e.txt"
-          google-services-json-base64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
 
       - name: Build Debug APK
         run: |
@@ -449,7 +456,7 @@ jobs:
 
       - name: Collect multi-emulator JUnit
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: tier2-junit-${{ matrix.mode }}
           path: build/e2e-${{ matrix.mode }}/junit-e2e.xml
@@ -493,7 +500,7 @@ jobs:
 
       - name: Upload Scenario Artifacts & UI Screenshots
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: tier2-${{ matrix.mode }}-artifacts
           path: |
@@ -503,6 +510,8 @@ jobs:
           if-no-files-found: ignore
 
   verify-nightly-results:
+    permissions:
+      contents: read
     needs: [slow-chaos-and-byzantine-jvm, emulated-byzantine-dht-testbed, android-api-matrix-e2e, multi-emulator-byzantine-scenarios]
     if: always() && !cancelled()
     uses: ./.github/workflows/check_junit.yml
@@ -510,6 +519,8 @@ jobs:
       tier: tier2
 
   generate-thesis-artifacts:
+    permissions:
+      contents: read
     name: "Aggregate Nightly Emulated Telemetry & Summary"
     runs-on: ubuntu-latest
     needs: [slow-chaos-and-byzantine-jvm, emulated-byzantine-dht-testbed, android-api-matrix-e2e, multi-emulator-byzantine-scenarios, verify-nightly-results]
@@ -517,7 +528,9 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Set up Python Environment
         uses: ./.github/actions/setup-build-env
@@ -526,7 +539,7 @@ jobs:
           pip-requirements: "scripts/requirements-research.txt tools/threat_sim/requirements.txt"
 
       - name: Download All Nightly Telemetry Artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: build/nightly_downloaded
 
@@ -552,7 +565,7 @@ jobs:
 
       - name: Upload Nightly Thesis Bundle
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: tier2-master-thesis-bundle
           path: build/thesis_bundle/

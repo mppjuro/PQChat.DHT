@@ -232,6 +232,8 @@ class AdaptivePollingStateMachineTest {
     @Test(timeout = 5000)
     fun testRapidTransitionsExecuteWithoutDelaysOrBlocking() {
         val m = manager!!
+        // Measure state transitions independently of the host security provider's jitter sampling cost.
+        m.random = java.util.Random(714L)
         repeat(10) {
             m.onChatOpened("warmup_$it")
             m.onAppMinimized()

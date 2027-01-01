@@ -44,37 +44,11 @@ updates:
 
   # --- PYTHON (Root project, scripts, and tools) ---
   - package-ecosystem: "pip"
-    directory: "/"
-    schedule:
-      interval: "daily"
-    open-pull-requests-limit: 5
-    reviewers:
-      - "mppjuro"
-    commit-message:
-      prefix: "build(deps)"
-
-  - package-ecosystem: "pip"
-    directory: "/scripts"
-    schedule:
-      interval: "daily"
-    open-pull-requests-limit: 5
-    reviewers:
-      - "mppjuro"
-    commit-message:
-      prefix: "build(deps)"
-
-  - package-ecosystem: "pip"
-    directory: "/tools"
-    schedule:
-      interval: "daily"
-    open-pull-requests-limit: 5
-    reviewers:
-      - "mppjuro"
-    commit-message:
-      prefix: "build(deps)"
-
-  - package-ecosystem: "pip"
-    directory: "/tools/threat_sim"
+    directories:
+      - "/"
+      - "/scripts"
+      - "/tools"
+      - "/tools/threat_sim"
     schedule:
       interval: "daily"
     open-pull-requests-limit: 5

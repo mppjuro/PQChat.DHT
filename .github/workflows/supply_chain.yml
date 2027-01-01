@@ -1,0 +1,76 @@
+name: Supply chain and CodeQL
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  schedule:
+    - cron: "37 5 * * 2"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  dependency-review:
+    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5
+        with:
+          fail-on-severity: moderate
+
+  codeql:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    name: CodeQL (${{ matrix.language }})
+    permissions:
+      contents: read
+      security-events: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - language: java-kotlin
+            build: manual
+          - language: go
+            build: manual
+          - language: python
+            build: none
+          - language: actions
+            build: none
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-build-env
+        if: matrix.language == 'java-kotlin'
+        with:
+          cache-gradle: "false"
+          setup-python: "false"
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        if: matrix.language == 'go'
+        with:
+          go-version-file: tools/libp2p_interop/go.mod
+          cache-dependency-path: tools/libp2p_interop/go.sum
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.build }}
+      - name: Trace Kotlin sources and Android dependencies
+        if: matrix.language == 'java-kotlin'
+        run: ./gradlew --no-build-cache --no-daemon --no-configuration-cache :app:assembleDebug -Pkotlin.compiler.execution.strategy=in-process
+      - name: Trace Go interop build
+        if: matrix.language == 'go'
+        working-directory: tools/libp2p_interop
+        run: go build -mod=readonly ./...
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
+        with:
+          category: "/language:${{ matrix.language }}"

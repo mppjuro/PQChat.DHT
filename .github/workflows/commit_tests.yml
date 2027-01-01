@@ -7,30 +7,26 @@ on:
     branches: [ "main" ]
   workflow_dispatch: {}
 
-permissions:
-  contents: read
-
-env:
-  FIREBASE_PROJECT_ID: ${{ secrets.FIREBASE_PROJECT_ID }}
-  FIREBASE_APP_ID: ${{ secrets.FIREBASE_APP_ID }}
-  FIREBASE_API_KEY: ${{ secrets.FIREBASE_API_KEY }}
+permissions: {}
 
 jobs:
   kotlin-unit-and-static:
+    permissions:
+      contents: read
     name: "Kotlin/JVM Unit Tests, Static Analysis & JaCoCo"
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Set up build environment
         uses: ./.github/actions/setup-build-env
         with:
           pip-requirements: "scripts/requirements-ci.txt scripts/requirements-research.txt"
-          google-services-json-base64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
 
       - name: Run Android Lint, Detekt & ktlint
         run: ./gradlew :app:lintDebug :app:detektCheck :app:ktlintCheck --console=plain
@@ -50,7 +46,7 @@ jobs:
             -DuseFakeDht=true -DrunRealDhtTests=false --console=plain
 
       - name: Publish deterministic Jazzer regression results
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: tier1-junit-smoke
           path: app/build/test-results/testDebugUnitTest/TEST-org.pqchat.dht.dht.fuzz.JazzerFuzzTest.xml
@@ -94,7 +90,7 @@ jobs:
 
       - name: Upload Unit Test, Coverage & Static Analysis Artifacts
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: tier1-kotlin-qa-and-coverage
           path: |
@@ -108,13 +104,16 @@ jobs:
           if-no-files-found: ignore
 
   python-and-formal-checks:
+    permissions:
+      contents: read
     name: "Python Test Suite, Formal Conformance & Hygiene"
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Set up Python environment
@@ -122,7 +121,6 @@ jobs:
         with:
           cache-gradle: "false"
           pip-requirements: "scripts/requirements-ci.txt scripts/requirements-research.txt tools/requirements-e2e.txt"
-          google-services-json-base64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
 
       - name: Run Full Python Test Suite (pytest)
         run: python3 -m pytest -v
@@ -160,24 +158,27 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   debug-apk-build:
+    permissions:
+      contents: read
     name: "Fast Debug APK Build"
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Set up build environment
         uses: ./.github/actions/setup-build-env
         with:
           setup-python: "false"
-          google-services-json-base64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
 
       - name: Build Debug & AndroidTest APKs
         run: ./gradlew assembleDebug assembleDebugAndroidTest --console=plain
 
       - name: Upload Debug APK
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: tier1-debug-apk
           path: |
@@ -185,6 +186,8 @@ jobs:
             app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
 
   verify-jazzer-smoke:
+    permissions:
+      contents: read
     needs: [kotlin-unit-and-static]
     uses: ./.github/workflows/check_junit.yml
     with:

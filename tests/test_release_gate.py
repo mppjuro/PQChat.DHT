@@ -6,11 +6,18 @@ import xml.etree.ElementTree as ET
 import zlib
 
 import pytest
-from PIL import Image
+from PIL import Image, UnidentifiedImageError
 
 from scripts.generate_live_release_report import build_live_release_report
 from tools.e2e_pairing_audit import pairing_payloads
 from tools.release_checks import PHASE_NODES, release_steps
+
+
+def test_pairing_decoder_rejects_non_png_even_with_png_extension(tmp_path):
+    path = tmp_path / "fake.png"
+    Image.new("RGB", (4, 4)).save(path, format="TIFF")
+    with pytest.raises(UnidentifiedImageError):
+        pairing_payloads(path)
 
 
 def test_private_png_invitation(tmp_path):

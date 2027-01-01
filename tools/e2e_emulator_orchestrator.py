@@ -1013,7 +1013,7 @@ logcat -c
         if redact_test_tag and bounds:
             try:
                 from PIL import Image, ImageDraw
-                with Image.open(io.BytesIO(raw)) as img:
+                with Image.open(io.BytesIO(raw), formats=("PNG",)) as img:
                     editable = img.convert("RGB")
                     draw = ImageDraw.Draw(editable)
                     x1, y1, x2, y2 = bounds
@@ -1068,7 +1068,7 @@ logcat -c
         )
         if result.returncode != 0:
             return False
-        with Image.open(io.BytesIO(result.stdout)) as screenshot:
+        with Image.open(io.BytesIO(result.stdout), formats=("PNG",)) as screenshot:
             qr = screenshot.crop(bounds).convert("RGB")
             ImageOps.expand(qr, border=16, fill="white").save(image_path)
         return True

@@ -10,8 +10,7 @@ on:
         type: boolean
         default: false
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
   group: tier5-android
@@ -19,10 +18,12 @@ concurrency:
 
 jobs:
   build:
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-build-env
@@ -34,7 +35,7 @@ jobs:
           ./gradlew -Ptier5=true assembleDebug assembleDebugAndroidTest
           mkdir -p build/perf-apks
           cp app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk build/perf-apks/
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: tier5-test-apks
           path: build/perf-apks/
@@ -42,6 +43,8 @@ jobs:
           retention-days: 2
 
   emulator:
+    permissions:
+      contents: read
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 100
@@ -51,10 +54,10 @@ jobs:
       matrix:
         coding: ["off", "2of3", "3of5"]
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: tier5-test-apks
           path: lab
@@ -74,7 +77,7 @@ jobs:
           python3 scripts/tier5.py emulator --coding "${{ matrix.coding }}"
       - uses: ./.github/actions/stop-emulators
         if: always()
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
           name: tier5-shard-${{ matrix.coding }}
@@ -82,14 +85,16 @@ jobs:
           if-no-files-found: error
 
   report:
+    permissions:
+      contents: read
     needs: emulator
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: tier5-shard-*
           merge-multiple: true
@@ -97,22 +102,24 @@ jobs:
       - run: |
           python3 scripts/tier5.py emulator
           cat build/tier5/emulator.md >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: tier5-emulator
           path: build/tier5/
           if-no-files-found: error
 
   phone:
+    permissions:
+      contents: read
     needs: build
     if: github.ref == 'refs/heads/main' && (inputs.physical || (github.event_name == 'schedule' && vars.TIER5_PHONE == 'true'))
     runs-on: [self-hosted, linux, pqchat-android-lab]
     timeout-minutes: 300
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: tier5-test-apks
           path: lab
@@ -131,7 +138,7 @@ jobs:
           done
           python3 scripts/tier5.py physical
           cat build/tier5/physical.md >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
           name: tier5-physical

@@ -1,0 +1,55 @@
+// Run with -I scripts/release_sbom.gradle :app:releaseSbom --no-configuration-cache.
+// Resolve the same runtime and native dependencies as the unsigned candidate.
+import groovy.json.JsonOutput
+import java.security.MessageDigest
+import java.util.zip.ZipFile
+import org.gradle.api.artifacts.component.ModuleComponentIdentifier
+
+gradle.projectsEvaluated {
+    def app = gradle.rootProject.project(':app')
+    app.tasks.register('releaseSbom') {
+        group = 'verification'
+        description = 'Record the Android release runtime components and packaged native files as CycloneDX.'
+        dependsOn ':app:assembleRelease'
+        doLast {
+            def components = new TreeMap()
+            ['releaseRuntimeClasspath', 'torExecutables'].each { name ->
+                def resolved = app.configurations.getByName(name).incoming.resolutionResult
+                resolved.allComponents.each { node ->
+                    def id = node.id
+                    if (id instanceof ModuleComponentIdentifier) {
+                        def purl = "pkg:maven/${id.group}/${id.module}@${id.version.replace('+', '%2B')}".toString()
+                        components[purl] = [type: 'library', group: id.group, name: id.module,
+                                            version: id.version, purl: purl, 'bom-ref': purl]
+                    }
+                }
+            }
+            if (!components) throw new GradleException('Release dependency graph is empty')
+            def apk = app.layout.buildDirectory.file('outputs/apk/release/app-release-unsigned.apk').get().asFile
+            def packaged = [] as Set
+            new ZipFile(apk).withCloseable { archive ->
+                archive.entries().each { entry ->
+                    if (entry.name.startsWith('lib/') && entry.name.endsWith('.so')) {
+                        def sha = MessageDigest.getInstance('SHA-256')
+                        archive.getInputStream(entry).withCloseable { input ->
+                            byte[] buffer = new byte[65536]
+                            int count
+                            while ((count = input.read(buffer)) != -1) sha.update(buffer, 0, count)
+                        }
+                        packaged.add(entry.name.tokenize('/').last())
+                        components[entry.name] = [type: 'file', name: entry.name, 'bom-ref': entry.name,
+                            hashes: [[alg: 'SHA-256', content: sha.digest().encodeHex().toString()]]]
+                    }
+                }
+            }
+            if (!packaged.containsAll(['libtor.so', 'liblyrebird.so'])) {
+                throw new GradleException('Missing packaged Tor executables')
+            }
+            def bom = [bomFormat: 'CycloneDX', specVersion: '1.6', version: 1,
+                metadata: [component: [type: 'application', name: 'org.pqchat.dht',
+                                       version: app.android.defaultConfig.versionName]],
+                components: components.values().toList()]
+            app.rootProject.file('release.cdx.json').text = JsonOutput.prettyPrint(JsonOutput.toJson(bom)) + '\n'
+        }
+    }
+}

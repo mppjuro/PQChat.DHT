@@ -51,6 +51,8 @@ All CI/CD workflows reuse shared composite actions under [`.github/actions/`](..
 | **Tier 5** [Android Performance](PERFORMANCE.md) | Weekly, manual | Paired loopback delivery trials on API 35, with optional physical Android energy measurements. Compare Strict Poisson rates, coding, polling and refresh policies. |
 | **Standing Checks:** [Formal Verification](../.github/workflows/formal_verification.yml), [libp2p Interop](../.github/workflows/libp2p_interop.yml), [Docs](../.github/workflows/docs.yml) | Path-filtered / PR / push | ProVerif symbolic proofs, Go libp2p transport interop, and Dokka + `pydoctor` API documentation builds. |
 
+See [release integrity](SUPPLY_CHAIN.md) for workflow permissions, dependency verification, isolated signing and attestation checks.
+
 ### JUnit evidence for Tiers 1 and 2
 
 Tier 1 runs Jazzer in JUnit regression mode during the JVM suite. Each of the five targets has

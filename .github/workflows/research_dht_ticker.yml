@@ -34,10 +34,7 @@ on:
         default: true
         type: boolean
 
-permissions:
-  actions: write
-  contents: write
-  pull-requests: write
+permissions: {}
 
 concurrency:
   # Isolated from research-dht-campaign-state so status/abort/finalize_now never
@@ -47,6 +44,9 @@ concurrency:
 
 jobs:
   preflight:
+    permissions:
+      contents: read
+    if: github.ref == 'refs/heads/main'
     name: "Check Campaign Schedule"
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -59,8 +59,9 @@ jobs:
     steps:
       - name: Shallow Checkout research-campaign-state
         id: state_checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           ref: research-campaign-state
           fetch-depth: 1
         continue-on-error: true
@@ -123,6 +124,10 @@ jobs:
           EOF
 
   execute-tick:
+    permissions:
+      actions: write
+      contents: write
+      pull-requests: write
     name: "Run DHT Sample & Republish Session"
     runs-on: ubuntu-latest
     needs: [preflight]
@@ -130,7 +135,7 @@ jobs:
     timeout-minutes: 345
     steps:
       - name: Checkout repository tools
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 1
 
@@ -445,7 +450,7 @@ jobs:
 
       - name: Upload Finalized 90-Day Research Campaign Artifacts
         if: steps.tick_exec.outputs.finalized == 'true'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: research-campaign-final-${{ steps.tick_exec.outputs.campaign_id }}
           retention-days: 90

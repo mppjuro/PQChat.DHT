@@ -490,6 +490,14 @@ dependencies {
 
     // Static Analysis CLI tools (AGP 9.x built-in Kotlin safe)
     add(detektCli.name, "io.gitlab.arturbosch.detekt:detekt-cli:1.23.8")
+    // Keep ktlint's runtime above the Logback 1.5.34 deserialization fixes.
+    constraints {
+        for (module in listOf("logback-classic", "logback-core")) {
+            add(ktlintCli.name, "ch.qos.logback:$module:1.5.38") {
+                because("GHSA-jhq6-gfmj-v8fx, GHSA-p47f-322f-whfh and GHSA-qqpg-mvqg-649v")
+            }
+        }
+    }
     add(ktlintCli.name, "com.pinterest.ktlint:ktlint-cli:1.8.0")
 }
 

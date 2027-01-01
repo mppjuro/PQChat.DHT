@@ -35,7 +35,7 @@ def pairing_payloads(image_path: Path) -> List[bytes]:
     from PIL import Image
 
     payloads = []
-    with Image.open(image_path) as image:
+    with Image.open(image_path, formats=("PNG",)) as image:
         # Png8Compressor stores PQST in the low bits of palette indices, MSB first.
         if image.mode == "P":
             import zlib

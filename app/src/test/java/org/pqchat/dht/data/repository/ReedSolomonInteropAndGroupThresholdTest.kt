@@ -4,8 +4,10 @@ import android.app.Application
 import android.content.Context
 import androidx.room.Room
 import androidx.sqlite.db.SimpleSQLiteQuery
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Before
@@ -170,6 +172,19 @@ class ReedSolomonInteropAndGroupThresholdTest {
         return ByteBuffer.allocate(16).putLong(u.mostSignificantBits).putLong(u.leastSignificantBits).array()
     }
 
+    private suspend fun awaitPublishedShards(target: ByteArray, seed: ByteArray, count: Int) {
+        // Startup can claim records concurrently with the foreground publish pass.
+        // Never inject loss until every expected shard is actually in storage.
+        val expected = (0 until count).map { index ->
+            CryptoUtils.toHex(if (index == 0) target else WholeRecordCoding.target(target, seed, index))
+        }.toSet()
+        assertEquals(count, expected.size)
+        withTimeout(5_000L) {
+            while (!dht.storage.keys.containsAll(expected)) delay(10L)
+        }
+        assertEquals(expected, dht.storage.keys.toSet())
+    }
+
     private fun dropShards(target: ByteArray, seed: ByteArray, indices: IntRange) {
         for (idx in indices) {
             val t = if (idx == 0) target else WholeRecordCoding.target(target, seed, idx)
@@ -228,7 +243,7 @@ class ReedSolomonInteropAndGroupThresholdTest {
                 try {
                     assertTrue(alice1.repo.sendTextMessage("bob", text1))
                     alice1.repo.publishPendingDhtWrites()
-                    assertEquals(senderProfile.totalShards, dht.storage.size)
+                    awaitPublishedShards(slot1.target, slot1.edPrivateKeySeed, senderProfile.totalShards)
                     if (dropped != null) dropShards(slot1.target, slot1.edPrivateKeySeed, dropped)
 
                     assertTrue(
@@ -263,6 +278,7 @@ class ReedSolomonInteropAndGroupThresholdTest {
                 try {
                     assertTrue(alice2.repo.sendTextMessage("bob", text2))
                     alice2.repo.publishPendingDhtWrites()
+                    awaitPublishedShards(slot2.target, slot2.edPrivateKeySeed, senderProfile.totalShards)
                     if (dropped != null) dropShards(slot2.target, slot2.edPrivateKeySeed, dropped)
 
                     var delivered = false

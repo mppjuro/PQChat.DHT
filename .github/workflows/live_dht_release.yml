@@ -24,23 +24,25 @@ on:
         default: ""
         type: string
 
-permissions:
-  contents: write
+permissions: {}
 
 concurrency:
   group: live-dht-single-execution
   cancel-in-progress: false
 
 env:
-  FIREBASE_PROJECT_ID: ${{ secrets.FIREBASE_PROJECT_ID }}
-  FIREBASE_APP_ID: ${{ secrets.FIREBASE_APP_ID }}
-  FIREBASE_API_KEY: ${{ secrets.FIREBASE_API_KEY }}
-  RELEASE_CERT_SHA256: ${{ secrets.PQCHAT_RELEASE_CERT_SHA256 }}
   RELEASE_BUILD_TOOLS: "36.0.0"
 
 jobs:
-  phase-1-build-and-verify:
-    name: "Phase 1: Build Signed Release APK & Upgrade Verification"
+  prepare-release:
+    permissions:
+      contents: read
+    if: github.ref == 'refs/heads/main'
+    env:
+      FIREBASE_PROJECT_ID: ${{ secrets.FIREBASE_PROJECT_ID }}
+      FIREBASE_APP_ID: ${{ secrets.FIREBASE_APP_ID }}
+      FIREBASE_API_KEY: ${{ secrets.FIREBASE_API_KEY }}
+    name: "Phase 1a: Test and build unsigned release inputs"
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
@@ -52,20 +54,21 @@ jobs:
       apk_name: ${{ steps.resolve_version.outputs.apk_name }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Set up Build Environment
         uses: ./.github/actions/setup-build-env
         with:
-          pip-requirements: "scripts/requirements-ci.txt"
+          setup-python: "false"
+          cache-gradle: "false"
           google-services-json-base64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
 
       - name: Resolve Version Tag & versionCode
         id: resolve_version
         env:
-          GH_TOKEN: ${{ github.token }}
           RAW_TAG: ${{ inputs.version_tag }}
           RAW_CODE: ${{ inputs.version_code }}
         run: |
@@ -110,6 +113,108 @@ jobs:
           print(f"Resolved release: {tag_name} (versionCode={vcode}, apk={apk_name})")
           EOF
 
+      - name: Build test receiver, lint release and run unit tests
+        run: ./gradlew assembleDebugAndroidTest lintRelease testDebugUnitTest -DuseFakeDht=true -DrunRealDhtTests=false --console=plain
+
+      - name: Resolve release dependencies and build CycloneDX inventory
+        env:
+          VERSION: ${{ steps.resolve_version.outputs.version }}
+          VERSION_CODE: ${{ steps.resolve_version.outputs.version_code }}
+        run: |
+          ./gradlew --no-configuration-cache -I scripts/release_sbom.gradle :app:releaseSbom \
+            -PreleaseVersionCode="$VERSION_CODE" -PreleaseVersionName="$VERSION"
+          cp app/build/outputs/apk/release/app-release-unsigned.apk unsigned.apk
+          test -s release.cdx.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-inputs
+          if-no-files-found: error
+          retention-days: 2
+          path: |
+            unsigned.apk
+            app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+            release.cdx.json
+
+  sign-release:
+    permissions: {}
+    name: "Phase 1b: Sign the candidate on a fresh runner"
+    needs: prepare-release
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      max-parallel: 1
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-inputs
+      - name: Prepare Android build tools without signing credentials
+        run: |
+          BIN="$ANDROID_HOME/build-tools/$RELEASE_BUILD_TOOLS"
+          if [ ! -x "$BIN/apksigner" ]; then
+            (yes 2>/dev/null || true) | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;$RELEASE_BUILD_TOOLS"
+          fi
+          "$BIN/zipalign" -P 16 -f 4 unsigned.apk aligned.apk
+      - name: Sign APK without checking out or executing repository code
+        env:
+          APK_NAME: ${{ needs.prepare-release.outputs.apk_name }}
+          PQCHAT_RELEASE_KEYSTORE_BASE64: ${{ secrets.PQCHAT_RELEASE_KEYSTORE_BASE64 }}
+          PQCHAT_RELEASE_STORE_PASSWORD: ${{ secrets.PQCHAT_RELEASE_STORE_PASSWORD }}
+          PQCHAT_RELEASE_KEY_ALIAS: ${{ secrets.PQCHAT_RELEASE_KEY_ALIAS }}
+          PQCHAT_RELEASE_KEY_PASSWORD: ${{ secrets.PQCHAT_RELEASE_KEY_PASSWORD }}
+        run: |
+          : "${PQCHAT_RELEASE_KEYSTORE_BASE64:?Set PQCHAT_RELEASE_KEYSTORE_BASE64}"
+          : "${PQCHAT_RELEASE_STORE_PASSWORD:?Set PQCHAT_RELEASE_STORE_PASSWORD}"
+          : "${PQCHAT_RELEASE_KEY_ALIAS:?Set PQCHAT_RELEASE_KEY_ALIAS}"
+          : "${PQCHAT_RELEASE_KEY_PASSWORD:?Set PQCHAT_RELEASE_KEY_PASSWORD}"
+          umask 077
+          store=$(mktemp "$RUNNER_TEMP/keystore.XXXXXX")
+          trap 'rm -f -- "$store"' EXIT
+          printf '%s' "$PQCHAT_RELEASE_KEYSTORE_BASE64" | base64 --decode > "$store"
+          unset PQCHAT_RELEASE_KEYSTORE_BASE64
+          "$ANDROID_HOME/build-tools/$RELEASE_BUILD_TOOLS/apksigner" sign \
+            --ks "$store" --ks-key-alias "$PQCHAT_RELEASE_KEY_ALIAS" \
+            --ks-pass env:PQCHAT_RELEASE_STORE_PASSWORD --key-pass env:PQCHAT_RELEASE_KEY_PASSWORD \
+            --out "$APK_NAME" aligned.apk
+      - name: Upload signed app and test-only invitation receiver
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: phase-1-apks
+          if-no-files-found: error
+          path: |
+            ${{ needs.prepare-release.outputs.apk_name }}
+            release.cdx.json
+            app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+
+  phase-1-build-and-verify:
+    permissions:
+      contents: read
+    name: "Phase 1c: Verify release signer and exercise upgrade"
+    needs: [prepare-release, sign-release]
+    env:
+      RELEASE_CERT_SHA256: ${{ secrets.PQCHAT_RELEASE_CERT_SHA256 }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      max-parallel: 1
+    outputs:
+      version: ${{ needs.prepare-release.outputs.version }}
+      tag_name: ${{ needs.prepare-release.outputs.tag_name }}
+      version_code: ${{ needs.prepare-release.outputs.version_code }}
+      apk_name: ${{ needs.prepare-release.outputs.apk_name }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - uses: ./.github/actions/setup-build-env
+        with:
+          cache-gradle: "false"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: phase-1-apks
       - name: Download Previous Published APK for Upgrade Check (Optional)
         id: prev_apk
         env:
@@ -126,40 +231,11 @@ jobs:
             echo "has_prev=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Build test receiver, lint release and run unit tests
-        run: ./gradlew assembleDebugAndroidTest lintRelease testDebugUnitTest -DuseFakeDht=true -DrunRealDhtTests=false --console=plain
-
-      - name: Build Signed Release APK
-        env:
-          VERSION: ${{ steps.resolve_version.outputs.version }}
-          VERSION_CODE: ${{ steps.resolve_version.outputs.version_code }}
-          APK_NAME: ${{ steps.resolve_version.outputs.apk_name }}
-          PQCHAT_RELEASE_KEYSTORE_BASE64: ${{ secrets.PQCHAT_RELEASE_KEYSTORE_BASE64 }}
-          PQCHAT_RELEASE_STORE_PASSWORD: ${{ secrets.PQCHAT_RELEASE_STORE_PASSWORD }}
-          PQCHAT_RELEASE_KEY_ALIAS: ${{ secrets.PQCHAT_RELEASE_KEY_ALIAS }}
-          PQCHAT_RELEASE_KEY_PASSWORD: ${{ secrets.PQCHAT_RELEASE_KEY_PASSWORD }}
-        run: |
-          : "${PQCHAT_RELEASE_KEYSTORE_BASE64:?Set PQCHAT_RELEASE_KEYSTORE_BASE64}"
-          : "${PQCHAT_RELEASE_STORE_PASSWORD:?Set PQCHAT_RELEASE_STORE_PASSWORD}"
-          : "${PQCHAT_RELEASE_KEY_ALIAS:?Set PQCHAT_RELEASE_KEY_ALIAS}"
-          : "${PQCHAT_RELEASE_KEY_PASSWORD:?Set PQCHAT_RELEASE_KEY_PASSWORD}"
-          : "${RELEASE_CERT_SHA256:?Set PQCHAT_RELEASE_CERT_SHA256 secret}"
-          umask 077
-          export PQCHAT_RELEASE_KEYSTORE
-          PQCHAT_RELEASE_KEYSTORE=$(mktemp "$RUNNER_TEMP/pqchat-release-keystore.XXXXXX")
-          trap 'rm -f -- "$PQCHAT_RELEASE_KEYSTORE"' EXIT
-          printf '%s' "$PQCHAT_RELEASE_KEYSTORE_BASE64" | base64 --decode > "$PQCHAT_RELEASE_KEYSTORE"
-          unset PQCHAT_RELEASE_KEYSTORE_BASE64
-          ./gradlew --no-daemon --no-configuration-cache :app:assembleRelease \
-            -PreleaseVersionCode="$VERSION_CODE" -PreleaseVersionName="$VERSION"
-          cp app/build/outputs/apk/release/app-release.apk "$APK_NAME"
-          ./gradlew --stop
-
       - name: Verify Signed Release APK Statically
         env:
-          VERSION: ${{ steps.resolve_version.outputs.version }}
-          VERSION_CODE: ${{ steps.resolve_version.outputs.version_code }}
-          APK_NAME: ${{ steps.resolve_version.outputs.apk_name }}
+          VERSION: ${{ needs.prepare-release.outputs.version }}
+          VERSION_CODE: ${{ needs.prepare-release.outputs.version_code }}
+          APK_NAME: ${{ needs.prepare-release.outputs.apk_name }}
         run: |
           BIN="$ANDROID_HOME/build-tools/$RELEASE_BUILD_TOOLS"
           if [ ! -x "$BIN/apksigner" ]; then
@@ -188,9 +264,9 @@ jobs:
 
       - name: Verify Release APK Install / Upgrade on Emulator
         env:
-          VERSION: ${{ steps.resolve_version.outputs.version }}
-          VERSION_CODE: ${{ steps.resolve_version.outputs.version_code }}
-          APK_NAME: ${{ steps.resolve_version.outputs.apk_name }}
+          VERSION: ${{ needs.prepare-release.outputs.version }}
+          VERSION_CODE: ${{ needs.prepare-release.outputs.version_code }}
+          APK_NAME: ${{ needs.prepare-release.outputs.apk_name }}
         run: |
           BIN="$ANDROID_HOME/build-tools/$RELEASE_BUILD_TOOLS"
           EXTRA=""
@@ -206,15 +282,9 @@ jobs:
         if: always()
         uses: ./.github/actions/stop-emulators
 
-      - name: Upload signed app and test-only invitation receiver
-        uses: actions/upload-artifact@v7
-        with:
-          name: phase-1-apks
-          path: |
-            ${{ steps.resolve_version.outputs.apk_name }}
-            app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
-
   phase-2-live-dht-core:
+    permissions:
+      contents: read
     name: "Phase 2: Signed app pairing, direct delivery, rekey and Cover-ACK"
     runs-on: ubuntu-latest
     needs: [phase-1-build-and-verify]
@@ -223,7 +293,9 @@ jobs:
       max-parallel: 1
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Set up Build Environment
         uses: ./.github/actions/setup-build-env
@@ -232,7 +304,7 @@ jobs:
           cache-gradle: "false"
 
       - name: Download Phase 1 APKs
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: phase-1-apks
           path: build/downloaded_apks
@@ -277,12 +349,14 @@ jobs:
 
       - name: Upload Phase 2 Live DHT Artifacts
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: phase-2-live-artifacts
           path: build/live-phase-2/
 
   phase-3-live-groups-media-privacy:
+    permissions:
+      contents: read
     name: "Phase 3: Live DHT Groups, Media (RS), Strict Poisson, Tor Fail-Closed & Duress PIN"
     runs-on: ubuntu-latest
     needs: [phase-1-build-and-verify, phase-2-live-dht-core]
@@ -291,16 +365,17 @@ jobs:
       max-parallel: 1
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Set up Build Environment
         uses: ./.github/actions/setup-build-env
         with:
           pip-requirements: "scripts/requirements-ci.txt tools/requirements-e2e.txt"
-          google-services-json-base64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
 
       - name: Download Phase 1 APKs
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: phase-1-apks
           path: build/downloaded_apks
@@ -355,7 +430,7 @@ jobs:
 
       - name: Upload Phase 3 Live DHT Artifacts
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: phase-3-live-artifacts
           path: |
@@ -364,6 +439,8 @@ jobs:
           if-no-files-found: error
 
   phase-4-live-background-audit:
+    permissions:
+      contents: read
     name: "Phase 4: Signed app Doze delivery, security audit and report"
     runs-on: ubuntu-latest
     needs: [phase-1-build-and-verify, phase-3-live-groups-media-privacy]
@@ -372,8 +449,9 @@ jobs:
       max-parallel: 1
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Set up Build Environment
@@ -383,7 +461,7 @@ jobs:
           cache-gradle: "false"
 
       - name: Download Phase 1-3 Artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: build/all_phases
 
@@ -442,7 +520,7 @@ jobs:
 
       - name: Upload Phase 4 Report & Checksums
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: phase-4-release-bundle
           path: |
@@ -451,18 +529,51 @@ jobs:
             build/SHA256SUMS.txt
           if-no-files-found: error
 
+  attest-release:
+    permissions:
+      id-token: write
+      attestations: write
+    name: "Attest the verified candidate and CycloneDX inventory"
+    needs: [phase-1-build-and-verify, phase-4-live-background-audit]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      max-parallel: 1
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: phase-1-apks
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: phase-4-release-bundle
+          path: evidence
+      - name: Recheck the exact tested digest
+        run: sha256sum --check evidence/SHA256SUMS.txt
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: ${{ needs.phase-1-build-and-verify.outputs.apk_name }}
+          create-storage-record: false
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: ${{ needs.phase-1-build-and-verify.outputs.apk_name }}
+          sbom-path: release.cdx.json
+          create-storage-record: false
+
   publish-release:
+    permissions:
+      contents: write
     name: "Phase 5: Publish Tag & Signed GitHub Release"
     runs-on: ubuntu-latest
-    needs: [phase-1-build-and-verify, phase-2-live-dht-core, phase-3-live-groups-media-privacy, phase-4-live-background-audit]
+    needs: [phase-1-build-and-verify, phase-2-live-dht-core, phase-3-live-groups-media-privacy, phase-4-live-background-audit, attest-release]
     if: success()
     timeout-minutes: 20
     strategy:
       max-parallel: 1
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Set up Python Environment
@@ -471,7 +582,7 @@ jobs:
           cache-gradle: "false"
 
       - name: Download Signed APK & Consolidated Live DHT Report
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: build/release_assets
 
@@ -484,6 +595,7 @@ jobs:
         run: |
           mkdir -p build/release_files
           cp "build/release_assets/phase-1-apks/${APK_NAME}" "build/release_files/${APK_NAME}"
+          cp build/release_assets/phase-1-apks/release.cdx.json build/release_files/
           cp build/release_assets/phase-4-release-bundle/SHA256SUMS.txt build/release_files/SHA256SUMS.txt
           cp build/release_assets/phase-4-release-bundle/live-dht-release-report.md build/release_files/live-dht-release-report.md
           (
@@ -530,7 +642,7 @@ jobs:
           } >> build/release_body.md
 
       - name: Create Git Tag & Publish GitHub Release
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3
         with:
           tag_name: ${{ needs.phase-1-build-and-verify.outputs.tag_name }}
           target_commitish: ${{ github.sha }}
@@ -541,6 +653,7 @@ jobs:
           fail_on_unmatched_files: true
           files: |
             build/release_files/${{ needs.phase-1-build-and-verify.outputs.apk_name }}
+            build/release_files/release.cdx.json
             build/release_files/SHA256SUMS.txt
             build/release_files/live-dht-release-report.md
             build/release_files/CHANGELOG.md

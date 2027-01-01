@@ -1,5 +1,8 @@
 package org.pqchat.dht.debug
 
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.*
 import org.junit.Before
 import org.junit.Test
@@ -192,14 +195,17 @@ class AndroidResourceProfilerTest {
     }
 
     @Test
-    fun testPeriodicBackgroundSampling() {
+    fun testPeriodicBackgroundSampling() = runBlocking {
         val profiler = AndroidResourceProfiler(
             dhtClient = fakeDht,
             sampleIntervalMs = 20L
         )
         profiler.startSession("periodic_test", autoSample = true)
-        Thread.sleep(70)
-        profiler.stopSession()
+        try {
+            withTimeout(5_000L) { profiler.sampleCount.first { it > 0 } }
+        } finally {
+            profiler.stopSession()
+        }
         assertTrue("Periodic sampling must collect at least one sample", profiler.samples.isNotEmpty())
     }
 }
