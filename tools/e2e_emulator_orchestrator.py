@@ -935,7 +935,7 @@ logcat -c
             pos = chunk_end
         return bytes(out)
 
-    def _capture_png_bytes(self) -> Optional[bytes]:
+    def _capture_png_bytes(self, *, memory_only: bool = False) -> Optional[bytes]:
         """Captures raw screen PNG bytes via `adb exec-out screencap -p` with tmp pull fallback."""
         try:
             result = subprocess.run(
@@ -948,6 +948,9 @@ logcat -c
                 return self._strip_png_text_chunks(result.stdout)
         except Exception as e:
             print(f"[{self.name}] exec-out screencap failed: {e}", flush=True)
+
+        if memory_only:
+            return None
 
         remote_tmp = f"/data/local/tmp/pqchat_sc_{uuid.uuid4().hex[:8]}.png"
         local_tmp = self.output_dir / f".tmp_{uuid.uuid4().hex[:8]}.png"
@@ -985,52 +988,72 @@ logcat -c
         dest_dir: Path,
         redact_test_tag: Optional[str] = None,
     ) -> Optional[Path]:
-        """Captures a numbered PNG thesis screenshot via `adb exec-out screencap -p`.
-
-        When `redact_test_tag` is set (for example `handshake_qr_code_card` on
-        `01_handshake_qr.png`), overlays the target node rectangle in memory before writing
-        so that no live pairing QR payload ever leaks into published artifacts.
-        """
+        """Publish only a stable, redacted pairing screen or an approved synthetic test view."""
+        screens = {
+            "00_onboarding.png": None,
+            "01_handshake_qr.png": "handshake_qr_code_card",
+            "02_sas_verification.png": "handshake_sas_code",
+            "03_pqc_chat.png": None,
+            "04_poll_and_voice.png": None,
+            "05_diagnostics.png": None,
+            "06_decoy_notes.png": None,
+            "07_research_export.png": None,
+        }
+        if filename not in screens:
+            return None
         dest_dir.mkdir(parents=True, exist_ok=True)
         dest_path = dest_dir / filename
-        print(f"[{self.name}] Capturing thesis screenshot -> {dest_path.name}", flush=True)
+        mask_path = dest_path.with_suffix(".mask.json")
+        dest_path.unlink(missing_ok=True)
+        mask_path.unlink(missing_ok=True)
+        tag = screens[filename]
+        if redact_test_tag != tag or (not self.allow_artifact_screenshots and not tag):
+            return None
         if self.dry_run:
             dest_path.write_bytes(base64.b64decode(self.DRY_RUN_PNG_B64))
             return dest_path
 
-        bounds: Optional[Tuple[int, int, int, int]] = None
-        if redact_test_tag:
-            bounds = self.find_node(test_tag=redact_test_tag)
+        bounds = None
+        if tag:
+            self.invalidate_ui_cache()
+            bounds = self.find_node(test_tag=tag)
             if not bounds:
-                print(
-                    f"[{self.name}] Aborting {dest_path.name}: redaction target '{redact_test_tag}' bounds unavailable",
-                    flush=True,
-                )
                 return None
-
-        raw = self._capture_png_bytes()
+        raw = self._capture_png_bytes(memory_only=True)
         if not raw:
             return None
-
-        if redact_test_tag and bounds:
-            try:
-                from PIL import Image, ImageDraw
-                with Image.open(io.BytesIO(raw), formats=("PNG",)) as img:
-                    editable = img.convert("RGB")
-                    draw = ImageDraw.Draw(editable)
-                    x1, y1, x2, y2 = bounds
-                    draw.rectangle([x1, y1, x2, y2], fill=(18, 24, 34), outline=(0, 200, 120), width=4)
-                    cx = (x1 + x2) // 2
-                    cy = (y1 + y2) // 2
-                    draw.text((max(x1 + 12, cx - 72), max(y1 + 12, cy - 6)), "REDACTED PAIRING QR", fill=(255, 255, 255))
-                    buf = io.BytesIO()
-                    editable.save(buf, format="PNG")
-                    raw = self._strip_png_text_chunks(buf.getvalue())
-            except Exception as e:
-                print(f"[{self.name}] Aborting {dest_path.name}: failed to redact QR region ({e})", flush=True)
+        if tag:
+            self.invalidate_ui_cache()
+            if self.find_node(test_tag=tag) != bounds:
                 return None
 
-        dest_path.write_bytes(raw)
+        try:
+            from PIL import Image, ImageDraw
+            with Image.open(io.BytesIO(raw), formats=("PNG",)) as img:
+                if img.width * img.height > 16_000_000 or img.is_animated:
+                    return None
+                editable = img.convert("RGB")
+                editable.info.clear()
+                if bounds:
+                    x1, y1, x2, y2 = bounds
+                    if not (0 <= x1 < x2 <= img.width and 0 <= y1 < y2 <= img.height):
+                        return None
+                    if img.size != (self.screen_width, self.screen_height):
+                        return None
+                    # The rendezvous target appears below the QR, possibly only partly on screen.
+                    if tag == "handshake_qr_code_card":
+                        x1, x2, y2 = 0, img.width, img.height
+                    mask = (x1, y1, x2, y2)
+                    ImageDraw.Draw(editable).rectangle((x1, y1, x2 - 1, y2 - 1), fill=(18, 24, 34))
+                buf = io.BytesIO()
+                editable.save(buf, format="PNG")
+        except Exception as error:
+            print(f"[{self.name}] Skipped thesis image ({type(error).__name__})", flush=True)
+            return None
+
+        if bounds:
+            mask_path.write_text(json.dumps({"tag": tag, "box": mask}), encoding="utf-8")
+        dest_path.write_bytes(buf.getvalue())
         return dest_path
 
     def receive_shared_invitation(self, path: Path) -> bool:
@@ -2032,6 +2055,7 @@ class MultiEmulatorOrchestrator:
         """Capture and register a thesis screenshot if enabled for the current run."""
         if not self.should_capture_thesis_screenshots():
             return None
+        self.thesis_screenshots.pop(filename, None)
         path = device.capture_thesis_screenshot(
             filename=filename,
             dest_dir=self.thesis_screenshots_dir,
@@ -2818,6 +2842,8 @@ class MultiEmulatorOrchestrator:
             dev.shell("logcat -G 16M")
             sc = dev.screencap(f"00_{dev.name.lower()}_started")
             if ready:
+                if dev is self.alice and not self.args.real_dht:
+                    self.record_thesis_screenshot(dev, "00_onboarding.png")
                 self.log_step(f"Init {dev.name}", "PASS", f"{dev.name} clean install & launch verified{peer_info}", sc)
             else:
                 self.log_step(f"Init {dev.name}", "WARN", f"{dev.name} launch timed out waiting for ContactListScreen{peer_info}", sc)
@@ -2867,7 +2893,7 @@ class MultiEmulatorOrchestrator:
             qr_gen_ok = clicked and initiator.wait_for_element(test_tag="handshake_qr_code_card", timeout=20)
 
             if qr_gen_ok:
-                if pair_label == "alice_bob":
+                if pair_label in ("alice_bob", "alice_bob_retry"):
                     self.record_thesis_screenshot(
                         initiator,
                         "01_handshake_qr.png",
@@ -2992,8 +3018,10 @@ class MultiEmulatorOrchestrator:
                 and init_sas_digits == resp_sas_digits
             )
             if sas_digits_matched:
-                if pair_label == "alice_bob":
-                    self.record_thesis_screenshot(initiator, "02_sas_verification.png")
+                if pair_label in ("alice_bob", "alice_bob_retry"):
+                    self.record_thesis_screenshot(
+                        initiator, "02_sas_verification.png", redact_test_tag="handshake_sas_code"
+                    )
                 self.log_step(
                     f"SAS 8-Digit Match ({proof_label})",
                     "PASS",
@@ -4568,13 +4596,36 @@ class MultiEmulatorOrchestrator:
             sc_diag = self.alice.screencap("09_alice_diagnostics")
             if not self.alice.click_element(test_tag="diagnostics_back_button", content_desc="Back", capture_on_fail=False):
                 self.alice.navigate_to_contact_list()
+            if not self.args.real_dht and self.should_capture_thesis_screenshots():
+                self._capture_export_screen()
             self.log_step("Diagnostics Inspected", "PASS", "DHT metrics, routing table, and storage inspected", sc_diag)
         except Exception as e:
             self.log_step("Diagnostics Optional", "WARN", f"Skipped: {e}")
 
+    def _capture_export_screen(self):
+        """Show the empty export form on a clean emulator without enabling research or writing an export."""
+        dev = self.alice
+        if self.args.dry_run:
+            self.record_thesis_screenshot(dev, "07_research_export.png")
+            return
+        try:
+            dev.navigate_to_contact_list()
+            if not dev.click_element(test_tag="contact_list_settings_button", auto_scroll=False):
+                return
+            if not self._click_setting(dev, "settings_open_export_research_data_button"):
+                return
+            if dev.wait_for_element(test_tag="export_research_back_button", timeout=10):
+                self.record_thesis_screenshot(dev, "07_research_export.png")
+                dev.back()
+        finally:
+            dev.navigate_to_contact_list()
+
     def _click_pin_setting(self, tag: str) -> bool:
+        """Open a PIN control on the test device used for duress verification."""
+        return self._click_setting(self.bob, tag)
+
+    def _click_setting(self, device: AdbDevice, tag: str) -> bool:
         """Scroll with overlapping viewports and keep the target clear of system bars."""
-        device = self.bob
         height = device.screen_height
         x = device.screen_width // 2
         for _ in range(40):

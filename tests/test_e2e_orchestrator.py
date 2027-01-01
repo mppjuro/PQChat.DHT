@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Regression tests for tools/e2e_emulator_orchestrator.py and CI E2E workflow configs."""
 
+import io
 import os
 import tempfile
 import unittest
@@ -13,6 +14,60 @@ from tools import e2e_emulator_orchestrator as e2e
 
 class TestE2eOrchestratorAndWorkflows(unittest.TestCase):
     """Validates strict required assertions, JUnit XML, anonymized screenshots, and CI workflow syntax."""
+
+    def test_thesis_pairing_masks_cover_qr_target_and_sas_and_strip_metadata(self):
+        from PIL import Image, PngImagePlugin
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            device = e2e.MultiEmulatorOrchestrator(e2e.parse_args(["--dry-run", "--output-dir", tmpdir])).alice
+            device.dry_run = False
+            device.allow_artifact_screenshots = False
+            device.screen_width, device.screen_height = 100, 160
+            stream = io.BytesIO()
+            meta = PngImagePlugin.PngInfo()
+            meta.add_text("Comment", "synthetic input")
+            Image.new("RGB", (100, 160), "red").save(stream, "PNG", pnginfo=meta)
+            device._capture_png_bytes = Mock(return_value=stream.getvalue())
+            device.find_node = Mock(return_value=(15, 20, 85, 90))
+            for filename, tag in (("01_handshake_qr.png", "handshake_qr_code_card"),
+                                  ("02_sas_verification.png", "handshake_sas_code")):
+                path = device.capture_thesis_screenshot(filename, Path(tmpdir), tag)
+                device._capture_png_bytes.assert_called_with(memory_only=True)
+                with Image.open(path) as result:
+                    self.assertNotIn("Comment", result.info)
+                    self.assertEqual(result.getpixel((40, 40)), (18, 24, 34))
+                    self.assertEqual(result.getpixel((10, 10)), (255, 0, 0))
+                    if filename.startswith("01"):
+                        self.assertEqual(result.getpixel((8, 130)), (18, 24, 34))
+                self.assertTrue(path.with_suffix(".mask.json").exists())
+                self.assertIsNone(device.capture_thesis_screenshot(filename, Path(tmpdir)))
+                self.assertFalse(path.exists())
+                self.assertFalse(path.with_suffix(".mask.json").exists())
+            self.assertIsNone(device.capture_thesis_screenshot("03_pqc_chat.png", Path(tmpdir)))
+
+    def test_thesis_pairing_rejects_moving_or_invalid_masks_without_disk_fallback(self):
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            device = e2e.MultiEmulatorOrchestrator(e2e.parse_args(["--dry-run", "--output-dir", tmpdir])).alice
+            device.dry_run = False
+            device.screen_width, device.screen_height = 100, 160
+            stream = io.BytesIO()
+            Image.new("RGB", (100, 160), "red").save(stream, "PNG")
+            valid = (10, 20, 90, 60)
+            device.shell = Mock()
+            args = ("02_sas_verification.png", Path(tmpdir), "handshake_sas_code")
+            device.find_node = Mock(return_value=valid)
+            with patch.object(e2e.subprocess, "run", return_value=Mock(returncode=1)):
+                self.assertIsNone(device.capture_thesis_screenshot(*args))
+                device.shell.assert_not_called()
+            device._capture_png_bytes = Mock(return_value=stream.getvalue())
+            for bounds in (None, (1, 0, 101, 42), (10, 0, 10, 25), (-1, 0, 50, 25)):
+                device.find_node = Mock(return_value=bounds)
+                self.assertIsNone(device.capture_thesis_screenshot(*args))
+            device.find_node = Mock(side_effect=[valid, (10, 21, 90, 61)])
+            self.assertIsNone(device.capture_thesis_screenshot(*args))
+            self.assertFalse(list(Path(tmpdir).rglob("*.png")))
 
     def test_rekey_does_not_send_more_taps_while_the_counter_catches_up(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -128,6 +183,8 @@ class TestE2eOrchestratorAndWorkflows(unittest.TestCase):
             self.assertEqual(summary_data["nodes"], 3)
             self.assertEqual(summary_data["failed"], 0)
             expected_thesis = [
+                "00_onboarding.png",
+                "07_research_export.png",
                 "01_handshake_qr.png",
                 "02_sas_verification.png",
                 "03_pqc_chat.png",
