@@ -44,6 +44,36 @@ class EvidenceTests(unittest.TestCase):
         path.write_text('<testsuite tests="1"><testcase classname="org.pqchat.Suite" name="one()"/></testsuite>')
         gate.require(self.root, "*.xml", expected)
 
+    def test_connected_android_wrapper_and_child_totals(self):
+        path = self.root / "TEST-device.xml"
+        xml = (
+            '<testsuites tests="2"><testsuite tests="1"><testcase classname="A" name="a"/></testsuite>'
+            '<testsuite tests="1"><testcase classname="B" name="b"/></testsuite></testsuites>'
+        )
+        path.write_text(xml)
+        gate.require(self.root, "*.xml", {"A": {"a"}, "B": {"b"}})
+        for invalid in (
+            xml.replace('tests="2"', 'tests="1"'), xml.replace('tests="1"', 'tests="2"'),
+            xml.replace('<testsuites ', '<testsuites errors="1" '),
+            xml.replace('<testsuite ', '<testsuite skipped="1" '),
+            xml.replace('name="b"/>', 'name="b"><failure/></testcase>'),
+        ):
+            with self.subTest(xml=invalid), self.assertRaises(ValueError):
+                path.write_text(invalid)
+                gate.read_cases(path)
+
+    def test_pin_setup_near_bottom_uses_short_scroll_and_rechecks_bounds(self):
+        orch = driver.MultiEmulatorOrchestrator(driver.parse_args(["--output-dir", str(self.root)]))
+        orch.sleep = Mock()
+        orch.bob = Mock(screen_width=1080, screen_height=2400)
+        orch.bob.find_node.side_effect = [None, (800, 2150, 980, 2300), (800, 1560, 980, 1710)]
+        self.assertTrue(orch._click_pin_setting("settings_pin_setup_button"))
+        self.assertEqual(orch.bob.swipe.call_count, 2)
+        _, y1, _, y2, duration = orch.bob.swipe.call_args.args
+        self.assertLess(y1 - y2, 480)
+        self.assertGreaterEqual(duration, 700)
+        orch.bob.click_element.assert_called_once_with(test_tag="settings_pin_setup_button", auto_scroll=False)
+
     def test_matrix_requires_all_android_versions_and_four_party_delivery(self):
         jobs = yaml.safe_load(Path(".github/workflows/nightly.yml").read_text())["jobs"]
         matrix = jobs["android-api-matrix-e2e"]["strategy"]["matrix"]

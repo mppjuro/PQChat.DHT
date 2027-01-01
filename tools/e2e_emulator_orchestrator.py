@@ -2095,6 +2095,8 @@ class MultiEmulatorOrchestrator:
             ]
             if getattr(self.args, "verify_cover_ack", True):
                 required.append("Sender Cover-ACK State")
+            if live_phase == "all" and self.args.full and not self.args.basic:
+                required.append("Duress PIN & DecoyNotesScreen")
             if live_phase == "all" and self.nodes_count >= 3 and not self.args.basic:
                 required.extend([
                     "Group Created by Alice",
@@ -4583,6 +4585,25 @@ class MultiEmulatorOrchestrator:
         except Exception as e:
             self.log_step("Diagnostics Optional", "WARN", f"Skipped: {e}")
 
+    def _click_pin_setting(self, tag: str) -> bool:
+        """Scroll with overlapping viewports and keep the target clear of system bars."""
+        device = self.bob
+        height = device.screen_height
+        x = device.screen_width // 2
+        for _ in range(40):
+            bounds = device.find_node(test_tag=tag)
+            if bounds:
+                center = (bounds[1] + bounds[3]) // 2
+                if height * 0.16 <= center <= height * 0.86:
+                    return device.click_element(test_tag=tag, auto_scroll=False)
+                # A full fling here can carry the button past the opposite edge.
+                distance = 0.18 if center > height / 2 else -0.18
+            else:
+                distance = 0.38
+            device.swipe(x, int(height * 0.65), x, int(height * (0.65 - distance)), 750)
+            self.sleep(0.5)
+        return False
+
     def _phase_thesis_decoy_notes(self):
         """Configures Primary + Duress PIN on Bob, triggers DecoyNotesScreen, and captures 06_decoy_notes.png.
 
@@ -4608,14 +4629,7 @@ class MultiEmulatorOrchestrator:
                 return
             self.sleep(1.0)
 
-            for _ in range(22):
-                pin_bounds = self.bob.find_node(test_tag="settings_pin_setup_button")
-                if pin_bounds:
-                    if pin_bounds[3] > int(self.bob.screen_height * 0.88):
-                        self.bob.scroll_down()
-                    break
-                self.bob.scroll_down()
-            if not self.bob.click_element(test_tag="settings_pin_setup_button", auto_scroll=False):
+            if not self._click_pin_setting("settings_pin_setup_button"):
                 self.log_step("Duress PIN & DecoyNotesScreen", "WARN", "Could not find settings_pin_setup_button on Bob")
                 self.bob.navigate_to_contact_list()
                 return
@@ -4628,14 +4642,7 @@ class MultiEmulatorOrchestrator:
             self.bob.click_element(test_tag="pin_dialog_confirm_button", auto_scroll=False)
             self.sleep(0.6)
 
-            for _ in range(10):
-                duress_bounds = self.bob.find_node(test_tag="settings_duress_pin_setup_button")
-                if duress_bounds:
-                    if duress_bounds[3] > int(self.bob.screen_height * 0.88):
-                        self.bob.scroll_down()
-                    break
-                self.bob.scroll_down()
-            if not self.bob.click_element(test_tag="settings_duress_pin_setup_button", auto_scroll=False):
+            if not self._click_pin_setting("settings_duress_pin_setup_button"):
                 self.log_step("Duress PIN & DecoyNotesScreen", "WARN", "Could not find settings_duress_pin_setup_button")
                 self.bob.navigate_to_contact_list()
                 return

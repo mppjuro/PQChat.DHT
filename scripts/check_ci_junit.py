@@ -38,11 +38,17 @@ RESILIENCE = {
 def read_cases(path: Path) -> set[tuple[str, str]]:
     """Check suite totals and collect successful cases without advisory warnings."""
     root = ET.parse(path).getroot()
-    cases = root.findall("testcase")
-    if root.tag != "testsuite" or not cases or int(root.get("tests", "0")) != len(cases):
-        raise ValueError(f"{path}: missing or inconsistent test count")
-    if any(int(root.get(key, "0")) for key in ("errors", "failures", "skipped", "disabled")):
-        raise ValueError(f"{path}: unsuccessful suite")
+    # AGP connected tests wrap one suite per class in a testsuites element.
+    suites = root.findall("testsuite") if root.tag == "testsuites" else [root]
+    cases = root.findall(".//testcase")
+    if not cases or len(cases) != sum(len(s.findall("testcase")) for s in suites):
+        raise ValueError(f"{path}: missing or nested cases")
+    for suite in ([root] + suites if root.tag == "testsuites" else suites):
+        count = len(cases) if suite is root else len(suite.findall("testcase"))
+        if suite.tag not in ("testsuite", "testsuites") or not count or int(suite.get("tests", "0")) != count:
+            raise ValueError(f"{path}: missing or inconsistent test count")
+        if any(int(suite.get(key, "0")) for key in ("errors", "failures", "skipped", "disabled")):
+            raise ValueError(f"{path}: unsuccessful suite")
     passed = set()
     for case in cases:
         if case.get("simulation") or any(case.find(tag) is not None for tag in ("error", "failure", "skipped")):
