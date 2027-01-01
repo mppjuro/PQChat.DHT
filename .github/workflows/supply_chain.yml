@@ -60,13 +60,22 @@ jobs:
         with:
           go-version-file: tools/libp2p_interop/go.mod
           cache-dependency-path: tools/libp2p_interop/go.sum
+      - name: Cross-check additional verification metadata on both Maven repositories
+        if: matrix.language == 'java-kotlin'
+        run: |
+          bash scripts/compare_maven_checksums.sh \
+            org/junit/junit-bom/6.1.3/junit-bom-6.1.3.pom \
+            org/bouncycastle/bc-jdk18on-bom/1.86.2/bc-jdk18on-bom-1.86.2.pom \
+            org/jetbrains/kotlin/kotlin-compose-compiler-plugin-embeddable/2.4.0/kotlin-compose-compiler-plugin-embeddable-2.4.0.{pom,jar}
       - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
         with:
           languages: ${{ matrix.language }}
           build-mode: ${{ matrix.build }}
       - name: Trace Kotlin sources and Android dependencies
         if: matrix.language == 'java-kotlin'
-        run: ./gradlew --no-build-cache --no-daemon --no-configuration-cache :app:assembleDebug -Pkotlin.compiler.execution.strategy=in-process
+        run: |
+          ./gradlew --no-build-cache --no-daemon --no-configuration-cache -I scripts/codeql.gradle \
+            :app:assembleDebug -Pkotlin.compiler.execution.strategy=in-process
       - name: Trace Go interop build
         if: matrix.language == 'go'
         working-directory: tools/libp2p_interop
@@ -74,3 +83,24 @@ jobs:
       - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
         with:
           category: "/language:${{ matrix.language }}"
+          output: ${{ runner.temp }}/sarif
+      - name: Check Python security regressions in the uploaded analysis
+        if: matrix.language == 'python'
+        run: |
+          python3 - "$RUNNER_TEMP/sarif/python.sarif" <<'PY'
+          from collections import Counter
+          import json
+          from pathlib import Path
+          import sys
+
+          runs = json.loads(Path(sys.argv[1]).read_text())["runs"]
+          if not runs:
+              raise SystemExit("Missing Python SARIF run")
+          findings = Counter(result["ruleId"] for run in runs for result in run["results"])
+          print(f"Python CodeQL results: {sum(findings.values())}")
+          rules = ("py/bind-socket-all-network-interfaces", "py/clear-text-storage-sensitive-data")
+          for rule in rules:
+              print(f"{rule}: {findings[rule]}")
+          if any(findings[rule] for rule in rules):
+              raise SystemExit("Python security regression detected")
+          PY

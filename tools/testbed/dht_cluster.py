@@ -377,6 +377,7 @@ async def _handle_control_request(
             pass
 
 
+#: Loopback interface addressed by the emulator through its host alias.
 DEFAULT_BIND_HOST = "127.0.0.1"
 
 

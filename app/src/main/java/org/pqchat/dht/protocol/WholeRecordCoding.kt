@@ -370,7 +370,8 @@ object WholeRecordCoding {
         val pair = Ed25519Engine.generateKeyPairFromSeed(shard.signingSeed)
         return try {
             val signature = Ed25519Engine.sign(
-                shard.signingSeed, Bencode.encodeBep44SignData(shard.value, shard.seq, null)
+                shard.signingSeed,
+                Bencode.encodeBep44SignData(shard.value, shard.seq, null)
             )
             // A seed-based Mainline PUT can advance the outer BEP-44 sequence.
             // That would invalidate the authenticated inner shard header.
@@ -431,18 +432,21 @@ object WholeRecordCoding {
         validateAddress(baseTarget, baseSeed)
         if (dht.torTransportMode == TorTransportMode.BLOCKED_ERROR) return Publication(false)
 
-        suspend fun write(target: ByteArray, value: ByteArray, sequence: Long, seed: ByteArray): Publication {
+        if (dataShards == 1 && totalShards == 1) {
             return if (dht is DualStackDhtClient) {
                 val result = dht.putMutableForPacketType(
-                    target, value, sequence, sk = seed, skipLocalStore = skipLocalStore, packetType = packetType
+                    target = baseTarget,
+                    v = frame,
+                    seq = seq,
+                    sk = baseSeed,
+                    skipLocalStore = skipLocalStore,
+                    packetType = packetType
                 )
                 Publication(result.success, result.success && result.usedDirectLibp2p)
             } else {
-                Publication(dht.putMutable(target, value, sequence, sk = seed, skipLocalStore = skipLocalStore))
+                Publication(dht.putMutable(baseTarget, frame, seq, sk = baseSeed, skipLocalStore = skipLocalStore))
             }
         }
-
-        if (dataShards == 1 && totalShards == 1) return write(baseTarget, frame, seq, baseSeed)
         val shards = encode(frame, baseTarget, baseSeed, seq, dataShards, totalShards)
         return try {
             coroutineScope {
@@ -492,14 +496,16 @@ object WholeRecordCoding {
 
     private fun publicTarget(seed: ByteArray): ByteArray {
         val pair = Ed25519Engine.generateKeyPairFromSeed(seed)
-        return try { Ed25519Engine.computeTarget(pair.publicKey) } finally { pair.seed.fill(0) }
+        return try {
+            Ed25519Engine.computeTarget(pair.publicKey)
+        } finally {
+            pair.seed.fill(0)
+        }
     }
 
-    private fun shardKey(baseSeed: ByteArray, baseTarget: ByteArray, index: Int): ByteArray =
-        HkdfSha512.expand(baseSeed, info("pqchat record coding encryption v1", baseTarget, index), 32)
+    private fun shardKey(baseSeed: ByteArray, baseTarget: ByteArray, index: Int): ByteArray = HkdfSha512.expand(baseSeed, info("pqchat record coding encryption v1", baseTarget, index), 32)
 
-    private fun aad(baseTarget: ByteArray, target: ByteArray, index: Int): ByteArray =
-        info("pqchat record coding aad v1", baseTarget + target, index)
+    private fun aad(baseTarget: ByteArray, target: ByteArray, index: Int): ByteArray = info("pqchat record coding aad v1", baseTarget + target, index)
 
     private fun info(label: String, target: ByteArray, index: Int, attempt: Int = 0): ByteArray {
         val domain = label.toByteArray(Charsets.UTF_8)
