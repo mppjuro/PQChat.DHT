@@ -45,9 +45,11 @@ from typing import Callable, Dict, List, NamedTuple, Optional, Set, Tuple
 
 if __package__:
     from .release_checks import PHASE_NODES, release_steps
+    from .nightly_steps import BLIND_REPUBLISH_ASSERTIONS, FOURTH_MEMBER_ASSERTIONS
     from .e2e_pairing_audit import AUDIT_MARKER, PairingAudit, pairing_payloads
 else:
     from release_checks import PHASE_NODES, release_steps
+    from nightly_steps import BLIND_REPUBLISH_ASSERTIONS, FOURTH_MEMBER_ASSERTIONS
     from e2e_pairing_audit import AUDIT_MARKER, PairingAudit, pairing_payloads
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -78,17 +80,6 @@ TRANSPORT_FAULT_ASSERTIONS = [
     "Image fallback to DHT chunks",
     "Coordinate touch chaos",
     "Primary transports recovered",
-]
-
-#: Scenario checkpoint names required in the 3-emulator blind cooperative republish report.
-BLIND_REPUBLISH_ASSERTIONS = [
-    "SAS 8-Digit Match (alice_bob)",
-    "Charlie Zero-Contact Isolation",
-    "Alice -> DHT Offline Message Stored",
-    "Charlie Blindly Harvested Foreign Packet",
-    "Alice Offline & DHT Storage Evicted",
-    "Charlie Blindly Republished Foreign Packet",
-    "Bob Decrypted Charlie-Republished Message",
 ]
 
 #: Synthetic plaintext probe delivered via an unrelated third emulator in blind-republish E2E.
@@ -712,7 +703,7 @@ cmd media_session volume --stream 2 --set 0
 input keyevent 224
 wm dismiss-keyguard
 input keyevent 82
-am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS
+am broadcast --async -a android.intent.action.CLOSE_SYSTEM_DIALOGS
 for pkg in com.google.android.inputmethod.latin com.android.inputmethod.latin com.google.android.settings.intelligence com.android.settings.intelligence com.google.android.dialer com.android.dialer com.google.android.apps.wellbeing com.google.android.googlequicksearchbox com.google.android.as com.google.android.as.oss com.google.android.apps.messaging com.google.android.apps.youtube.music com.google.android.youtube com.google.android.gm com.google.android.apps.maps com.google.android.apps.photos com.android.vending com.android.chrome com.google.android.configupdater com.google.android.tts com.google.android.contacts; do
   pm disable-user --user 0 $pkg 2>/dev/null || true
   am force-stop $pkg 2>/dev/null || true
@@ -790,7 +781,7 @@ logcat -c
                         return True
             flags = self.get_app_start_flags()
             print(f"[{self.name}] App {package} not in foreground (Current: {focus_info.strip()[:100]}). Restoring with flags: {flags}...", flush=True)
-            self.shell("am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS")
+            self.shell("am broadcast --async -a android.intent.action.CLOSE_SYSTEM_DIALOGS")
             self.sleep(0.3)
             self.shell(f"am start --activity-single-top -n {package}/{activity} {flags}")
             self.sleep(1.0)
@@ -1725,7 +1716,10 @@ logcat -c
     def broadcast_media_scan(self, file_path: str):
         """Trigger Android MediaStore indexing for a pushed media file path."""
         print(f"[{self.name}] Indexing and broadcasting media scan for {file_path}", flush=True)
-        self.shell(f"am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d file://{file_path}")
+        # Android 13 may stall background broadcasts for minutes. The picker is the
+        # readiness check, so do not wait here for all background receivers to finish.
+        command = f"am broadcast --receiver-foreground -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d file://{file_path}"
+        self.shell(command, timeout=5)
 
     def refresh_documents_picker_cache(self):
         """Force-stop DocumentsUI before opening the picker so ProvidersCache reloads fresh roots."""
@@ -2108,8 +2102,12 @@ class MultiEmulatorOrchestrator:
                     "Group Location Pin (0x08)",
                     "Group Ephemeral Message (MAGIC_EPHEMERAL)",
                 ])
+                if self.nodes_count == 4:
+                    required.extend(FOURTH_MEMBER_ASSERTIONS)
             if getattr(self.args, "verify_network_loss", False):
                 required.append("Network Loss Recovery")
+                if getattr(self.args, "verify_process_restart", False):
+                    required.append("Offline process restart")
             if getattr(self.args, "verify_doze_delivery", False):
                 required.append("Post-Doze Delivery")
         if getattr(self.args, "byzantine_profile", "none") != "none":
@@ -2158,6 +2156,8 @@ class MultiEmulatorOrchestrator:
             tc_el.set("name", e["step"])
             if e["status"] == "WARN":
                 ET.SubElement(tc_el, "system-out").text = "Advisory warning"
+            if self.dry_run:
+                tc_el.set("simulation", "true")
             if e["status"] == "FAIL":
                 fail_el = ET.SubElement(tc_el, "failure")
                 fail_el.set("message", e["details"])
@@ -2793,7 +2793,7 @@ class MultiEmulatorOrchestrator:
             if not ready:
                 print(f"[{dev.name}] ContactListScreen not ready on initial check; recovering foreground...", flush=True)
                 dev.wake_and_unlock()
-                dev.shell("am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS")
+                dev.shell("am broadcast --async -a android.intent.action.CLOSE_SYSTEM_DIALOGS")
                 dev.grant_app_permissions()
                 dev.start_app()
                 ready = dev.wait_for_contact_list_ready(timeout=30.0)
@@ -3026,7 +3026,7 @@ class MultiEmulatorOrchestrator:
                         dev.back()
                         self.sleep(0.5)
                     dev.navigate_to_contact_list()
-                    dev.shell("am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS")
+                    dev.shell("am broadcast --async -a android.intent.action.CLOSE_SYSTEM_DIALOGS")
                 except Exception as error:
                     print(f"[{dev.name}] Cleanup exception ({type(error).__name__})", flush=True)
 
@@ -3376,6 +3376,8 @@ class MultiEmulatorOrchestrator:
         if self.args.dry_run:
             joined_devs = set(participants)
             received_devs = set(participants)
+            for dev in participants:
+                self.log_step(f"Group Received on {dev.name}", "PASS", "Dry-run: group invite")
 
         while time.time() - start_wait < invite_timeout and len(joined_devs) < len(participants):
             elapsed = time.time() - start_wait
@@ -4227,21 +4229,43 @@ class MultiEmulatorOrchestrator:
 
         if getattr(self.args, "verify_network_loss", False):
             net_msg = "NetLoss_Recovery_Msg_PQC"
+            restart = getattr(self.args, "verify_process_restart", False)
             if self.args.dry_run:
                 self.log_step("Network Loss Recovery", "PASS", f"Dry-run: verified delivery of '{net_msg}' after outage")
+                if restart:
+                    self.log_step("Offline process restart", "PASS", "Dry-run: receiver relaunched")
             else:
-                self.bob.shell("svc wifi disable")
-                self.bob.shell("svc data disable")
-                self.sleep(2.0)
-                self.alice.ensure_app_foreground()
-                self.alice.click_element(test_tag="chat_message_input", auto_scroll=False)
-                self.alice.type_text(net_msg)
-                self.alice.click_element(test_tag="chat_send_button", content_desc="Send", auto_scroll=False)
-                self.alice.close_keyboard()
-                self.sync_if_allowed(self.alice, auto_scroll=False)
-                self.sleep(4.0)
-                self.bob.shell("svc wifi enable")
-                self.bob.shell("svc data enable")
+                package = "org.pqchat.dht"
+                try:
+                    for network in ("wifi", "data"):
+                        self.bob.checked("shell", "svc", network, "disable")
+                    self.sleep(2.0)
+                    if restart:
+                        old_pid = self.bob.checked("shell", "pidof", package).strip()
+                        self.bob.checked("shell", "am", "force-stop", package)
+                        code, output, _ = self.bob.shell(f"pidof {package}")
+                        if not old_pid or code != 1 or output.strip():
+                            raise RuntimeError("Could not verify receiver process termination")
+                    self.alice.ensure_app_foreground()
+                    self.alice.click_element(test_tag="chat_message_input", auto_scroll=False)
+                    self.alice.type_text(net_msg)
+                    self.alice.click_element(test_tag="chat_send_button", content_desc="Send", auto_scroll=False)
+                    self.alice.close_keyboard()
+                    self.sync_if_allowed(self.alice, auto_scroll=False)
+                    self.sleep(4.0)
+                    if restart:
+                        self.bob.start_app()
+                        new_pid = self.bob.checked("shell", "pidof", package).strip()
+                        if not new_pid or new_pid == old_pid or not self._ensure_direct_chat_alice_bob():
+                            raise RuntimeError("Receiver did not restore its direct chat after process death")
+                        if self.bob.find_node(text=net_msg):
+                            raise RuntimeError("Unexpected delivery while the receiver was offline")
+                        self.log_step("Offline process restart", "PASS", "New process reopened the persisted conversation")
+                finally:
+                    wifi = self.bob.shell("svc wifi enable")
+                    data = self.bob.shell("svc data enable")
+                    if wifi[0] or data[0]:
+                        raise RuntimeError("Infrastructure: failed to restore emulator connectivity")
                 self.sleep(3.0)
                 self.bob.ensure_app_foreground()
                 ok = self.bob.wait_for_element(text=net_msg, timeout=timeout, sync_chip_tag=sync_tag, on_tick=alice_tick)
@@ -4665,6 +4689,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--no-fast-mode", action="store_false", dest="e2e_fast_mode", help="Disable fast traffic & polling mode (production scheduler)")
     parser.add_argument("--no-manual-sync", action="store_true", default=False, help="Forbid tapping manual Sync chip (rely strictly on production scheduler)")
     parser.add_argument("--verify-cover-ack", action="store_true", default=True, help="Require real sender Cover-ACK state assertion")
+    parser.add_argument("--verify-process-restart", action="store_true", help="Restart the receiver during the emulated outage")
     parser.add_argument("--verify-network-loss", action="store_true", default=False, help="Run and require network outage recovery assertion")
     parser.add_argument("--verify-doze-delivery", action="store_true", default=False, help="Run and require post-Doze delivery assertion")
     parser.add_argument("--capture-thesis-screenshots", action="store_true", default=True, help="Capture numbered thesis screenshots into thesis_screenshots/ (default: True)")
@@ -4691,6 +4716,11 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
                         choices=["all", "core", "groups_media_privacy", "background_audit"],
                         help="Select sequential verification phase for Tier 3 Live DHT release testing")
     args = parser.parse_args(argv)
+    if args.verify_process_restart and (
+        not args.verify_network_loss or args.live_phase != "all" or args.real_dht
+        or args.blind_republish or args.network_profile or args.transport_faults
+    ):
+        parser.error("Process restart requires an isolated network loss scenario")
     if args.live_phase in PHASE_NODES and not args.dry_run:
         if (not args.real_dht or args.nodes != PHASE_NODES[args.live_phase] or args.skip_install
                 or not args.pairing_receiver or not Path(args.pairing_receiver).is_file()

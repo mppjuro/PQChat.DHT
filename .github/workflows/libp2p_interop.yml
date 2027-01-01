@@ -5,14 +5,22 @@ on:
     branches: [ "main" ]
     paths:
       - 'app/src/main/java/org/pqchat/dht/network/**'
+      - 'app/src/main/java/org/pqchat/dht/protocol/**'
+      - 'app/src/main/java/org/pqchat/dht/dht/**'
       - 'app/src/test/java/org/pqchat/dht/network/**'
+      - 'app/src/test/java/org/pqchat/dht/protocol/**'
+      - 'app/src/test/java/org/pqchat/dht/dht/**'
       - 'tools/libp2p_interop/**'
       - '.github/workflows/libp2p_interop.yml'
   pull_request:
     branches: [ "main" ]
     paths:
       - 'app/src/main/java/org/pqchat/dht/network/**'
+      - 'app/src/main/java/org/pqchat/dht/protocol/**'
+      - 'app/src/main/java/org/pqchat/dht/dht/**'
       - 'app/src/test/java/org/pqchat/dht/network/**'
+      - 'app/src/test/java/org/pqchat/dht/protocol/**'
+      - 'app/src/test/java/org/pqchat/dht/dht/**'
       - 'tools/libp2p_interop/**'
       - '.github/workflows/libp2p_interop.yml'
   workflow_dispatch:

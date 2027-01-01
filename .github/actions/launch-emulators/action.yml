@@ -102,7 +102,7 @@ runs:
             input keyevent 224
             wm dismiss-keyguard
             input keyevent 82
-            am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS
+            am broadcast --async -a android.intent.action.CLOSE_SYSTEM_DIALOGS
             for pkg in $DEBLOAT_PKGS; do
               pm disable-user --user 0 \$pkg >/dev/null 2>&1 || true
               am force-stop \$pkg >/dev/null 2>&1 || true

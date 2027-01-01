@@ -43,10 +43,18 @@ jobs:
             exit 1
           fi
 
-      - name: Run Full Simulated-DHT Unit Tests & JaCoCo Report
+      - name: Run Full Simulated-DHT Unit Tests, Jazzer Corpus Smoke Replay & JaCoCo Report
         run: |
+          unset JAZZER_FUZZ
           ./gradlew testDebugUnitTest jacocoDebugUnitTestReport \
             -DuseFakeDht=true -DrunRealDhtTests=false --console=plain
+
+      - name: Publish deterministic Jazzer regression results
+        uses: actions/upload-artifact@v7
+        with:
+          name: tier1-junit-smoke
+          path: app/build/test-results/testDebugUnitTest/TEST-org.pqchat.dht.dht.fuzz.JazzerFuzzTest.xml
+          if-no-files-found: error
 
       - name: Report Reed-Solomon Delivery Latency (Simulated Loopback)
         run: |
@@ -90,6 +98,7 @@ jobs:
         with:
           name: tier1-kotlin-qa-and-coverage
           path: |
+            app/build/test-results/testDebugUnitTest/*.xml
             app/build/reports/tests/testDebugUnitTest/
             app/build/reports/jacoco/jacocoDebugUnitTestReport/
             app/build/reports/lint-results-debug.html
@@ -174,3 +183,9 @@ jobs:
           path: |
             app/build/outputs/apk/debug/app-debug.apk
             app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+
+  verify-jazzer-smoke:
+    needs: [kotlin-unit-and-static]
+    uses: ./.github/workflows/check_junit.yml
+    with:
+      tier: tier1

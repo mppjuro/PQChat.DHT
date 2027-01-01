@@ -206,8 +206,8 @@ class PairingImageScanTest(unittest.TestCase):
         with patch.object(device, "shell") as shell:
             device.broadcast_media_scan("/sdcard/Pictures/pairing.png")
         shell.assert_called_once_with(
-            "am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE "
-            "-d file:///sdcard/Pictures/pairing.png"
+            "am broadcast --receiver-foreground -a android.intent.action.MEDIA_SCANNER_SCAN_FILE "
+            "-d file:///sdcard/Pictures/pairing.png", timeout=5
         )
 
 

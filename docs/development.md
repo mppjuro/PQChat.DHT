@@ -45,9 +45,26 @@ All CI/CD workflows reuse shared composite actions under [`.github/actions/`](..
 | Tier / Workflow | Trigger | Network Mode & Scope |
 | :--- | :--- | :--- |
 | **Tier 1:** [Commit Tests](../.github/workflows/commit_tests.yml) | `push`, `pull_request` | **Simulated DHT only (`FakeDht`):** Kotlin/JVM unit tests + JaCoCo Step Summary, Android Lint + Detekt + ktlint, Room schema check, `pytest`, formal conformance (`docs/formal/check_conformance.py`), language/changelog hygiene, fast debug APK build. Zero emulators and zero live DHT calls. |
-| **Tier 2:** [Nightly Emulated DHT](../.github/workflows/nightly.yml) | Nightly (`22:00 UTC`), manual | **Local emulated DHT + Byzantine nodes:** Multi-node BEP-44 + local Go libp2p + Tor stack with lying storage (`ack_and_drop`), data tampering, stale replay, Sybil/eclipse/blackhole, packet loss, and NAT churn; slow/Jazzer suites; API `29`/`33`/`35` emulator matrix + Monkey fuzzing + Logcat audit; Doze & blind cooperative republish E2E. Zero live DHT calls and no release publishing. |
+| **Tier 2:** [Nightly Emulated DHT](../.github/workflows/nightly.yml) | Nightly (`22:00 UTC`), manual | **Local emulated DHT + Byzantine nodes:** Multi-node BEP-44 + local Go libp2p + Tor stack with lying storage (`ack_and_drop`), data tampering, stale replay, Sybil/eclipse/blackhole, packet loss, and NAT churn; slow/Jazzer suites; API `26`/`29`/`33`/`35`/`36` emulator matrix + Monkey fuzzing + Logcat audit; Doze & blind cooperative republish E2E. Zero live DHT calls and no release publishing. |
 | **Tier 3:** [Live DHT Test & Release](../.github/workflows/live_dht_release.yml) | Manual (`workflow_dispatch`) only | **Serialized live DHT (`max-parallel: 1`):** 4 sequential multi-hour emulator phases against Mainline DHT / libp2p / Tor (signed upgrade check, Live Core, Groups/Media/RS/Privacy/Duress, Doze/Republish + Logcat audit) gated before Phase 5 signed GitHub Release + SHA-256 checksums + consolidated report. |
 | **Tier 4:** [Research DHT Campaign](../.github/workflows/research_dht_study.yml) & [Ticker](../.github/workflows/research_dht_ticker.yml) | Manual start + `*/15 * * * *` cron ticker | **Multi-day live measurement campaign:** Default 7 days / 30 min sampling persisted on orphan branch `research-campaign-state` (`campaign_state.json` without private seeds), computing Turnbull interval-censored survival, minimum republish intervals, LaTeX tables, and 300 DPI thesis plots. |
 | **Standing Checks:** [Formal Verification](../.github/workflows/formal_verification.yml), [libp2p Interop](../.github/workflows/libp2p_interop.yml), [Docs](../.github/workflows/docs.yml) | Path-filtered / PR / push | ProVerif symbolic proofs, Go libp2p transport interop, and Dokka + `pydoctor` API documentation builds. |
+
+### JUnit evidence for Tiers 1 and 2
+
+Tier 1 runs Jazzer in JUnit regression mode during the JVM suite. Each of the five targets has
+a uniquely named, versioned input in `JazzerFuzzTestInputs`. Tier 2 archives the JVM XML before
+running continuous fuzzing separately. Room reopening, a 140-record queue, lookahead and lost ACK
+recovery run on the JVM. The four-hour absence is simulated by aging a replica beyond its TTL.
+The Android matrix disables Wi-Fi and mobile data, force-stops the receiver, sends while it is
+stopped, checks the new process and conversation before reconnecting, then checks delivery.
+The separate three- and four-device shards require all directed group deliveries and post-rekey
+reception. The emulator shards run sequentially with cached images and Gradle dependencies.
+
+The [reusable report check](../.github/workflows/check_junit.yml) validates every planned shard.
+To repeat it, download the run's `tier2-junit-*` artifacts into separate directories named after
+each artifact under `evidence/` and run `python3 -m scripts.check_ci_junit tier2 evidence`.
+Use `tier1` for the smoke corpus. Missing, empty, skipped, failed or dry-run evidence cannot
+satisfy a required check.
 
 See the [changelog](../CHANGELOG.md) for user-facing changes and [verification](verification.md) for local verification commands.

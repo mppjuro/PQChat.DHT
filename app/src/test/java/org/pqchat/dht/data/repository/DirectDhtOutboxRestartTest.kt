@@ -113,6 +113,42 @@ class DirectDhtOutboxRestartTest {
     }
 
     @Test
+    fun `four simulated hours offline and a lost ACK preserve exactly one delivery`() = runBlocking {
+        val outbound = Random(53).nextBytes(64)
+        val inbound = Random(54).nextBytes(64)
+        alice.repository.addContact(ContactEntity("bob", "Bob", outbound, inbound, 0, 0))
+        bob.repository.addContact(ContactEntity("alice", "Alice", inbound, outbound, 0, 0, isInitiator = false))
+        assertTrue(alice.repository.sendTextMessage("bob", "Offline delivery"))
+        val record = checkNotNull(outboxRecord(alice, "direct-message/bob/0"))
+        tick(alice)
+        val target = CryptoUtils.toHex(record.target)
+        // Age the stored replica without sleeping or changing the host clock.
+        dht.storage.compute(target) { _, entry ->
+            checkNotNull(entry).copy(storedAt = System.currentTimeMillis() - 4 * 3_600_000L, ttlMs = 3_600_000L)
+        }
+        bob = restart(bob)
+        assertFalse(bob.repository.pollContactIncoming("alice"))
+        assertNull(dht.storage[target])
+        assertTrue(hasOutboxRow(alice, record.id))
+        alice = restart(alice)
+        retryNow(alice, record.id)
+        tick(alice)
+        assertStoredBytes(record)
+        assertTrue(bob.repository.pollContactIncoming("alice"))
+        val ack = checkNotNull(outboxRecord(bob, "direct-ack/alice/0"))
+        interruptAfterPut(bob)
+        assertNotNull(dht.storage.remove(CryptoUtils.toHex(ack.target)))
+        assertEquals(0, alice.repository.checkPendingAcks("bob"))
+        assertTrue(hasOutboxRow(alice, record.id))
+        bob = restart(bob)
+        retryNow(bob, ack.id)
+        tick(bob)
+        assertEquals(1, alice.repository.checkPendingAcks("bob"))
+        assertFalse(hasOutboxRow(alice, record.id))
+        assertEquals("Offline delivery", bob.db.messageDao().getMessagesForContactFlow("alice").first().single().rawTextContent)
+    }
+
+    @Test
     fun `SQIsign text and ACK survive restarts before and after the network PUT`() = runBlocking {
         val aToB = Random(21).nextBytes(64)
         val bToA = Random(39).nextBytes(64)

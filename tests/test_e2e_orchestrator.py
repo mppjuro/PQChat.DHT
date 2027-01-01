@@ -395,6 +395,9 @@ class TestE2eOrchestratorAndWorkflows(unittest.TestCase):
 
             def fake_shell(cmd, timeout=30):
                 shell_cmds.append(cmd)
+                if "MEDIA_SCANNER_SCAN_FILE" in cmd:
+                    self.assertLessEqual(timeout, 5)
+                    return -1, "", "TIMEOUT"
                 return 0, "", ""
 
             with (
@@ -413,12 +416,12 @@ class TestE2eOrchestratorAndWorkflows(unittest.TestCase):
             dismiss_mock.assert_called_once()
             wait_for_validation.assert_not_called()
             self.assertTrue(any(
-                "am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE "
+                "am broadcast --receiver-foreground -a android.intent.action.MEDIA_SCANNER_SCAN_FILE "
                 "-d file:///sdcard/Pictures/" in c
                 for c in shell_cmds
             ))
             self.assertTrue(any(
-                "am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE "
+                "am broadcast --receiver-foreground -a android.intent.action.MEDIA_SCANNER_SCAN_FILE "
                 "-d file:///sdcard/Download/" in c
                 for c in shell_cmds
             ))

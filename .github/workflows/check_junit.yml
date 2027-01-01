@@ -1,0 +1,28 @@
+name: Check required JUnit evidence
+
+on:
+  workflow_call:
+    inputs:
+      tier:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: ${{ inputs.tier }}-junit-*
+          path: evidence
+      - name: Require successful cases for every scheduled shard
+        env:
+          TIER: ${{ inputs.tier }}
+        run: python3 -m scripts.check_ci_junit "$TIER" evidence
