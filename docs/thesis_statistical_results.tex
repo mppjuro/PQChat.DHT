@@ -46,12 +46,12 @@
 \newcommand{\pqchatRocAucBaseline}{1.000}
 \newcommand{\pqchatRocAucBaselineCiLow}{1.000}
 \newcommand{\pqchatRocAucBaselineCiHigh}{1.000}
-\newcommand{\pqchatRocAucFullDefense}{0.947}
-\newcommand{\pqchatRocAucFullDefenseCiLow}{0.943}
-\newcommand{\pqchatRocAucFullDefenseCiHigh}{0.957}
-\newcommand{\pqchatRocAucFullDefenseTor}{0.947}
-\newcommand{\pqchatRocAucFullDefenseTorCiLow}{0.943}
-\newcommand{\pqchatRocAucFullDefenseTorCiHigh}{0.957}
+\newcommand{\pqchatRocAucFullDefense}{0.925}
+\newcommand{\pqchatRocAucFullDefenseCiLow}{0.917}
+\newcommand{\pqchatRocAucFullDefenseCiHigh}{0.936}
+\newcommand{\pqchatRocAucFullDefenseTor}{0.925}
+\newcommand{\pqchatRocAucFullDefenseTorCiLow}{0.917}
+\newcommand{\pqchatRocAucFullDefenseTorCiHigh}{0.936}
 
 % --- Table 1: Formal Protocol Verification Summary (ProVerif 2.05) ---
 \begin{table}[htbp]
@@ -63,23 +63,23 @@
 \toprule
 \textbf{Model File} & \textbf{Verified Security Properties} & \textbf{Lemmas} & \textbf{Verdict} \\
 \midrule
-\texttt{pqchat\_protocol.pv} & Unified Protocol (Hybrid KEM, SAS, Cover ACKs, Resync, SQIsign, Revocation 0x0F v2) & 27/27 & \textbf{PASS} \\
-\texttt{pqchat\_forward\_secrecy.pv} & Forward Secrecy upon Chain Compromise \& Bounded Retention Boundary & 3/3 & \textbf{PASS} \\
-\texttt{pqchat\_post\_compromise.pv} & Post-Compromise Security (PCS) via Hybrid KEM Rekey \& Key Confirmation & 4/4 & \textbf{PASS} \\
-\texttt{pqchat\_replay.pv} & Anti-Replay, Selective PQSA ACK \& Epoch Consistency & 8/8 & \textbf{PASS} \\
-\texttt{pqchat\_group\_protocol.pv} & Group Chat Protocol (0x06), Epoch-Bound AAD, Post-Leave Membership \& Rotation & 8/8 & \textbf{PASS} \\
-\texttt{pqchat\_duress\_wipe.pv} & Duress Wipe \& Row-Bound V2 Storage Integrity & 12/12 & \textbf{PASS} \\
+\texttt{pqchat\_protocol.pv} & Unified Protocol (Hybrid KEM, SAS, Cover ACKs, Resync, SQIsign) & 27/27 & \textbf{PASS} \\
 \texttt{pqchat\_secrecy.pv} & Secrecy \& Key Confirmation (Dual Ratchet Chains) & 5/5 & \textbf{PASS} \\
-\texttt{pqchat\_unlinkability.pv} & Target Unlinkability, Multi-Op Slot Lifecycle \& Group/Cover Equivalence & 1/1 & \textbf{PASS} \\
+\texttt{pqchat\_forward\_secrecy.pv} & Forward Secrecy upon Chain Compromise \& Bounded Retention Boundary & 3/3 & \textbf{PASS} \\
+\texttt{pqchat\_post\_compromise.pv} & Post-Compromise Security (PCS) via 50-Message Hybrid KEM Rekey \& Key Confirmation & 4/4 & \textbf{PASS} \\
+\texttt{pqchat\_replay.pv} & Anti-Replay Injective Agreement, Selective PQSA ACK \& Epoch Consistency & 8/8 & \textbf{PASS} \\
+\texttt{pqchat\_unlinkability.pv} & Target Unlinkability, Multi-Op Slot Lifecycle \& Group/Real/Cover/Republish/Tombstone Equivalence & 1/1 & \textbf{PASS} \\
+\texttt{pqchat\_group\_protocol.pv} & Group Chat Protocol (0x06), Epoch-Bound AAD, Post-Leave Membership \& Key Rotation & 8/8 & \textbf{PASS} \\
+\texttt{pqchat\_duress\_wipe.pv} & Duress Wipe \& Row-Bound V2 Storage Integrity & 12/12 & \textbf{PASS} \\
 \texttt{pqchat\_dht\_public\_ops\_and\_reachability.pv} & Public BEP-44 GET/PUT, Target/Value/Seq Equality, Groups, Resync 0x0E \& Reachability & 8/8 & \textbf{PASS} \\
 \texttt{pqchat\_control\_weakened\_assumption.pv} & Negative Control Model (Weakened pk Equality Check $\rightarrow$ Expected Falsification) & 1/1 & \textbf{PASS} \\
-\texttt{pqchat\_ecc\_broken.pv} & Broken-ECC PQ Security (Leaked X25519 + Ed25519, ML-KEM-512 \& Hybrid Revocation) & 10/10 & \textbf{PASS} \\
+\texttt{pqchat\_ecc\_broken.pv} & Broken-ECC Post-Quantum Security (Leaked X25519 + Ed25519, ML-KEM-512 \& Hybrid Revocation) & 10/10 & \textbf{PASS} \\
 \midrule
 \textbf{Total (11 models)} & Symbolic Dolev-Yao + Diff-Equivalence & \textbf{87/87} & \textbf{PASS} \\
 \bottomrule
 \end{tabular}
 \begin{tablenotes}\footnotesize
-\item \texttt{pqchat\_unlinkability.pv} verifies pairwise Observational Equivalence for real, cover, Blind Republish, tombstone, multi-operation slot lifecycles, and group sender slots. \texttt{pqchat\_ecc\_broken.pv} models full classical ECC compromise (X25519 and Ed25519).
+\item \texttt{pqchat\_unlinkability.pv} verifies pairwise Observational Equivalence between real messages, Poisson cover traffic, Blind Republish packets, and 900-byte tombstones. \texttt{pqchat\_protocol.pv} includes Cover-ACK read receipts and Trusted Contact Introducer (\texttt{0x0C}).
 \end{tablenotes}
 \end{threeparttable}
 \end{table}
@@ -141,9 +141,9 @@ Delivery RTT [ms] (Control vs Adaptive) & $509.7$ [450.4, 578.3] & $716.0$ [645.
 Baseline (No Defenses) & $1.000$ [1.000, 1.000] & $1.000$ & $100.0\%$ & $100.0 \pm 0.0$ & $0.7$ \\
 + Polling Jitter (+-30\%) & $1.000$ [1.000, 1.000] & $1.000$ & $100.0\%$ & $100.0 \pm 0.0$ & $0.7$ \\
 + Decoy GETs (Ratio 1.5) & $0.989$ [0.987, 0.992] & $0.918$ & $96.1\%$ & $47.7 \pm 1.2$ & $49.2$ \\
-+ Delayed PUTs (5s) \& Decoy Slots & $0.931$ [0.925, 0.942] & $0.819$ & $40.7\%$ & $5.3 \pm 0.4$ & $50.9$ \\
-Full Defense (All + Poisson 1/480s) & $0.947$ [0.943, 0.957] & $0.850$ & $52.5\%$ & $9.8 \pm 0.6$ & $45.9$ \\
-Full Defense + VPN/Tor & $0.947$ [0.943, 0.957] & $0.850$ & $52.5\%$ & $8.2 \pm 0.6$ & $67.2$ \\
++ Delayed PUTs (5s) \& Decoy Slots & $0.927$ [0.921, 0.938] & $0.816$ & $37.4\%$ & $4.8 \pm 0.4$ & $50.9$ \\
+Full Defense (All + Poisson 1/480s) & $0.925$ [0.917, 0.936] & $0.814$ & $36.9\%$ & $4.4 \pm 0.4$ & $51.2$ \\
+Full Defense + VPN/Tor & $0.925$ [0.917, 0.936] & $0.814$ & $36.9\%$ & $3.5 \pm 0.4$ & $70.8$ \\
 \bottomrule
 \end{tabular}
 \begin{tablenotes}\footnotesize
