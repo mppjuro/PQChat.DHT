@@ -4243,9 +4243,16 @@ class MultiEmulatorOrchestrator:
                     if restart:
                         old_pid = self.bob.checked("shell", "pidof", package).strip()
                         self.bob.checked("shell", "am", "force-stop", package)
-                        code, output, _ = self.bob.shell(f"pidof {package}")
-                        if not old_pid or code != 1 or output.strip():
-                            raise RuntimeError("Could not verify receiver process termination")
+                        # ActivityManager returns before the zygote necessarily reaps the process.
+                        for _ in range(20):
+                            code, output, _ = self.bob.shell(f"pidof {package}", timeout=3)
+                            if code == 1 and not output.strip() and old_pid.isdecimal():
+                                break
+                            if code != 0 or output.strip() != old_pid:
+                                raise RuntimeError("Infrastructure: unexpected pidof result during receiver shutdown")
+                            self.sleep(0.25)
+                        else:
+                            raise RuntimeError("Infrastructure: receiver process did not exit after force-stop")
                     self.alice.ensure_app_foreground()
                     self.alice.click_element(test_tag="chat_message_input", auto_scroll=False)
                     self.alice.type_text(net_msg)

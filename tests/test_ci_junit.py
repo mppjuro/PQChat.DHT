@@ -66,9 +66,12 @@ class EvidenceTests(unittest.TestCase):
         orch.alice = Mock()
         orch.bob = Mock()
         orch.bob.checked.side_effect = ["", "", "123", "", "123"]
-        orch.bob.shell.side_effect = [(1, "", ""), (0, "", ""), (0, "", "")]
+        orch.bob.shell.side_effect = [(0, "123", ""), (1, "", ""), (0, "", ""), (0, "", "")]
         orch._ensure_direct_chat_alice_bob = Mock(return_value=True)
         with self.assertRaisesRegex(RuntimeError, "process death"):
             orch._phase_network_loss_and_doze_recovery()
-        orch.bob.shell.assert_has_calls([call("svc wifi enable"), call("svc data enable")])
+        orch.bob.shell.assert_has_calls([
+            call("pidof org.pqchat.dht", timeout=3), call("pidof org.pqchat.dht", timeout=3),
+            call("svc wifi enable"), call("svc data enable"),
+        ])
         self.assertIn("Offline process restart", orch.evaluate_required_assertions()[1])
