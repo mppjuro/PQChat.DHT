@@ -58,7 +58,8 @@ jobs:
       - name: Build & Self-Check Independent go-libp2p Peer
         working-directory: tools/libp2p_interop
         run: |
-          go mod tidy
+          go mod verify
+          go test ./...
           go build -o libp2p-interop-peer .
           ./libp2p-interop-peer --self-check
 

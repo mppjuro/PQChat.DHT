@@ -156,7 +156,11 @@ class Libp2pKademliaTransport(
 
     private val isRunningFlag = AtomicBoolean(false)
     private var scope: CoroutineScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val acceptLock = Any()
+
+    @Volatile
     private var serverSocket: ServerSocket? = null
+
     private var acceptJob: Job? = null
     private var boundListenPort: Int = if (listenPort > 0) listenPort else -1
 
@@ -324,7 +328,9 @@ class Libp2pKademliaTransport(
             acceptJob = scope.launch {
                 while (isActive && !ss.isClosed) {
                     val client = try {
-                        ss.accept()
+                        // Never take the route monitor while holding acceptLock. Closing the
+                        // listener must be able to interrupt accept even during a route change.
+                        synchronized(acceptLock) { if (ss.isClosed) null else ss.accept() } ?: break
                     } catch (_: Exception) {
                         break
                     }
@@ -343,8 +349,12 @@ class Libp2pKademliaTransport(
     }
 
     private fun closeListener() {
-        try { serverSocket?.close() } catch (_: Throwable) {}
-        serverSocket = null
+        // The JVM may defer the final descriptor close until a blocked accept returns.
+        // Interrupt it first, then wait for the syscall before reporting bridge-only mode.
+        serverSocket?.close()
+        synchronized(acceptLock) {
+            serverSocket = null
+        }
         acceptJob?.cancel()
         acceptJob = null
     }

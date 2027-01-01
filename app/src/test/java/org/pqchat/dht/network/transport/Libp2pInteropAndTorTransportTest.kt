@@ -50,15 +50,17 @@ class Libp2pInteropAndTorTransportTest {
         val transport = Libp2pKademliaTransport(listenPort = 0, autoBootstrap = false)
         try {
             transport.start()
-            val directPort = transport.localPort
-            assertTrue(directPort > 0)
-            transport.setTorProxy(TorProxyConfig(socksPort = 0, bridgeOnly = true))
-            assertEquals(-1, transport.localPort)
-            assertThrows(java.io.IOException::class.java) {
-                Socket().use { it.connect(InetSocketAddress("127.0.0.1", directPort), 300) }
+            repeat(64) {
+                val directPort = transport.localPort
+                assertTrue(directPort > 0)
+                transport.setTorProxy(TorProxyConfig(socksPort = 0, bridgeOnly = true))
+                assertEquals(-1, transport.localPort)
+                assertThrows(java.io.IOException::class.java) {
+                    Socket().use { it.connect(InetSocketAddress("127.0.0.1", directPort), 300) }
+                }
+                transport.setTorProxy(null)
+                assertTrue(transport.localPort > 0)
             }
-            transport.setTorProxy(null)
-            assertTrue(transport.localPort > 0)
         } finally {
             transport.stop()
         }

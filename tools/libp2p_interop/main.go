@@ -32,6 +32,7 @@ import (
 
 	libp2p "github.com/libp2p/go-libp2p"
 	dht "github.com/libp2p/go-libp2p-kad-dht"
+	kb "github.com/libp2p/go-libp2p-kbucket"
 	record "github.com/libp2p/go-libp2p-record"
 	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/host"
@@ -254,12 +255,21 @@ func (s *wireBridgeServer) putIntoKadDHT(ctx context.Context, keyStr string, rec
 	if err := (pqchatRecordValidator{}).Validate(keyStr, recVal); err != nil {
 		return err
 	}
-	if s.kadDHT.RoutingTable().Size() > 0 {
-		if err := s.kadDHT.PutValue(ctx, keyStr, recVal); err == nil {
-			return nil
-		}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	return s.kadDHT.PutValue(ctx, keyStr, recVal, routing.Offline)
+	err := s.kadDHT.PutValue(ctx, keyStr, recVal)
+	if !errors.Is(err, kb.ErrLookupFailure) || s.kadDHT.RoutingTable().Size() != 0 {
+		return err
+	}
+	// go-libp2p-kad-dht stores locally before looking up replication peers.
+	// Even PutValue(..., routing.Offline) does that lookup. A lone peer can
+	// acknowledge its own copy only after reading back the exact signed bytes.
+	stored, readErr := s.kadDHT.GetValue(ctx, keyStr, routing.Offline)
+	if readErr != nil || !bytes.Equal(stored, recVal) {
+		return err
+	}
+	return ctx.Err()
 }
 
 func (s *wireBridgeServer) getFromKadDHT(ctx context.Context, keyStr string) ([]byte, error) {
