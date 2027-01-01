@@ -2095,7 +2095,7 @@ class MultiEmulatorOrchestrator:
             ]
             if getattr(self.args, "verify_cover_ack", True):
                 required.append("Sender Cover-ACK State")
-            if live_phase == "all" and self.args.full and not self.args.basic:
+            if live_phase == "all" and getattr(self.args, "full", False) and not self.args.basic:
                 required.append("Duress PIN & DecoyNotesScreen")
             if live_phase == "all" and self.nodes_count >= 3 and not self.args.basic:
                 required.extend([
