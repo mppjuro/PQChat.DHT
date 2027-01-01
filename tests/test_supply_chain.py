@@ -89,6 +89,25 @@ def test_gradle_verification_and_wrapper():
         assert checksums and all(re.fullmatch(r"[0-9a-f]{64}", item.attrib["value"]) for item in checksums)
 
 
+def test_bom_poms_and_codeql_compiler_are_verified():
+    root = ElementTree.parse("gradle/verification-metadata.xml")
+    for component in root.findall(".//{*}component"):
+        name = component.get("name")
+        version = component.get("version")
+        files = {item.get("name") for item in component.findall("{*}artifact")}
+        if name.endswith("-bom") and f"{name}-{version}.module" in files:
+            assert f"{name}-{version}.pom" in files, (name, version)
+
+    workflow = (WORKFLOWS / "supply_chain.yml").read_text()
+    assert "-I scripts/codeql.gradle" in workflow
+    assert "CODEQL_EXTRACTOR_JAVA_AGENT_DISABLE_KOTLIN" not in workflow
+    compiler = re.search(r"def version = '([0-9.]+)'", Path("scripts/codeql.gradle").read_text()).group(1)
+    for name in ("kotlin-compiler-embeddable", "kotlin-compose-compiler-plugin-embeddable"):
+        for ext in ("pom", "jar"):
+            artifact = f"{name}-{compiler}.{ext}"
+            assert root.find(f".//{{*}}artifact[@name='{artifact}']/{{*}}sha256") is not None, artifact
+
+
 def test_tool_advisory_boundaries():
     root = ElementTree.parse("gradle/verification-metadata.xml")
     libraries = set()

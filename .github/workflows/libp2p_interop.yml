@@ -11,6 +11,7 @@ on:
       - 'app/src/test/java/org/pqchat/dht/protocol/**'
       - 'app/src/test/java/org/pqchat/dht/dht/**'
       - 'tools/libp2p_interop/**'
+      - 'gradle/verification-metadata.xml'
       - '.github/workflows/libp2p_interop.yml'
   pull_request:
     branches: [ "main" ]
@@ -22,6 +23,7 @@ on:
       - 'app/src/test/java/org/pqchat/dht/protocol/**'
       - 'app/src/test/java/org/pqchat/dht/dht/**'
       - 'tools/libp2p_interop/**'
+      - 'gradle/verification-metadata.xml'
       - '.github/workflows/libp2p_interop.yml'
   workflow_dispatch:
 
