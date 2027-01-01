@@ -29,7 +29,11 @@ emitting cover traffic after delivery so the time budget is independent of succe
 | Polling | Adaptive jitter around 2 s in the first minute and 8 s in the second, or independent exponential intervals with a 4 s mean before a 1 s floor |
 | Republishing | No refresh or one refresh of the same encrypted records at 60 s without an ACK source |
 
-All sends use the same weighted queue. A scheduled refresh might remain queued at the
+The sender signs each encoded value once before it enters the weighted queue. It erases the
+signing seed and retains the signed bytes for replay, including the original BEP-44 sequence.
+A refresh uses its own payload buffer, so clearing an earlier queue entry cannot change it.
+Compare trials within the same revision because signing time moves from the send tick to
+initial record preparation. A scheduled refresh might remain queued at the
 deadline. The report counts successful refresh writes separately. Polls rotate over message
 targets, with remaining constant-batch GET capacity used for decoys. The intervals are
 accelerated laboratory settings. Production defaults are unchanged.

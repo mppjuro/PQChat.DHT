@@ -3,7 +3,9 @@ package org.pqchat.dht.performance
 import kotlinx.coroutines.*
 import org.pqchat.dht.crypto.BinaryFrameCodec
 import org.pqchat.dht.crypto.CryptoUtils
+import org.pqchat.dht.crypto.Ed25519Engine
 import org.pqchat.dht.data.settings.AttachmentCoding
+import org.pqchat.dht.dht.bencode.Bencode
 import org.pqchat.dht.dht.leaf.DhtClient
 import org.pqchat.dht.dht.leaf.DhtLeafNode
 import org.pqchat.dht.protocol.RatchetChain
@@ -13,6 +15,41 @@ import java.net.InetSocketAddress
 import java.util.Random
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.time.TimeSource
+
+/** Sign each immutable record once so refreshing it cannot advance its BEP-44 sequence. */
+internal class ReplayRecord(shard: WholeRecordCoding.WriteShard) : AutoCloseable {
+    private val target = shard.target
+    private val value = shard.value
+    private val seq = shard.seq
+    private val publicKey: ByteArray
+    private val signature: ByteArray
+
+    init {
+        val pair = Ed25519Engine.generateKeyPairFromSeed(shard.signingSeed)
+        try {
+            publicKey = pair.publicKey
+            signature = Ed25519Engine.sign(shard.signingSeed, Bencode.encodeBep44SignData(value, seq, null))
+        } finally {
+            pair.seed.fill(0)
+        }
+    }
+
+    fun frame(number: Int, direct: Boolean, onSent: suspend (Boolean) -> Unit) = OutboundPoissonFrame(
+        target = target.copyOf(),
+        payload = value.copyOf(),
+        seq = seq,
+        sk = ByteArray(0),
+        preSignedPublicKey = publicKey.copyOf(),
+        preSignedSig = signature.copyOf(),
+        seqNum = number,
+        packetClass = if (direct) PacketClass.DIRECT_MESSAGE else PacketClass.GROUP_MESSAGE,
+        onSent = onSent
+    )
+
+    override fun close() {
+        value.fill(0)
+    }
+}
 
 /** Synthetic burst on independent loopback KRPC endpoints. Only aggregate counters leave the process. */
 class DeliveryWorkload(
@@ -40,7 +77,7 @@ class DeliveryWorkload(
             RatchetChain.deriveGroupRecipientSlot(chainKey, number, group, author, member)
         }
         private val receiver = derive(chain)
-        private val shards: List<WholeRecordCoding.WriteShard>
+        private val shards: List<ReplayRecord>
         var latency: Long? = null
 
         init {
@@ -53,8 +90,19 @@ class DeliveryWorkload(
                 } finally {
                     plain.fill(0)
                 }
-                shards = WholeRecordCoding.encode(frame, slot.target, slot.edPrivateKeySeed,
-                    DhtClient.DEFAULT_MUTABLE_SEQ, coding.dataShards, coding.totalShards)
+                val encoded = try {
+                    WholeRecordCoding.encode(
+                        frame, slot.target, slot.edPrivateKeySeed,
+                        DhtClient.DEFAULT_MUTABLE_SEQ, coding.dataShards, coding.totalShards
+                    )
+                } finally {
+                    frame.fill(0)
+                }
+                shards = try {
+                    encoded.map(::ReplayRecord)
+                } finally {
+                    encoded.forEach { it.close() }
+                }
             } catch (error: Throwable) {
                 receiver.zeroSensitiveMemory()
                 throw error
@@ -65,11 +113,9 @@ class DeliveryWorkload(
 
         fun enqueue(repeat: Boolean) {
             for (shard in shards) {
-                queue.enqueue(OutboundPoissonFrame(
-                    target = shard.target.copyOf(), payload = shard.value.copyOf(), sk = shard.signingSeed.copyOf(),
-                    seq = shard.seq, seqNum = number, packetClass = if (direct) PacketClass.DIRECT_MESSAGE else PacketClass.GROUP_MESSAGE,
-                    onSent = { if (repeat && it) refreshCount.incrementAndGet() }
-                ))
+                queue.enqueue(shard.frame(number, direct) { sent ->
+                    if (repeat && sent) refreshCount.incrementAndGet()
+                })
             }
         }
 
