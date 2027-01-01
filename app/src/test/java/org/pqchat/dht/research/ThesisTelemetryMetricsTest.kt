@@ -394,13 +394,18 @@ class ThesisTelemetryMetricsTest {
         var sawSessionManifest = false
         var sawChunkManifestCount = 0
         val reconstructedPacketRows = mutableListOf<String>()
-        for (zipFile in chunkZips) {
+        for ((index, zipFile) in chunkZips.withIndex()) {
             assertTrue("Chunk ${zipFile.name} (${zipFile.length()} B) must not exceed $chunkLimitBytes B", zipFile.length() <= chunkLimitBytes)
             ZipFile(zipFile).use { zf ->
                 val entries = zf.entries().toList()
                 val names = entries.map { it.name }.toSet()
                 if ("session_manifest.json" in names) sawSessionManifest = true
                 assertTrue("Every chunk must include chunk_manifest.json", "chunk_manifest.json" in names)
+                val json = zf.getInputStream(zf.getEntry("chunk_manifest.json")).bufferedReader().use { it.readText() }
+                val part = org.json.JSONObject(json)
+                assertEquals(index + 1, part.getInt("chunkIndex"))
+                assertEquals(chunkZips.size, part.getInt("totalChunks"))
+                assertEquals(index == 0, "session_manifest.json" in names)
                 sawChunkManifestCount++
 
                 for (entry in entries) {
@@ -433,6 +438,24 @@ class ThesisTelemetryMetricsTest {
         assertEquals(remoteSessionId, syncedDocIds[0])
 
         manager.stop()
+    }
+
+    @Test
+    fun finalChunkCountCanGrowACompressedManifestByOneByte() {
+        val entries = listOf("session", "a", "b", "c")
+        val parts = planResearchParts(entries, 16_000L) { part, index, count ->
+            // The first pass fits two entries exactly. A new total changes the first manifest,
+            // then the new number of parts changes the last manifest as well.
+            val extra = (count == 2 && index == 1) || (count == 3 && index == 3)
+            part.size * 8_000L + if (extra) 1L else 0L
+        }
+        assertEquals(4, parts.size)
+        assertEquals(entries, parts.flatten())
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun neverWritesAnOversizedIndivisibleEntry() {
+        planResearchParts(listOf("row"), 1_000L) { _, _, _ -> 1_001L }
     }
 
     @Test

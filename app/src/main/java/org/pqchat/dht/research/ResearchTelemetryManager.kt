@@ -3413,103 +3413,53 @@ class ResearchTelemetryManager(
      * while preserving CSV headers in every slice so every part is independently parseable.
      */
     fun buildChunkedResearchBundles(maxChunkBytes: Long = maxChunkZipBytes): List<File> {
-        val dir = telemetryDir
+        require(maxChunkBytes > 0) { "ZIP byte limit must be positive" }
         val singleZip = buildCompressedResearchBundle()
         if (singleZip.length() <= maxChunkBytes) {
             return listOf(singleZip)
         }
-
-        // Remove oversized single archive before generating chunked parts
-        singleZip.delete()
+        check(singleZip.delete()) { "Cannot discard oversized research archive" }
 
         val (manifest, manifestFile) = refreshExportFilesAndManifest()
-        val manifestBytes = manifestFile.readBytes()
-        val effectiveMax = maxChunkBytes.coerceAtLeast(8_192L)
-        val manifestMargin = manifestBytes.size + 4_096L
-        val maxEntryCompressedBudget = (effectiveMax - manifestMargin).coerceAtLeast(2_048L)
-
-        val csvFiles = synchronized(csvLock) { getAllTelemetryCsvFiles() }
-        val namedEntries = mutableListOf<Pair<String, ByteArray>>()
-        for (csvFile in csvFiles) {
-            namedEntries.addAll(splitCsvFileForChunkBudget(csvFile, maxEntryCompressedBudget))
-        }
-
-        val bundleGroupId = "${sessionId}_${clockProvider()}"
-        val stagedChunks = mutableListOf<MutableList<Pair<String, ByteArray>>>()
-        var currentChunk = mutableListOf<Pair<String, ByteArray>>()
-
-        for (entry in namedEntries) {
-            val candidateList = ArrayList<Pair<String, ByteArray>>(currentChunk.size + 3)
-            candidateList.addAll(currentChunk)
-            candidateList.add(entry)
-            if (stagedChunks.isEmpty()) {
-                candidateList.add("session_manifest.json" to manifestBytes)
-            }
-            val estChunkManifest = buildChunkManifestBytes(
-                bundleGroupId = bundleGroupId,
-                chunkIndex = stagedChunks.size + 1,
-                totalChunks = 999,
-                createdEpochMs = manifest.createdEpochMs,
-                isoCreatedAt = manifest.isoCreatedAt,
-                entries = candidateList
-            )
-            val totalZipBytes = measureZipSizeBytes(candidateList + ("chunk_manifest.json" to estChunkManifest))
-
-            if (totalZipBytes <= effectiveMax) {
-                currentChunk.add(entry)
-            } else {
-                if (currentChunk.isNotEmpty()) {
-                    stagedChunks.add(currentChunk)
-                    currentChunk = mutableListOf(entry)
-                } else {
-                    stagedChunks.add(mutableListOf(entry))
-                }
-            }
-        }
-        if (currentChunk.isNotEmpty() || stagedChunks.isEmpty()) {
-            stagedChunks.add(currentChunk)
-        }
-
-        val totalChunks = stagedChunks.size
         val timestamp = clockProvider()
-        val outputFiles = mutableListOf<File>()
-        for ((idx, entries) in stagedChunks.withIndex()) {
-            val chunkIndex = idx + 1
-            val finalEntries = ArrayList<Pair<String, ByteArray>>(entries.size + 2)
-            finalEntries.addAll(entries)
-            if (chunkIndex == 1) {
-                finalEntries.add("session_manifest.json" to manifestBytes)
-            }
-            val chunkManifestBytes = buildChunkManifestBytes(
+        val bundleGroupId = "${sessionId}_$timestamp"
+        val manifestBytes = manifestFile.readBytes()
+        // CSV slices are a first approximation. The complete ZIP is the only size authority.
+        val sliceBudget = (maxChunkBytes - manifestBytes.size - 4_096L).coerceAtLeast(2_048L)
+        val entries = mutableListOf("session_manifest.json" to manifestBytes)
+        val csvFiles = synchronized(csvLock) { getAllTelemetryCsvFiles() }
+        for (csvFile in csvFiles) {
+            entries.addAll(splitCsvFileForChunkBudget(csvFile, sliceBudget))
+        }
+
+        fun encodePart(part: List<Pair<String, ByteArray>>, index: Int, count: Int): java.io.ByteArrayOutputStream {
+            val metadata = buildChunkManifestBytes(
                 bundleGroupId = bundleGroupId,
-                chunkIndex = chunkIndex,
-                totalChunks = totalChunks,
+                chunkIndex = index,
+                totalChunks = count,
                 createdEpochMs = manifest.createdEpochMs,
                 isoCreatedAt = manifest.isoCreatedAt,
-                entries = finalEntries
+                entries = part
             )
-            finalEntries.add("chunk_manifest.json" to chunkManifestBytes)
+            return encodeZip(part + ("chunk_manifest.json" to metadata))
+        }
 
-            val partName = String.format(
+        val parts = planResearchParts(entries, maxChunkBytes) { part, index, count ->
+            encodePart(part, index, count).size().toLong()
+        }
+        return parts.mapIndexed { index, part ->
+            val bytes = encodePart(part, index + 1, parts.size)
+            check(bytes.size().toLong() <= maxChunkBytes) { "Research ZIP size changed after planning" }
+            val name = String.format(
                 java.util.Locale.US,
                 "pqchat_research_%s_%d_part%03d_of_%03d.zip",
                 sessionId,
                 timestamp,
-                chunkIndex,
-                totalChunks
+                index + 1,
+                parts.size
             )
-            val partFile = File(dir, partName)
-            ZipOutputStream(BufferedOutputStream(FileOutputStream(partFile))).use { zos ->
-                for ((name, data) in finalEntries) {
-                    zos.putNextEntry(ZipEntry(name))
-                    zos.write(data)
-                    zos.closeEntry()
-                }
-            }
-            outputFiles.add(partFile)
+            File(telemetryDir, name).apply { outputStream().use { bytes.writeTo(it) } }
         }
-
-        return outputFiles
     }
 
     private fun buildChunkManifestBytes(
@@ -3629,7 +3579,9 @@ class ResearchTelemetryManager(
         return baos.toByteArray()
     }
 
-    private fun measureZipSizeBytes(entries: List<Pair<String, ByteArray>>): Long {
+    private fun measureZipSizeBytes(entries: List<Pair<String, ByteArray>>): Long = encodeZip(entries).size().toLong()
+
+    private fun encodeZip(entries: List<Pair<String, ByteArray>>): java.io.ByteArrayOutputStream {
         val baos = java.io.ByteArrayOutputStream()
         ZipOutputStream(baos).use { zos ->
             for ((name, data) in entries) {
@@ -3638,7 +3590,7 @@ class ResearchTelemetryManager(
                 zos.closeEntry()
             }
         }
-        return baos.size().toLong()
+        return baos
     }
 
     /**
