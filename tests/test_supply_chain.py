@@ -134,3 +134,13 @@ def test_dependabot_scans_python_manifests_once():
     for base in (Path("tools"), Path("scripts")):
         for path in base.rglob("requirements*.txt"):
             assert "/" + path.parent.as_posix() in directories
+
+
+def test_release_sbom_emits_required_cyclonedx_fields():
+    sbom_script = Path("scripts/release_sbom.gradle").read_text(encoding="utf-8")
+    assert "bomFormat: 'CycloneDX'" in sbom_script
+    assert "specVersion: '1.6'" in sbom_script
+    assert "serialNumber: serialNumber" in sbom_script
+    assert "urn:uuid:" in sbom_script
+    release_wf = (WORKFLOWS / "live_dht_release.yml").read_text(encoding="utf-8")
+    assert 'serial.startswith("urn:uuid:")' in release_wf

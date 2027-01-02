@@ -125,6 +125,20 @@ jobs:
             -PreleaseVersionCode="$VERSION_CODE" -PreleaseVersionName="$VERSION"
           cp app/build/outputs/apk/release/app-release-unsigned.apk unsigned.apk
           test -s release.cdx.json
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          import uuid
+
+          bom = json.loads(Path("release.cdx.json").read_text(encoding="utf-8"))
+          assert bom.get("bomFormat") == "CycloneDX", f"Unexpected bomFormat: {bom.get('bomFormat')}"
+          assert bom.get("specVersion"), "Missing CycloneDX specVersion"
+          serial = bom.get("serialNumber", "")
+          assert serial.startswith("urn:uuid:"), f"Missing or invalid CycloneDX serialNumber: {serial!r}"
+          uuid.UUID(serial.removeprefix("urn:uuid:"))
+          assert bom.get("components"), "CycloneDX components list is empty"
+          print(f"Validated CycloneDX {bom['specVersion']} SBOM ({len(bom['components'])} components, {serial})")
+          PY
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: release-inputs

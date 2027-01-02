@@ -1,7 +1,9 @@
 // Run with -I scripts/release_sbom.gradle :app:releaseSbom --no-configuration-cache.
 // Resolve the same runtime and native dependencies as the unsigned candidate.
 import groovy.json.JsonOutput
+import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
+import java.util.UUID
 import java.util.zip.ZipFile
 import org.gradle.api.artifacts.component.ModuleComponentIdentifier
 
@@ -45,10 +47,13 @@ gradle.projectsEvaluated {
             if (!packaged.containsAll(['libtor.so', 'liblyrebird.so'])) {
                 throw new GradleException('Missing packaged Tor executables')
             }
-            def bom = [bomFormat: 'CycloneDX', specVersion: '1.6', version: 1,
-                metadata: [component: [type: 'application', name: 'org.pqchat.dht',
-                                       version: app.android.defaultConfig.versionName]],
-                components: components.values().toList()]
+            def metadata = [component: [type: 'application', name: 'org.pqchat.dht',
+                                        version: app.android.defaultConfig.versionName]]
+            def componentList = components.values().toList()
+            def serialSeed = JsonOutput.toJson([metadata: metadata, components: componentList]).getBytes(StandardCharsets.UTF_8)
+            def serialNumber = "urn:uuid:${UUID.nameUUIDFromBytes(serialSeed)}".toString()
+            def bom = [bomFormat: 'CycloneDX', specVersion: '1.6', serialNumber: serialNumber,
+                version: 1, metadata: metadata, components: componentList]
             app.rootProject.file('release.cdx.json').text = JsonOutput.prettyPrint(JsonOutput.toJson(bom)) + '\n'
         }
     }
