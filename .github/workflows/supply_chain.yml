@@ -97,3 +97,25 @@ jobs:
           if any(findings[rule] for rule in rules):
               raise SystemExit("Python security regression detected")
           PY
+      - name: Check Kotlin/Java security regressions in the uploaded analysis
+        if: matrix.language == 'java-kotlin'
+        run: |
+          python3 - "$RUNNER_TEMP/sarif/java-kotlin.sarif" <<'PY'
+          from collections import Counter
+          import json
+          from pathlib import Path
+          import sys
+
+          runs = json.loads(Path(sys.argv[1]).read_text())["runs"]
+          if not runs:
+              raise SystemExit("Missing Kotlin/Java SARIF run")
+          findings = Counter(result["ruleId"] for run in runs for result in run["results"])
+          print(f"Kotlin/Java CodeQL results: {sum(findings.values())}")
+          for rule, count in sorted(findings.items()):
+              print(f"  {rule}: {count}")
+          blocked_rules = ("java/android/insecure-local-authentication",)
+          for rule in blocked_rules:
+              print(f"{rule}: {findings[rule]}")
+          if any(findings[rule] for rule in blocked_rules):
+              raise SystemExit("Kotlin/Java security regression detected")
+          PY
