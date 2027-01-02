@@ -142,10 +142,6 @@ fun DiagnosticsScreen(
                 .padding(16.dp)
         ) {
             item {
-                PrivacyPostureCard(posture = privacyPosture)
-                Spacer(modifier = Modifier.height(14.dp))
-            }
-            item {
                 OpenScienceExport(viewModel)
                 Spacer(modifier = Modifier.height(14.dp))
             }
@@ -170,6 +166,10 @@ fun DiagnosticsScreen(
                         color = appColors.textPrimary
                     )
                 }
+                Spacer(modifier = Modifier.height(14.dp))
+            }
+            item {
+                PrivacyPostureCard(posture = privacyPosture)
                 Spacer(modifier = Modifier.height(14.dp))
             }
 

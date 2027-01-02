@@ -19,7 +19,13 @@ adb shell wm dismiss-keyguard || true
 adb shell input keyevent 82 || true
 # A broadcast receiver on API 33 can stall the entire instrumentation step.
 # This cosmetic dismissal must never consume the test runner's time budget.
-if ! timeout --kill-after=2s 10s adb shell am broadcast --async -a android.intent.action.CLOSE_SYSTEM_DIALOGS; then
+# `am broadcast --async` is only supported on Android API 30+.
+SDK_INT="$(adb shell getprop ro.build.version.sdk 2>/dev/null | tr -d '\r' || true)"
+AM_ASYNC_FLAG=()
+if [[ "$SDK_INT" =~ ^[0-9]+$ ]] && [ "$SDK_INT" -ge 30 ]; then
+  AM_ASYNC_FLAG=(--async)
+fi
+if ! timeout --kill-after=2s 10s adb shell am broadcast "${AM_ASYNC_FLAG[@]}" -a android.intent.action.CLOSE_SYSTEM_DIALOGS; then
   echo "::warning::Could not dismiss system dialogs within 10 seconds. Continuing to instrumentation."
 fi
 adb shell 'for pkg in com.google.android.settings.intelligence com.android.settings.intelligence com.google.android.dialer com.android.dialer com.google.android.apps.wellbeing com.google.android.googlequicksearchbox com.google.android.as com.google.android.as.oss com.google.android.gms com.google.android.gsf com.google.android.apps.messaging com.google.android.apps.youtube.music com.google.android.youtube com.google.android.gm com.google.android.apps.maps com.google.android.apps.photos com.android.vending com.android.chrome com.google.android.configupdater com.google.android.tts com.google.android.contacts; do pm disable-user --user 0 $pkg >/dev/null 2>&1 || true; am force-stop $pkg >/dev/null 2>&1 || true; done' || true
