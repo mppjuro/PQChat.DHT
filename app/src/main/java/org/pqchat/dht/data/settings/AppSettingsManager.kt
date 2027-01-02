@@ -463,6 +463,37 @@ class AppSettingsManager(
     /** Whether strict constant-rate Poisson outbound shaping is enabled. */
     val isStrictPoissonShapingEnabled: StateFlow<Boolean> = _isStrictPoissonShapingEnabled.asStateFlow()
 
+    private val _privacyProfile = MutableStateFlow(
+        PrivacyProfile.fromNameOrDefault(prefs?.getString(KEY_PRIVACY_PROFILE, null))
+    )
+
+    /** Selected high-level communication privacy preset (`FAST`, `BALANCED`, or `HIGH_PRIVACY`). */
+    val privacyProfile: StateFlow<PrivacyProfile> = _privacyProfile.asStateFlow()
+
+    private val _isConstantRatePollingEnabled = MutableStateFlow(
+        prefs?.getBoolean(KEY_CONSTANT_RATE_POLLING, false) ?: false
+    )
+
+    /** Whether inbound polling cadence stays constant instead of accelerating when a chat opens. */
+    val isConstantRatePollingEnabled: StateFlow<Boolean> = _isConstantRatePollingEnabled.asStateFlow()
+
+    private val _poissonLambdaPerSec = MutableStateFlow(
+        PrivacyProfile.clampLambda(
+            prefs?.getString(KEY_POISSON_LAMBDA_PER_SEC, null)?.toDoubleOrNull()
+                ?: PrivacyProfile.DEFAULT_POISSON_LAMBDA_PER_SEC
+        )
+    )
+
+    /** Persisted Poisson arrival rate parameter lambda in events per second. */
+    val poissonLambdaPerSec: StateFlow<Double> = _poissonLambdaPerSec.asStateFlow()
+
+    private val _isDirectStreamEnabled = MutableStateFlow(
+        prefs?.getBoolean(KEY_DIRECT_STREAM_ENABLED, true) ?: true
+    )
+
+    /** Whether `/pqchat/direct/1.0.0` peer streams are permitted (still Tor-gated by default). */
+    val isDirectStreamEnabled: StateFlow<Boolean> = _isDirectStreamEnabled.asStateFlow()
+
     // Zero-overhead Cover-ACK Read Receipts (default TRUE; user can opt out for read-status privacy)
     private val _isReadReceiptsEnabled = MutableStateFlow(
         prefs?.getBoolean(KEY_READ_RECEIPTS_ENABLED, true) ?: true
@@ -1032,6 +1063,53 @@ class AppSettingsManager(
         _isStrictPoissonShapingEnabled.value = enabled
     }
 
+    /** Enables or disables constant-rate inbound polling decoupled from active chat focus. */
+    fun setConstantRatePollingEnabled(enabled: Boolean) {
+        prefs?.edit()?.putBoolean(KEY_CONSTANT_RATE_POLLING, enabled)?.apply()
+        _isConstantRatePollingEnabled.value = enabled
+    }
+
+    /** Sets and persists the Poisson arrival rate parameter lambda (clamped to valid bounds). */
+    fun setPoissonLambdaPerSec(lambda: Double) {
+        val clamped = PrivacyProfile.clampLambda(lambda)
+        prefs?.edit()?.putString(KEY_POISSON_LAMBDA_PER_SEC, clamped.toString())?.apply()
+        _poissonLambdaPerSec.value = clamped
+    }
+
+    /** Enables or disables `/pqchat/direct/1.0.0` peer streams (still Tor-gated by default). */
+    fun setDirectStreamEnabled(enabled: Boolean) {
+        prefs?.edit()?.putBoolean(KEY_DIRECT_STREAM_ENABLED, enabled)?.apply()
+        _isDirectStreamEnabled.value = enabled
+    }
+
+    /**
+     * Atomically applies all parameters of [profile] and persists them to preferences.
+     *
+     * @param profile Target [PrivacyProfile] preset to activate.
+     */
+    fun applyPrivacyProfile(profile: PrivacyProfile) {
+        prefs?.edit()
+            ?.putString(KEY_PRIVACY_PROFILE, profile.name)
+            ?.putBoolean(KEY_STRICT_POISSON_SHAPING, profile.strictPoissonEnabled)
+            ?.putString(KEY_POISSON_LAMBDA_PER_SEC, profile.poissonLambdaPerSec.toString())
+            ?.putBoolean(KEY_CONSTANT_RATE_POLLING, profile.constantRatePollingEnabled)
+            ?.putBoolean(KEY_DIRECT_STREAM_ENABLED, profile.directStreamAllowed)
+            ?.putLong(KEY_INTERVAL_FOREGROUND, profile.intervalForegroundMs)
+            ?.putLong(KEY_INTERVAL_APP_ACTIVE, profile.intervalAppActiveMs)
+            ?.putLong(KEY_INTERVAL_BG_IDLE, profile.intervalBackgroundIdleMs)
+            ?.putLong(KEY_INTERVAL_DOZE, profile.intervalDozeSleepMs)
+            ?.apply()
+        _privacyProfile.value = profile
+        _isStrictPoissonShapingEnabled.value = profile.strictPoissonEnabled
+        _poissonLambdaPerSec.value = profile.poissonLambdaPerSec
+        _isConstantRatePollingEnabled.value = profile.constantRatePollingEnabled
+        _isDirectStreamEnabled.value = profile.directStreamAllowed
+        _intervalForegroundChat.value = profile.intervalForegroundMs
+        _intervalAppActive.value = profile.intervalAppActiveMs
+        _intervalBackgroundIdle.value = profile.intervalBackgroundIdleMs
+        _intervalDozeSleep.value = profile.intervalDozeSleepMs
+    }
+
     /** Enables or disables the Dead Man's Switch, resetting the activity timestamp when enabled. */
     fun setDeadManSwitchEnabled(enabled: Boolean) {
         prefs?.edit()?.putBoolean(KEY_DEAD_MAN_SWITCH_ENABLED, enabled)?.apply()
@@ -1165,6 +1243,10 @@ class AppSettingsManager(
         private const val KEY_ATTACHMENT_CODING = "attachment_coding"
         private const val KEY_CROWDSOURCED_REPUBLISH = "crowdsourced_republish_enabled"
         private const val KEY_TOR_ENABLED = "tor_enabled"
+        private const val KEY_PRIVACY_PROFILE = "privacy_profile"
+        private const val KEY_CONSTANT_RATE_POLLING = "constant_rate_polling_enabled"
+        private const val KEY_POISSON_LAMBDA_PER_SEC = "poisson_lambda_per_sec"
+        private const val KEY_DIRECT_STREAM_ENABLED = "direct_stream_enabled"
         private const val KEY_TOR_BRIDGE_MODE = "tor_bridge_mode"
         private const val KEY_TOR_OBFS4_BRIDGE = "tor_obfs4_bridge"
         private const val KEY_BIOMETRIC_LOCK = "biometric_lock_enabled"

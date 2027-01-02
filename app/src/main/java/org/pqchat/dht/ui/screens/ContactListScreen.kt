@@ -238,7 +238,7 @@ fun ContactListScreen(
                     containerColor = appColors.surfaceVariant,
                     contentColor = appColors.primary,
                     icon = { Icon(Icons.Default.QrCodeScanner, contentDescription = null) },
-                    text = { Text("Scan / Join (Bob)") },
+                    text = { Text("Scan & Join") },
                     shape = RoundedCornerShape(16.dp),
                     modifier = Modifier
                         .padding(bottom = 8.dp)
@@ -253,7 +253,7 @@ fun ContactListScreen(
                     containerColor = appColors.primary,
                     contentColor = Color.Black,
                     icon = { Icon(Icons.Default.QrCode, contentDescription = null) },
-                    text = { Text("New Chat (Alice)") },
+                    text = { Text("New Chat") },
                     shape = RoundedCornerShape(16.dp),
                     modifier = Modifier
                         .semantics {
@@ -552,7 +552,7 @@ fun ContactListScreen(
                                 )
                                 Spacer(modifier = Modifier.height(6.dp))
                                 Text(
-                                    text = "Use 'New Chat (Alice)' to generate a QR handshake or 'Scan (Bob)' to join.",
+                                    text = "Use 'New Chat' to generate a QR handshake or 'Scan & Join' to connect.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = appColors.textSecondary,
                                     textAlign = androidx.compose.ui.text.style.TextAlign.Center

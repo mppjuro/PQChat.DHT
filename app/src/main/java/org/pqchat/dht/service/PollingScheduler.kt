@@ -118,6 +118,13 @@ class PollingScheduler(
             }
         }
         schedulerScope.launch {
+            settingsManager.isConstantRatePollingEnabled.collect { enabled ->
+                pollingManager.constantRatePollingEnabled = enabled
+                pollingManager.constantRateIntervalMs =
+                    org.pqchat.dht.data.settings.PrivacyProfile.CONSTANT_RATE_POLLING_INTERVAL_MS
+            }
+        }
+        schedulerScope.launch {
             settingsManager.intervalDozeSleep.collect { doze ->
                 pollingManager.updateIntervals(
                     foreground = settingsManager.intervalForegroundChat.value,

@@ -56,6 +56,8 @@ import kotlin.math.roundToInt
 import kotlinx.coroutines.launch
 import org.pqchat.dht.crypto.SqiSignBenchmarkResult
 import org.pqchat.dht.media.StegoIdentityBackup
+import org.pqchat.dht.ui.components.PrivacyPostureCard
+import org.pqchat.dht.ui.components.PrivacyProfileSelectorRow
 import org.pqchat.dht.ui.viewmodel.ChatViewModel
 
 /**
@@ -125,7 +127,11 @@ fun SettingsScreen(
     var showStegoBackupExportDialog by remember { mutableStateOf(false) }
     var showStegoBackupImportDialog by remember { mutableStateOf(false) }
 
+    val privacyProfile by viewModel.privacyProfile.collectAsState()
     val isStrictPoissonShapingEnabled by viewModel.isStrictPoissonShapingEnabled.collectAsState()
+    val isConstantRatePollingEnabled by viewModel.isConstantRatePollingEnabled.collectAsState()
+    val poissonLambdaPerSec by viewModel.poissonLambdaPerSec.collectAsState()
+    val isDirectStreamEnabled by viewModel.isDirectStreamEnabled.collectAsState()
     val isReadReceiptsEnabled by viewModel.isReadReceiptsEnabled.collectAsState()
     val signDirectText by viewModel.settingsManager.signDirectText.collectAsState()
     val signDirectSketch by viewModel.settingsManager.signDirectSketch.collectAsState()
@@ -138,6 +144,23 @@ fun SettingsScreen(
     val transportPriorityPolicy by viewModel.transportPriorityPolicy.collectAsState()
     val activeTransportBackend by viewModel.activeTransportBackend.collectAsState()
     val autoNatStatus by viewModel.autoNatStatus.collectAsState()
+    val privacyPosture = remember(
+        privacyProfile,
+        isTorEnabled,
+        torState,
+        isStrictPoissonShapingEnabled,
+        poissonLambdaPerSec,
+        isConstantRatePollingEnabled,
+        intervalForeground,
+        intervalAppActive,
+        intervalBgIdle,
+        intervalDoze,
+        attachmentCoding,
+        isDirectStreamEnabled,
+        signDirectText
+    ) {
+        viewModel.buildPrivacyPosture()
+    }
 
     val isAnonymousStatsEnabled by viewModel.isAnonymousStatsEnabled.collectAsState()
     val isOfflineExperimentEnabled by viewModel.isOfflineExperimentEnabled.collectAsState()
@@ -1397,6 +1420,83 @@ fun SettingsScreen(
                             checked = isStrictPoissonShapingEnabled,
                             onCheckedChange = viewModel::setStrictPoissonShapingEnabled,
                             modifier = Modifier.testTag("settings_strict_poisson_switch")
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    Text(
+                        text = "Privacy Profile",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = appColors.textPrimary,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(bottom = 6.dp)
+                    )
+                    PrivacyProfileSelectorRow(
+                        selectedProfile = privacyProfile,
+                        isCustomOverride = privacyPosture.isCustomOverride,
+                        onSelectProfile = viewModel::applyPrivacyProfile
+                    )
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    PrivacyPostureCard(posture = privacyPosture)
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 16.dp)) {
+                            Text(
+                                text = "Constant-Rate Polling",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = appColors.textPrimary,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = "Keeps poll cadence decoupled from opening a chat (60s while awake).",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (isConstantRatePollingEnabled) appColors.primary else appColors.textSecondary
+                            )
+                        }
+                        Switch(
+                            checked = isConstantRatePollingEnabled,
+                            onCheckedChange = viewModel::setConstantRatePollingEnabled,
+                            modifier = Modifier.testTag("settings_constant_rate_polling_switch")
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(6.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 16.dp)) {
+                            Text(
+                                text = "Direct Peer Stream (libp2p)",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = appColors.textPrimary,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = if (isDirectStreamEnabled) {
+                                    "Permitted over Tor only; clearnet direct IP pairing remains blocked."
+                                } else {
+                                    "Blocked completely — traffic uses store-and-forward DHT slots only."
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (!isDirectStreamEnabled) appColors.primary else appColors.textSecondary
+                            )
+                        }
+                        Switch(
+                            checked = isDirectStreamEnabled,
+                            onCheckedChange = viewModel::setDirectStreamEnabled,
+                            modifier = Modifier.testTag("settings_direct_stream_switch")
                         )
                     }
 

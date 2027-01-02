@@ -1099,21 +1099,30 @@ logcat -c
         return True
 
     def dump_logcat(self, filename: str) -> Optional[Path]:
-        """Dump the device logcat buffer to a text file in the output directory."""
+        """Dump the device logcat buffer to a text file with one retry on transient failures."""
         log_path = self.output_dir / f"{filename}.txt"
         print(f"[{self.name}] Dumping logcat -> {log_path.name}", flush=True)
         if self.dry_run:
             return log_path
-        try:
-            code, out, _ = self.shell("logcat -d -v threadtime")
-            if code != 0:
-                return None
-            with open(log_path, "w", encoding="utf-8", errors="replace") as f:
-                f.write(out)
-            return log_path
-        except OSError:
-            print(f"[{self.name}] Logcat dump failed at {log_path.name}", flush=True)
-            return None
+        last_code = -1
+        last_err = ""
+        for attempt in range(1, 3):
+            try:
+                code, out, err = self.shell("logcat -d -v threadtime")
+                if code == 0:
+                    with open(log_path, "w", encoding="utf-8", errors="replace") as f:
+                        f.write(out)
+                    return log_path
+                last_code = code
+                last_err = (err or "").strip().splitlines()[0][:200] if err and err.strip() else ""
+            except OSError as exc:
+                last_code = -1
+                last_err = str(exc)[:200]
+            if attempt < 2:
+                time.sleep(0.5)
+        detail = f" (code={last_code}, err={last_err})" if last_err else f" (code={last_code})"
+        print(f"[{self.name}] Logcat dump failed at {log_path.name}{detail}", flush=True)
+        return None
 
     def wake_and_unlock(self):
         """Ensures device screen is turned on, unlocked, and keyguard dismissed."""
@@ -1624,8 +1633,8 @@ logcat -c
             if self.find_node(test_tag=tag):
                 return True
         if (
-            self.find_node(text="New Chat (Alice)")
-            or self.find_node(text="Scan / Join (Bob)")
+            self.find_node(text="New Chat")
+            or self.find_node(text="Scan & Join")
             or self.find_node(text="New Group")
         ):
             return True
@@ -2862,10 +2871,10 @@ class MultiEmulatorOrchestrator:
 
         handshake_ok = False
         try:
-            # 1. Initiator: Tap "New Chat (Alice)" if not already on HandshakeScreen
+            # 1. Initiator: Tap "New Chat" if not already on HandshakeScreen
             if not initiator.find_node(test_tag="handshake_alice_name_input"):
                 initiator.wait_for_contact_list_ready(timeout=15.0)
-                initiator.click_element(test_tag="new_chat_fab", text="New Chat (Alice)", auto_scroll=False)
+                initiator.click_element(test_tag="new_chat_fab", text="New Chat", auto_scroll=False)
                 self.sleep(1.5)
 
             if not initiator.wait_for_element(test_tag="handshake_alice_name_input", timeout=12):
@@ -2873,7 +2882,7 @@ class MultiEmulatorOrchestrator:
                 initiator.ensure_app_foreground()
                 initiator.navigate_to_contact_list()
                 initiator.wait_for_contact_list_ready(timeout=10.0)
-                initiator.click_element(test_tag="new_chat_fab", text="New Chat (Alice)", auto_scroll=False)
+                initiator.click_element(test_tag="new_chat_fab", text="New Chat", auto_scroll=False)
                 initiator.wait_for_element(test_tag="handshake_alice_name_input", timeout=12)
 
             if not self.args.dry_run and not initiator.find_node(test_tag="handshake_alice_name_input"):
@@ -2910,18 +2919,18 @@ class MultiEmulatorOrchestrator:
             if not responder.find_node(test_tag="handshake_bob_tab"):
                 responder.navigate_to_contact_list()
                 responder.wait_for_contact_list_ready(timeout=20.0)
-                responder.click_element(test_tag="join_chat_fab", text="Scan / Join (Bob)")
+                responder.click_element(test_tag="join_chat_fab", text="Scan & Join")
                 self.sleep(1.5)
 
             if not responder.wait_for_element(test_tag="handshake_bob_tab", timeout=10):
                 print(f"[{responder.name}] HandshakeScreen did not appear on responder. Retrying...", flush=True)
                 responder.ensure_app_foreground()
                 responder.navigate_to_contact_list()
-                responder.click_element(test_tag="join_chat_fab", text="Scan / Join (Bob)")
+                responder.click_element(test_tag="join_chat_fab", text="Scan & Join")
                 responder.wait_for_element(test_tag="handshake_bob_tab", timeout=10)
 
-            # Ensure Bob tab is active
-            responder.click_element(test_tag="handshake_bob_tab", text="Bob (Scan & Join)")
+            # Ensure responder tab is active
+            responder.click_element(test_tag="handshake_bob_tab", text="Scan & Join")
             self.sleep(0.5)
 
             # Responder: Enter contact name

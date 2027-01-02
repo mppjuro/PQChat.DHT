@@ -327,12 +327,23 @@ class AdaptivePollingManager(
         }
     }
 
+    /** Whether polling cadence stays constant across awake states regardless of active chat focus. */
+    @Volatile
+    var constantRatePollingEnabled: Boolean = false
+
+    /** Base polling interval in milliseconds used across awake states when [constantRatePollingEnabled] is `true`. */
+    @Volatile
+    var constantRateIntervalMs: Long = 60_000L
+
     /**
      * Returns the unjittered base polling interval in milliseconds for the current state.
      *
      * @return Base interval in milliseconds.
      */
     fun getCurrentIntervalMs(): Long {
+        if (constantRatePollingEnabled && _currentState.value != PollingState.DOZE_SLEEP) {
+            return constantRateIntervalMs
+        }
         return when (_currentState.value) {
             PollingState.FOREGROUND_CHAT -> intervalForegroundChatMs
             PollingState.APP_ACTIVE_OTHER -> intervalAppActiveMs
@@ -360,13 +371,17 @@ class AdaptivePollingManager(
      */
     fun onChatOpened(contactId: String) {
         activeChatContactId = contactId
-        evaluateState()
+        if (!constantRatePollingEnabled) {
+            evaluateState()
+        }
     }
 
     /** Clears the active chat selection and re-evaluates polling state. */
     fun onChatClosed() {
         activeChatContactId = null
-        evaluateState()
+        if (!constantRatePollingEnabled) {
+            evaluateState()
+        }
     }
 
     /** Marks the app as foregrounded and re-evaluates polling state. */
@@ -447,7 +462,8 @@ class AdaptivePollingManager(
             pause()
             return
         }
-        val stateChanged = _currentState.value != newState
+        val previousState = _currentState.value
+        val stateChanged = previousState != newState
         _currentState.value = newState
 
         if (newState == PollingState.DOZE_SLEEP) {
@@ -467,6 +483,9 @@ class AdaptivePollingManager(
 
         if (pollingJob?.isActive == true) {
             if (!stateChanged) return
+            if (constantRatePollingEnabled && previousState != PollingState.DOZE_SLEEP) {
+                return
+            }
             // Screen or state changed while loop is active:
             // Do NOT unconditionally sync immediately. Instead, recalculate time to next sync.
             // If the time elapsed since last poll is already >= new interval, trigger immediate poll now.

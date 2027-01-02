@@ -362,7 +362,7 @@ fun CameraQrScanner(
                     }
                 } else {
                     Text(
-                        text = if (hasScanned) "✓ QR Code Captured" else "Align Alice's ML-KEM QR in frame",
+                        text = if (hasScanned) "✓ QR Code Captured" else "Align peer's ML-KEM QR in frame",
                         color = if (hasScanned) ElectricGreen else NeonCyan,
                         style = MaterialTheme.typography.labelSmall,
                         fontSize = 11.sp,

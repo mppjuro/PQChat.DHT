@@ -260,7 +260,7 @@ fun HandshakeScreen(
                         galleryScanError = null
                         viewModel.resetHandshakeState(keepRestoredPeer = true)
                     },
-                    text = { Text("Alice (Display QR)") },
+                    text = { Text("Show QR Code") },
                     icon = { Icon(Icons.Default.QrCode, contentDescription = null) },
                     modifier = Modifier.testTag("handshake_alice_tab")
                 )
@@ -279,7 +279,7 @@ fun HandshakeScreen(
                             cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
                         }
                     },
-                    text = { Text("Bob (Scan & Join)") },
+                    text = { Text("Scan & Join") },
                     icon = { Icon(Icons.Default.QrCodeScanner, contentDescription = null) },
                     modifier = Modifier.testTag("handshake_bob_tab")
                 )
@@ -316,7 +316,7 @@ fun HandshakeScreen(
                     OutlinedTextField(
                         value = contactName,
                         onValueChange = { contactName = it },
-                        label = { Text("Contact Name (e.g. Bob)") },
+                        label = { Text("Contact Name") },
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("handshake_alice_name_input"),
@@ -332,7 +332,7 @@ fun HandshakeScreen(
                     if (aliceInitState == null) {
                         Button(
                             onClick = {
-                                val name = contactName.trim().ifBlank { "Bob" }
+                                val name = contactName.trim().ifBlank { "New Contact" }
                                 viewModel.startAliceHandshake(name)
                             },
                             colors = ButtonDefaults.buttonColors(containerColor = NeonCyan, contentColor = Color.Black),
@@ -458,7 +458,7 @@ fun HandshakeScreen(
                                 CircularProgressIndicator(color = NeonCyan, modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
                                 Spacer(modifier = Modifier.width(10.dp))
                                 Text(
-                                    text = "Listening for Bob's handshake on DHT...",
+                                    text = "Waiting for peer's handshake on DHT...",
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = NeonCyan
                                 )
@@ -511,7 +511,7 @@ fun HandshakeScreen(
                             Button(
                                 onClick = {
                                     viewModel.resetHandshakeState(keepRestoredPeer = true)
-                                    val name = contactName.trim().ifBlank { "Bob" }
+                                    val name = contactName.trim().ifBlank { "New Contact" }
                                     viewModel.startAliceHandshake(name)
                                 },
                                 colors = ButtonDefaults.buttonColors(containerColor = NeonCyan, contentColor = Color.Black),
@@ -535,7 +535,7 @@ fun HandshakeScreen(
                     OutlinedTextField(
                         value = contactName,
                         onValueChange = { contactName = it },
-                        label = { Text("Contact Name (e.g. Alice)") },
+                        label = { Text("Contact Name") },
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("handshake_bob_name_input"),
@@ -586,7 +586,7 @@ fun HandshakeScreen(
                                 )
                                 Spacer(modifier = Modifier.height(6.dp))
                                 Text(
-                                    text = "Enable camera access to scan Alice's ML-KEM-512 handshake QR code directly from the screen.",
+                                    text = "Enable camera access to scan your peer's ML-KEM-512 handshake QR code directly from the screen.",
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = TextSecondary,
                                     lineHeight = 20.sp
@@ -755,7 +755,7 @@ fun HandshakeScreen(
                         onClick = {
                             try {
                                 val bytes = QrCodeUtil.decodeQrString(qrBase64Input)
-                                val name = contactName.trim().ifBlank { "Alice" }
+                                val name = contactName.trim().ifBlank { "New Contact" }
                                 viewModel.processBobHandshake(bytes, name)
                             } catch (_: Exception) {}
                         },
@@ -787,7 +787,7 @@ fun HandshakeScreen(
                             BobHandshakeStatus.DHT_SENT_UNVERIFIED -> "Packet sent, verifying in network..." to NeonCyan
                             BobHandshakeStatus.VERIFYING_DHT -> "Verifying DHT record (GET)..." to NeonCyan
                             BobHandshakeStatus.PLACED_IN_DHT -> "Record confirmed in DHT \u2713" to ElectricGreen
-                            BobHandshakeStatus.AWAITING_ALICE -> "Waiting for Alice to read packet..." to ElectricGreen
+                            BobHandshakeStatus.AWAITING_ALICE -> "Waiting for peer to read packet..." to ElectricGreen
                             BobHandshakeStatus.TIMEOUT -> "Timed out - please try again" to CrimsonDanger
                             BobHandshakeStatus.FAILED -> "Handshake failed - please try again" to CrimsonDanger
                         }
@@ -888,7 +888,7 @@ fun HandshakeScreen(
                                 focusedLabelColor = NeonCyan
                             ),
                             placeholder = {
-                                Text("Paste Alice's ${HandshakeManager.QR_DATA_SIZE}-byte QR Base64 data here...", color = TextSecondary)
+                                Text("Paste the ${HandshakeManager.QR_DATA_SIZE}-byte QR invitation data here...", color = TextSecondary)
                             }
                         )
                     }

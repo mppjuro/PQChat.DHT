@@ -28,10 +28,12 @@ import androidx.compose.ui.res.stringResource
 import org.pqchat.dht.BuildConfig
 import org.pqchat.dht.R
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.pqchat.dht.crypto.BinaryFrameCodec
 import org.pqchat.dht.crypto.CryptoUtils
 import org.pqchat.dht.ui.components.NetworkTopologyVisualizer
+import org.pqchat.dht.ui.components.PrivacyPostureCard
 import org.pqchat.dht.ui.theme.*
 import org.pqchat.dht.ui.viewmodel.ChatViewModel
 import java.text.SimpleDateFormat
@@ -57,7 +59,14 @@ fun DiagnosticsScreen(
     val dhtPeers by viewModel.dhtPeerCount.collectAsState()
     val pollingState by viewModel.pollingState.collectAsState()
     val contacts by viewModel.contacts.collectAsState()
+    val privacyProfile by viewModel.privacyProfile.collectAsState()
     val isStrictPoissonShapingEnabled by viewModel.isStrictPoissonShapingEnabled.collectAsState()
+    val isConstantRatePollingEnabled by viewModel.isConstantRatePollingEnabled.collectAsState()
+    val isDirectStreamEnabled by viewModel.isDirectStreamEnabled.collectAsState()
+    val isTorEnabled by viewModel.isTorEnabled.collectAsState()
+    val torState by viewModel.torState.collectAsState()
+    val attachmentCoding by viewModel.settingsManager.attachmentCoding.collectAsState()
+    val signDirectText by viewModel.settingsManager.signDirectText.collectAsState()
 
     val isProfiling by viewModel.isProfiling.collectAsState()
     val sampleCount by viewModel.profileSampleCount.collectAsState()
@@ -69,6 +78,29 @@ fun DiagnosticsScreen(
     var lastExportStatus by remember { mutableStateOf<String?>(null) }
 
     var coverEvents by remember { mutableStateOf<List<String>>(emptyList()) }
+    var postureRefreshTick by remember { mutableLongStateOf(0L) }
+
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(1_000L)
+            postureRefreshTick += 1L
+        }
+    }
+
+    val privacyPosture = remember(
+        postureRefreshTick,
+        privacyProfile,
+        isStrictPoissonShapingEnabled,
+        isConstantRatePollingEnabled,
+        isDirectStreamEnabled,
+        isTorEnabled,
+        torState,
+        attachmentCoding,
+        signDirectText,
+        pollingState
+    ) {
+        viewModel.buildPrivacyPosture()
+    }
 
     LaunchedEffect(Unit) {
         viewModel.trafficGenerator.eventFlow.collect { event ->
@@ -109,6 +141,10 @@ fun DiagnosticsScreen(
                 .padding(padding)
                 .padding(16.dp)
         ) {
+            item {
+                PrivacyPostureCard(posture = privacyPosture)
+                Spacer(modifier = Modifier.height(14.dp))
+            }
             item {
                 OpenScienceExport(viewModel)
                 Spacer(modifier = Modifier.height(14.dp))

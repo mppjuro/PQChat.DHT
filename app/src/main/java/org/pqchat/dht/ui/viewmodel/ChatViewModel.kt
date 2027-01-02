@@ -805,9 +805,74 @@ class ChatViewModel @JvmOverloads constructor(
         }
     }
 
+    /** Selected high-level communication privacy preset (`FAST`, `BALANCED`, or `HIGH_PRIVACY`). */
+    val privacyProfile: StateFlow<org.pqchat.dht.data.settings.PrivacyProfile> = settingsManager.privacyProfile
+
+    /** Whether inbound polling cadence stays constant regardless of open chat focus. */
+    val isConstantRatePollingEnabled: StateFlow<Boolean> = settingsManager.isConstantRatePollingEnabled
+
+    /** Configured Poisson arrival rate parameter lambda in events per second. */
+    val poissonLambdaPerSec: StateFlow<Double> = settingsManager.poissonLambdaPerSec
+
+    /** Whether `/pqchat/direct/1.0.0` peer streams are permitted (still Tor-gated by default). */
+    val isDirectStreamEnabled: StateFlow<Boolean> = settingsManager.isDirectStreamEnabled
+
     /** Enables or disables strict Poisson traffic shaping and WFQ scheduling. */
     fun setStrictPoissonShapingEnabled(enabled: Boolean) {
         settingsManager.setStrictPoissonShapingEnabled(enabled)
+    }
+
+    /** Enables or disables constant-rate inbound polling decoupled from chat focus. */
+    fun setConstantRatePollingEnabled(enabled: Boolean) {
+        settingsManager.setConstantRatePollingEnabled(enabled)
+        pollingManager.constantRatePollingEnabled = enabled
+        pollingManager.constantRateIntervalMs =
+            org.pqchat.dht.data.settings.PrivacyProfile.CONSTANT_RATE_POLLING_INTERVAL_MS
+    }
+
+    /** Enables or disables `/pqchat/direct/1.0.0` peer streams (still Tor-gated by default). */
+    fun setDirectStreamEnabled(enabled: Boolean) {
+        settingsManager.setDirectStreamEnabled(enabled)
+        app?.libp2pTransport?.directStreamEnabled = enabled
+    }
+
+    /** Atomically applies [profile] to persisted settings and live polling/transport controllers. */
+    fun applyPrivacyProfile(profile: org.pqchat.dht.data.settings.PrivacyProfile) {
+        settingsManager.applyPrivacyProfile(profile)
+        pollingManager.constantRatePollingEnabled = profile.constantRatePollingEnabled
+        pollingManager.constantRateIntervalMs = profile.constantRateIntervalMs
+        pollingManager.updateIntervals(
+            foreground = profile.intervalForegroundMs,
+            appActive = profile.intervalAppActiveMs,
+            bgIdle = profile.intervalBackgroundIdleMs,
+            doze = profile.intervalDozeSleepMs
+        )
+        app?.libp2pTransport?.directStreamEnabled = profile.directStreamAllowed
+        trafficGenerator.updateLambda(profile.poissonLambdaPerSec)
+    }
+
+    /** Builds a live [org.pqchat.dht.data.settings.PrivacyPosture] snapshot for Settings and Diagnostics UI. */
+    fun buildPrivacyPosture(
+        nowMs: Long = System.currentTimeMillis()
+    ): org.pqchat.dht.data.settings.PrivacyPosture {
+        val libp2p = app?.libp2pTransport
+        return org.pqchat.dht.data.settings.PrivacyPosture.evaluate(
+            profile = settingsManager.privacyProfile.value,
+            torEnabled = settingsManager.isTorEnabled.value,
+            torState = torState.value,
+            strictPoissonEnabled = settingsManager.isStrictPoissonShapingEnabled.value,
+            poissonLambdaPerSec = trafficGenerator.lambda,
+            nextScheduledTickAtMs = trafficGenerator.nextScheduledTickAtMs,
+            nowMs = nowMs,
+            outboundQueueDepth = repository.outboundPoissonQueue.size,
+            constantRatePollingEnabled = settingsManager.isConstantRatePollingEnabled.value,
+            activePollingIntervalMs = pollingManager.getCurrentIntervalMs(),
+            attachmentCoding = settingsManager.attachmentCoding.value,
+            directStreamEnabled = settingsManager.isDirectStreamEnabled.value,
+            allowClearnetDirectStream = libp2p?.allowClearnetDirectStream ?: false,
+            sqiSignDirectTextEnabled = settingsManager.signDirectText.value,
+            foregroundIntervalMs = settingsManager.intervalForegroundChat.value
+        )
     }
 
     // Safety Canary / Dead Man's Switch
@@ -1271,7 +1336,9 @@ class ChatViewModel @JvmOverloads constructor(
                 repository.relayMissingGroupKeys(group.groupId, force = false)
             }
             repository.markIncomingMessagesAsRead(contactId)
-            repository.pollConstantBatch(contactId)
+            if (!settingsManager.isConstantRatePollingEnabled.value) {
+                repository.pollConstantBatch(contactId)
+            }
         }
     }
 
@@ -1800,7 +1867,7 @@ class ChatViewModel @JvmOverloads constructor(
      * Generates QR code data, begins polling Target_0 on DHT with an extended window (10 minutes).
      * Sensitive private key sk_A is preserved across corrupted/invalid frames and only wiped on verified key confirmation.
      */
-    fun startAliceHandshake(contactName: String = "Bob") {
+    fun startAliceHandshake(contactName: String = "New Contact") {
         val restoredAttempt = synchronized(restoredPairingLock) { restoredPairingAttempt }
         val aliceInit = HandshakeManager.aliceCreateHandshake()
         _aliceHandshakeState.value = aliceInit
@@ -1967,7 +2034,7 @@ class ChatViewModel @JvmOverloads constructor(
      */
     fun processBobHandshake(
         qrBytes: ByteArray,
-        contactName: String = "Alice",
+        contactName: String = "New Contact",
         intervalMs: Long = 15_000L
     ) {
         if (_restoredPeerForPairing.value != null) return
@@ -2405,7 +2472,7 @@ class ChatViewModel @JvmOverloads constructor(
     private fun CoroutineScope.startBobRepublishLoop(
         bobResult: HandshakeManager.BobHandshakeResult,
         seedInitCopy: ByteArray,
-        contactName: String = "Alice",
+        contactName: String = "New Contact",
         intervalMs: Long = 15_000L,
         coding: AttachmentCoding = settingsManager.attachmentCoding.value
     ) {

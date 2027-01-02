@@ -42,7 +42,7 @@ import kotlin.math.ln
  */
 class PoissonTrafficGenerator(
     private val dhtLeafNode: DhtClient,
-    val lambda: Double = 1.0 / 480.0, // average once every 8 minutes (480s)
+    @Volatile var lambda: Double = 1.0 / 480.0, // average once every 8 minutes (480s)
     val pendingAckQueue: PendingAckQueue = PendingAckQueue(),
     val outboundPoissonQueue: OutboundPoissonQueue = OutboundPoissonQueue(),
     val decoyTargetPool: DecoyTargetPool = DecoyTargetPool.defaultInstance,
@@ -100,6 +100,16 @@ class PoissonTrafficGenerator(
 
     /** Returns whether strict Poisson traffic shaping is currently enabled. */
     fun isStrictShapingActive(): Boolean = strictShapingEnabled()
+
+    /**
+     * Updates the active Poisson arrival rate [newLambda] (in events per second) if finite and positive.
+     *
+     * @param newLambda New arrival rate parameter lambda.
+     */
+    fun updateLambda(newLambda: Double) {
+        require(newLambda.isFinite() && newLambda > 0.0) { "Poisson lambda must be finite and positive" }
+        lambda = newLambda
+    }
 
     private val scope = CoroutineScope(dispatcher + SupervisorJob())
     private val tickMutex = Mutex()

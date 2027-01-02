@@ -136,7 +136,9 @@ class PQChatApplication : Application() {
         libp2pTransport = org.pqchat.dht.network.transport.Libp2pKademliaTransport(
             listenPort = TestRuntimeHooks.transportProbeListenPort(this),
             autoBootstrap = !DhtLeafNode.isLocalTestbedMode
-        )
+        ).apply {
+            directStreamEnabled = settingsManager.isDirectStreamEnabled.value
+        }
         TestRuntimeHooks.configureTransportProbe(this)
         dualStackClient = org.pqchat.dht.network.transport.DualStackDhtClient(
             primaryDht = dhtLeafNode,
@@ -175,9 +177,12 @@ class PQChatApplication : Application() {
             strictPoissonShapingEnabledProvider = { settingsManager.isStrictPoissonShapingEnabled.value },
             settingsManager = settingsManager
         )
+        val hookLambda = TestRuntimeHooks.poissonLambda(this)
+        val defaultLambda = org.pqchat.dht.data.settings.PrivacyProfile.DEFAULT_POISSON_LAMBDA_PER_SEC
+        val initialLambda = if (hookLambda != defaultLambda) hookLambda else settingsManager.poissonLambdaPerSec.value
         trafficGenerator = PoissonTrafficGenerator(
             dhtLeafNode = dualStackClient,
-            lambda = TestRuntimeHooks.poissonLambda(this),
+            lambda = initialLambda,
             pendingAckQueue = pendingAckQueue,
             blindRepublishPool = repository.blindRepublishPool,
             outboundPoissonQueue = outboundPoissonQueue,
@@ -210,6 +215,18 @@ class PQChatApplication : Application() {
         appScope.launch {
             settingsManager.transportPriorityPolicy.collect { policy ->
                 dualStackClient.setPriorityPolicy(policy)
+            }
+        }
+        appScope.launch {
+            settingsManager.isDirectStreamEnabled.collect { enabled ->
+                libp2pTransport.directStreamEnabled = enabled
+            }
+        }
+        if (hookLambda == defaultLambda) {
+            appScope.launch {
+                settingsManager.poissonLambdaPerSec.collect { rate ->
+                    trafficGenerator.updateLambda(rate)
+                }
             }
         }
         appScope.launch {
