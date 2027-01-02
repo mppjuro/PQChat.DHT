@@ -367,6 +367,7 @@ jobs:
         with:
           name: phase-2-live-artifacts
           path: build/live-phase-2/
+          overwrite: true
 
   phase-3-live-groups-media-privacy:
     permissions:
@@ -451,6 +452,7 @@ jobs:
             build/live-phase-3/
             app/build/test-results/testDebugUnitTest/*.xml
           if-no-files-found: error
+          overwrite: true
 
   phase-4-live-background-audit:
     permissions:
@@ -474,10 +476,23 @@ jobs:
           pip-requirements: "scripts/requirements-ci.txt tools/requirements-e2e.txt"
           cache-gradle: "false"
 
-      - name: Download Phase 1-3 Artifacts
+      - name: Download Phase 1 APKs
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          path: build/all_phases
+          name: phase-1-apks
+          path: build/all_phases/phase-1-apks
+
+      - name: Download Phase 2 Artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: phase-2-live-artifacts
+          path: build/all_phases/phase-2-live-artifacts
+
+      - name: Download Phase 3 Artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: phase-3-live-artifacts
+          path: build/all_phases/phase-3-live-artifacts
 
       - name: Set up 2 AVDs for Background Doze & Republish Verification
         uses: ./.github/actions/setup-android-sdk
@@ -521,6 +536,7 @@ jobs:
 
       - name: Copy Phase 4 Outputs & Generate Consolidated Live DHT Release Report
         run: |
+          rm -rf build/all_phases/phase-4-live-artifacts
           cp -r build/live-phase-4 build/all_phases/phase-4-live-artifacts
           python3 scripts/generate_live_release_report.py \
             --artifacts-dir build/all_phases \
@@ -542,6 +558,7 @@ jobs:
             build/live-dht-release-report.md
             build/SHA256SUMS.txt
           if-no-files-found: error
+          overwrite: true
 
   attest-release:
     permissions:
@@ -595,10 +612,17 @@ jobs:
         with:
           cache-gradle: "false"
 
-      - name: Download Signed APK & Consolidated Live DHT Report
+      - name: Download Signed APK
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          path: build/release_assets
+          name: phase-1-apks
+          path: build/release_assets/phase-1-apks
+
+      - name: Download Consolidated Live DHT Report
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: phase-4-release-bundle
+          path: build/release_assets/phase-4-release-bundle
 
       - name: Build Updated Changelog & Release Body
         env:
