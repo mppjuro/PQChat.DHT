@@ -1,0 +1,14 @@
+\begin{table}[htbp]
+\centering
+\caption{Control cohort packet TTL distribution without republishing (Turnbull interval-censored estimator; transient single-tick misses right-censored).}
+\label{tab:control-ttl}
+\begin{tabular}{llrrrrrrr}
+\toprule
+Cohort & Transport & RMST (h) & $p_{10}$ (h) & $p_{25}$ (h) & Median (h) & $p_{75}$ (h) & $t_{5\%\text{ loss}}$ (h) & $t_{95\%\text{ loss}}$ (h) \\
+\midrule
+\texttt{control\_rs\_2of3} & \texttt{bep44} & 25.26 & 0.00 & 1.13 & 11.51 & 28.15 & 0.00 & 151.94 \\
+\texttt{control\_rs\_3of5} & \texttt{bep44} & 24.12 & 0.00 & 0.88 & 11.01 & 39.65 & 0.00 & 72.77 \\
+\texttt{control\_single} & \texttt{bep44} & 54.20 & 0.36 & 1.01 & 14.01 & 119.15 & 0.18 & --- \\
+\bottomrule
+\end{tabular}
+\end{table}

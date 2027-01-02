@@ -1,0 +1,25 @@
+{
+  "campaign_id": "dht-study-20261226T025729Z-2bca93",
+  "protocol_version": 1,
+  "launch_waves": 1,
+  "environment": "live",
+  "data_sources": {
+    "bep44": "LIVE_MAINLINE_BEP44"
+  },
+  "start_utc": "2026-12-26T02:57:29Z",
+  "end_utc": "2027-01-02T02:57:29Z",
+  "completed_utc": "2027-01-02T03:02:17Z",
+  "duration_days_configured": 7.0,
+  "sample_interval_minutes": 30.0,
+  "transports": [
+    "bep44"
+  ],
+  "observations_file": "observations.csv",
+  "observations_sha256": "56e873ac75a4200d319371359337f1f3ff51392d21738b6732ae09fe3aa4928c",
+  "observation_rows": 210625,
+  "ignored_other_campaign_observation_rows": 27500,
+  "republish_events_file": "republish_events.csv",
+  "republish_events_sha256": "f89e526fc4d0191c88a5feeddd839efcf1bd69388d50e8a584be68f5026cb4ef",
+  "republish_rows": 36800,
+  "ignored_other_campaign_republish_rows": 12575
+}

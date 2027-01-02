@@ -1,0 +1,23 @@
+\begin{table}[htbp]
+\centering
+\caption{Minimum required republishing frequencies for 95\%, 99\%, and 99.9\% message availability SLOs.}
+\label{tab:min-republish-thresholds}
+\begin{tabular}{llrrrrr}
+\toprule
+Transport / Strategy & Target SLO & Max Interval (h) & Emp. Avail. & Control $t_{\alpha}$ (h) & KB/day & Queries/day \\
+\midrule
+\texttt{bep44/blind\_pool (1/1)} & 95.0\% & 6.0 & 97.19\% & 0.18 & 20.15 & 85.1 \\
+\texttt{bep44/blind\_pool (1/1)} & 99.0\% & 2.0 & 99.55\% & 0.04 & 63.58 & 265.9 \\
+\texttt{bep44/blind\_pool (1/1)} & 99.9\% & 1.0 & 99.60\% & 0.00 & 127.16 & 533.9 \\
+\texttt{bep44/blind\_pool (2/3)} & 95.0\% & 2.0 & 100.00\% & 0.00 & 190.80 & 799.7 \\
+\texttt{bep44/blind\_pool (2/3)} & 99.0\% & 2.0 & 100.00\% & 0.00 & 190.80 & 799.7 \\
+\texttt{bep44/blind\_pool (2/3)} & 99.9\% & 2.0 & 100.00\% & 0.00 & 190.80 & 799.7 \\
+\texttt{bep44/owner (1/1)} & 95.0\% & 4.0 & 95.19\% & 0.18 & 31.69 & 133.1 \\
+\texttt{bep44/owner (1/1)} & 99.0\% & 1.0 & 96.83\% & 0.04 & 126.95 & 531.9 \\
+\texttt{bep44/owner (1/1)} & 99.9\% & 1.0 & 96.83\% & 0.00 & 126.95 & 531.9 \\
+\texttt{bep44/owner (2/3)} & 95.0\% & 2.0 & 99.46\% & 0.00 & 190.39 & 797.3 \\
+\texttt{bep44/owner (2/3)} & 99.0\% & 2.0 & 99.46\% & 0.00 & 190.39 & 797.3 \\
+\texttt{bep44/owner (2/3)} & 99.9\% & 2.0 & 99.46\% & 0.00 & 190.39 & 797.3 \\
+\bottomrule
+\end{tabular}
+\end{table}

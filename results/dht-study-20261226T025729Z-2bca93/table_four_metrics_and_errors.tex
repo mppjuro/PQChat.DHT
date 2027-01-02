@@ -1,0 +1,26 @@
+\begin{table}[htbp]
+\centering
+\caption{Separated four-metric evaluation (slot availability, $k/n$ threshold, real RS+AEAD verification, E2E delivery) and dominant error classes.}
+\label{tab:four-metrics-errors}
+\begin{tabular}{llrrrrrr}
+\toprule
+Cohort & Transport & Slot Avail. & $k/n$ Thr. & RS+AEAD & E2E Deliv. & Stale Seq & Hash Mis. \\
+\midrule
+\texttt{blind\_pool\_1h} & \texttt{bep44} & 99.60\% & 99.60\% & --- & --- & 0 & 0 \\
+\texttt{blind\_pool\_2h} & \texttt{bep44} & 99.55\% & 99.55\% & --- & --- & 0 & 0 \\
+\texttt{blind\_pool\_2h\_rs\_2of3} & \texttt{bep44} & 99.71\% & 100.00\% & --- & --- & 0 & 0 \\
+\texttt{blind\_pool\_6h} & \texttt{bep44} & 97.19\% & 97.19\% & --- & --- & 0 & 0 \\
+\texttt{control\_rs\_2of3} & \texttt{bep44} & 68.40\% & 72.73\% & --- & --- & 0 & 0 \\
+\texttt{control\_rs\_3of5} & \texttt{bep44} & 66.88\% & 78.23\% & --- & --- & 0 & 0 \\
+\texttt{control\_single} & \texttt{bep44} & 68.67\% & 68.67\% & --- & --- & 0 & 0 \\
+\texttt{owner\_12h} & \texttt{bep44} & 87.07\% & 87.07\% & --- & --- & 371 & 358 \\
+\texttt{owner\_1h} & \texttt{bep44} & 96.83\% & 96.83\% & --- & --- & 115 & 136 \\
+\texttt{owner\_24h} & \texttt{bep44} & 85.73\% & 85.73\% & --- & --- & 380 & 333 \\
+\texttt{owner\_2h} & \texttt{bep44} & 96.39\% & 96.39\% & --- & --- & 114 & 159 \\
+\texttt{owner\_2h\_rs\_2of3} & \texttt{bep44} & 95.19\% & 99.46\% & --- & --- & 431 & 652 \\
+\texttt{owner\_30m} & \texttt{bep44} & 96.43\% & 96.43\% & --- & --- & 133 & 151 \\
+\texttt{owner\_4h} & \texttt{bep44} & 95.19\% & 95.19\% & --- & --- & 135 & 224 \\
+\texttt{owner\_6h} & \texttt{bep44} & 93.18\% & 93.18\% & --- & --- & 215 & 226 \\
+\bottomrule
+\end{tabular}
+\end{table}

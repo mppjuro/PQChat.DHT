@@ -1,0 +1,125 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=2.2cm]{geometry}
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage{hyperref}
+\title{PQChat.DHT Longitudinal DHT Survival Study (dht-study-20261226T025729Z-2bca93)}
+\author{PQChat.DHT Automated Tier-4 Research Pipeline}
+\date{\today}
+\begin{document}
+\maketitle
+\section{Control TTL Distribution}
+\begin{table}[htbp]
+\centering
+\caption{Control cohort packet TTL distribution without republishing (Turnbull interval-censored estimator; transient single-tick misses right-censored).}
+\label{tab:control-ttl}
+\begin{tabular}{llrrrrrrr}
+\toprule
+Cohort & Transport & RMST (h) & $p_{10}$ (h) & $p_{25}$ (h) & Median (h) & $p_{75}$ (h) & $t_{5\%\text{ loss}}$ (h) & $t_{95\%\text{ loss}}$ (h) \\
+\midrule
+\texttt{control\_rs\_2of3} & \texttt{bep44} & 25.26 & 0.00 & 1.13 & 11.51 & 28.15 & 0.00 & 151.94 \\
+\texttt{control\_rs\_3of5} & \texttt{bep44} & 24.12 & 0.00 & 0.88 & 11.01 & 39.65 & 0.00 & 72.77 \\
+\texttt{control\_single} & \texttt{bep44} & 54.20 & 0.36 & 1.01 & 14.01 & 119.15 & 0.18 & --- \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Republishing Strategy Comparison}
+\begin{table}[htbp]
+\centering
+\caption{Message availability and bandwidth cost across republishing intervals and RS redundancy levels (with block-bootstrap 95\% CI and $k$-th shard recovery latency).}
+\label{tab:republish-scenarios}
+\begin{tabular}{lllrrrrrr}
+\toprule
+Cohort & Transport & Int. (h) & Avail. (Block CI) & $p_{95}$ RS Lat. (ms) & PUTs/d & Actual KB/d & Est. KB/d & Queries/d \\
+\midrule
+\texttt{blind\_pool\_1h} & \texttt{bep44} & 1.0 & 99.6\% [99.4, 99.8] & 12222.1 & 23.99 & --- & 29.99 & 533.9 \\
+\texttt{blind\_pool\_2h} & \texttt{bep44} & 2.0 & 99.5\% [99.2, 99.8] & 12291.5 & 11.99 & --- & 14.99 & 265.9 \\
+\texttt{blind\_pool\_2h\_rs\_2of3} & \texttt{bep44} & 2.0 & 100.0\% [100.0, 100.0] & 12037.3 & 35.98 & --- & 44.98 & 799.7 \\
+\texttt{blind\_pool\_6h} & \texttt{bep44} & 6.0 & 97.2\% [96.0, 98.2] & 15037.8 & 4.00 & --- & 5.00 & 85.1 \\
+\texttt{control\_rs\_2of3} & \texttt{bep44} & 0.0 & 72.7\% [64.1, 81.3] & 15062.5 & 0.43 & --- & 0.54 & 3.3 \\
+\texttt{control\_rs\_3of5} & \texttt{bep44} & 0.0 & 78.2\% [70.7, 85.2] & 15268.3 & 0.71 & --- & 0.89 & 5.6 \\
+\texttt{control\_single} & \texttt{bep44} & 0.0 & 68.7\% [57.6, 79.4] & 15050.0 & 0.14 & --- & 0.18 & 1.1 \\
+\texttt{owner\_12h} & \texttt{bep44} & 12.0 & 87.1\% [82.0, 91.4] & 15073.1 & 2.00 & --- & 2.50 & 42.4 \\
+\texttt{owner\_1h} & \texttt{bep44} & 1.0 & 96.8\% [96.0, 97.6] & 15053.0 & 23.99 & --- & 29.99 & 531.9 \\
+\texttt{owner\_24h} & \texttt{bep44} & 24.0 & 85.7\% [81.0, 90.3] & 15224.6 & 1.00 & --- & 1.25 & 18.6 \\
+\texttt{owner\_2h} & \texttt{bep44} & 2.0 & 96.4\% [95.1, 97.5] & 15055.6 & 11.99 & --- & 14.99 & 266.4 \\
+\texttt{owner\_2h\_rs\_2of3} & \texttt{bep44} & 2.0 & 99.5\% [99.1, 99.7] & 15042.4 & 35.98 & --- & 44.98 & 797.3 \\
+\texttt{owner\_30m} & \texttt{bep44} & 0.5 & 96.4\% [95.3, 97.4] & 15179.0 & 47.98 & --- & 59.97 & 1063.6 \\
+\texttt{owner\_4h} & \texttt{bep44} & 4.0 & 95.2\% [93.9, 96.3] & 15062.9 & 6.00 & --- & 7.50 & 133.1 \\
+\texttt{owner\_6h} & \texttt{bep44} & 6.0 & 93.2\% [89.9, 95.6] & 15062.7 & 4.00 & --- & 5.00 & 85.0 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Minimum Republishing Thresholds}
+\begin{table}[htbp]
+\centering
+\caption{Minimum required republishing frequencies for 95\%, 99\%, and 99.9\% message availability SLOs.}
+\label{tab:min-republish-thresholds}
+\begin{tabular}{llrrrrr}
+\toprule
+Transport / Strategy & Target SLO & Max Interval (h) & Emp. Avail. & Control $t_{\alpha}$ (h) & KB/day & Queries/day \\
+\midrule
+\texttt{bep44/blind\_pool (1/1)} & 95.0\% & 6.0 & 97.19\% & 0.18 & 20.15 & 85.1 \\
+\texttt{bep44/blind\_pool (1/1)} & 99.0\% & 2.0 & 99.55\% & 0.04 & 63.58 & 265.9 \\
+\texttt{bep44/blind\_pool (1/1)} & 99.9\% & 1.0 & 99.60\% & 0.00 & 127.16 & 533.9 \\
+\texttt{bep44/blind\_pool (2/3)} & 95.0\% & 2.0 & 100.00\% & 0.00 & 190.80 & 799.7 \\
+\texttt{bep44/blind\_pool (2/3)} & 99.0\% & 2.0 & 100.00\% & 0.00 & 190.80 & 799.7 \\
+\texttt{bep44/blind\_pool (2/3)} & 99.9\% & 2.0 & 100.00\% & 0.00 & 190.80 & 799.7 \\
+\texttt{bep44/owner (1/1)} & 95.0\% & 4.0 & 95.19\% & 0.18 & 31.69 & 133.1 \\
+\texttt{bep44/owner (1/1)} & 99.0\% & 1.0 & 96.83\% & 0.04 & 126.95 & 531.9 \\
+\texttt{bep44/owner (1/1)} & 99.9\% & 1.0 & 96.83\% & 0.00 & 126.95 & 531.9 \\
+\texttt{bep44/owner (2/3)} & 95.0\% & 2.0 & 99.46\% & 0.00 & 190.39 & 797.3 \\
+\texttt{bep44/owner (2/3)} & 99.0\% & 2.0 & 99.46\% & 0.00 & 190.39 & 797.3 \\
+\texttt{bep44/owner (2/3)} & 99.9\% & 2.0 & 99.46\% & 0.00 & 190.39 & 797.3 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Four-Metric Separation and Error Taxonomy}
+\begin{table}[htbp]
+\centering
+\caption{Separated four-metric evaluation (slot availability, $k/n$ threshold, real RS+AEAD verification, E2E delivery) and dominant error classes.}
+\label{tab:four-metrics-errors}
+\begin{tabular}{llrrrrrr}
+\toprule
+Cohort & Transport & Slot Avail. & $k/n$ Thr. & RS+AEAD & E2E Deliv. & Stale Seq & Hash Mis. \\
+\midrule
+\texttt{blind\_pool\_1h} & \texttt{bep44} & 99.60\% & 99.60\% & --- & --- & 0 & 0 \\
+\texttt{blind\_pool\_2h} & \texttt{bep44} & 99.55\% & 99.55\% & --- & --- & 0 & 0 \\
+\texttt{blind\_pool\_2h\_rs\_2of3} & \texttt{bep44} & 99.71\% & 100.00\% & --- & --- & 0 & 0 \\
+\texttt{blind\_pool\_6h} & \texttt{bep44} & 97.19\% & 97.19\% & --- & --- & 0 & 0 \\
+\texttt{control\_rs\_2of3} & \texttt{bep44} & 68.40\% & 72.73\% & --- & --- & 0 & 0 \\
+\texttt{control\_rs\_3of5} & \texttt{bep44} & 66.88\% & 78.23\% & --- & --- & 0 & 0 \\
+\texttt{control\_single} & \texttt{bep44} & 68.67\% & 68.67\% & --- & --- & 0 & 0 \\
+\texttt{owner\_12h} & \texttt{bep44} & 87.07\% & 87.07\% & --- & --- & 371 & 358 \\
+\texttt{owner\_1h} & \texttt{bep44} & 96.83\% & 96.83\% & --- & --- & 115 & 136 \\
+\texttt{owner\_24h} & \texttt{bep44} & 85.73\% & 85.73\% & --- & --- & 380 & 333 \\
+\texttt{owner\_2h} & \texttt{bep44} & 96.39\% & 96.39\% & --- & --- & 114 & 159 \\
+\texttt{owner\_2h\_rs\_2of3} & \texttt{bep44} & 95.19\% & 99.46\% & --- & --- & 431 & 652 \\
+\texttt{owner\_30m} & \texttt{bep44} & 96.43\% & 96.43\% & --- & --- & 133 & 151 \\
+\texttt{owner\_4h} & \texttt{bep44} & 95.19\% & 95.19\% & --- & --- & 135 & 224 \\
+\texttt{owner\_6h} & \texttt{bep44} & 93.18\% & 93.18\% & --- & --- & 215 & 226 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Equal-Budget Comparisons}
+\begin{table}[htbp]
+\centering
+\caption{Equal-budget cohort comparisons within the same transport ($\le 15\%$ wire-byte difference).}
+\label{tab:equal-budget}
+\begin{tabular}{lllrrrrr}
+\toprule
+Transport & Cohort A & Cohort B & Basis & KB/d (A) & KB/d (B) & Avail. A & $\Delta$(A$-$B) \\
+\midrule
+\texttt{bep44} & \texttt{blind\_pool\_1h} & \texttt{owner\_1h} & \texttt{estimated} & 29.99 & 29.99 & 99.60\% & +2.76 pp \\
+\texttt{bep44} & \texttt{blind\_pool\_2h} & \texttt{owner\_2h} & \texttt{estimated} & 14.99 & 14.99 & 99.55\% & +3.15 pp \\
+\texttt{bep44} & \texttt{blind\_pool\_2h\_rs\_2of3} & \texttt{owner\_2h\_rs\_2of3} & \texttt{estimated} & 44.98 & 44.98 & 100.00\% & +0.54 pp \\
+\texttt{bep44} & \texttt{blind\_pool\_6h} & \texttt{owner\_6h} & \texttt{estimated} & 5.00 & 5.00 & 97.19\% & +4.01 pp \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\end{document}

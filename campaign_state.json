@@ -1,5 +1,5 @@
 {
-  "active": true,
+  "active": false,
   "campaign_id": "dht-study-20261226T025729Z-2bca93",
   "cohort_size": 25,
   "cohorts": [
@@ -124,6 +124,7 @@
       "strategy": "blind_pool"
     }
   ],
+  "completed_utc": "2027-01-02T03:02:17Z",
   "data_sources": {
     "bep44": "LIVE_MAINLINE_BEP44"
   },
@@ -138,12 +139,12 @@
       "total": 625
     }
   },
-  "last_sample_utc": "2027-01-02T02:28:06Z",
+  "last_sample_utc": "2027-01-02T02:58:15Z",
   "libp2p_peers": [],
   "master_seed_fingerprint": "e8b5ec2f42dd81df",
-  "next_sample_utc": "2027-01-02T02:57:29Z",
+  "next_sample_utc": "2027-01-02T03:27:29Z",
   "qps": 4.0,
-  "sample_index": 335,
+  "sample_index": 336,
   "sample_interval_minutes": 30.0,
   "schema_version": 2,
   "slots": [
@@ -12324,7 +12325,7 @@
     }
   ],
   "start_utc": "2026-12-26T02:57:29Z",
-  "status": "running",
+  "status": "completed",
   "transports": [
     "bep44"
   ]
